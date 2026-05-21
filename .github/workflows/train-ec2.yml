@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AWS_REGION: us-east-1
+  AWS_REGION: ${{ vars.AWS_REGION }}
   S3_BUCKET: __S3_BUCKET__
   # Same cluster/service deploy.yml targets — used by the post-train ECS
   # rollover step so freshly promoted stable model artifacts get picked

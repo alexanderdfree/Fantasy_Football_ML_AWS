@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-REGION="us-east-1"
+REGION="${AWS_REGION:-us-east-1}"
 BUCKET="__S3_BUCKET__"
 PREFIX="models"
 POSITIONS=(QB RB WR TE K DST)
