@@ -1,0 +1,12 @@
+{
+  "trigger_id": "placeholder-trigger-id-audit",
+  "dashboard_url": "https://claude.ai/code/routines/placeholder-trigger-id-audit",
+  "model": "claude-opus-4-7",
+  "environment_id": "placeholder-environment-id-tests-audit",
+  "cron_expression": "0 */2 * * *",
+  "allowed_tools": ["Bash", "Read", "Write", "Glob", "Grep", "Agent", "TodoWrite"],
+  "sources": [
+    {"git_repository": {"url": "https://github.com/owner/Fantasy_Football_ML_AWS"}}
+  ],
+  "name": "Codebase audit fanout (every 2h, skip-if-HEAD-already-audited)"
+}
