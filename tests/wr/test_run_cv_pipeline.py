@@ -222,8 +222,7 @@ class TestWRRunCVPipeline:
 
 @pytest.mark.unit
 def test_run_wr_cv_pipeline_wrapper_dispatches_to_run_cv_pipeline(monkeypatch):
-    """``WR.run.run_cv`` is the wrapper called by ``--cv`` and
-    ``src.shared.registry.get_cv_runner('WR')``. Verify it forwards to
+    """``WR.run.run_cv`` is the wrapper called by ``--cv``. Verify it forwards to
     ``run_cv_pipeline`` with the WR position + config — without paying for
     the real CV training.
     """
