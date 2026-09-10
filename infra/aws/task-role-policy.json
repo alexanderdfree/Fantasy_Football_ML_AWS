@@ -2,10 +2,25 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "ReadModelsFromS3",
+      "Sid": "ReadServingArtifacts",
       "Effect": "Allow",
       "Action": ["s3:GetObject"],
-      "Resource": "arn:aws:s3:::__S3_BUCKET__/models/*"
+      "Resource": [
+        "arn:aws:s3:::__S3_BUCKET__/models/*",
+        "arn:aws:s3:::__S3_BUCKET__/data/*"
+      ]
+    },
+    {
+      "Sid": "ListServingArtifacts",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::__S3_BUCKET__"
+    },
+    {
+      "Sid": "WritePredictionsCache",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject"],
+      "Resource": "arn:aws:s3:::__S3_BUCKET__/models/predictions_cache/*"
     }
   ]
 }
