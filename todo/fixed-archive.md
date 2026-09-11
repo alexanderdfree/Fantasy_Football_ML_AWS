@@ -112,6 +112,8 @@
 [Read the incident record](fixed-archive/validation-sample-weighting-2026-09.md).
 ### [TESTED, REJECTED] Week-1 empty-history calibration arms (career games-gap, implied-total×no-history, RB returning re-add) — no arm clears the gates; QB attention destabilizes; the measurement reframes the cohort to QB/K-only
 [Read the incident record](fixed-archive/week1-games-gap-rejection-2026-07.md).
+### [FIXED] Inheritance magnitude collapsed and reception expectations omitted truncation
+[Read the incident record](fixed-archive/inheritance-reception-contracts-2026-09.md).
 
 ### [FIXED] Delayed upcoming refreshes and artifact replacement reduced availability
 [Read the incident record](fixed-archive/upcoming-refresh-availability-2026-09.md).
@@ -163,6 +165,9 @@ The original headings remain here so existing fragment links still resolve.
 
 ### [FIXED] Post-PR hook revived a merge bypass and omitted deletion verification
 [Read the incident record](fixed-archive/fixed-post-pr-hook-merge-gates.md).
+
+### [FIXED] Sparse Poisson heads lost corrective gradients behind nonnegative clamps
+[Read the incident record](fixed-archive/fixed-poisson-log-rate-gradients.md).
 
 ### [FIXED] Startup guidance exceeded its load limit and duplicated stale decisions
 [Read the incident record](fixed-archive/context-consolidation-2026-09.md).
