@@ -284,8 +284,10 @@ python -m src.tuning.tune_nn RB --n-trials 30 --n-jobs 2
 ```
 
 - [LightGBM](src/tuning/tune_lgbm.py) defaults to seeds 42, 43 and 44.
-  Its PPR RMSE studies separate seed lists, so a single-seed smoke stays
-  separate. The local core pool leases threads to parallel trials. With
+  Its PPR RMSE studies separate seed lists and sampling policies. For example,
+  `tune_lgbm_ppr_rmse_bagging_v2_s42-43-44_rb.db` excludes single-seed smokes
+  and older trials whose row-sampling fraction was inactive.
+  The local core pool leases threads to parallel trials. With
   `--no-core-pool` and `LGBM_N_JOBS` unset, each parallel trial uses one
   LightGBM thread.
 - [NN tuning](src/tuning/tune_nn.py) optimizes validation PPR RMSE in separate

@@ -37,7 +37,8 @@ from src.shared.pipeline import _prepare_position_data, _reporting_frame, _repor
 from src.tuning.history import append_tuning_run
 
 _DEFAULT_SEEDS = (42, 43, 44)
-_OBJECTIVE_VERSION = "ppr_rmse_v1"
+# Older trials sampled subsample while LightGBM's frequency=0 disabled bagging.
+_OBJECTIVE_VERSION = "ppr_rmse_bagging_v2"
 _OBJECTIVE_NAME = "mean_cv_ppr_rmse_across_folds_and_seeds"
 
 
