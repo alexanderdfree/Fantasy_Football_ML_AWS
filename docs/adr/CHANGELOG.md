@@ -36,7 +36,7 @@
 
 - 2026-09-18 · Add PPR-RMSE selection machinery (`ridge_selection_metric`/`nn_selection_metric`/`lgbm_selection_metric`) with defaults unchanged (`raw_mae`/`weighted_mae`/`per_target`); any flip needs the dual-metric + protected-cohort gate · (PR pending) · → ADR-0002
 
-- 2026-09-18 · Proposed (held): recover sparse Poisson head gradients with log-rate outputs/losses, training-mean initialization, and checkpointed legacy semantics, isolated from #1575 · (PR pending, draft) · → ADR-0005
+- 2026-09-18 · Proposed (held): recover sparse Poisson head gradients with log-rate outputs/losses, training-mean initialization, and checkpointed legacy semantics, isolated from #1575 · (PR #1604, held draft) · → ADR-0005
 
 - 2026-09-18 · Declared usage/efficiency/role transforms with team accounting and an opaque-signal policy, extreme QB fixtures and paired model-response reports · (PR #1592) · → ADR-0029
 
