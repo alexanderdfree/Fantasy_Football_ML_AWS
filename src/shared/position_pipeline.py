@@ -123,6 +123,7 @@ _COMMON_FIELDS = (
     "nn_selection_metric",
     "nn_use_amp",
     "nn_bounded_flag_range",
+    "nn_poisson_log_rate",
     "train_attention_nn",
     "attn_d_model",
     "attn_n_heads",
