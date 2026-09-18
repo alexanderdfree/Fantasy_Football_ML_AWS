@@ -66,6 +66,7 @@ from src.shared.neural_net import (
     build_multihead_net,
     build_multihead_net_with_history,
     build_multihead_net_with_nested_history,
+    load_warm_start_state,
 )
 from src.shared.training import MultiHeadTrainer, MultiTargetLoss, make_dataloaders
 from src.shared.utils import (
@@ -863,7 +864,7 @@ def _train_attention_holdout(
         )
     model = model.to(device)
     if init_state_dict is not None:
-        model.load_state_dict(init_state_dict)
+        load_warm_start_state(model, init_state_dict)
     history = _run_nn_training(
         model=_maybe_compile(model),
         train_loader=train_loader,
