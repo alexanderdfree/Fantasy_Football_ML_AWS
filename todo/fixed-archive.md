@@ -242,6 +242,9 @@ The original headings remain here so existing fragment links still resolve.
 ### [FIXED] TE/WR `prior_season_mean_catch_rate` skipped the leak-safe train-mean fill — rookies zero-filled to a strong negative z-score (RB #390 class)
 [Read the incident record](fixed-archive/fixed-te-wr-prior-season-mean-catch-rate-skipped-the-leak-safe-train-mean-fi-7e5fd6c4.md).
 
+### [FIXED] WR/TE opportunity and red-zone share windows crossed mid-season team stints
+[Read the incident record](fixed-archive/wr-te-stint-window-reset-2026-09.md).
+
 ### [FIXED] RB/TE team-share L3 rollings not stint-aware — mid-season trades mixed two teams' volume in the denominator (WR #674 class)
 [Read the incident record](fixed-archive/fixed-rb-te-team-share-l3-rollings-not-stint-aware-mid-season-trades-mixed-t-ff783811.md).
 
