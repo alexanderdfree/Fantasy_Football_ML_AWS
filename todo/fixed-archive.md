@@ -57,6 +57,9 @@
 ### [FIXED] Worktree sessions wrote their edits into the parent checkout
 [Read the incident record](fixed-archive/worktree-parent-checkout-edits-2026-05.md).
 
+### [FIXED] Gated hurdle head reported the untruncated NB mean as the reception expectation
+[Read the incident record](fixed-archive/ztnb-reception-expectation-2026-09.md).
+
 ### [FIXED] Hurdle count likelihoods lost probability mass and gradient direction at low positive rates
 [Read the incident record](fixed-archive/count-likelihood-precision-2026-09.md).
 
