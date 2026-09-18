@@ -38,6 +38,8 @@
 
 - 2026-09-18 · Declared usage/efficiency/role transforms with team accounting and an opaque-signal policy, extreme QB fixtures and paired model-response reports · (PR #1592) · → ADR-0029
 
+- 2026-09-18 · Propose a training-fitted magnitude-preserving NN scaler for WR inherited opportunity, isolated from #1575 and held for performance and cohort validation · (PR #1605) · → ADR-0005
+
 - 2026-09-18 · Training-pipeline baseline, ranking, backtest and cohort reports now use the same certified shared-component truth as serving/analysis, with season-aware weekly slates · (PR pending, extracted from #1565) · → ADR-0024
 
 - 2026-09-18 · Optimize NN (eager/stacked/history) and LightGBM tuning on validation PPR fantasy-point RMSE in new study namespaces (`scheduler_v3_fp_rmse_ppr_v1*`, `history_v3_fp_rmse_ppr_v1*`, `lgbm_ppr_rmse_v1*`; the `scheduler_v2*`/`scheduler_v3*`, `history_v2*`/`history_v3*` and `lgbm_seedavg_v1*` studies are orphaned, not migrated) and aggregate the namespaces the retune workflow submits; production selectors unchanged · (PR pending) · → ADR-0015
