@@ -54,12 +54,20 @@ RB/WR/TE, plus rushing TDs for RB. The reception gate followed the Variant C
 ablation (PR #96) because many WR/TE games have no receptions. QB, K and DST
 use no such gates.
 
-**Model selection.** [Production defaults](../../src/shared/position_config.py)
-use per-target CV MAE for Ridge (`raw_mae`), loss-weighted validation MAE
-for NN checkpoints (`weighted_mae`) and per-target early stopping for LightGBM
-(`per_target`). The [NN and LightGBM tuners](0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md)
-use validation PPR fantasy-point RMSE to compare trials. Selecting a model on
-that metric still leaves the raw-stat losses and scoring formats intact.
+**Checkpoint selection.** The [production defaults](../../src/shared/position_config.py)
+use validation PPR fantasy-point RMSE (`fantasy_rmse_ppr`) for NN checkpoints,
+[Ridge alphas and LightGBM tree prefixes](0003-three-way-model-comparison-no-ensemble.md).
+For each NN, score detached predictions and actual raw statistics with the
+same aggregator, including K signs and DST tiers. Use the first minimizing
+epoch for the restored checkpoint. Early stopping and the [tuning callback](0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md)
+use the selection score. Plateau scheduling continues to use the mixed
+validation loss. Test results never choose a checkpoint.
+
+Histories retain per-stat MAE and RMSE, both weighted scores and total errors
+for PPR, Half-PPR and Standard. Local and Batch benchmark records preserve
+the selection metric, scoring format, selected epoch, score and validation
+curve in `checkpoint_selection`. The [checkpoint comparison](../../src/tuning/ab_checkpoint_metric.py)
+can still select by `weighted_mae` or `weighted_rmse`.
 
 **Backbone normalization.** The [shared backbone](../../src/shared/neural_net.py)
 uses `BatchNorm1d` on tabular features. The sequence encoder and per-target
@@ -86,7 +94,8 @@ Individual event heads make that distinction explicit.
 including interceptions and lost fumbles. This replaces the old
 `compute_qb_adjustment` and `compute_fumble_adjustment` corrections. The
 dashboard can switch among PPR, Half-PPR and Standard without retraining
-(PR #153, `a533990`). For cross-source evaluation use the
+(PR #153, `a533990`). Selection prioritizes PPR, so measure performance in
+the other formats separately. For cross-source evaluation use the
 [shared projected components](0024-fair-comparison-and-evaluation-cohorts.md).
 For example, DST comparisons exclude points allowed on both sides while
 ordinary projections retain the points-allowed tier.
@@ -101,6 +110,8 @@ wrote results to `benchmark_history/ablations/*_backbone_norm.json`.
 ## Changelog
 
 - 2026-12-26 · Share the position callable loader, tiny configuration and model checks across the six positions. Remove unweighted raw-stat totals.
+
+- **2026-09-18** — **Held production flip (PR #1568; do not merge until the dual-metric + protected-cohort gate passes).** All six `POSITION_CONFIG`s select on validation PPR fantasy-point RMSE: `nn_selection_metric="fantasy_rmse_ppr"` (checkpoint restore, early stop and the pruning callback), `ridge_selection_metric="fantasy_rmse_ppr"` (joint out-of-fold alpha search) and `lgbm_selection_metric="fantasy_rmse_ppr"` (joint tree-prefix search) — the machinery below with its defaults flipped; `weighted_mae`/`weighted_rmse`, `raw_mae` and `per_target` stay available as explicit comparison arms. The "Checkpoint selection" paragraph above records the intended policy. Evidence to date (36 cells, seeds 42/123/7, 2025 test season, L4/A10G) fails the gate: only K/DST attention improve every metric and both protected cohorts in 3/3 seeds; the shared `nn_selection_metric` also drives the base NN, whose DST elite MAE worsens 3/3; attention QB/WR worsen on both metrics and both cohorts 3/3; every classical gain fails a protected cohort; 2024 confirmation is additionally blocked for QB/RB/WR/TE by the partial NFL.com Week-18 reference. The pre-split PR head is preserved as tag `rmse-checkpoint-selection-pre-split`.
 
 - **2026-09-18** — Add opt-in model-selection machinery (ported from PR #1568) with production defaults unchanged for all six positions: `ridge_selection_metric="raw_mae"` (independent per-target CV MAE), `nn_selection_metric="weighted_mae"` (the loss-weighted validation MAE early-stopping rule) and `lgbm_selection_metric="per_target"` (per-head early stopping). The `fantasy_rmse_ppr` selectors — validation PPR fantasy-point RMSE through the canonical aggregator for NN checkpoints, a bounded joint alpha search for Ridge and a joint tree-prefix search for LightGBM — plus the per-epoch `val_rmse_*`/`val_fantasy_*` history keys and the `checkpoint_selection`/`selection_info` provenance are exercised only by tests and the `src/tuning/ab_checkpoint_metric.py` / `src/tuning/ab_classical_selection.py` A/B specs. Plateau scheduling and the pruning callback keep consuming `avg_val_loss`. An RB production run (CPU eager, seed 42) is bit-identical to `origin/main`. Any production flip requires the dual-metric (MAE and RMSE) + protected-cohort gate on matched multi-seed runs; the 36-cell L4/A10G evidence at `s3://__S3_BUCKET__/ab_runs/rmse-readiness-20260911/full-rmse-e836b79/` did not clear it (attention-NN QB/WR worse on both metrics and both protected cohorts in 3/3 seeds). (PR pending)
 
