@@ -184,6 +184,8 @@ class PositionConfig:
     huber_deltas: dict[str, float] = field(default_factory=dict)
     poisson_targets: list[str] = field(default_factory=list)
     gated_targets: list[str] = field(default_factory=list)
+    # Persisted in each newly trained gated head; legacy checkpoints remain legacy.
+    nn_correct_ztnb_mean: bool = True
 
     # === LR scheduler (cosine_warm_restarts | onecycle) ===
     scheduler_type: str = "cosine_warm_restarts"
@@ -368,6 +370,8 @@ def attention_kwargs(cfg, *, nested):
             gated=cfg.get("attn_gated", False),
             gate_hidden=cfg.get("attn_gate_hidden", 16),
             gated_targets=cfg.get("gated_targets"),
+            head_losses=cfg.get("head_losses"),
+            correct_ztnb_mean=cfg.get("nn_correct_ztnb_mean", True),
             no_history_embedding=cfg.get("attn_no_history_embedding", False),
         )
     return kwargs
