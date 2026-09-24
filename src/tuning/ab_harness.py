@@ -672,7 +672,7 @@ def _execute_spec_task(task) -> list[dict]:
     return results
 
 
-def run_parallel(spec, units, jobs, data_dir, stacked_epochs) -> list[dict]:
+def run_parallel(spec, units, jobs, data_dir, stacked_epochs, *, checkpoint=None) -> list[dict]:
     if not spec.dotted:
         raise ValueError(
             "parallel mode needs an importable spec (a dotted module path); pass the spec "
@@ -681,6 +681,18 @@ def run_parallel(spec, units, jobs, data_dir, stacked_epochs) -> list[dict]:
     from src.benchmarking.parallel_train import physical_cores
     from src.shared.core_pool import start_coordinator
 
+    completed_rows = []
+    if checkpoint is not None:
+        pending = []
+        for work in units:
+            saved = checkpoint.load(work.key)
+            if saved is not None:
+                completed_rows.extend(saved)
+            else:
+                pending.append(work)
+        units = pending
+        if not units:
+            return completed_rows
     phys = physical_cores()
     nice = int(os.environ.get(_ENV_NICE, _DEFAULT_NICE))
     logdir = os.path.abspath("logs")
@@ -708,6 +720,8 @@ def run_parallel(spec, units, jobs, data_dir, stacked_epochs) -> list[dict]:
             completed += 1
             set_active_count(min(jobs, len(tasks) - completed))
             status = "ok" if all(r.get("ok") for r in rows) else "FAILED"
+            if checkpoint is not None and status == "ok":
+                checkpoint.save(units[index].key, rows)
             print(f"[ab] {units[index].key} {status} (log: {tasks[index][-1]})", flush=True)
 
         try:
@@ -739,7 +753,7 @@ def run_parallel(spec, units, jobs, data_dir, stacked_epochs) -> list[dict]:
             )
         finally:
             pool_stop()
-    return [row for batch in batches for row in batch]
+    return completed_rows + [row for batch in batches for row in batch]
 
 
 # --------------------------------------------------------------------------- #
@@ -935,6 +949,7 @@ def run_ab(
     stacked_seeds: bool | None = None,
     stacked_epochs: int = DEFAULT_STACKED_EPOCHS,
     fresh: bool = False,
+    checkpoint=None,
 ) -> dict:
     """Resolve the spec, run the grid (parallel or sequential), aggregate, print.
 
@@ -994,7 +1009,11 @@ def run_ab(
         os.environ["FF_FRESH"] = "1"
     os.environ[_ENV_CACHE_DISABLE] = "0" if feature_cache else "1"
     try:
-        if jobs <= 1:
+        if checkpoint is not None:
+            results = run_parallel(
+                resolved, units, jobs, data_dir, stacked_epochs, checkpoint=checkpoint
+            )
+        elif jobs <= 1:
             results = run_sequential(resolved, units, data_dir, stacked_epochs)
         else:
             results = run_parallel(resolved, units, jobs, data_dir, stacked_epochs)

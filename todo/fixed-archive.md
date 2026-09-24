@@ -36,6 +36,9 @@
 ### [FIXED] Worktree sessions wrote their edits into the parent checkout
 [Read the incident record](fixed-archive/worktree-parent-checkout-edits-2026-05.md).
 
+### [FIXED] Experiment campaigns retain completed work across allocation retries
+[Read the incident record](fixed-archive/experiment-campaign-resume-2026-09.md).
+
 ### [FIXED] CI test scope missed unknown paths mixed with recognized changes
 [Read the incident record](fixed-archive/ci-test-scope-rollout-2026-09.md).
 

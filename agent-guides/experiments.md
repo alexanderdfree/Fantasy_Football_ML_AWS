@@ -10,6 +10,9 @@ unit subset or a single position and seed before expanding the grid.
 `CONFIG_TINY` is a test fixture. Use `POSITION_CONFIG` for production evidence.
 
 Commands live in [SETUP.md](../SETUP.md). Shortcuts:
+- `python -m src.tuning.campaign --file campaign.json --backend local|batch` —
+  run frozen A/B, NN/LightGBM tuning and fresh benchmark steps on shared allocations;
+  [campaign guide](../docs/experiment-campaigns.md) covers dry-run, isolation and resume.
 - `python -m src.benchmarking.benchmark [POS ...]` — benchmark & refresh artifacts (writes a `{run_id}.json` file under `benchmark_history/`); **autodetects parallel multi-position fan-out on a many-core CUDA box** (delegates to `parallel_train`), sequential elsewhere — `-j N` / `--sequential` override.
   The [parallel runner](../src/benchmarking/parallel_train.py) checks for
   CUDA and at least 12 detected CPUs when choosing its default.
