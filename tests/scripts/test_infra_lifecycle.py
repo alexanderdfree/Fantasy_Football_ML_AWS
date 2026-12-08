@@ -53,7 +53,9 @@ def test_bootstrap_requests_certificate_for_deployed_application_host(tmp_path):
     if "--subject-alternative-names" in args:
         domains.append(args[args.index("--subject-alternative-names") + 1])
     workflow = (_ROOT / ".github/workflows/deploy.yml").read_text()
-    deployed_host = urlparse(re.search(r"SERVICE_URL:\s*(https://\S+)", workflow)[1]).hostname
+    deployed_host = urlparse(
+        re.search(r"SERVICE_URL:.*?(https://[^\s'\"}]+)", workflow)[1]
+    ).hostname
     assert deployed_host in domains
 
 

@@ -2,7 +2,7 @@
   "trigger_id": "",
   "dashboard_url": "",
   "model": "claude-fable-5",
-  "environment_id": "placeholder-environment-id-tests-audit",
+  "environment_id": "",
   "cron_expression": "",
   "enabled": false,
   "allowed_tools": ["Bash", "Read", "Write", "Glob", "Grep", "Agent", "TodoWrite"],

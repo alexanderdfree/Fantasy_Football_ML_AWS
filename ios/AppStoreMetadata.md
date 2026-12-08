@@ -5,10 +5,10 @@ sync with App Store Connect when metadata changes.
 
 ## Listing
 
-- App name: `Fantasy Predictions`
+- App name: `Fantasy Football Predictor`
 - Subtitle: `Fantasy Football AI`
 - Bundle ID: `com.example.ffpredictor`
-- SKU: `fantasy-predictions-ios`
+- SKU: `ff-predictor-ios`
 - Version: `1.0`
 - Build: `1`
 - Primary category: Sports
@@ -21,7 +21,7 @@ sync with App Store Connect when metadata changes.
 
 ## Description
 
-Fantasy Predictions is a free, read-only fantasy football projection
+Fantasy Football Predictor is a free, read-only fantasy football projection
 dashboard. Compare weekly NFL player projections across multiple model families,
 explore season leaders, view accuracy history, and inspect model comparison data
 from fantasy.example.com.

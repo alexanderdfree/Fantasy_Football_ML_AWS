@@ -48,7 +48,9 @@ def _resolve_repo_slug(env_value: str | None) -> str:
     return _BENCHMARK_REPO_SLUG_DEFAULT
 
 
-_BENCHMARK_REPO_SLUG = _resolve_repo_slug(os.environ.get("BENCHMARK_REPO_SLUG"))
+_BENCHMARK_REPO_SLUG = _resolve_repo_slug(
+    os.environ.get("BENCHMARK_REPO_SLUG") or os.environ.get("GITHUB_REPOSITORY")
+)
 _BENCHMARK_MODELS = ("ridge", "nn", "attn_nn", "lgbm")
 # Canonical position order for History-tab MAE cells. Every cell renders six
 # pills in this sequence; positions absent from a run's ``results`` array

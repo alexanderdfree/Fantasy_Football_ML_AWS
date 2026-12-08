@@ -1,7 +1,7 @@
 # FF Predictor — iOS app
 
 A native **SwiftUI iPhone app** for the Fantasy Football ML project. It's a
-read-only client of the existing public API (`https://fantasy.example.com`) and
+read-only client of the existing public API (configured via `API_BASE_URL`, placeholder `https://fantasy.example.com`) and
 mirrors the web dashboard: live next-week projections, season leaders, model
 accuracy, model-vs-expert comparison, architecture, training history, and docs.
 
@@ -32,7 +32,7 @@ and set `Resources/Info.plist` as the Info.plist.
 
 ### API base URL
 
-Defaults to production (`https://fantasy.example.com`). To point at a local Flask
+Defaults to `https://fantasy.example.com` (set `API_BASE_URL` in `Resources/Info.plist` for production). To point at a local Flask
 instance, set `API_BASE_URL` in `Resources/Info.plist` to the host root (e.g.
 `http://127.0.0.1:5050`) and run the server (`python -m src.serving.app` from the
 repo root — see the project SETUP.md). `NSAllowsLocalNetworking` already permits
@@ -100,7 +100,7 @@ header, and rejects unknown major versions before decoding.
 
 The App Store listing metadata is tracked in `AppStoreMetadata.md`.
 
-- App display name: `Fantasy Predictions`
+- App display name: `Fantasy Football Predictor`
 - Bundle ID: `com.example.ffpredictor`
 - Version/build: `1.0` / `1`
 - Price: free
