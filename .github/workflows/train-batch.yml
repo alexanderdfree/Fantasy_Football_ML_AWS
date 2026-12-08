@@ -61,7 +61,7 @@ env:
   # opp-defense attention branch for QB/RB/WR/TE, so load_state_dict on the old
   # two-branch artifact failed, attn preds went NaN, and the comparison/metrics
   # tabs silently dropped those positions until a task happened to recycle —
-  # fantasy.alexfree.me served that stale state for ~4 days (2026-06-15→06-19,
+  # the live service served that stale state for ~4 days (2026-06-15→06-19,
   # see TODO.md fixed-archive). A forced rollover guarantees a clean boot-time
   # sync against the freshly promoted stable artifact. Mirrors train-ec2.yml.
   ECS_CLUSTER: fantasy-cluster
@@ -90,7 +90,7 @@ env:
   # site — see deploy.yml); the stale apex value here meant every post-train
   # warm probe silently 404'd and the S3 predictions cache went stale
   # (caught 2026-06-11: cache stamped Jun-8 despite ~10 retrains).
-  SERVICE_URL: https://fantasy.alexfree.me
+  SERVICE_URL: ${{ vars.SERVICE_URL || 'https://fantasy.example.com' }}
 
 permissions:
   contents: read
@@ -761,5 +761,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check published serving readiness
+        if: vars.SERVICE_URL != ''
         run: |
           curl -fsS --retry 3 --retry-delay 5 --max-time 30 "${SERVICE_URL%/}/ready"

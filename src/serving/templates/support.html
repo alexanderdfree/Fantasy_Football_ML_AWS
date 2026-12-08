@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Support - Alex's Fantasy Predictions</title>
+    <title>Support - Fantasy Football Predictor</title>
     <script>
         /* Apply the saved color theme before first paint to avoid a flash. */
         try { if (localStorage.getItem("ffp-theme") === "oled") document.documentElement.setAttribute("data-theme", "oled"); } catch (e) {}
@@ -15,23 +15,23 @@
     <main class="policy-page">
         <a class="policy-back" href="/">Back to dashboard</a>
         <section class="policy-card">
-            <p class="policy-kicker">Alex's Fantasy Predictions</p>
+            <p class="policy-kicker">Fantasy Football Predictor</p>
             <h1>Support</h1>
             <p>
-                Alex's Fantasy Predictions is a free, read-only fantasy football
+                Fantasy Football Predictor is a free, read-only fantasy football
                 projections app backed by the public dashboard at
-                fantasy.alexfree.me.
+                {{ service_host }}.
             </p>
 
             <h2>Get Help</h2>
             <ul>
                 <li>
                     Report bugs or request fixes through
-                    <a href="https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/issues">GitHub Issues</a>.
+                    <a href="{{ issues_url }}">GitHub Issues</a>.
                 </li>
                 <li>
                     If the app shows stale or unavailable data, refresh the screen
-                    and check the dashboard at <a href="/">fantasy.alexfree.me</a>.
+                    and check the dashboard at <a href="/">{{ service_host }}</a>.
                 </li>
                 <li>
                     No login, subscription, payment, or fantasy contest account is

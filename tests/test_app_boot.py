@@ -509,7 +509,7 @@ class TestLoadBaseDataLocked:
         )
 
     def test_no_phantom_duplicate_kicker_rows(self, boot_env):
-        """Regression (alexfree.me): the skill ``test.parquet`` carries kicker
+        """Regression (production): the skill ``test.parquet`` carries kicker
         player-weeks with ~0 offensive fantasy_points, and K is ALSO appended
         from its dedicated split. Copying the skill-frame kickers into
         ``results`` doubled every kicker — a phantom twin with actual≈0 and null

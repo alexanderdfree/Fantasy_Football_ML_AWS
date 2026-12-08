@@ -20,6 +20,7 @@ current 404 behavior so regressions on this front are visible.
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 import pytest
@@ -345,14 +346,16 @@ class TestIndexRoute:
         assert "No third-party analytics SDK" in body
         assert "No advertising or cross-app tracking" in body
 
-    def test_support_route_returns_contact_options(self, client):
+    def test_support_route_returns_contact_options(self, client, monkeypatch):
+        monkeypatch.setenv("FF_SERVICE_HOST", "fantasy.example.com")
         r = client.get("/support")
         assert r.status_code == 200
         assert "text/html" in r.content_type
         body = r.get_data(as_text=True)
         assert "Support" in body
         assert "GitHub Issues" in body
-        assert "fantasy.alexfree.me" in body
+        match = re.search(r'<a href="/">([^<]+)</a>', body)
+        assert match is not None and match.group(1) == "fantasy.example.com"
 
 
 # `app.py`'s global `@app.errorhandler(Exception)` catches every exception,

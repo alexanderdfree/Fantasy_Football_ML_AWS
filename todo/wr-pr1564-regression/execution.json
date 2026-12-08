@@ -240,7 +240,7 @@
   },
   "jobs": [
     {
-      "image": "432981645194.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
+      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
       "job_id": "fa536e4f-b105-4a6e-85e3-9ccb2434d3c3",
       "log_stream": "ff-training/default/615fc2af100e4fee81db6194f93dd5a3",
       "settings": {
@@ -265,7 +265,7 @@
       "stopped_at": 1789700620434
     },
     {
-      "image": "432981645194.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
+      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
       "job_id": "f4a6620e-6f23-46ae-bebf-e382154053f4",
       "log_stream": "ff-training/default/7230be4939ba4c10aab4cf37eb5c97b6",
       "settings": {
@@ -290,7 +290,7 @@
       "stopped_at": 1789700548165
     },
     {
-      "image": "432981645194.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
+      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
       "job_id": "e08fd66e-32d5-44d9-b0d0-c8862c450120",
       "log_stream": "ff-training/default/e422e99381184d04822173c9876d5ace",
       "settings": {

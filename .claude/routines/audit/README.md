@@ -17,8 +17,8 @@ into tier-by-risk PRs.
 
 | | |
 |---|---|
-| Trigger ID | `trig_013gKH4q2g2TToBbCr4QDQcJ` |
-| Dashboard | https://claude.ai/code/routines/trig_013gKH4q2g2TToBbCr4QDQcJ |
+| Trigger ID | _configured in claude.ai dashboard_ |
+| Dashboard | _set after deploy at https://claude.ai/code/routines_ |
 | Schedule | disabled (on-demand only — `enabled: false`, empty cron) |
 | Model | `claude-fable-5` |
 
@@ -67,7 +67,7 @@ takes effect the moment it lands on `main` — no dashboard push needed.
      top-level `cron_expression`, enabled → top-level `enabled`, allowed tools →
      `session_context.allowed_tools`),
    - generates a **fresh** lowercase v4 UUID for `events[0].data.uuid`,
-   - calls `RemoteTrigger update trigger_id=trig_013gKH4q2g2TToBbCr4QDQcJ body={...}`.
+   - calls `RemoteTrigger update trigger_id=<this routine's trigger> body={...}`.
 4. Verify: `RemoteTrigger get` → `next_run_at` is future-dated and `events[0].data.message.content`
    matches `shim.md`.
 
@@ -95,7 +95,7 @@ clean main).
 **Cloud (dashboard run):**
 
 1. Invoke `/schedule` (loads the `RemoteTrigger` tool).
-2. `RemoteTrigger run trigger_id=trig_013gKH4q2g2TToBbCr4QDQcJ` — one immediate
+2. `RemoteTrigger run trigger_id=<this routine's trigger>` — one immediate
    run; the result appears on the dashboard. If the API refuses to fire a
    disabled trigger, instead set a one-shot `run_once_at` a couple of minutes
    out via `RemoteTrigger update`; the platform auto-disables after it fires

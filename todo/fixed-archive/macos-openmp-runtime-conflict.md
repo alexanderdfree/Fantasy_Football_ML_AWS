@@ -1,6 +1,6 @@
 ### [FIXED] macOS tests and benchmarks crashed with multiple OpenMP runtimes
 
-**File(s):** `scripts/fix_macos_openmp.py`, `tests/scripts/test_fix_macos_openmp.py`, `SETUP.md` ([PR #1554](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/1554), initial repair `f894c5d0`).
+**File(s):** `scripts/fix_macos_openmp.py`, `tests/scripts/test_fix_macos_openmp.py`, `SETUP.md` (PR #1554, initial repair `f894c5d0`).
 
 **What:** On 2026-09-10, 41 local Python crash reports pointed to the same
 PyTorch-bundled OpenMP binary. Each process also loaded scikit-learn's bundled

@@ -53,7 +53,9 @@ def test_bootstrap_requests_certificate_for_deployed_application_host(tmp_path):
     if "--subject-alternative-names" in args:
         domains.append(args[args.index("--subject-alternative-names") + 1])
     workflow = (_ROOT / ".github/workflows/deploy.yml").read_text()
-    deployed_host = urlparse(re.search(r"SERVICE_URL:\s*(https://\S+)", workflow)[1]).hostname
+    deployed_host = urlparse(
+        re.search(r"SERVICE_URL:.*?(https://[^\s'\"}]+)", workflow)[1]
+    ).hostname
     assert deployed_host in domains
 
 
@@ -94,7 +96,7 @@ def test_bootstrap_reconciles_existing_https_certificate(tmp_path):
             "TRACE": str(trace),
             "REGION": "us-east-1",
             "ALB_ARN": "arn:alb",
-            "DOMAIN": "fantasy.alexfree.me",
+            "DOMAIN": "fantasy.example.com",
             "CERT_ARN": "arn:app-certificate",
             "TG_ARN": "arn:target",
         },

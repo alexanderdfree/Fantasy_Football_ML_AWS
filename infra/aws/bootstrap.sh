@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stand up the full ECS/ALB/ACM stack for fantasy.alexfree.me.
+# Stand up the full ECS/ALB/ACM stack for the serving application domain.
 # Reconciles roles and resources; reruns register a task definition and deploy it.
 #
 # Prereqs (run before this script):
@@ -31,8 +31,8 @@ TG_NAME="fantasy-tg"
 ALB_SG_NAME="fantasy-alb-sg"
 ECS_SG_NAME="fantasy-ecs-sg"
 S3_BUCKET="ff-predictor-training"
-DOMAIN="fantasy.alexfree.me"
-DNS_ZONE="alexfree.me"
+DOMAIN="${DOMAIN:-fantasy.example.com}"
+DNS_ZONE="${DNS_ZONE:-example.com}"
 IMAGE_TAG="${IMAGE_TAG:-bootstrap}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

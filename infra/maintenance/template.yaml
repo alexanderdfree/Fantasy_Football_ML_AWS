@@ -20,7 +20,7 @@ Parameters:
     Default: fantasy-service
   ServiceUrl:
     Type: String
-    Default: https://fantasy.alexfree.me
+    Default: https://fantasy.example.com
     AllowedPattern: https://[^ ]+
   Subnets:
     Type: List<AWS::EC2::Subnet::Id>

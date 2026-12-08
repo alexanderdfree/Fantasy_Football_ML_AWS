@@ -16,6 +16,8 @@ import re
 import bleach
 import markdown
 
+from src.serving import benchmark_history
+
 # ---------------------------------------------------------------------------
 # Wiki — render committed markdown docs as in-app HTML pages.
 # Slug is the only public identifier; raw paths are never accepted from the
@@ -116,7 +118,7 @@ _WIKI_HREF_RE = re.compile(r'href="([^"]+)"')
 # (e.g. `[shared/aggregate_targets.py](../shared/aggregate_targets.py)` from
 # inside docs/ARCHITECTURE.md) get rewritten to a GitHub blob URL so clicking
 # them in-app shows the source on github.com instead of a Flask 404.
-_WIKI_GITHUB_BLOB_BASE = "https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/main/"
+_WIKI_GITHUB_BLOB_BASE = f"https://github.com/{benchmark_history._BENCHMARK_REPO_SLUG}/blob/main/"
 
 # Schemes a sanitizer would normally block; we neutralize them at the rewriter
 # level too so a malicious or careless `[link](javascript:...)` in committed

@@ -4,7 +4,7 @@
 # cluster so re-running bootstrap.sh is fast.
 #
 # After this completes:
-#   - alexfree.me stops serving (ALB is gone).
+#   - The public application domain stops serving (ALB is gone).
 #   - You pay ~$0/month baseline.
 #   - Re-run bootstrap.sh to bring it back (ACM validation NOT re-required).
 #

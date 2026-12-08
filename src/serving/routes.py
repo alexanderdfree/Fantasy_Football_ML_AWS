@@ -59,14 +59,23 @@ def index():
     return render_template("index.html")
 
 
+def _public_service_host() -> str:
+    return os.environ.get("FF_SERVICE_HOST", "").strip() or request.host or "fantasy.example.com"
+
+
 @app.route("/privacy")
 def privacy():
-    return render_template("privacy.html")
+    return render_template("privacy.html", service_host=_public_service_host())
 
 
 @app.route("/support")
 def support():
-    return render_template("support.html")
+    issues_url = f"https://github.com/{benchmark_history._BENCHMARK_REPO_SLUG}/issues"
+    return render_template(
+        "support.html",
+        service_host=_public_service_host(),
+        issues_url=issues_url,
+    )
 
 
 @app.route("/favicon.ico")
@@ -784,7 +793,7 @@ def health():
     Why 200 in the degraded case: a single transient S3 model-refresh
     failure used to poison ``position_load_errors`` and latch ``/health``
     to 503, recycling a task that was still serving five of six positions
-    cleanly (alexfree.me, 2026-05-21 12:16 UTC, ~60 s ALB 5xx window).
+    cleanly (production deploy, 2026-05-21 12:16 UTC, ~60 s ALB 5xx window).
     """
     if request.args.get("readiness") == "1":
         return ready()

@@ -128,9 +128,7 @@ def test_protected_writer_keys_are_disjoint_from_legacy_storage():
     assert model_sync.manifest_key("models", "QB") == "models/releases/v3/QB/manifest.json"
     assert model_sync.history_prefix("models", "QB") == "models/releases/v3/QB/history/"
     assert model_sync.legacy_manifest_key("models", "QB") == "models/QB/manifest.json"
-    assert (
-        model_sync.manifest_key("sandbox/alex", "K") == "sandbox/alex/releases/v3/K/manifest.json"
-    )
+    assert model_sync.manifest_key("sandbox/dev", "K") == "sandbox/dev/releases/v3/K/manifest.json"
 
 
 @pytest.mark.unit

@@ -21,7 +21,7 @@ from src.serving.serialization import _safe_num
 # row's GitHub link. Defense-in-depth: validate the format before trusting
 # it, since the slug ends up interpolated into an href in the frontend.
 # Hostile env vars are above the user-input threat model, but cheap to guard.
-_BENCHMARK_REPO_SLUG_DEFAULT = "alexanderdfree/Fantasy_Football_ML_AWS"
+_BENCHMARK_REPO_SLUG_DEFAULT = "owner/Fantasy_Football_ML_AWS"
 # Conservative subset of GitHub's actual allowed characters — enough for
 # every real owner/repo combo while rejecting anything that could break out
 # of the href context (quotes, angle brackets, whitespace).
@@ -48,7 +48,9 @@ def _resolve_repo_slug(env_value: str | None) -> str:
     return _BENCHMARK_REPO_SLUG_DEFAULT
 
 
-_BENCHMARK_REPO_SLUG = _resolve_repo_slug(os.environ.get("BENCHMARK_REPO_SLUG"))
+_BENCHMARK_REPO_SLUG = _resolve_repo_slug(
+    os.environ.get("BENCHMARK_REPO_SLUG") or os.environ.get("GITHUB_REPOSITORY")
+)
 _BENCHMARK_MODELS = ("ridge", "nn", "attn_nn", "lgbm")
 # Canonical position order for History-tab MAE cells. Every cell renders six
 # pills in this sequence; positions absent from a run's ``results`` array
