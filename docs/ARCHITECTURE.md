@@ -1,6 +1,6 @@
 # ADR-001: Fantasy Football Predictor — Consolidated Architecture
 
-**Status:** Accepted · **Date:** 2026-04-16 · **Author:** Alex Free
+**Status:** Accepted · **Date:** 2026-04-16
 
 ### Update history
 

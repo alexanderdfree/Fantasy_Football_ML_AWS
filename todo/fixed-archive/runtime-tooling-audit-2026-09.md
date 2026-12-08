@@ -27,9 +27,9 @@ client and experiment findings have their own records on that branch.
   unquoted into a remote shell script / a re-parsed argument string.
 - Batch teardown retained the CPU queue, compute environment and job definition
   and deleted `ecsTaskExecutionRole`, which the serving task shares. Bootstrap
-  requested the portfolio certificate (`alexfree.me` + `www`) and instructed
+  requested the portfolio apex certificate (`example.com` + `www`) and instructed
   apex DNS changes, while deployment and clients require
-  `fantasy.alexfree.me`; an existing HTTPS listener kept its old certificate.
+  `fantasy.example.com`; an existing HTTPS listener kept its old certificate.
 - Scheduled issue triage searched `no:label label:"status/needs-triage"`
   (both conditions), selecting neither intended population.
 

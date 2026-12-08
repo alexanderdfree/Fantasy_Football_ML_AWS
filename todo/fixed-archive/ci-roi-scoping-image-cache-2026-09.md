@@ -20,7 +20,7 @@ PR #1626. Those improvements remain on main and are not duplicated here.
 
 **Validation:** 6,261 unit tests passed (3 skipped), including cache hit/miss,
 fallback, source identity and branch publication contracts. The
-[final native run](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/actions/runs/35968269140)
+final native run (run `35968269140`)
 used current-main inputs at 66514437 and candidate d20ad3ab. One cold dependency
 seed per image was shared only after verifying identical Docker inputs; three
 warm samples per variant ran interleaved on fresh native workers. Every exported
@@ -42,12 +42,12 @@ per-step durations, source revisions, dependency digests and job links. The
 temporary workflows/helper and their experiment caches were removed after
 collecting results, including the review-flagged cleanup/probe code.
 
-The [first measured trial](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/actions/runs/35303372669)
+The first measured trial (run `35303372669`)
 rejected the proposed per-layer GHA backend: serving cold/warm-median build and
 cache time went from 24/15 seconds to 43/17; training went from 288/136 to
 420/128, with a 236-second warm outlier. Training's cold GHA export alone took
 177 seconds (158 for its largest layer). Dependency inventories matched across
-all samples. A [local-cache linked-layer follow-up](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/actions/runs/35305366835)
+all samples. A local-cache linked-layer follow-up (run `35305366835`)
 also missed the training warm-time gate: median 142 seconds versus 136 (cold
 276 versus 288). That Dockerfile prototype was reverted. The final change
 isolates discarded-export elimination and leaves the Dockerfiles unchanged.

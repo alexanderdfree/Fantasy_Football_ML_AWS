@@ -56,9 +56,9 @@ env:
   # Public serving URL for the post-deploy cache-warm probe (plain HTTPS GET
   # to /warm; see the final step). Fresh tasks hydrate the S3 cache at boot
   # when models are unchanged — this just warms any worker that raced traffic.
-  # NB: the Flask app is on the `fantasy` subdomain; the apex `alexfree.me` is a
-  # separate static portfolio, so a /warm probe there 404s (was the bug here).
-  SERVICE_URL: https://fantasy.alexfree.me
+  # NB: the Flask app is on the `fantasy` subdomain; the apex domain is a
+  # separate static site, so a /warm probe there 404s (was the bug here).
+  SERVICE_URL: ${{ vars.SERVICE_URL || 'https://fantasy.example.com' }}
 
 # Read-only GITHUB_TOKEN — the deploy job authenticates to AWS via secrets
 # (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), not via OIDC, so no
@@ -197,6 +197,7 @@ jobs:
         run: python3 -m src.maintenance.coordination release --owner "${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
 
       - name: Warm serving cache
+        if: vars.SERVICE_URL != ''
         # Belt-and-suspenders after the rollout: fresh tasks already hydrate
         # the S3 prediction cache at boot (D14) when models are unchanged, but
         # a few /warm probes ensure every gunicorn worker across the

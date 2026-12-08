@@ -10,7 +10,6 @@
       "Bash(ruff check:*)",
       "Bash(git fetch origin:*)",
       "Bash(aws s3 ls:*)",
-      "Bash(/Users/alex/miniforge3/bin/ruff check:*)",
       "Bash(aws batch describe-jobs:*)",
       "Bash(gh run watch:*)",
       "Bash(aws batch describe-job-definitions:*)",

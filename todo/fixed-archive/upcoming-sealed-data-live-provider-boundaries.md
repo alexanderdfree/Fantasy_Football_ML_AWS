@@ -5,7 +5,7 @@
 (implementation `f0c695a1`).
 
 **What:** After the production contract migration, upcoming refresh
-[run 34662692415](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/actions/runs/34662692415)
+run 34662692415
 pinned the new immutable data release and loaded all six approved model
 generations, but its old sync helper downloaded only 17 mutable-prefix files
 instead of the release's 160 files. The current-season schedule fetch then ran

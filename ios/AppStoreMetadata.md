@@ -5,10 +5,10 @@ sync with App Store Connect when metadata changes.
 
 ## Listing
 
-- App name: `Alex's Fantasy Predictions`
+- App name: `Fantasy Football Predictor`
 - Subtitle: `Fantasy Football AI`
-- Bundle ID: `me.alexfree.ffpredictor`
-- SKU: `alex-fantasy-predictions-ios`
+- Bundle ID: `com.example.ffpredictor`
+- SKU: `ff-predictor-ios`
 - Version: `1.0`
 - Build: `1`
 - Primary category: Sports
@@ -16,15 +16,15 @@ sync with App Store Connect when metadata changes.
 - Price: Free
 - Availability: Global
 - EU Digital Services Act status: Non-trader
-- Privacy Policy URL: `https://fantasy.alexfree.me/privacy`
-- Support URL: `https://fantasy.alexfree.me/support`
+- Privacy Policy URL: `https://fantasy.example.com/privacy`
+- Support URL: `https://fantasy.example.com/support`
 
 ## Description
 
-Alex's Fantasy Predictions is a free, read-only fantasy football projection
+Fantasy Football Predictor is a free, read-only fantasy football projection
 dashboard. Compare weekly NFL player projections across multiple model families,
 explore season leaders, view accuracy history, and inspect model comparison data
-from fantasy.alexfree.me.
+from fantasy.example.com.
 
 This app is for fantasy football research and entertainment only. It does not
 offer betting, contests, real-money gameplay, accounts, subscriptions, or in-app
@@ -37,7 +37,7 @@ purchases.
 ## App Review Notes
 
 No login is required. The app is a read-only client for
-`https://fantasy.alexfree.me`. It has no purchases, no sports betting, no
+`https://fantasy.example.com`. It has no purchases, no sports betting, no
 contests, and no real-money gameplay. Analytics are not included in v1.
 
 Remote NFL/ESPN player headshots are not fetched in v1 while content rights are

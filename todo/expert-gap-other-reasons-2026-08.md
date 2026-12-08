@@ -15,8 +15,8 @@ This consolidation adds no production feature or training-policy defaults.
 **Scope.** As of the 2026-07-13 refresh the experts' MAE edge is gone; what survives is
 RotoWire's **RMSE (boom/bust-tail) edge at RB/WR** (Δ +0.23/+0.25, DM p ≤ 8.4e-4) and the
 **rank-ordering edge at RB + WR + TE** (iso_edge +0.17/+0.16/+0.12, CIs exclude 0), with the
-QB residual attributed to current-week starter news ([#1134](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/issues/1134))
-and the WR/TE deep gap to player-level coverage data ([#1210](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/issues/1210),
+QB residual attributed to current-week starter news (#1134)
+and the WR/TE deep gap to player-level coverage data (#1210,
 data-blocked ≥2013). This doc catalogs candidate reasons **not already in** the
 [investigation](expert-gap-investigation-2026-06.md), the [action plan](expert-edge-action-plan.md),
 or the [new-sources sweep](new-sources-research-2026-06.md) — split into measurement artifacts
@@ -32,7 +32,7 @@ Ordered by plausibility × testability within each section.
   joins on all `(player_id, season, week)` overlap with **no max-week filter**; same for the
   rolling-origin study ([src/tuning/ab_rolling_origin_rotowire.py](../src/tuning/ab_rolling_origin_rotowire.py))
   and the Comparison-tab metrics path (`src/shared/evaluation.py` iterates every
-  `test_df['week'].unique()` — the known [#615](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/issues/615)
+  `test_df['week'].unique()` — the known #615
   deferral, tracked in TODO.md "Late-week eval exclusion").
 - **Mechanism:** [late_week_effect_findings](../src/analysis/late_week_effect_findings.md)
   already measured the final week (wk17 ≤2020 / wk18 2021+) as depressed **−10% to −24%**
@@ -66,7 +66,7 @@ Ordered by plausibility × testability within each section.
 
 ### A3. Ranking-metric plumbing was silently broken for a month — housekeeping
 - `*_ranking` was lost from split-mode benchmark runs 2026-06-11 → 2026-07 (every split-mode
-  top12 read 0; fixed in [#1486](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/1486)).
+  top12 read 0; fixed in #1486).
   Any ordering impression formed from `benchmark_history/` / the History tab in that window
   undercounts the model — re-verify ordering trends only on post-#1486 runs. (The expert
   studies computed their own rank metrics and are unaffected.)

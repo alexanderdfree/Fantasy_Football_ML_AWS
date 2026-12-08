@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Privacy Policy - Alex's Fantasy Predictions</title>
+    <title>Privacy Policy - Fantasy Football Predictor</title>
     <script>
         /* Apply the saved color theme before first paint to avoid a flash. */
         try { if (localStorage.getItem("ffp-theme") === "oled") document.documentElement.setAttribute("data-theme", "oled"); } catch (e) {}
@@ -15,12 +15,12 @@
     <main class="policy-page">
         <a class="policy-back" href="/">Back to dashboard</a>
         <section class="policy-card">
-            <p class="policy-kicker">Alex's Fantasy Predictions</p>
+            <p class="policy-kicker">Fantasy Football Predictor</p>
             <h1>Privacy Policy</h1>
             <p class="policy-updated">Last updated: June 8, 2026</p>
 
             <p>
-                Alex's Fantasy Predictions is a free, read-only fantasy football
+                Fantasy Football Predictor is a free, read-only fantasy football
                 projections app and dashboard. The app does not require an account
                 and does not ask you to enter personal information.
             </p>
@@ -37,7 +37,7 @@
 
             <h2>Operational Logs</h2>
             <p>
-                Requests to fantasy.alexfree.me may be processed by standard
+                Requests to {{ service_host }} may be processed by standard
                 hosting, load-balancing, and security infrastructure. Those systems
                 may create operational logs such as request time, route, IP address,
                 user agent, and basic error diagnostics. These logs are used to keep
@@ -48,7 +48,7 @@
             <h2>App Functionality</h2>
             <p>
                 The iPhone app fetches public projection, accuracy, comparison, and
-                documentation data from fantasy.alexfree.me. The app stores user
+                documentation data from {{ service_host }}. The app stores user
                 interface preferences and a small offline snapshot cache on your
                 device so the dashboard can reopen quickly.
             </p>
@@ -63,7 +63,7 @@
             <h2>Contact</h2>
             <p>
                 For privacy or support questions, use the support page at
-                <a href="/support">fantasy.alexfree.me/support</a>.
+                <a href="/support">{{ service_host }}/support</a>.
             </p>
         </section>
     </main>

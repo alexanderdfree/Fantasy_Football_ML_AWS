@@ -109,7 +109,7 @@ for this review. The stricter reporter reproduced identical parsed JSON for
 all three archived reports, with no provenance errors or qualifying repairs.
 
 The earlier CPU-era #1575 evidence remains available at its
-[immutable source report](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/2a97c93fe493692e765969bb6d3b2eda1b16ac2a/todo/inheritance-reception-fix-validation.md).
+immutable source report (`2a97c93fe493692e765969bb6d3b2eda1b16ac2a:todo/inheritance-reception-fix-validation.md`).
 Those historical results are not AWS confirmation or evidence of accepted
 production defaults. All future fitting, including smoke tests, stays on Batch.
 

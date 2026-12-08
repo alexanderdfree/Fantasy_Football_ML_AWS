@@ -213,7 +213,7 @@ Regress-risk ordering is ascending: `docs → low → medium → high`. Tier rem
 the primary PR partition; within each tier, sort FIX findings by regress-risk,
 then area, then issue # before bundling or sequencing PRs.
 
-Within each tier, partition findings into **file-disjoint bundles** (one worker per bundle, target ~8–13 bundles per tier — the established sweet spot from the audit-318 cycle ([#323](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/323)/[#325](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/325)/[#326](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/326))). Prefer not to mix `regress-risk-high` findings with lower-risk findings when file-disjointness and the PR-count cap allow separation; if mixed, mark the bundle and PR by the highest regress-risk it contains. Each bundle:
+Within each tier, partition findings into **file-disjoint bundles** (one worker per bundle, target ~8–13 bundles per tier — the established sweet spot from the audit-318 cycle (#323/#325/#326)). Prefer not to mix `regress-risk-high` findings with lower-risk findings when file-disjointness and the PR-count cap allow separation; if mixed, mark the bundle and PR by the highest regress-risk it contains. Each bundle:
 
 - Lists its `finding_id`s
 - Lists its max `regress_risk`
@@ -310,7 +310,7 @@ gh issue close <#> --reason "not planned" --comment "Triaged LEAVE (<category>):
 6. **Run the provider pre-PR gate** locally (`WORKFLOW_PRE_PR_GATE`; Codex uses `/prompts:pre-pr-gate`, not `.codex/hooks/pre-pr.sh` directly). If a gate false-positives (e.g. mtime on stash-pop), surface the 3 options to the user (eat cost / authorized bypass / fix the gate) — memory `feedback_surface_gate_friction`. Do not `--no-verify`.
 7. **Rebase** to ensure clean against `origin/main`: `git fetch origin main && git rebase origin/main` (memory `feedback_rebase_before_pre_pr_judge`).
 8. **Invoke the provider pre-pr judge entrypoint (`WORKFLOW_PRE_PR_JUDGE_ENTRYPOINT`)** (mandatory — see [the delivery guide](../../agent-guides/delivery.md) "When making changes").
-9. **Open the tier PR** with body following the PR [#325](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/325) / [#326](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/326) structure:
+9. **Open the tier PR** with body following the PR #325 / #326 structure:
    - **Summary** — tier name, max regress-risk, bundle count, finding count, cherry-pick method
    - **Closes** — `Closes #N` for every finding-issue fixed in this tier (so merge auto-closes them)
    - **Bundles** — grouped by regress-risk then area, each with bundle ID, commit SHA, files, one-line description

@@ -735,7 +735,7 @@ def test_wiki_rewrite_href_unknown_target_rewrites_to_github_blob():
     import src.serving.app as app_mod
 
     assert app_mod._wiki_rewrite_href("nonexistent.md", "docs/ARCHITECTURE.md") == (
-        "https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/main/docs/nonexistent.md"
+        f"{app_mod._WIKI_GITHUB_BLOB_BASE}docs/nonexistent.md"
     )
 
 

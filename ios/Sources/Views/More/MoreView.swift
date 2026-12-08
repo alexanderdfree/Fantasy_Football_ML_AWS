@@ -16,10 +16,10 @@ struct MoreView: View {
                 NavigationLink { WikiIndexView() } label: {
                     Label("Docs & Wiki", systemImage: "book")
                 }
-                Link(destination: URL(string: "https://fantasy.alexfree.me/support")!) {
+                Link(destination: AppConfig.supportURL) {
                     Label("Support", systemImage: "questionmark.circle")
                 }
-                Link(destination: URL(string: "https://fantasy.alexfree.me/privacy")!) {
+                Link(destination: AppConfig.privacyURL) {
                     Label("Privacy Policy", systemImage: "hand.raised")
                 }
             }
@@ -49,7 +49,7 @@ struct MoreView: View {
                     Text("Per-position machine-learning projections of weekly NFL fantasy points — a Ridge baseline, a multi-head neural net, an attention variant, and LightGBM, shown side by side (no blend). Toggle scoring (PPR / Half / Standard) from the top bar on any data screen.")
                         .font(.caption)
                         .foregroundStyle(FFColor.textSecondary)
-                    Text("Data from fantasy.alexfree.me")
+                    Text("Data from \(AppConfig.hostDisplayName)")
                         .font(.caption2)
                         .foregroundStyle(FFColor.textMuted)
                 }

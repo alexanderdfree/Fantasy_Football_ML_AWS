@@ -677,7 +677,7 @@ def test_health_route_degraded_returns_200_when_some_positions_loaded(monkeypatc
     unhealthy_threshold=3 ⇒ ~30s) and ECS would replace the task — but the
     task is still serving five of six positions cleanly. ``/api/predictions``
     already returns 200 + ``degraded_positions`` banner for this exact state;
-    ``/health`` must agree. The alexfree.me 2026-05-21 12:16 UTC outage was
+    ``/health`` must agree. The production 2026-05-21 12:16 UTC outage was
     caused by the previous over-eager 503-on-any-error contract.
     """
     import src.serving.app as app_mod

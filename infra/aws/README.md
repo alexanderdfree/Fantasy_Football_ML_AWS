@@ -2,7 +2,7 @@
 
 _Last verified: 2026-04-21._
 
-Stands up the ECS Fargate + ALB + ACM stack that serves `fantasy.alexfree.me`.
+Stands up the ECS Fargate + ALB + ACM stack that serves `fantasy.example.com` (override `DOMAIN` / `DNS_ZONE` env vars for your domain).
 
 Training infra lives in `infra/ec2/` — this directory is serving-only.
 
@@ -33,14 +33,14 @@ bash infra/aws/bootstrap.sh
 ```
 
 `bootstrap.sh` writes resource IDs to `infra/aws/.env.out` and prints the ALB
-DNS name at the end. Add the application CNAME in the `alexfree.me` DNS zone:
+DNS name at the end. Add the application CNAME in your DNS zone (default `example.com`, set via `DOMAIN` and `DNS_ZONE`):
 
 ```
 CNAME  fantasy  -> <ALB DNS>
 ```
 
 The apex and `www` records belong to the portfolio site. The application
-certificate covers `fantasy.alexfree.me`; bootstrap also updates an existing
+certificate covers `fantasy.example.com` (or your configured `DOMAIN`); bootstrap also updates an existing
 HTTPS listener to use that certificate.
 
 ## Ongoing

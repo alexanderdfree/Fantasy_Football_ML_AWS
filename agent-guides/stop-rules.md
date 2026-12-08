@@ -26,7 +26,7 @@ retained in linked records and apply to their recorded regime.
   decision; QB/K/DST remain OFF absent a tracked metric. Its RMSE screen wins
   did **not** transfer to the eager FP16 retrain `ac3686f` (RB/TE flat, WR worse).
   Retention is a forward bet on matchup features
-  ([#1210](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/issues/1210)),
+  (#1210),
   not a measured production win. Re-screen in the current production regime
   when those features land; the historical FP16 evidence is not today's FP32
   regime. Judge tail effects on RMSE and the eager pipeline, not MAE alone.
