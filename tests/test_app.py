@@ -20,6 +20,7 @@ current 404 behavior so regressions on this front are visible.
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 import pytest
@@ -353,7 +354,8 @@ class TestIndexRoute:
         body = r.get_data(as_text=True)
         assert "Support" in body
         assert "GitHub Issues" in body
-        assert "fantasy.example.com" in body
+        match = re.search(r'<a href="/">([^<]+)</a>', body)
+        assert match is not None and match.group(1) == "fantasy.example.com"
 
 
 # `app.py`'s global `@app.errorhandler(Exception)` catches every exception,
