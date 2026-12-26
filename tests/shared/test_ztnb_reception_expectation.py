@@ -237,6 +237,7 @@ def test_warm_start_keeps_new_training_recipe_while_reusing_legacy_weights(legac
 @pytest.mark.parametrize("position", ALL_POSITIONS)
 def test_all_six_factory_and_serving_configs_agree(position, tmp_path):
     cfg = get_config(position)
+    assert cfg["nn_correct_ztnb_mean"] is True
     reg = INFERENCE_REGISTRY[position]
     if reg.get("attn_history_structure") == "nested":
         assert position == "K"
