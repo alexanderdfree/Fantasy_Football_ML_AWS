@@ -28,7 +28,7 @@ FAMILIES = ("ridge", "nn", "attn_nn", "lgbm")
 BASELINE_SHA = "0d3f8688beabae12c73145bd86bb913ba8c21085"
 CANDIDATE_HEADS = {
     "1613": "f730b5c0fab30b45fdb3afa2abc52ed76f3b825e",
-    "1608": "7f695e9a21220c9c0369dc2680b9dee209260fd4",
+    "1608": "497eb3a233ec7c3ddcd83ca28ca94bf3b5f516dc",
 }
 CANDIDATE_PRS = [1608, 1613]
 ARMS = ("baseline", "precision", "mean", "combined")
