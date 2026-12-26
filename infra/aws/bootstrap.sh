@@ -54,6 +54,19 @@ log "Checking approved manifest-backed models for all 6 positions..."
   AWS_REGION="$REGION" "$PYTHON" -m src.artifacts.serving_snapshot wait \
     --bucket "$S3_BUCKET" --prefix models --timeout 0
 )
+# Bootstrap registers the template directly. Normal deployments get the same
+# owner/repo from github.repository in deploy.yml.
+BENCHMARK_REPO_SLUG="${BENCHMARK_REPO_SLUG:-${GITHUB_REPOSITORY:-}}"
+if [[ -z "$BENCHMARK_REPO_SLUG" ]]; then
+  origin=$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)
+  if [[ "$origin" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)/?$ ]]; then
+    BENCHMARK_REPO_SLUG="${BASH_REMATCH[2]%.git}"
+  fi
+fi
+if [[ ! "$BENCHMARK_REPO_SLUG" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  log "Set BENCHMARK_REPO_SLUG to the GitHub owner/repository for dashboard links."
+  exit 1
+fi
 : > "$OUT_FILE"
 
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -293,6 +306,7 @@ TASK_DEF_JSON=$(sed \
   -e "s|__REGION__|$REGION|g" \
   -e "s|__ECR_URI__|$ECR_URI|g" \
   -e "s|__IMAGE_TAG__|$IMAGE_TAG|g" \
+  -e "s|__BENCHMARK_REPO_SLUG__|$BENCHMARK_REPO_SLUG|g" \
   -e "s|__FF_MODEL_S3_BUCKET__|$TASK_BUCKET_VALUE|g" \
   "$SCRIPT_DIR/task-definition.json")
 TASK_DEF_FILE="$(mktemp)"
