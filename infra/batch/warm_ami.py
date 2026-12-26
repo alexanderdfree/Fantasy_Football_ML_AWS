@@ -24,7 +24,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-TYPES = ("g6.xlarge", "g5.xlarge")
+GPU_NAMES = {"g6.xlarge": "NVIDIA L4", "g5.xlarge": "NVIDIA A10G"}
+TYPES = tuple(GPU_NAMES)
 POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
 _UPLOAD_STATE = None
 
@@ -140,7 +141,7 @@ def template(ec2, resources):
 
 
 def validate_bake(bake, aws):
-    if not bake.get("eligible"):
+    if bake.get("eligible") is not True:
         raise ValueError("Bake has no verified resident-layer evidence")
     rows = aws["ec2"].describe_images(ImageIds=[bake["source_ami"], bake["candidate_ami"]])[
         "Images"
@@ -152,6 +153,15 @@ def validate_bake(bake, aws):
     source = next(row for row in rows if row["ImageId"] == bake["source_ami"])
     if "al2023" not in source["Name"] or "gpu" not in source["Name"]:
         raise ValueError("The control must be the baked AL2023 ECS GPU source")
+    candidate = next(row for row in rows if row["ImageId"] == bake["candidate_ami"])
+    tags = {tag["Key"]: tag["Value"] for tag in candidate.get("Tags", [])}
+    if (
+        candidate == source
+        or tags.get("ff-purpose") != "warm-ami"
+        or tags.get("ff-source-ami") != bake["source_ami"]
+        or tags.get("ff-baked-image") != bake["image_uri"]
+    ):
+        raise ValueError("Candidate AMI does not match the bake manifest")
 
 
 def wait_until(read, ready, timeout, label, *, allow_invalid=False):
@@ -433,9 +443,26 @@ def metric_values(metrics):
 
 
 def valid_metrics(metrics):
+    cohorts = metrics.get("cohorts")
+    required = {
+        "seasonal_actual_top24",
+        "weekly_actual_top24",
+        "elite_top24",
+        "weekly_reference_top24",
+    }
+    if not isinstance(cohorts, dict) or not required <= cohorts.keys():
+        return False
+    if not any(
+        cohorts[key].get("status") == "available" and cohorts[key].get("models") for key in required
+    ):
+        return False
+    if not {"ridge_metrics", "nn_metrics", "attn_nn_metrics", "lgbm_metrics"} <= metrics.keys():
+        return False
     models = [value for key, value in metrics.items() if key.endswith("_metrics")]
-    return bool(models) and all(
-        isinstance(value.get("total", {}).get(name), (int, float))
+    return all(
+        isinstance(value, dict)
+        and isinstance(value.get("total"), dict)
+        and type(value["total"].get(name)) in (int, float)
         and math.isfinite(value["total"][name])
         for value in models
         for name in ("mae", "rmse")
@@ -447,32 +474,43 @@ def assess(state):
     for kind in TYPES:
         deltas, total_deltas, covered = [], [], set()
         for pair in range(3):
-            arms = {
-                r["arm"]: r
-                for r in state["resources"]
-                if r["instance_type"] == kind and r["pair"] == pair
-            }
-            if set(arms) != {"cold", "warm"}:
-                errors.append(f"{kind}/{pair}: missing paired trial")
+            trials = [
+                r for r in state["resources"] if r["instance_type"] == kind and r["pair"] == pair
+            ]
+            arms = {r["arm"]: r for r in trials}
+            if len(trials) != 2 or set(arms) != {"cold", "warm"}:
+                errors.append(f"{kind}/{pair}: missing or duplicate paired trial")
                 continue
             for arm, resource in arms.items():
-                row = resource["jobs"].get("RB", {})
-                timing = row.get("lifecycle", {})
                 expected_ami = state["bake"]["candidate_ami" if arm == "warm" else "source_ami"]
-                if (
-                    row.get("status") != "SUCCEEDED"
-                    or timing.get("ami") != expected_ami
-                    or timing.get("instance_type") != kind
-                ):
-                    errors.append(f"{kind}/{pair}/{arm}: missing successful runtime/AMI evidence")
-                host = timing.get("instance_id")
+                # Only RB is timed as a cold start. Every job still has to
+                # establish which host, image source and release it measured.
+                for pos, row in resource["jobs"].items():
+                    timing = row.get("lifecycle", {})
+                    metrics = row.get("metrics", {})
+                    if (
+                        row.get("status") != "SUCCEEDED"
+                        or timing.get("ami") != expected_ami
+                        or timing.get("instance_type") != kind
+                        or not timing.get("instance_id")
+                        or metrics.get("gpu_name") != GPU_NAMES[kind]
+                        or metrics.get("position") != pos
+                        or not metrics.get("git_sha")
+                        or metrics["git_sha"] != state["bake"]["source_sha"]
+                        or not metrics.get("dataset_id")
+                        or metrics["dataset_id"] != state["dataset_id"]
+                    ):
+                        errors.append(
+                            f"{kind}/{pair}/{arm}/{pos}: missing or mismatched job evidence"
+                        )
+                host = resource["jobs"].get("RB", {}).get("lifecycle", {}).get("instance_id")
                 if not host or host in seen_hosts:
                     errors.append(f"{kind}/{pair}/{arm}: cold host was absent or reused")
                 seen_hosts.add(host)
             cold, warm = arms["cold"]["jobs"], arms["warm"]["jobs"]
             if all(
                 all(
-                    isinstance(rows.get("RB", {}).get("lifecycle", {}).get(field), (int, float))
+                    type(rows.get("RB", {}).get("lifecycle", {}).get(field)) in (int, float)
                     and math.isfinite(rows["RB"]["lifecycle"][field])
                     and rows["RB"]["lifecycle"][field] >= 0
                     for field in ("pull_seconds", "total_seconds")
@@ -497,10 +535,6 @@ def assess(state):
                     errors.append(f"{kind}/{pair}/{pos}: metrics or cohort parity failed")
                 else:
                     covered.add(pos)
-            if not cold.get("RB", {}).get("metrics", {}).get("gpu_name") or not warm.get(
-                "RB", {}
-            ).get("metrics", {}).get("gpu_name"):
-                errors.append(f"{kind}/{pair}: GPU execution evidence missing")
         if covered != set(POSITIONS):
             errors.append(f"{kind}: incomplete six-position comparison")
         if len(deltas) != 3 or statistics.median(deltas) < 60:
@@ -565,6 +599,11 @@ def cleanup(aws, state, path):
                             )
                 else:
                     jobs = batch.describe_jobs(jobs=[row["job_id"]])["jobs"]
+                    if jobs and (
+                        jobs[0]["jobQueue"] != queues[0]["jobQueueArn"]
+                        or jobs[0]["jobName"] != row["job_name"]
+                    ):
+                        raise ValueError("Refusing to terminate a job outside the owned canary")
                     if jobs and jobs[0]["status"] not in {"SUCCEEDED", "FAILED"}:
                         batch.terminate_job(jobId=row["job_id"], reason="Owned AMI canary cleanup")
             if queues[0]["status"] != "DELETING":
@@ -632,6 +671,7 @@ def smoke_assessment(state, instance_type):
         timing = row["jobs"].get("RB", {}).get("lifecycle", {})
         if any(
             not isinstance(timing.get(field), (int, float))
+            or isinstance(timing[field], bool)
             or not math.isfinite(timing[field])
             or timing[field] < 0
             for field in ("pull_seconds", "total_seconds")
@@ -714,6 +754,8 @@ def activate(aws, evidence, output, rollback=False):
         )
     previous, data = template(ec2, current["computeResources"])
     if rollback:
+        if evidence.get("rollback") is not False:
+            raise ValueError("Rollback requires the original activation receipt")
         if previous != evidence["selected_template"]:
             raise ValueError(
                 "The active template changed since activation; inspect before rollback"
@@ -730,7 +772,10 @@ def activate(aws, evidence, output, rollback=False):
             for row in current["computeResources"].get("ec2Configuration", [])
         ):
             raise ValueError("A compute-resource AMI override would mask the launch template")
-        if previous:
+        # Adding a version to a live $Latest template would change its
+        # resolved target before the receipt is saved or Batch is updated.
+        live_version = current["computeResources"].get("launchTemplate", {}).get("version")
+        if previous and live_version != "$Latest":
             row = ec2.create_launch_template_version(
                 LaunchTemplateId=previous["launchTemplateId"],
                 SourceVersion=previous["version"],
@@ -767,16 +812,24 @@ def activate(aws, evidence, output, rollback=False):
         },
         updatePolicy={"terminateJobsOnUpdate": False, "jobExecutionTimeoutMinutes": 180},
     )
+
+    def selected(c):
+        resources = c["computeResources"]
+        live = resources.get("launchTemplate", {})
+        if target and live.get("version") != target["version"]:
+            return False
+        return template(ec2, resources)[0] == target
+
     final = wait_until(
         lambda: compute_environment(batch, "ff-gpu-spot"),
-        lambda c: c["status"] == "VALID" and template(ec2, c["computeResources"])[0] == target,
+        lambda c: c["status"] == "VALID" and selected(c),
         1800,
         "GPU AMI rollout",
     )
     for key in ("type", "minvCpus", "maxvCpus", "instanceTypes", "subnets", "securityGroupIds"):
         if final["computeResources"][key] != current["computeResources"][key]:
             raise RuntimeError(f"Unexpected capacity/network drift during activation: {key}")
-    if template(ec2, final["computeResources"])[0] != target:
+    if not selected(final):
         raise RuntimeError("Batch did not select the pinned launch-template version")
     receipt["verified"] = True
     save(output, receipt)

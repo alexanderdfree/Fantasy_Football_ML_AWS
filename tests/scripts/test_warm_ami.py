@@ -16,7 +16,11 @@ ROOT = Path(__file__).resolve().parents[2]
 def paired_evidence():
     from infra.batch.warm_ami import POSITIONS, TYPES
 
-    state = {"bake": {"source_ami": "ami-stock", "candidate_ami": "ami-warm"}, "resources": []}
+    state = {
+        "bake": {"source_ami": "ami-stock", "candidate_ami": "ami-warm", "source_sha": "a" * 40},
+        "dataset_id": "b" * 64,
+        "resources": [],
+    }
     for kind in TYPES:
         for pair in range(3):
             for arm in ["cold", "warm"]:
@@ -29,8 +33,21 @@ def paired_evidence():
                 }
                 metrics = {
                     "gpu_name": "NVIDIA L4" if kind == "g6.xlarge" else "NVIDIA A10G",
-                    "nn_metrics": {"total": {"mae": 1.5, "rmse": 2.0}},
-                    "cohorts": {"elite_top24": {"mae": 1.0}},
+                    "git_sha": state["bake"]["source_sha"],
+                    "dataset_id": state["dataset_id"],
+                    **{
+                        f"{name}_metrics": {"total": {"mae": 1.5, "rmse": 2.0}}
+                        for name in ("ridge", "lgbm", "nn", "attn_nn")
+                    },
+                    "cohorts": {
+                        key: {"status": "available", "models": {"NN": {"mae": 1.0}}}
+                        for key in (
+                            "seasonal_actual_top24",
+                            "weekly_actual_top24",
+                            "elite_top24",
+                            "weekly_reference_top24",
+                        )
+                    },
                 }
                 state["resources"].append(
                     {
@@ -41,7 +58,7 @@ def paired_evidence():
                             pos: {
                                 "status": "SUCCEEDED",
                                 "lifecycle": copy.deepcopy(timing),
-                                "metrics": copy.deepcopy(metrics),
+                                "metrics": {**copy.deepcopy(metrics), "position": pos},
                             }
                             for pos in POSITIONS
                         },
@@ -80,11 +97,24 @@ def test_canary_requires_separate_cold_hosts_full_coverage_and_measured_savings(
         lambda state: state["resources"][1]["jobs"]["K"]["metrics"]["nn_metrics"]["total"].update(
             mae=1.6
         ),
-        lambda state: state["resources"][1]["jobs"]["DST"]["metrics"]["cohorts"][
-            "elite_top24"
-        ].update(mae=1.2),
+        lambda state: state["resources"][1]["jobs"]["DST"]["metrics"]["cohorts"]["elite_top24"][
+            "models"
+        ]["NN"].update(mae=1.2),
         lambda state: state["resources"][0]["jobs"]["RB"]["lifecycle"].pop("total_seconds"),
         lambda state: [r["jobs"].pop("K") for r in state["resources"]],
+        lambda state: state["resources"].append(copy.deepcopy(state["resources"][0])),
+        lambda state: state["resources"][0]["jobs"]["QB"].update(status="FAILED"),
+        lambda state: state["resources"][1]["jobs"]["TE"]["lifecycle"].update(ami="ami-stock"),
+        lambda state: state["resources"][1]["jobs"]["K"]["metrics"].update(gpu_name="NVIDIA A10G"),
+        lambda state: state["resources"][1]["jobs"]["DST"]["metrics"].update(position="K"),
+        lambda state: state["resources"][1]["jobs"]["WR"]["metrics"].update(dataset_id="old"),
+        lambda state: state["resources"][1]["jobs"]["TE"]["metrics"].update(git_sha="stale"),
+        lambda state: [r["jobs"]["K"]["metrics"].pop("cohorts") for r in state["resources"]],
+        lambda state: [
+            r["jobs"]["WR"]["metrics"]["cohorts"].pop("weekly_reference_top24")
+            for r in state["resources"]
+        ],
+        lambda state: [r["jobs"]["QB"]["metrics"].pop("nn_metrics") for r in state["resources"]],
     ],
 )
 def test_failed_canary_gate_is_not_accepted(mutation):
@@ -129,6 +159,27 @@ def test_cleanup_cannot_touch_another_runs_resources(tmp_path):
     batch.delete_compute_environment.assert_not_called()
     batch.terminate_job.assert_not_called()
     ec2.delete_launch_template.assert_not_called()
+
+
+@pytest.mark.parametrize("queue, name", [("other", "ours-RB"), ("our-queue", "other-job")])
+def test_cleanup_checks_job_ownership_before_terminating(tmp_path, queue, name):
+    from infra.batch.warm_ami import cleanup
+
+    batch, ec2 = Mock(), Mock()
+    batch.describe_compute_environments.return_value = {"computeEnvironments": []}
+    batch.describe_job_queues.return_value = {
+        "jobQueues": [{"tags": {"ff-warm-ami-run": "ours"}, "jobQueueArn": "our-queue"}]
+    }
+    ec2.describe_launch_templates.return_value = {"LaunchTemplates": []}
+    batch.describe_jobs.return_value = {
+        "jobs": [{"jobQueue": queue, "jobName": name, "status": "RUNNING"}]
+    }
+    job = {"job_name": "ours-RB", "job_id": "wrong-job-id"}
+    state = {"id": "ours", "resources": [{"name": "ours", "jobs": {"RB": job}}]}
+    with pytest.raises(ValueError, match="outside the owned canary"):
+        cleanup({"batch": batch, "ec2": ec2}, state, tmp_path / "state.json")
+    batch.terminate_job.assert_not_called()
+    batch.update_job_queue.assert_not_called()
 
 
 def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
@@ -238,7 +289,12 @@ def test_stock_rollback_explicitly_removes_template_and_refreshes_ami(tmp_path, 
     ecs.list_tasks.return_value = {"taskArns": []}
     monkeypatch.setattr(warm_ami, "template", Mock(side_effect=[(selected, {}), ({}, {})]))
     monkeypatch.setattr(warm_ami, "wait_until", lambda *args, **kwargs: current)
-    evidence = {"selected_template": selected, "previous_template": {}, "candidate_ami": "ami-warm"}
+    evidence = {
+        "selected_template": selected,
+        "previous_template": {},
+        "candidate_ami": "ami-warm",
+        "rollback": False,
+    }
     warm_ami.activate(
         {"batch": batch, "ec2": ec2, "ecs": ecs},
         evidence,
@@ -249,6 +305,105 @@ def test_stock_rollback_explicitly_removes_template_and_refreshes_ami(tmp_path, 
         "launchTemplate": {"launchTemplateId": ""},
         "updateToLatestImageVersion": True,
     }
+
+
+def test_bake_requires_matching_candidate_tags():
+    from infra.batch.warm_ami import validate_bake
+
+    ec2 = Mock()
+    bake = {**paired_evidence()["bake"], "eligible": True, "image_uri": "training@digest"}
+    common = {"State": "available", "Architecture": "x86_64"}
+    source = {**common, "ImageId": "ami-stock", "Name": "al2023-ecs-gpu"}
+    candidate = {
+        **common,
+        "ImageId": "ami-warm",
+        "Tags": [
+            {"Key": "ff-purpose", "Value": "warm-ami"},
+            {"Key": "ff-source-ami", "Value": "ami-stock"},
+            {"Key": "ff-baked-image", "Value": "training@digest"},
+        ],
+    }
+    ec2.describe_images.return_value = {"Images": [source, candidate]}
+    validate_bake(bake, {"ec2": ec2})
+    with pytest.raises(ValueError, match="bake manifest"):
+        validate_bake({**bake, "image_uri": "different"}, {"ec2": ec2})
+
+
+def test_activation_never_advances_live_latest_before_recording_receipt(tmp_path, monkeypatch):
+    from infra.batch import warm_ami
+
+    batch, ec2, ecs = Mock(), Mock(), Mock()
+    aws = {"batch": batch, "ec2": ec2, "ecs": ecs, "ecr": Mock(), "ssm": Mock()}
+    current = {
+        "status": "VALID",
+        "ecsClusterArn": "cluster",
+        "computeResources": {
+            "type": "SPOT",
+            "minvCpus": 0,
+            "maxvCpus": 64,
+            "desiredvCpus": 0,
+            "instanceTypes": ["g6.xlarge", "g5.xlarge"],
+            "subnets": ["subnet-one"],
+            "securityGroupIds": ["sg-one"],
+            "launchTemplate": {"launchTemplateId": "lt-old", "version": "$Latest"},
+        },
+    }
+    batch.describe_compute_environments.return_value = {"computeEnvironments": [current]}
+    ecs.list_tasks.return_value = {"taskArns": []}
+    ec2.describe_launch_template_versions.return_value = {
+        "LaunchTemplateVersions": [
+            {
+                "LaunchTemplateId": "lt-old",
+                "VersionNumber": 8,
+                "LaunchTemplateData": {"UserData": "kept"},
+            }
+        ]
+    }
+    ec2.create_launch_template.return_value = {
+        "LaunchTemplate": {
+            "LaunchTemplateId": "lt-new",
+            "LatestVersionNumber": 1,
+        }
+    }
+    monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
+    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    receipt = tmp_path / "activation.json"
+    batch.update_compute_environment.side_effect = RuntimeError("stopped before update")
+    with pytest.raises(RuntimeError, match="before update"):
+        warm_ami.activate(aws, paired_evidence(), receipt)
+    ec2.create_launch_template_version.assert_not_called()
+    assert ec2.create_launch_template.call_args.kwargs["LaunchTemplateData"] == {
+        "UserData": "kept",
+        "ImageId": "ami-warm",
+    }
+    saved = json.loads(receipt.read_text())
+    assert saved["previous_template"] == {"launchTemplateId": "lt-old", "version": "8"}
+    assert saved["selected_template"] == {"launchTemplateId": "lt-new", "version": "1"}
+    with pytest.raises(ValueError, match="original activation receipt"):
+        warm_ami.activate(
+            aws, {**saved, "rollback": True}, tmp_path / "rollback.json", rollback=True
+        )
+
+
+def test_setup_refuses_ungated_ami_before_aws_access(tmp_path):
+    shim = tmp_path / "aws"
+    shim.write_text("#!/bin/sh\necho unexpected AWS call >&2\nexit 1\n")
+    shim.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "infra/batch/setup.sh"],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "FF_BATCH_AMI_ID": "ami-unverified",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert "warm_ami.py activate" in result.stderr
+    assert "unexpected AWS call" not in result.stderr
 
 
 def test_one_pair_smoke_requires_metric_parity_but_cannot_pass_full_gate():
@@ -368,6 +523,7 @@ def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     baked = json.loads(manifest.read_text())
+    assert result.stdout.splitlines()[-1] == baked["candidate_ami"]
     assert baked["eligible"]
     assert baked["source_sha"] == sha
     assert baked["image_uri"].endswith("@sha256:" + "a" * 64)

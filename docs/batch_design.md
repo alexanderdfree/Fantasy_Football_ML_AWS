@@ -300,12 +300,18 @@ required a new numerical baseline. For current versions, check the
 ### 2e. Warm pre-pulled custom AMI (cold-start lever, opt-in, 2026-06-22)
 
 [ADR-0022](adr/0022-warm-prepulled-ami-cold-start.md) describes baking the
-training image layers into a custom GPU AMI. The intent is to reuse the
-large layers after boot. Check the actual launch template and measure a
-fresh host's pull window before claiming any savings. The
-[Batch runbook](../infra/batch/README.md) covers the builder, opt-in
-attachment and explicit rollback. Leaving `FF_BATCH_AMI_ID` unset preserves
-the current launch-template setting.
+training image layers into an AL2023 ECS GPU AMI. The [Batch runbook](../infra/batch/README.md)
+covers the builder and its permissions. Rebuild when the recommended AMI,
+dependency recipe or dependency layers change.
+
+Follow the [AMI operator workflow](../infra/batch/WARM_AMI.md) to verify
+fresh hosts and measure ECS pull time separately from full Batch turnaround.
+Activation requires three paired cold starts per GPU family, six-position
+metric parity, at least 60 seconds median pull savings and no median turnaround
+regression. The controller pins a numeric launch-template version for the
+GPU environment and records the previous configuration for rollback. Use
+that receipt with `warm_ami.py rollback`. Provisioning through `setup.sh`
+preserves the attached template and rejects the retired `FF_BATCH_AMI_ID` override.
 
 ### 2b. Explicit COPYs in Dockerfile.train
 

@@ -58,9 +58,9 @@ SG_NAME="${FF_WARM_AMI_SG_NAME:-ff-batch-sg}"
 # NVIDIA driver + ECS agent + Docker). Keeping the SAME OS family as the default
 # CE AMI is deliberate — a custom AMI only adds pre-pulled layers, nothing else.
 SSM_AMI_PARAM="/aws/service/ecs/optimized-ami/amazon-linux-2023/gpu/recommended/image_id"
-AMI_NAME="ff-warm-$(date -u +%Y%m%d-%H%M%S)"
+AMI_NAME="ff-warm-$(date -u +%Y%m%d-%H%M%S)-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 MANIFEST_OUT="${FF_WARM_AMI_MANIFEST:-${TMPDIR:-/tmp}/${AMI_NAME}.json}"
-# AMI_NAME is unique per run (UTC timestamp) and doubles as the per-run instance
+# AMI_NAME is unique even for concurrent builds and doubles as the per-run instance
 # tag + run-instances client token, so the cleanup trap can recover a leaked
 # builder by tag without ever terminating a concurrent build's host.
 TAG_SPEC="ResourceType=instance,Tags=[{Key=Name,Value=ff-warm-ami-builder},{Key=ff-purpose,Value=warm-ami-build},{Key=ff-warm-ami-run,Value=$AMI_NAME}]"
@@ -176,8 +176,11 @@ cleanup() {
   [ -z "$PULL_OUTPUT" ] || rm -f "$PULL_OUTPUT"
   [ -z "$COMMAND_PARAMS" ] || rm -f "$COMMAND_PARAMS"
   if [ -n "$INSTANCE_ID" ]; then
-    log "cleanup: terminating builder $INSTANCE_ID"
-    aws ec2 terminate-instances --instance-ids "$INSTANCE_ID" --region "$REGION" >/dev/null 2>&1 || true
+    log "cleanup: terminating builder $INSTANCE_ID" >&2
+    aws ec2 terminate-instances --instance-ids "$INSTANCE_ID" --region "$REGION" >/dev/null || {
+      echo "ERROR: verify termination of warm AMI builder $INSTANCE_ID" >&2
+      exit 1
+    }
     return
   fi
   # INSTANCE_ID never captured — run-instances may have created the host but the
@@ -190,9 +193,9 @@ cleanup() {
     --region "$REGION" --query 'Reservations[].Instances[].InstanceId' \
     --output text 2>/dev/null || true)"
   if [ -n "$leaked" ]; then
-    log "cleanup: terminating leaked builder(s) by tag ff-warm-ami-run=$AMI_NAME: $leaked"
+    log "cleanup: terminating leaked builder(s) by tag ff-warm-ami-run=$AMI_NAME: $leaked" >&2
     # shellcheck disable=SC2086  # intentional word-split: space-separated ids
-    aws ec2 terminate-instances --instance-ids $leaked --region "$REGION" >/dev/null 2>&1 || true
+    aws ec2 terminate-instances --instance-ids $leaked --region "$REGION" >/dev/null
   fi
 }
 trap cleanup EXIT

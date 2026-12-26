@@ -40,6 +40,8 @@ See the [ECS Task API](https://docs.aws.amazon.com/AmazonECS/latest/APIReference
 Activation requires all of the following on each GPU family:
 
 - Three successful paired cold starts, each on a distinct host.
+- A successful job for each measured position on the expected AMI and GPU,
+  with matching position, source revision and data release in the receipt.
 - Identical reported model and cohort metrics within small floating-point
   tolerance, with finite MAE/RMSE and all six positions represented.
 - At least 60 seconds median paired image-pull savings and no regression in
@@ -53,10 +55,13 @@ timing evidence or failed metric comparison leaves the current fleet unchanged.
 Use `--data-release` for an explicit compatible private release when current
 main has no published matching producer snapshot. Never relabel old inputs.
 
-Activation waits for an idle valid fleet, creates a numeric launch-template
+Remove the retired `FF_BATCH_AMI_ID` override from setup invocations. Use the
+controller for activation and retain the original activation receipt for rollback.
+Activation requires an idle valid fleet, creates a numeric launch-template
 version that preserves existing settings, and changes only its AMI selection.
 It preserves purchase mode, minimum/maximum capacity, instance types and network
-settings. The activation receipt records the prior numeric template for rollback.
+settings. If the active template uses `$Latest`, the controller creates a separate
+template to preserve the prior selection until the update.
 Running jobs are never deliberately terminated by activation; the Batch update
 policy allows existing work to finish. See [infrastructure updates](https://docs.aws.amazon.com/batch/latest/userguide/infrastructure-updates.html).
 
