@@ -117,6 +117,30 @@ def test_one_shot_cache_handoff_handles_hit_miss_drift_and_corruption(
 
 
 @pytest.mark.unit
+def test_verified_files_for_another_split_are_rejected_before_decoding(prepare, monkeypatch, s3):
+    run, calls = prepare
+    publish = shared_prepared.ResultStore.publish
+
+    def offer_other_split(store, key, writer, *, source_run_id, identity):
+        # Keep the expected object key and valid checksums but bind the manifest
+        # to a different split. The generic store cannot detect this mix-up.
+        publish(
+            store,
+            key,
+            writer,
+            source_run_id=source_run_id,
+            identity={**identity, "split": "other"},
+        )
+
+    monkeypatch.setattr(shared_prepared.ResultStore, "publish", offer_other_split)
+    expected = run("cpu")
+    assert len(s3.objects) == 1
+    monkeypatch.setattr(pd, "read_parquet", lambda *a, **kw: pytest.fail("decoded stale frames"))
+    _assert_parity(expected, run("nn"))
+    assert calls == ["cpu", "nn"]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("change", ["attrs", "dtype", "extra", "order"])
 def test_lossy_parquet_roundtrip_is_a_miss(prepare, monkeypatch, change):
     run, calls = prepare

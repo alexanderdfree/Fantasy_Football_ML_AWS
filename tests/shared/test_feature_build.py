@@ -13,6 +13,7 @@ from src.shared.feature_build import (
     FEATURE_CLIP,
     apply_bounded_flag_scaling,
     build_position_features,
+    compute_receiver_features,
     fill_nans_with_train_means,
     rolling_agg,
     scale_and_clip,
@@ -76,6 +77,41 @@ def test_team_game_hhi_preserves_per_roster_float_summation_and_missing_keys():
     keys = ["recent_team", "season", "week"]
     expected = df.groupby(keys)["share"].transform(lambda x: (x**2).sum())
     pd.testing.assert_series_equal(team_game_hhi(df, "share"), expected, check_exact=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("position", ["WR", "TE"])
+def test_receiver_hhi_tracks_current_game_but_rolling_share_uses_prior_targets(position):
+    frame = pd.DataFrame(
+        {
+            "player_id": ["A", "B", "B", "A"],
+            "recent_team": "NYJ",
+            "season": 2025,
+            "week": [2, 1, 2, 1],
+            "targets": [0, 1, 0, 3],
+        }
+    )
+    for column in (
+        "receptions",
+        "receiving_yards",
+        "receiving_air_yards",
+        "receiving_yards_after_catch",
+        "receiving_epa",
+        "receiving_first_downs",
+        "receiving_tds",
+        "carries",
+        "redzone_targets",
+        "redzone_target_share",
+    ):
+        frame[column] = 0.0
+
+    compute_receiver_features(frame, position)
+
+    # Week 1 concentration is (3/4)^2 + (1/4)^2 for both players. Week 2
+    # has no targets, but its forecast inputs retain the earlier shares.
+    assert frame["game_target_hhi"].to_dict() == {0: 0, 1: 0.625, 2: 0, 3: 0.625}
+    share = f"team_{position.lower()}_target_share_L3"
+    assert frame.loc[[0, 2], share].tolist() == [0.75, 0.25]
 
 
 # ---------------------------------------------------------------------------

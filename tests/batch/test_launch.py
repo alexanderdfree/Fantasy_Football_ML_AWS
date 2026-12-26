@@ -603,6 +603,7 @@ class TestBatchLifecycle:
 def test_dry_run_lists_dispatch_without_aws(monkeypatch, capsys, split):
     monkeypatch.delenv("FF_S3_BUCKET", raising=False)
     monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setenv("FF_BATCH_COMPACT_MERGE", "1")
     monkeypatch.setattr(
         launch.boto3, "client", lambda *_a, **_k: pytest.fail("AWS call in dry run")
     )
@@ -626,12 +627,17 @@ def test_dry_run_lists_dispatch_without_aws(monkeypatch, capsys, split):
     if split:
         for field in (
             "split:        true",
+            "merge overrides:",
+            "'type': 'VCPU', 'value': '2'",
+            "'type': 'MEMORY', 'value': '3584'",
             "WR   nn",
             "WR   cpu",
             "WR   merge",
             "dependsOn nn+cpu",
         ):
             assert field in out
+    else:
+        assert "merge overrides:" not in out
 
 
 @pytest.fixture()

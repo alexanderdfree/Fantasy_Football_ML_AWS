@@ -396,6 +396,53 @@ def test_main_ablation_dispatch_skips_upload(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("batch", [True, False])
+def test_pipeline_failure_stops_gpu_sampler_and_only_batch_reports_peaks(
+    batch, tmp_path, monkeypatch, capsys
+):
+    from src.batch import train
+    from src.scripts import analyze_gpu_profile
+
+    _stub_main_io(train, monkeypatch, runner_returns=None)
+    monkeypatch.setenv("MODEL_OUTPUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setenv("TRAINING_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FF_DATA_RELEASE", "legacy")
+    if batch:
+        monkeypatch.setenv("AWS_BATCH_JOB_ID", "gpu-job")
+    else:
+        monkeypatch.delenv("AWS_BATCH_JOB_ID", raising=False)
+    monkeypatch.setattr(train.boto3, "client", mock.Mock())
+    monkeypatch.setattr("sys.argv", ["train.py", "--position", "QB"])
+    runner = mock.Mock(side_effect=RuntimeError("training failed"))
+    monkeypatch.setattr(train, "get_runner", lambda pos: runner)
+    sampler = mock.Mock()
+    start = mock.Mock(return_value=sampler)
+    monkeypatch.setattr(train, "_start_nvidia_smi_sidecar", start)
+
+    def read_profile(path):
+        sampler.wait.assert_called_once()
+        start.assert_called_once_with(path)
+        return {"util_gpu": [40, 80], "mem_used_gb": [1.0, 1.5]}
+
+    read = mock.Mock(side_effect=read_profile)
+    monkeypatch.setattr(analyze_gpu_profile, "_read_profile_csv", read)
+    with pytest.raises(RuntimeError, match="training failed"):
+        train.main()
+    sampler.terminate.assert_called_once()
+    sampler.wait.assert_called_once()
+    output = capsys.readouterr().out
+    if batch:
+        read.assert_called_once()
+        record = json.loads(output.splitlines()[-1])
+        assert record["status"] == "failed"
+        assert record["gpu_device_peak_mib"] == 1536
+        assert record["gpu_util_avg_pct"] == 60
+    else:
+        read.assert_not_called()
+        assert "batch_resources" not in output
+
+
+@pytest.mark.unit
 def test_main_raises_when_pipeline_returns_none(tmp_path, monkeypatch):
     monkeypatch.setenv("FF_DATA_RELEASE", "legacy")
     """``result is None`` → RuntimeError before the metrics write."""
