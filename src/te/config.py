@@ -192,7 +192,6 @@ POSITION_CONFIG = PositionConfig(
     nn_lr=5e-4,
     nn_weight_decay=3e-4,
     nn_epochs=300,
-    nn_batch_size=128,
     nn_patience=25,
     head_losses={
         "receiving_tds": "poisson_nll",
@@ -219,17 +218,7 @@ POSITION_CONFIG = PositionConfig(
     scheduler_type="onecycle",
     onecycle_max_lr=2e-3,
     onecycle_pct_start=0.3,
-    train_attention_nn=True,
-    # Learned embedding for empty-history (season-opener) rows — reduces the
-    # attention NN's opener over-prediction (player branch only; see
-    # src/shared/neural_net.py and src/analysis/rb_lgbm_disagreement_findings.md).
     attn_no_history_embedding=True,
-    attn_d_model=32,
-    attn_n_heads=2,
-    attn_encoder_hidden_dim=0,
-    attn_max_seq_len=17,
-    attn_positional_encoding=True,
-    attn_dropout=0.0,
     # Explicit attention-NN optimizer/batch knobs — mirrors RB. Without these,
     # src/shared/pipeline.py falls back to nn_lr / nn_weight_decay / nn_batch_size
     # via cfg.get(...) at lines 766-767 + 718, which is correct today but silent:
@@ -237,7 +226,6 @@ POSITION_CONFIG = PositionConfig(
     # The 2026-06 batch/LR ablation selected b2_lrlin for TE.
     attn_lr=1e-3,
     attn_weight_decay=3e-4,
-    attn_batch_size=256,
     attn_patience=20,
     attn_onecycle_max_lr=4e-3,
     attn_history_stats=[
@@ -286,8 +274,6 @@ POSITION_CONFIG = PositionConfig(
     ],
     attn_static_features=derive_attn_static_features(_INCLUDE_FEATURES, ATTN_STATIC_CATEGORIES),
     attn_gated=True,
-    attn_gate_hidden=16,
-    attn_gate_weight=1.0,
     # condq (#121) ENABLED for the tail: the 2026-06-20 RMSE screen showed a
     # tail gain (RMSE −0.073±0.033, 24/24) at a small median cost (MAE +0.029) —
     # a worthwhile trade for boom/bust TEs. condq retrieves matchup/game-script-
@@ -295,17 +281,10 @@ POSITION_CONFIG = PositionConfig(
     # ADR-0004 + todo/fixed-archive.md (issue #1210 tracks WR/QB once granular
     # matchup features exist).
     attn_condition_queries_on_static=True,
-    # opp-defense attention branch disabled 2026-06-15: a 24-seed stacked Batch
-    # A/B (src.tuning.ab_opp_def) showed it does not improve the attention NN
-    # (hurts QB/RB/TE, WR within noise) — see ADR-0004 changelog. Empty ⇒ no opp
-    # tensors ⇒ single-branch NN (pre-#123); static opp_def_*_L5 still feeds
-    # Ridge/LGBM via INCLUDE_FEATURES["defense"].
-    opp_attn_history_stats=[],
     # === LightGBM (Optuna retune, 50 trials, CV MAE 3.5942) ===
     # Switched "huber" → "regression" (L2/MSE) to chase the elite tail; was
     # "fair" → "huber" in PR 3 LGBM unification. Holdout: Total MAE
     # 3.534 → 3.506 (-0.028), top-12 hit rate +0.008, Spearman +0.023.
-    train_lightgbm=True,
     lgbm_n_estimators=1900,
     lgbm_learning_rate=0.08219987,
     lgbm_num_leaves=15,
@@ -317,6 +296,4 @@ POSITION_CONFIG = PositionConfig(
     lgbm_min_child_samples=51,
     lgbm_min_split_gain=0.16878265,
     lgbm_objective="regression",
-    accepts_dataframes=True,
-    cpu_only=False,
 )

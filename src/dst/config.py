@@ -157,7 +157,6 @@ POSITION_CONFIG = PositionConfig(
     # removes collinear dimensions before Ridge fit.
     ridge_pca_components=20,
     nn_backbone_layers=[128, 64],
-    nn_head_hidden=32,
     nn_head_hidden_overrides={
         # Sparse targets — smaller heads regularize, rare events don't need capacity.
         "def_safeties": 16,
@@ -173,7 +172,6 @@ POSITION_CONFIG = PositionConfig(
     nn_lr=3e-4,  # Lower — more exploration before convergence
     nn_weight_decay=3e-4,
     nn_epochs=300,
-    nn_batch_size=128,
     nn_patience=35,
     head_losses={t: ("poisson_nll" if t in _POISSON_TARGETS else "mse") for t in _TARGETS},
     # Non-Poisson heads switched Huber -> MSE to chase the upper tail. Weight =
@@ -225,20 +223,11 @@ POSITION_CONFIG = PositionConfig(
     # per design. The attention branch learns its own temporal
     # representation from per-game defensive + opponent history, so
     # rolling/EWMA/trend features are stripped from its static input.
-    train_attention_nn=True,
-    # Learned embedding for empty-history (season-opener) rows — reduces the
-    # attention NN's opener over-prediction (player branch only; see
-    # src/shared/neural_net.py and src/analysis/rb_lgbm_disagreement_findings.md).
     attn_no_history_embedding=True,
-    attn_d_model=32,
-    attn_n_heads=2,
     attn_encoder_hidden_dim=32,  # 2-layer game encoder before attention
-    attn_max_seq_len=17,
-    attn_positional_encoding=True,
     attn_dropout=0.05,
     attn_lr=6e-4,
     attn_weight_decay=3e-4,
-    attn_batch_size=256,
     attn_patience=20,
     attn_cosine_eta_min=2e-5,
     # Per-game stats fed into the attention sequence. The 10 raw target
@@ -286,10 +275,7 @@ POSITION_CONFIG = PositionConfig(
         "prior_season_pts_allowed_avg",
     ],
     attn_project_kv=False,
-    attn_gated_fusion=False,
     attn_gated=False,
-    attn_gate_hidden=16,
-    attn_gate_weight=1.0,
     # Per-game opp-OFFENSE stats fed to the second attention branch. DST
     # is the one position whose parallel branch attends over the opposing
     # offense (not defense) — the per-game `opp_qb_epa` entry in
@@ -306,19 +292,13 @@ POSITION_CONFIG = PositionConfig(
     ],
     opp_attn_max_seq_len=17,
     # DST is the only position using "offense"; QB/RB/WR/TE default to
-    # "defense" (their parallel branch attends over the opposing defense).
+    # "defense" (the default for optional opponent-defense experiments).
     opp_attn_kind="offense",
-    train_lightgbm=True,
     lgbm_n_estimators=300,
     lgbm_learning_rate=0.03,
     lgbm_num_leaves=15,
-    lgbm_max_depth=-1,
     lgbm_subsample=0.75,
-    lgbm_colsample_bytree=0.8,
-    lgbm_reg_lambda=2.0,
-    lgbm_reg_alpha=0.1,
     lgbm_min_child_samples=25,
-    lgbm_min_split_gain=0.0,
     # Single global objective applied to every LGBMRegressor head
     # (LightGBMMultiTarget takes one objective, not per-target). This
     # diverges from the attention NN's head_losses, which fit poisson_nll

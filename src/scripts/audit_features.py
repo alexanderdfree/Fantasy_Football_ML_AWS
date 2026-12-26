@@ -38,41 +38,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.dst.features import (  # noqa: E402
-    get_feature_columns as get_dst_feature_columns,
-)
-from src.k.features import (  # noqa: E402
-    get_feature_columns as get_k_feature_columns,
-)
-from src.qb.data import filter_to_position as filter_to_qb  # noqa: E402
-from src.qb.features import (  # noqa: E402
-    add_specific_features as add_qb_specific_features,
-)
-from src.qb.features import (
-    get_feature_columns as get_qb_feature_columns,
-)
-from src.rb.data import filter_to_position as filter_to_rb  # noqa: E402
-from src.rb.features import (  # noqa: E402
-    add_specific_features as add_rb_specific_features,
-)
-from src.rb.features import (
-    get_feature_columns as get_rb_feature_columns,
-)
-from src.shared.weather_features import merge_schedule_features  # noqa: E402
-from src.te.data import filter_to_position as filter_to_te  # noqa: E402
-from src.te.features import (  # noqa: E402
-    add_specific_features as add_te_specific_features,
-)
-from src.te.features import (
-    get_feature_columns as get_te_feature_columns,
-)
-from src.wr.data import filter_to_position as filter_to_wr  # noqa: E402
-from src.wr.features import (  # noqa: E402
-    add_specific_features as add_wr_specific_features,
-)
-from src.wr.features import (
-    get_feature_columns as get_wr_feature_columns,
-)
+from src.shared.position_pipeline import build_position_callables
+from src.shared.registry import ALL_POSITIONS, accepts_dataframes
+from src.shared.weather_features import merge_schedule_features
 
 
 def _column_stats(s: pd.Series) -> dict:
@@ -112,14 +80,12 @@ def _column_stats(s: pd.Series) -> dict:
 
 def _audit_position(
     name: str,
-    filter_fn,
-    add_features_fn,
-    get_cols_fn,
+    funcs,
     train_df: pd.DataFrame,
 ) -> pd.DataFrame:
     """Run a position's add_features pipeline on the train split and return stats."""
     print(f"\n{'=' * 72}\n{name}\n{'=' * 72}")
-    pos_train = filter_fn(train_df).copy()
+    pos_train = funcs["filter_fn"](train_df).copy()
     print(f"  rows: {len(pos_train):,}")
 
     # Mirror build_position_features's first step so weather/Vegas features
@@ -131,9 +97,9 @@ def _audit_position(
     # audit we only need train; pass empty stubs that share the train schema
     # so any column accesses inside the function don't blow up.
     empty = pos_train.iloc[:0].copy()
-    pos_train, _, _ = add_features_fn(pos_train, empty.copy(), empty.copy())
+    pos_train, _, _ = funcs["add_features_fn"](pos_train, empty.copy(), empty.copy())
 
-    feature_cols = get_cols_fn()
+    feature_cols = funcs["get_feature_columns_fn"]()
     missing = [c for c in feature_cols if c not in pos_train.columns]
     present = [c for c in feature_cols if c in pos_train.columns]
     print(f"  features audited: {len(present)} / {len(feature_cols)}")
@@ -323,17 +289,12 @@ def main() -> int:
     train_df, val_df, test_df = _load_splits(args.splits_dir)
     print(f"  train={len(train_df):,}  val={len(val_df):,}  test={len(test_df):,}")
 
-    _audit_position("QB", filter_to_qb, add_qb_specific_features, get_qb_feature_columns, train_df)
-    _audit_position("RB", filter_to_rb, add_rb_specific_features, get_rb_feature_columns, train_df)
-    _audit_position("WR", filter_to_wr, add_wr_specific_features, get_wr_feature_columns, train_df)
-    _audit_position("TE", filter_to_te, add_te_specific_features, get_te_feature_columns, train_df)
-
-    # K and DST whitelist-only sections (see L-SS3): full pipelines need
-    # network access and would change this from a read-only audit into a
-    # mini training job. The whitelist surface drift detection is the
-    # actionable signal here.
-    _audit_whitelist_only("K", get_k_feature_columns)
-    _audit_whitelist_only("DST", get_dst_feature_columns)
+    for name in ALL_POSITIONS:
+        funcs = build_position_callables(name)
+        if accepts_dataframes(name):
+            _audit_position(name, funcs, train_df)
+        else:
+            _audit_whitelist_only(name, funcs["get_feature_columns_fn"])
 
     _audit_depth_chart(train_df, val_df, test_df, args.raw_dir)
 

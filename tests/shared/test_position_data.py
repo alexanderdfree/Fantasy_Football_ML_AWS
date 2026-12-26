@@ -76,7 +76,7 @@ def test_native_ablation_preserves_full_kick_history_and_config(monkeypatch):
     splits = _frames("K")
     kicks = pd.DataFrame({"kick_distance": [30.0, 40.0]})
     cfg = {"attn_kick_stats": ["kick_distance"], "attn_max_games": 2, "attn_max_kicks_per_game": 3}
-    monkeypatch.setattr(position_data, "_native_frame", lambda pos: full)
+    monkeypatch.setattr(position_data, "_native_frame", lambda pos, **kwargs: full)
     monkeypatch.setattr(position_data, "_native_splits", lambda pos, frame: splits)
     monkeypatch.setattr(registry, "get_config", lambda pos: cfg)
 
@@ -92,3 +92,42 @@ def test_native_ablation_preserves_full_kick_history_and_config(monkeypatch):
     assert builder.keywords["max_games"] == 2
     assert builder.keywords["max_kicks_per_game"] == 3
     assert "attn_history_builder_fn" not in cfg
+
+
+@pytest.mark.parametrize(
+    "pos,stat",
+    [
+        ("QB", "passing_yards"),
+        ("RB", "rushing_yards"),
+        ("WR", "receiving_yards"),
+        ("TE", "receiving_yards"),
+    ],
+)
+def test_offensive_filter(pos, stat):
+    from src.shared.position_pipeline import build_position_callables
+    from tests.shared.position_fixtures import check_position_filter
+
+    check_position_filter(build_position_callables(pos)["filter_fn"], pos, stat)
+
+
+def test_backfield_totals_before_games_filter():
+    players = pd.DataFrame(
+        {
+            "recent_team": ["KC", "KC", "KC", "BUF", "KC", "KC"],
+            "season": [2023] * 6,
+            "week": [1, 1, 1, 1, 2, 2],
+            "targets": [4, 6, 1, 5, 0, 0],
+            "carries": [15, 8, 3, 20, 0, 0],
+        }
+    )
+    expected = pd.DataFrame(
+        {
+            "recent_team": ["BUF", "KC", "KC"],
+            "season": [2023] * 3,
+            "week": [1, 1, 2],
+            "team_rb_targets": [5, 11, 0],
+            "team_rb_carries": [20, 26, 0],
+        }
+    )
+    actual = position_data.compute_team_rb_totals(players).sort_values(["recent_team", "week"])
+    pd.testing.assert_frame_equal(actual.reset_index(drop=True), expected, check_like=True)

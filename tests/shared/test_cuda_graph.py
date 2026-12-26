@@ -29,17 +29,15 @@ import torch.nn as nn
 from src.shared.neural_net import MultiHeadNetWithHistory, _build_backbone
 from src.shared.pipeline import _a3_capturable, _maybe_force_dropout_zero
 from src.shared.training import (
-    MultiHeadHistoryTrainer,
-    MultiHeadHistoryWithOppTrainer,
-    MultiHeadNestedHistoryTrainer,
     MultiHeadTrainer,
     MultiTargetLoss,
     _GPUResidentBatcher,
     _GraphedFullStep,
+    _GraphedTrainStep,
     _optimizer_is_fused_capturable,
     _restore_batchnorm_state,
     _snapshot_batchnorm_state,
-    make_history_dataloaders,
+    make_dataloaders,
 )
 from src.shared.utils import (
     cuda_graph_enabled,
@@ -180,16 +178,16 @@ def test_cuda_graph_full_noop_on_t4_sm75(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Trainer hooks: _maybe_graph_model no-op (CPU) + _graph_inputs unpacking
+# Trainer hooks: _maybe_graph_model no-op (CPU) + _model_inputs unpacking
 # ---------------------------------------------------------------------------
-def _bare_trainer(cls, model, targets=_TARGETS):
-    return cls(
+def _bare_trainer(model):
+    return MultiHeadTrainer(
         model=model,
         optimizer=None,
         scheduler=None,
         criterion=None,
         device=torch.device("cpu"),
-        target_names=targets,
+        target_names=["y"],
     )
 
 
@@ -203,7 +201,7 @@ def test_maybe_graph_model_noop_when_disabled(monkeypatch):
     """
     monkeypatch.setenv("FF_CUDA_GRAPH", "0")
     model = nn.Linear(3, 2)
-    tr = _bare_trainer(MultiHeadTrainer, model, targets=["y"])
+    tr = _bare_trainer(model)
     assert tr._graphed is False
     tr._maybe_graph_model(train_loader=None)  # returns before touching the loader
     assert tr.model is model
@@ -211,42 +209,17 @@ def test_maybe_graph_model_noop_when_disabled(monkeypatch):
 
 
 @pytest.mark.unit
-def test_graph_inputs_base():
-    tr = _bare_trainer(MultiHeadTrainer, nn.Linear(3, 2), targets=["y"])
-    X = torch.randn(4, 3)
-    args = tr._graph_inputs((X, {"y": torch.randn(4)}))
-    assert len(args) == 1 and torch.equal(args[0], X)
-
-
-@pytest.mark.unit
-def test_graph_inputs_history():
-    tr = _bare_trainer(MultiHeadHistoryTrainer, nn.Linear(3, 2))
-    xs, xh, m = torch.randn(4, 3), torch.randn(4, 5, 2), torch.ones(4, 5, dtype=torch.bool)
-    args = tr._graph_inputs((xs, xh, m, {"y": torch.randn(4)}))
-    assert len(args) == 3
-    assert torch.equal(args[0], xs) and torch.equal(args[1], xh) and torch.equal(args[2], m)
-
-
-@pytest.mark.unit
-def test_graph_inputs_with_opp():
-    tr = _bare_trainer(MultiHeadHistoryWithOppTrainer, nn.Linear(3, 2))
-    xs, xh, m = torch.randn(4, 3), torch.randn(4, 5, 2), torch.ones(4, 5, dtype=torch.bool)
-    xo, om = torch.randn(4, 5, 2), torch.ones(4, 5, dtype=torch.bool)
-    args = tr._graph_inputs((xs, xh, m, xo, om, {"y": torch.randn(4)}))
-    assert len(args) == 5
-    assert torch.equal(args[3], xo) and torch.equal(args[4], om)
-
-
-@pytest.mark.unit
-def test_nested_history_trainer_graph_noop_even_when_enabled(monkeypatch):
-    """K's nested attention path is explicitly eager when FF_CUDA_GRAPH=1."""
-    monkeypatch.setenv("FF_CUDA_GRAPH", "1")
-    monkeypatch.setattr("src.shared.training.cuda_graph_enabled", lambda: True)
-    model = nn.Linear(3, 2)
-    tr = _bare_trainer(MultiHeadNestedHistoryTrainer, model)
-    tr._maybe_graph_model(train_loader=object())
-    assert tr.model is model
-    assert tr._graphed is False
+@pytest.mark.parametrize("n_inputs", [1, 3, 5], ids=["base", "history", "opponent"])
+def test_graph_inputs_follow_forward_order(n_inputs):
+    tr = _bare_trainer(nn.Linear(3, 2))
+    inputs = (
+        torch.randn(4, 3),
+        torch.randn(4, 5, 2),
+        torch.ones(4, 5, dtype=torch.bool),
+        torch.randn(4, 3, 2),
+        torch.ones(4, 3, dtype=torch.bool),
+    )[:n_inputs]
+    torch.testing.assert_close(tr._model_inputs((*inputs, {"y": torch.randn(4)})), inputs)
 
 
 @pytest.mark.unit
@@ -263,10 +236,29 @@ def test_base_trainer_graph_noop_when_device_cpu_even_if_enabled(monkeypatch):
     monkeypatch.setenv("FF_CUDA_GRAPH", "1")
     monkeypatch.setattr("src.shared.training.cuda_graph_enabled", lambda: True)
     model = nn.Linear(3, 2)
-    tr = _bare_trainer(MultiHeadTrainer, model, targets=["y"])  # device=cpu
+    tr = _bare_trainer(model)  # device=cpu
     tr._maybe_graph_model(train_loader=object())  # must return before touching the loader
     assert tr.model is model
     assert tr._graphed is False
+
+
+@pytest.mark.unit
+def test_capture_failure_restores_batchnorm_and_only_full_step_can_retry(monkeypatch):
+    monkeypatch.setenv("FF_CUDA_GRAPH_RESTORE_BN", "1")
+    model = nn.BatchNorm1d(3)
+    trainer = _bare_trainer(model)
+
+    def fail(module, args, **kwargs):
+        model.running_mean.add_(1)
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", fail)
+    step = _GraphedTrainStep(model, None, (), {})
+    assert trainer._capture(step, ()) is None
+    assert model.running_mean.count_nonzero() == 0
+    with pytest.raises(RuntimeError, match="capture failed"):
+        trainer._capture(model, ())
+    assert model.running_mean.count_nonzero() == 0
 
 
 @pytest.mark.unit
@@ -349,9 +341,7 @@ def _tiny_history_trainer():
     xh = np.random.randn(n, seq, gd).astype(np.float32)
     mask = np.ones((n, seq), dtype=bool)
     y = {t: np.random.randn(n).astype(np.float32) for t in _TARGETS}
-    train_loader, val_loader = make_history_dataloaders(
-        xs, xh, mask, y, xs, xh, mask, y, batch_size=8
-    )
+    train_loader, val_loader = make_dataloaders((xs, xh, mask), y, (xs, xh, mask), y, batch_size=8)
     model = MultiHeadNetWithHistory(
         static_dim=sd,
         game_dim=gd,
@@ -364,7 +354,7 @@ def _tiny_history_trainer():
     )
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=3)
-    trainer = MultiHeadHistoryTrainer(
+    trainer = MultiHeadTrainer(
         model,
         optimizer,
         scheduler,
@@ -614,12 +604,10 @@ def test_full_step_build_resets_cuda_updates(monkeypatch, fail_after):
     _check_full_step_build_reset(monkeypatch, torch.device("cuda"), fail_after)
 
 
-def _fake_cuda_resident_trainer(monkeypatch, *, scheduler_per_batch):
+def _fake_cuda_resident_trainer(monkeypatch, *, scheduler_per_batch, allow_cuda_graph=True):
     """A bare trainer with a CUDA-TYPED device, A2 engaged, a CPU-resident train
     loader, and a fused+capturable mock optimizer — enough to exercise the A3
-    gate logic without a real GPU. ``_maybe_graph_full_opt`` reads only
-    ``self.device.type`` (string) before the build, so a ``torch.device("cuda")``
-    constructed on a CPU box is safe up to (not including) capture."""
+    gate logic without a real GPU."""
     monkeypatch.delenv("FF_CUDA_GRAPH", raising=False)
     monkeypatch.delenv("FF_CUDA_GRAPH_FULL", raising=False)
     monkeypatch.delenv("FF_CUDA_GRAPH_OPT", raising=False)
@@ -642,6 +630,7 @@ def _fake_cuda_resident_trainer(monkeypatch, *, scheduler_per_batch):
         device=torch.device("cuda"),
         target_names=["y"],
         scheduler_per_batch=scheduler_per_batch,
+        allow_cuda_graph=allow_cuda_graph,
         use_amp=False,
     )
     tr._graphed_step = object()  # A2 "engaged" sentinel
@@ -699,12 +688,20 @@ def test_maybe_graph_full_opt_off_when_gate_disabled(monkeypatch):
 
 
 @pytest.mark.unit
-def test_nested_k_trainer_full_opt_noop(monkeypatch):
-    """K's nested trainer overrides _maybe_graph_full_opt to a hard no-op."""
-    monkeypatch.setattr("src.shared.training.cuda_graph_opt_enabled", lambda: True)
-    tr = _bare_trainer(MultiHeadNestedHistoryTrainer, nn.Linear(3, 2), targets=["y"])
-    tr._graphed_step = object()
-    assert tr._maybe_graph_full_opt(train_loader=object()) is False
+def test_nested_attention_disables_all_capture_even_on_cuda(monkeypatch):
+    tr, loader = _fake_cuda_resident_trainer(
+        monkeypatch, scheduler_per_batch=False, allow_cuda_graph=False
+    )
+    monkeypatch.setattr("src.shared.training.cuda_graph_enabled", lambda: True)
+    monkeypatch.setattr("src.shared.training.cuda_graph_full_enabled", lambda: True)
+    assert tr._maybe_graph_full_opt(loader) is False
+    assert not tr._graphed_opt_failed
+    tr._graphed_step = None
+    assert tr._maybe_graph_full_step(loader) is False
+    model = tr.model
+    tr._maybe_graph_model(loader)
+    assert tr.model is model
+    assert not tr._graphed
 
 
 # ---------------------------------------------------------------------------

@@ -317,3 +317,57 @@ class PositionConfig:
         # fail at import time with a clear error rather than landing in a
         # downstream dict lookup as a silent miss.
         Position(self.name)
+
+
+def nn_kwargs(cfg):
+    """Constructor inputs shared by dense, flat-history and nested-history heads."""
+    return dict(
+        backbone_layers=cfg["nn_backbone_layers"],
+        head_hidden=cfg["nn_head_hidden"],
+        dropout=cfg["nn_dropout"],
+        head_hidden_overrides=cfg.get("nn_head_hidden_overrides"),
+        non_negative_targets=cfg.get("nn_non_negative_targets"),
+    )
+
+
+def attention_kwargs(cfg, *, nested):
+    """Map a training recipe or position defaults to the same model arguments.
+
+    Only supplied experimental options override the constructor defaults.
+    History dimensions and the nested window come from the actual inputs.
+    """
+    kwargs = nn_kwargs(cfg)
+    kwargs.update(
+        d_model=cfg.get("attn_d_model", 32),
+        n_attn_heads=cfg.get("attn_n_heads", 2),
+        project_kv=cfg.get("attn_project_kv", False),
+        use_positional_encoding=cfg.get("attn_positional_encoding", False),
+        attn_dropout=cfg.get("attn_dropout", 0.0),
+        encoder_hidden_dim=cfg.get("attn_encoder_hidden_dim", 0),
+        condition_queries_on_static=cfg.get("attn_condition_queries_on_static", False),
+    )
+    for option, argument in (
+        ("attn_learn_temperature", "learn_attn_temperature"),
+        ("attn_history_dropout", "history_dropout"),
+        ("attn_use_swiglu_encoder", "use_swiglu_encoder"),
+        ("attn_entropy_coeff", "attn_entropy_coeff"),
+        ("attn_use_alibi_bias", "use_alibi_bias"),
+        ("attn_self_layers", "self_attn_layers"),
+        ("attn_self_heads", "self_attn_heads"),
+        ("attn_self_ffn_dim", "self_attn_ffn_dim"),
+        ("attn_self_dropout", "self_attn_dropout"),
+    ):
+        if option in cfg:
+            kwargs[argument] = cfg[option]
+    if nested:
+        kwargs["d_kick"] = cfg.get("attn_kick_dim", 16)
+    else:
+        kwargs.update(
+            max_seq_len=cfg.get("attn_max_seq_len", 17),
+            use_gated_fusion=cfg.get("attn_gated_fusion", False),
+            gated=cfg.get("attn_gated", False),
+            gate_hidden=cfg.get("attn_gate_hidden", 16),
+            gated_targets=cfg.get("gated_targets"),
+            no_history_embedding=cfg.get("attn_no_history_embedding", False),
+        )
+    return kwargs

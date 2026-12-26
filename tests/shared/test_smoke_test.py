@@ -2,7 +2,7 @@
 
 Strategy: build a complete-but-tiny model_dir on disk (Ridge + NN + scaler +
 meta) for a synthetic position config, then patch ``src.shared.registry.
-INFERENCE_REGISTRY`` so ``run_smoke_test`` reads our fake config. This
+get_inference_spec`` so ``run_smoke_test`` reads our fake config. This
 exercises the real load + predict path (including ``assert_scaler_matches``,
 ``unwrap_state_dict``, scaler.transform, NN forward) without requiring an
 actual training run or a position-specific feature pipeline.
@@ -93,14 +93,16 @@ def _fake_reg(model_dir: Path) -> dict:
 def patch_registry(monkeypatch):
     """Returns a callable: ``register("TST", fake_reg_dict)``.
 
-    Patches ``src.shared.registry.INFERENCE_REGISTRY`` with a plain dict so
+    Patches ``src.shared.registry.get_inference_spec`` with a lookup so
     ``src.shared.smoke_test.run_smoke_test``'s lazy import resolves to it.
     """
     registry: dict[str, dict] = {}
 
     def _register(pos: str, reg: dict) -> None:
         registry[pos] = reg
-        monkeypatch.setattr("src.shared.registry.INFERENCE_REGISTRY", registry, raising=True)
+        monkeypatch.setattr(
+            "src.shared.registry.get_inference_spec", registry.__getitem__, raising=True
+        )
 
     return _register
 
@@ -271,7 +273,7 @@ def _write_attn_artifact(
 
     The scaler is fit on synthetic data of shape ``(64, len(static_cols))``
     so its ``n_features_in_`` matches the resolved attention static columns
-    that ``_smoke_attention`` will derive at smoke-test time.
+    that ``Predictor.zero_inputs`` will derive at smoke-test time.
     """
     rng = np.random.default_rng(7)
     X_static = rng.normal(size=(64, len(static_cols))).astype(np.float64)
@@ -333,7 +335,7 @@ def _build_nested_attn_artifact_dir(tmp_path: Path, *, with_game_history: bool =
     ``game_dim=len(_FAKE_ATTN_HISTORY_STATS)`` so the outer game encoder
     consumes both the inner-kick-pool output and the per-game aggregates —
     this exercises the ``if game_history_stats:`` branch in
-    ``_smoke_attention`` (src/shared/smoke_test.py:138-141) that K's real
+    ``Predictor.zero_inputs`` (src/prediction/predictor.py) that K's real
     config triggers via ``attn_history_stats=_ATTN_HISTORY_STATS``.
     """
     model_dir = _build_fake_artifact_dir(tmp_path)
@@ -360,7 +362,7 @@ def _fake_flat_attn_reg(model_dir: Path, *, with_opp: bool = False) -> dict:
     """Registry entry for the flat-history attention path.
 
     Mirrors a skill-position config: ``attn_static_from_df`` is unset (False)
-    so ``_resolve_attn_static_cols`` exercises the
+    so ``the legacy schema resolver`` exercises the
     ``get_attn_static_columns(feature_cols, whitelist)`` branch.
     """
     reg = _fake_reg(model_dir)
@@ -383,12 +385,12 @@ def _fake_flat_attn_reg(model_dir: Path, *, with_opp: bool = False) -> dict:
 def _fake_nested_attn_reg(model_dir: Path, *, with_game_history: bool = False) -> dict:
     """Registry entry for the nested-history (K-style) attention path.
 
-    ``attn_static_from_df=True`` so ``_resolve_attn_static_cols`` exercises the
+    ``attn_static_from_df=True`` so ``the legacy schema resolver`` exercises the
     short-circuit branch that reads ``attn_static_features`` straight off
     the registry instead of intersecting with the feature column list.
 
     When ``with_game_history=True``, the registry populates
-    ``attn_history_stats`` so ``_smoke_attention`` builds the
+    ``attn_history_stats`` so ``Predictor.zero_inputs`` builds the
     ``x_game_history`` tensor — exercising the per-game-aggregates branch K's
     real config triggers in production (``src/k/config.py`` sets
     ``attn_history_stats=_ATTN_HISTORY_STATS``). The model artifact must be
@@ -420,8 +422,8 @@ def _fake_nested_attn_reg(model_dir: Path, *, with_game_history: bool = False) -
 def test_run_smoke_test_passes_with_flat_attention_artifact(tmp_path, patch_registry):
     """Happy path: flat-history MultiHeadNetWithHistory artifact loads and
     produces finite predictions on zero static + zero history input. Exercises
-    ``_smoke_attention`` flat branch and the skill-position
-    ``_resolve_attn_static_cols`` path."""
+    ``Predictor.zero_inputs`` flat branch and the skill-position
+    ``the legacy schema resolver`` path."""
     model_dir = _build_flat_attn_artifact_dir(tmp_path)
     patch_registry("TST", _fake_flat_attn_reg(model_dir))
 
@@ -432,8 +434,8 @@ def test_run_smoke_test_passes_with_flat_attention_artifact(tmp_path, patch_regi
 def test_run_smoke_test_passes_with_nested_attention_artifact(tmp_path, patch_registry):
     """Happy path: K-style nested-history MultiHeadNetWithNestedHistory
     artifact loads and produces finite predictions. Exercises
-    ``_smoke_attention``'s nested branch and the ``attn_static_from_df=True``
-    short-circuit in ``_resolve_attn_static_cols``."""
+    ``Predictor.zero_inputs``'s nested branch and the ``attn_static_from_df=True``
+    short-circuit in ``the legacy schema resolver``."""
     model_dir = _build_nested_attn_artifact_dir(tmp_path)
     patch_registry("TST", _fake_nested_attn_reg(model_dir))
 
@@ -444,7 +446,7 @@ def test_run_smoke_test_passes_with_nested_attention_artifact(tmp_path, patch_re
 def test_run_smoke_test_passes_with_opp_attention_artifact(tmp_path, patch_registry):
     """Happy path: flat-history attention NN with the opponent-history branch
     enabled (``opp_attn_history_stats`` non-empty). Exercises the
-    ``opp_game_dim is not None`` arm of ``_smoke_attention`` and feeds the
+    ``opp_game_dim is not None`` arm of ``Predictor.zero_inputs`` and feeds the
     opp_hist / opp_mask zeros through ``predict_numpy``."""
     model_dir = _build_flat_attn_artifact_dir(tmp_path, with_opp=True)
     patch_registry("TST", _fake_flat_attn_reg(model_dir, with_opp=True))
@@ -455,7 +457,7 @@ def test_run_smoke_test_passes_with_opp_attention_artifact(tmp_path, patch_regis
 @pytest.mark.unit
 def test_run_smoke_test_raises_on_attention_nan_prediction(tmp_path, patch_registry):
     """Attention NN weights serialize cleanly but produce NaN at inference
-    (final head Linear weight is NaN). ``_smoke_attention`` must surface this
+    (final head Linear weight is NaN). ``Predictor.zero_inputs`` must surface this
     via ``_assert_finite_dict`` with the ``attn_nn`` label so triage knows
     which model went bad."""
     model_dir = _build_flat_attn_artifact_dir(tmp_path, nan_weights=True)
@@ -511,8 +513,8 @@ def test_run_smoke_test_raises_on_attention_missing_target_head(
 def test_run_smoke_test_passes_with_nested_attention_and_game_history(tmp_path, patch_registry):
     """Happy path: K-style nested-history attention NN built with
     ``game_dim>0`` and a registry that populates ``attn_history_stats``.
-    Exercises the ``if game_history_stats:`` branch of ``_smoke_attention``
-    (``src/shared/smoke_test.py:138-141``) — the per-game-aggregates tensor
+    Exercises the ``if game_history_stats:`` branch of ``Predictor.zero_inputs``
+    (``src/prediction/predictor.py``) — the per-game-aggregates tensor
     construction K's real ``POSITION_CONFIG`` triggers in production via
     ``attn_history_stats=_ATTN_HISTORY_STATS``.
 
@@ -541,7 +543,7 @@ def test_run_smoke_test_passes_with_nested_attention_and_game_history(tmp_path, 
 # This parametrized test wires the REAL ``get_inference_spec(pos)`` for each
 # of QB/RB/WR/TE/K/DST and materializes a tiny artifact directory matching
 # that spec's actual feature/target/attention shapes. It then patches
-# INFERENCE_REGISTRY with the real spec (re-pointed at the tmp model_dir)
+# get_inference_spec with the real spec (re-pointed at the tmp model_dir)
 # and asserts ``run_smoke_test`` completes — covering Ridge + base NN +
 # attention (flat for skill positions + DST, nested for K) + LightGBM.
 # ---------------------------------------------------------------------------
@@ -593,7 +595,7 @@ def _build_real_artifacts(spec: dict, model_dir: Path) -> None:
     torch.save(nn_ckpt, model_dir / spec["nn_file"])
 
     # Attention NN — flat (most positions) or nested (K). The attention static
-    # column list is what ``_resolve_attn_static_cols`` will produce at smoke
+    # column list is what ``the legacy schema resolver`` will produce at smoke
     # time (the registry knows which path applies via ``attn_static_from_df``).
     if spec.get("attn_static_from_df", False):
         attn_static_cols = list(spec["attn_static_features"])

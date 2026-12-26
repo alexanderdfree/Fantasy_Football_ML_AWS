@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.prediction.bundle import record_constructor
+from src.shared.position_config import attention_kwargs, nn_kwargs
 
 
 def apply_non_negative(val: torch.Tensor, name: str, non_negative: set) -> torch.Tensor:
@@ -1208,7 +1209,7 @@ class MultiHeadNetWithNestedHistory(nn.Module):
 #
 # Every ``MultiHeadNet*`` has several optional kwargs whose defaults silently
 # change behavior (e.g. ``non_negative_targets=None`` clamps every head).
-# Training paths like ``_train_nn`` / ``_train_attention_nn`` / the CV loop
+# Training paths like ``_train_nn`` / ``_train_attention_holdout`` / the CV loop
 # used to construct models directly with inline kwarg lists, which let one
 # site drift from the others — see TODO.md archive entry "``run_cv_pipeline``
 # missing ``non_negative_targets`` on MultiHeadNet". Routing every construction
@@ -1227,11 +1228,7 @@ def build_multihead_net(
     return MultiHeadNet(
         input_dim=input_dim,
         target_names=targets,
-        backbone_layers=cfg["nn_backbone_layers"],
-        head_hidden=cfg["nn_head_hidden"],
-        dropout=cfg["nn_dropout"],
-        head_hidden_overrides=cfg.get("nn_head_hidden_overrides"),
-        non_negative_targets=cfg.get("nn_non_negative_targets"),
+        **nn_kwargs(cfg),
     )
 
 
@@ -1255,34 +1252,8 @@ def build_multihead_net_with_history(
         static_dim=static_dim,
         game_dim=game_dim,
         target_names=targets,
-        backbone_layers=cfg["nn_backbone_layers"],
-        d_model=cfg.get("attn_d_model", 32),
-        n_attn_heads=cfg.get("attn_n_heads", 2),
-        head_hidden=cfg["nn_head_hidden"],
-        dropout=cfg["nn_dropout"],
-        head_hidden_overrides=cfg.get("nn_head_hidden_overrides"),
-        non_negative_targets=cfg.get("nn_non_negative_targets"),
-        project_kv=cfg.get("attn_project_kv", False),
-        use_positional_encoding=cfg.get("attn_positional_encoding", False),
-        max_seq_len=cfg.get("attn_max_seq_len", 17),
-        use_gated_fusion=cfg.get("attn_gated_fusion", False),
-        attn_dropout=cfg.get("attn_dropout", 0.0),
-        encoder_hidden_dim=cfg.get("attn_encoder_hidden_dim", 0),
-        gated=cfg.get("attn_gated", False),
-        gate_hidden=cfg.get("attn_gate_hidden", 16),
-        gated_targets=cfg.get("gated_targets"),
-        learn_attn_temperature=cfg.get("attn_learn_temperature", False),
-        history_dropout=cfg.get("attn_history_dropout", 0.0),
-        use_swiglu_encoder=cfg.get("attn_use_swiglu_encoder", False),
-        attn_entropy_coeff=cfg.get("attn_entropy_coeff", 0.0),
-        use_alibi_bias=cfg.get("attn_use_alibi_bias", False),
-        self_attn_layers=cfg.get("attn_self_layers", 0),
-        self_attn_heads=cfg.get("attn_self_heads", 2),
-        self_attn_ffn_dim=cfg.get("attn_self_ffn_dim"),
-        self_attn_dropout=cfg.get("attn_self_dropout", 0.0),
-        condition_queries_on_static=cfg.get("attn_condition_queries_on_static", False),
         opp_game_dim=opp_game_dim,
-        no_history_embedding=cfg.get("attn_no_history_embedding", False),
+        **attention_kwargs(cfg, nested=False),
     )
 
 
@@ -1307,28 +1278,7 @@ def build_multihead_net_with_nested_history(
         static_dim=static_dim,
         kick_dim=kick_dim,
         target_names=targets,
-        backbone_layers=cfg["nn_backbone_layers"],
-        d_kick=cfg.get("attn_kick_dim", 16),
-        d_model=cfg.get("attn_d_model", 32),
-        n_attn_heads=cfg.get("attn_n_heads", 2),
-        head_hidden=cfg["nn_head_hidden"],
-        dropout=cfg["nn_dropout"],
-        head_hidden_overrides=cfg.get("nn_head_hidden_overrides"),
-        non_negative_targets=cfg.get("nn_non_negative_targets"),
-        project_kv=cfg.get("attn_project_kv", False),
-        use_positional_encoding=cfg.get("attn_positional_encoding", False),
         max_games=max_games,
-        attn_dropout=cfg.get("attn_dropout", 0.0),
-        encoder_hidden_dim=cfg.get("attn_encoder_hidden_dim", 0),
-        learn_attn_temperature=cfg.get("attn_learn_temperature", False),
-        history_dropout=cfg.get("attn_history_dropout", 0.0),
-        use_swiglu_encoder=cfg.get("attn_use_swiglu_encoder", False),
-        attn_entropy_coeff=cfg.get("attn_entropy_coeff", 0.0),
-        use_alibi_bias=cfg.get("attn_use_alibi_bias", False),
-        self_attn_layers=cfg.get("attn_self_layers", 0),
-        self_attn_heads=cfg.get("attn_self_heads", 2),
-        self_attn_ffn_dim=cfg.get("attn_self_ffn_dim"),
-        self_attn_dropout=cfg.get("attn_self_dropout", 0.0),
-        condition_queries_on_static=cfg.get("attn_condition_queries_on_static", False),
         game_dim=game_dim,
+        **attention_kwargs(cfg, nested=True),
     )

@@ -28,16 +28,6 @@ SELECTION_HISTORY_KEYS = {
 _TRUE_ENV = {"1", "true", "yes", "on"}
 _CUDA_GRAPH_RESTORE_BN_ENV = "FF_CUDA_GRAPH_RESTORE_BN"
 
-# DataLoader worker count is fixed at 0 (the PyTorch default). PR #309's
-# GPU-resident batcher path takes over on CUDA hosts, so DataLoader is only
-# reached on CPU/MPS, where prefetching gives no benefit and ``spawn``-context
-# worker startup adds hundreds of ms per loader on macOS dev boxes. The
-# previous ``NN_DATALOADER_NUM_WORKERS`` env var (with a CUDA-conditional
-# default) was load-bearing only on the CUDA DataLoader path that PR #309
-# obsoleted; PR #1302 dropped it from batch-image.yml, whose jq filter now
-# actively strips the var from the inherited job-definition env on every
-# re-register.
-
 
 def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUE_ENV
@@ -298,41 +288,29 @@ class MultiTargetLoss(nn.Module):
             }
         )
 
-    def _compute_loss_components(self, preds: dict, targets: dict) -> tuple:
-        """Internal: compute combined loss + per-target tensor components.
+    def _compute_loss_components(self, preds: dict, targets: dict, *, capturable=False) -> tuple:
+        """Return the weighted loss and its scalar tensor components on device.
 
-        Returns ``(combined, components)`` where ``components`` values are
-        on-device scalar tensors (not Python floats). This is the form the
-        trainer's val branch accumulates to avoid per-batch GPU→CPU sync via
-        ``.item()`` (PR #305 removed the train-branch sync; this is the
-        remaining val-branch piece).
-
-        ``forward`` calls this and ``.item()``s each component for backward
-        compatibility with callers that expect float values
-        (``tests/shared/test_position_models.py::PositionModelChecks::test_loss_components_and_gradients``).
+        CUDA graphs and stacked fits need branch-free hurdle functions. Choose
+        those implementations before the loop, keeping accumulation order and
+        gate weighting identical across training and validation.
         """
-        per_target_losses = {}
-        # FP32 accumulator on purpose: under AMP autocast the per-target losses
-        # may be FP16, but ``combined`` is the value handed to .backward(), so
-        # reducing in FP32 keeps the weighted multi-head sum numerically stable
-        # (no FP16 round-off accumulating across heads). Not a missed-cast perf
-        # regression (#369 F20). ``torch.zeros`` (device-native fill), NOT
-        # ``torch.tensor(0.0, device=)`` — the latter stages a Python scalar
-        # through pageable CPU memory, a hidden H2D copy per step on the eager
-        # path and a capture-abort inside a CUDA graph.
+        negbin = hurdle_negbin_value_loss_capturable if capturable else hurdle_negbin_value_loss
+        poisson = hurdle_poisson_value_loss_capturable if capturable else hurdle_poisson_value_loss
+        components = {}
+        # Keep the reduction FP32 even under autocast. Device-native zeros
+        # avoid the pageable host copy from torch.tensor(0.0) during capture.
         combined = torch.zeros((), device=next(iter(preds.values())).device, dtype=torch.float32)
         for name in self.target_names:
             lt = self.head_losses[name]
             if lt == "hurdle_negbin":
-                loss = hurdle_negbin_value_loss(preds, targets, name)
+                loss = negbin(preds, targets, name)
             elif lt == "hurdle_poisson":
-                loss = hurdle_poisson_value_loss(preds, targets, name)
+                loss = poisson(preds, targets, name)
             else:
                 loss = self.loss_fns[name](preds[name], targets[name])
-            per_target_losses[name] = loss
+            components[f"loss_{name}"] = loss
             combined = combined + self.loss_weights[name] * loss
-
-        components = {f"loss_{name}": loss for name, loss in per_target_losses.items()}
 
         for gated_name in self.gated_targets:
             gate_key = f"{gated_name}_gate_logit"
@@ -356,101 +334,30 @@ class MultiTargetLoss(nn.Module):
         return combined, components
 
     def compute_combined_capturable(self, preds: dict, targets: dict) -> torch.Tensor:
-        """``combined`` only, with branch-free hurdle dispatch — CUDA-graph-safe.
-
-        Numerically equivalent to ``_compute_loss_components``'s ``combined``
-        for every head family: Huber / MSE / PoissonNLL / gate-BCE are already
-        pure tensor ops, and the hurdle families swap their data-dependent
-        ``if pos_mask.any():`` host branch for the algebraically identical
-        masked-sum form (see ``hurdle_*_value_loss_capturable``). The
-        per-head dispatch below is config-static (same branch every step), so
-        it does not break capture. Used by ``_GraphedTrainStep``; eager paths
-        keep the branchy originals byte-identical.
-
-        The accumulator MUST be ``torch.zeros`` (device-native fill):
-        ``torch.tensor(0.0, device=)`` stages the scalar through pageable CPU
-        memory, and that unpinned H2D copy aborts CUDA graph capture
-        ("Cannot copy between CPU and CUDA tensors during CUDA graph
-        capture") — measured on the first Batch graphfull smoke, 2026-06-11,
-        where every trial fell back to the model-only graph. FP32 dtype
-        mirrors ``_compute_loss_components``'s deliberate FP32 accumulation.
-        """
-        combined = torch.zeros((), device=next(iter(preds.values())).device, dtype=torch.float32)
-        for name in self.target_names:
-            lt = self.head_losses[name]
-            if lt == "hurdle_negbin":
-                loss = hurdle_negbin_value_loss_capturable(preds, targets, name)
-            elif lt == "hurdle_poisson":
-                loss = hurdle_poisson_value_loss_capturable(preds, targets, name)
-            else:
-                loss = self.loss_fns[name](preds[name], targets[name])
-            combined = combined + self.loss_weights[name] * loss
-
-        for gated_name in self.gated_targets:
-            gate_key = f"{gated_name}_gate_logit"
-            if gate_key in preds:
-                gate_loss = F.binary_cross_entropy_with_logits(
-                    preds[gate_key], (targets[gated_name] > 0).float()
-                )
-                combined = combined + self.gate_weight * gate_loss
+        """Scalar objective for CUDA train graphs and vectorized seed fits."""
+        combined, _ = self._compute_loss_components(preds, targets, capturable=True)
         return combined
 
-    def _compute_loss_components_capturable(self, preds: dict, targets: dict) -> tuple:
-        """``_compute_loss_components`` with branch-free hurdle dispatch.
 
-        Same (combined, tensor-components) contract as the branchy original —
-        the graphed VAL pass needs the per-component tensors for the epoch
-        accumulators, unlike the train graph which only needs ``combined``
-        (``compute_combined_capturable``, untouched so the train capture
-        stays bitwise-identical). Per-head dispatch is config-static; the
-        hurdle masked-sum forms are the same algebraic identities used by
-        the train-side capturable loss.
-        """
-        per_target_losses = {}
-        combined = torch.zeros((), device=next(iter(preds.values())).device, dtype=torch.float32)
-        for name in self.target_names:
-            lt = self.head_losses[name]
-            if lt == "hurdle_negbin":
-                loss = hurdle_negbin_value_loss_capturable(preds, targets, name)
-            elif lt == "hurdle_poisson":
-                loss = hurdle_poisson_value_loss_capturable(preds, targets, name)
-            else:
-                loss = self.loss_fns[name](preds[name], targets[name])
-            per_target_losses[name] = loss
-            combined = combined + self.loss_weights[name] * loss
-
-        components = {f"loss_{name}": loss for name, loss in per_target_losses.items()}
-
-        for gated_name in self.gated_targets:
-            gate_key = f"{gated_name}_gate_logit"
-            if gate_key in preds:
-                gate_loss = F.binary_cross_entropy_with_logits(
-                    preds[gate_key], (targets[gated_name] > 0).float()
-                )
-                combined = combined + self.gate_weight * gate_loss
-                components[f"loss_gate_{gated_name}"] = gate_loss
-
-        components["loss_combined"] = combined
-        return combined, components
+def _row_count(features, targets) -> int:
+    """Validate row alignment before sampling on either backend."""
+    if not features:
+        raise ValueError("Batches require at least one feature tensor")
+    n = len(features[0])
+    for value in features[1:]:
+        if len(value) != n:
+            raise ValueError(f"Feature tensors must share N: got {len(value)} vs {n}")
+    for name, value in targets.items():
+        if len(value) != n:
+            raise ValueError(f"Target '{name}' shape {len(value)} != N={n}")
+    return n
 
 
 class _GPUResidentBatcher:
-    """Iterates pre-loaded GPU tensors in shuffled mini-batches without DataLoader.
+    """Batch fixed-shape, device-resident inputs without per-sample collation.
 
-    Yields batches in the same nested-tuple format the corresponding Dataset's
-    ``__getitem__`` + default ``collate_fn`` would produce. ``drop_last`` mirrors
-    the DataLoader path (``drop_last=True`` on train, ``False`` on val) so epoch
-    arithmetic and number-of-batches semantics stay identical to the DataLoader.
-
-    Construction side (``make_*_dataloaders``) is responsible for moving feature
-    tensors to ``device`` once and passing them in the order the Dataset's
-    ``__getitem__`` produces. The y_dict tensors are likewise on-device. The
-    iterator generates a permutation per epoch via ``torch.randperm`` on the
-    same device (using the global RNG state, matching how PyTorch's default
-    sampler seeds itself when ``generator=None``); each batch slices the
-    pre-loaded tensors with ``index_select`` — a near-pure GPU op that
-    eliminates the DataLoader's worker IPC, pinned-memory H2D copy, and
-    per-sample ``__getitem__`` Python overhead.
+    Eager iteration and graph capture share a permutation. The latter gathers
+    rows inside the captured step and only needs the index tensors.
     """
 
     def __init__(
@@ -461,28 +368,13 @@ class _GPUResidentBatcher:
         shuffle: bool,
         drop_last: bool,
     ):
-        if not feature_tensors:
-            raise ValueError("_GPUResidentBatcher requires at least one feature tensor")
-        self._features = feature_tensors  # tuple of on-device tensors, all same N
-        self._y_dict = y_dict  # dict[str, on-device tensor], all same N
+        self._n = _row_count(feature_tensors, y_dict)
+        self._device = feature_tensors[0].device
+        self.features = feature_tensors
+        self.y_dict = y_dict
         self._batch_size = int(batch_size)
         self._shuffle = bool(shuffle)
         self._drop_last = bool(drop_last)
-        n = feature_tensors[0].shape[0]
-        self._n = n
-        self._device = feature_tensors[0].device
-        # Sanity: every feature tensor and every y tensor must share N. This is
-        # enforced by the corresponding ``MultiTarget*Dataset`` for the CPU path
-        # via list-indexing semantics; surface it explicitly here so a caller
-        # mismatch fails fast instead of producing silently mis-aligned batches.
-        for t in feature_tensors[1:]:
-            if t.shape[0] != n:
-                raise ValueError(
-                    f"_GPUResidentBatcher feature tensors must share N: got {t.shape[0]} vs {n}"
-                )
-        for k, v in y_dict.items():
-            if v.shape[0] != n:
-                raise ValueError(f"_GPUResidentBatcher target '{k}' shape {v.shape[0]} != N={n}")
 
     def __len__(self) -> int:
         """Number of batches yielded per pass — mirrors ``DataLoader.__len__``."""
@@ -490,24 +382,11 @@ class _GPUResidentBatcher:
             return self._n // self._batch_size
         return (self._n + self._batch_size - 1) // self._batch_size
 
-    @property
-    def features(self) -> tuple:
-        """The resident on-device feature tensors, in model-positional order."""
-        return self._features
-
-    @property
-    def y_dict(self) -> dict:
-        """The resident on-device target tensors."""
-        return self._y_dict
-
     def index_batches(self):
-        """Yield per-step index tensors instead of sliced batches.
+        """Draw on the CPU RNG, then copy once per epoch.
 
-        The full-step CUDA-graph path (``_GraphedTrainStep``) does its own
-        ``index_select`` *inside* the captured graph, so the loop only needs
-        the indices. Consumes the CPU global RNG identically to ``__iter__``
-        (one ``torch.randperm`` per pass) so both paths see the same
-        per-epoch batch order at the same seed.
+        A device-local randperm uses a different stream and would change
+        the batch order and optimization trajectory for the same seed.
         """
         if self._n == 0:
             return
@@ -520,39 +399,10 @@ class _GPUResidentBatcher:
             yield perm[i : i + self._batch_size]
 
     def __iter__(self):
-        if self._n == 0:
-            return
-        if self._shuffle:
-            # Draw the permutation from the CPU global RNG (``torch.default_generator``),
-            # then H2D copy to the batcher's device. CPU and CUDA have *independent*
-            # default generators in PyTorch — ``torch.manual_seed(N)`` seeds both, but
-            # ``torch.cuda.manual_seed_all(N)`` seeds a separate stream that produces
-            # a different sequence at the same seed. The old ``DataLoader(shuffle=True)``
-            # path that this class replaces (and the CPU/MPS fallback path below in
-            # ``make_*_dataloaders``) consumes the CPU stream via ``RandomSampler``;
-            # generating the permutation on ``device='cuda'`` here would silently
-            # diverge from that, giving a different per-epoch batch order at the same
-            # global seed and shifting the SGD trajectory away from the CPU/MPS path.
-            #
-            # The H2D copy is N int64s (~160 KB for N≈20k) per epoch — negligible vs
-            # the ~100s of NN forward/backward per epoch, and orders of magnitude
-            # smaller than the DataLoader IPC + H2D copies PR #309 removed. Not
-            # bit-identical to ``RandomSampler`` (which constructs a transient
-            # ``torch.Generator`` per ``__iter__`` and consumes one int64 from the
-            # global RNG as its seed), but the contract — "draw from CPU RNG so the
-            # same global seed maps to the same batch order across CPU/MPS/CUDA hosts
-            # that share this code path" — now holds.
-            perm = torch.randperm(self._n).to(self._device)
-        else:
-            perm = torch.arange(self._n, device=self._device)
-        last = (self._n // self._batch_size) * self._batch_size if self._drop_last else self._n
-        for i in range(0, last, self._batch_size):
-            idx = perm[i : i + self._batch_size]
-            sliced_features = tuple(t.index_select(0, idx) for t in self._features)
-            sliced_y = {k: v.index_select(0, idx) for k, v in self._y_dict.items()}
-            # Yield in the same nested shape the existing Dataset + default
-            # collate path produces (positional features..., target dict).
-            yield (*sliced_features, sliced_y)
+        for idx in self.index_batches():
+            features = tuple(t.index_select(0, idx) for t in self.features)
+            targets = {k: v.index_select(0, idx) for k, v in self.y_dict.items()}
+            yield (*features, targets)
 
 
 class _GraphedTrainStep(nn.Module):
@@ -639,7 +489,9 @@ class _GraphedValPass:
             feats = tuple(t.narrow(0, offs, self._bs) for t in self._feats)
             y_batch = {k: v.narrow(0, offs, self._bs) for k, v in self._y.items()}
             preds = self._model(*feats)
-            combined, comps = self._criterion._compute_loss_components_capturable(preds, y_batch)
+            combined, comps = self._criterion._compute_loss_components(
+                preds, y_batch, capturable=True
+            )
             self.loss_sum += combined.float()
             for key, val in comps.items():
                 self.comp_sums[key] += val.float()
@@ -656,7 +508,9 @@ class _GraphedValPass:
         with torch.no_grad(), autocast_factory():
             f0 = tuple(t.narrow(0, 0, self._bs) for t in self._feats)
             y0 = {k: v.narrow(0, 0, self._bs) for k, v in self._y.items()}
-            _, comps = self._criterion._compute_loss_components_capturable(self._model(*f0), y0)
+            _, comps = self._criterion._compute_loss_components(
+                self._model(*f0), y0, capturable=True
+            )
         self.comp_sums = {
             key: torch.zeros((), device=self._device, dtype=torch.float32) for key in comps
         }
@@ -879,208 +733,61 @@ class _GraphedFullStep:
 
 
 def _gpu_resident_device(device=None) -> torch.device | None:
-    """Return the CUDA device for the GPU-resident batcher, else ``None``.
-
-    Residency is **opt-in by the caller's training device**: the caller passes
-    the device its trainer will run on, and the resident path engages only when
-    that device is CUDA. ``device=None`` (the default — unit/integration tests,
-    and any code that builds a ``device="cpu"`` trainer on a CUDA-visible host)
-    returns ``None`` so the plain ``DataLoader`` path is used. Production
-    (``src/shared/pipeline.py``) passes the resolved ``_nn_device()``, so on a
-    GPU host residency engages exactly as before — but a CPU-device trainer no
-    longer receives mismatched GPU-resident loaders (the source of the
-    non-deterministic GPU-box ``@integration`` regression-test flakes; see
-    ``todo/fixed-archive.md``). ``run_pipeline --device cpu`` / ``FF_DEVICE=cpu``
-    resolves ``_nn_device()`` to CPU, so it short-circuits here too.
-    """
-    if device is not None and getattr(device, "type", None) == "cuda":
-        return device
-    return None
-
-
-def _to_gpu_float(arr, device: torch.device) -> torch.Tensor:
-    """Contiguous float tensor on ``device`` — matches the ``torch.FloatTensor``
-    dtype the ``MultiTarget*Dataset`` classes produce on the DataLoader path."""
-    return torch.from_numpy(np.ascontiguousarray(arr)).float().to(device)
-
-
-def _to_gpu_mask(arr, device: torch.device) -> torch.Tensor:
-    """Bool mask tensor on ``device`` — mirrors the Datasets' bool history/kick masks."""
-    return torch.from_numpy(np.asarray(arr, dtype=bool)).to(device)
-
-
-def _ydict_to_gpu(y_dict: dict, device: torch.device) -> dict:
-    """Move every target array in ``y_dict`` to ``device`` as a float tensor."""
-    return {k: _to_gpu_float(v, device) for k, v in y_dict.items()}
-
-
-def _resident_loader_pair(train_feats, y_train_dict, val_feats, y_val_dict, batch_size):
-    """Train/val :class:`_GPUResidentBatcher` pair shared by every CUDA branch:
-    train shuffles + drops the last partial batch; val keeps order and every row."""
-    return (
-        _GPUResidentBatcher(
-            tuple(train_feats), y_train_dict, batch_size=batch_size, shuffle=True, drop_last=True
-        ),
-        _GPUResidentBatcher(
-            tuple(val_feats), y_val_dict, batch_size=batch_size, shuffle=False, drop_last=False
-        ),
-    )
-
-
-def _dataloader_pair(train_ds, val_ds, batch_size):
-    """Train/val :class:`DataLoader` pair shared by every CPU/MPS branch
-    (``pin_memory`` preserved verbatim; a no-op under CPU-only runs)."""
-    return (
-        DataLoader(train_ds, batch_size=batch_size, shuffle=True, pin_memory=True, drop_last=True),
-        DataLoader(val_ds, batch_size=batch_size, shuffle=False, pin_memory=True),
-    )
+    """Only an explicit CUDA trainer should receive resident batches."""
+    return device if getattr(device, "type", None) == "cuda" else None
 
 
 class MultiTargetDataset(Dataset):
-    """Dataset that returns features + dict of targets."""
+    """Store one feature matrix or the model's ordered, pre-padded input tuple.
 
-    def __init__(self, X: np.ndarray, y_dict: dict):
-        self.X = torch.FloatTensor(X)
-        self.targets = {k: torch.FloatTensor(v) for k, v in y_dict.items()}
-
-    def __len__(self):
-        return len(self.X)
-
-    def __getitem__(self, idx):
-        x = self.X[idx]
-        y = {k: v[idx] for k, v in self.targets.items()}
-        return x, y
-
-
-class MultiTargetHistoryDataset(Dataset):
-    """Dataset returning static features + fixed-shape padded history + mask + targets.
-
-    History tensors arrive already padded to ``[n_samples, max_seq_len, game_dim]``
-    from ``build_game_history_arrays``. Storing them as a single fixed-shape tensor
-    (instead of a list of variable-length tensors that the collate function
-    re-pads per batch) lets the default PyTorch collate stack samples directly.
+    History builders supply boolean masks. Numeric features and all raw-stat
+    targets use FP32, independently of any training-time autocast policy.
     """
 
-    def __init__(
-        self,
-        X_static: np.ndarray,
-        X_history: np.ndarray,
-        history_mask: np.ndarray,
-        y_dict: dict,
-    ):
-        """
-        Args:
-            X_static: [n_samples, static_dim] static feature array
-            X_history: [n_samples, max_seq_len, game_dim] zero-padded history
-            history_mask: [n_samples, max_seq_len] bool mask (True = real game)
-            y_dict: dict of target arrays
-        """
-        self.X_static = torch.FloatTensor(X_static)
-        self.X_history = torch.FloatTensor(X_history)
-        self.history_mask = torch.from_numpy(np.asarray(history_mask, dtype=bool))
-        self.targets = {k: torch.FloatTensor(v) for k, v in y_dict.items()}
+    def __init__(self, X: np.ndarray | tuple[np.ndarray, ...], y_dict: dict):
+        arrays = X if isinstance(X, tuple) else (X,)
+        self.features = tuple(
+            torch.as_tensor(
+                x, dtype=torch.bool if i > 0 and np.asarray(x).dtype == np.bool_ else torch.float32
+            )
+            for i, x in enumerate(arrays)
+        )
+        self.targets = {k: torch.as_tensor(v, dtype=torch.float32) for k, v in y_dict.items()}
+        self._n = _row_count(self.features, self.targets)
 
     def __len__(self):
-        return len(self.X_static)
+        return self._n
 
     def __getitem__(self, idx):
-        return (
-            self.X_static[idx],
-            self.X_history[idx],
-            self.history_mask[idx],
-            {k: v[idx] for k, v in self.targets.items()},
-        )
-
-
-def make_history_dataloaders(
-    X_train_static,
-    X_train_history,
-    train_history_mask,
-    y_train_dict,
-    X_val_static,
-    X_val_history,
-    val_history_mask,
-    y_val_dict,
-    batch_size=256,
-    device=None,
-):
-    """Create DataLoaders for attention model with game history.
-
-    All history tensors must be pre-padded to a uniform ``[n, max_seq_len, game_dim]``
-    shape so the default PyTorch collate can stack samples without per-batch padding.
-
-    On CUDA hosts, ``(X_static, X_history, history_mask, y_dict)`` are moved to
-    the GPU once and iterated by :class:`_GPUResidentBatcher` — see
-    :func:`make_dataloaders` for the rationale. CPU/MPS hosts retain the
-    original DataLoader path bit-for-bit.
-    """
-    gpu_device = _gpu_resident_device(device)
-    if gpu_device is not None:
-        # Bool masks match ``MultiTargetHistoryDataset.__init__``'s
-        # ``torch.from_numpy(np.asarray(..., dtype=bool))``; the downstream
-        # attention forward path expects ``bool``.
-        return _resident_loader_pair(
-            [
-                _to_gpu_float(X_train_static, gpu_device),
-                _to_gpu_float(X_train_history, gpu_device),
-                _to_gpu_mask(train_history_mask, gpu_device),
-            ],
-            _ydict_to_gpu(y_train_dict, gpu_device),
-            [
-                _to_gpu_float(X_val_static, gpu_device),
-                _to_gpu_float(X_val_history, gpu_device),
-                _to_gpu_mask(val_history_mask, gpu_device),
-            ],
-            _ydict_to_gpu(y_val_dict, gpu_device),
-            batch_size,
-        )
-
-    train_ds = MultiTargetHistoryDataset(
-        X_train_static, X_train_history, train_history_mask, y_train_dict
-    )
-    val_ds = MultiTargetHistoryDataset(X_val_static, X_val_history, val_history_mask, y_val_dict)
-    return _dataloader_pair(train_ds, val_ds, batch_size)
+        features = tuple(x[idx] for x in self.features)
+        targets = {k: v[idx] for k, v in self.targets.items()}
+        return (*features, targets)
 
 
 def make_dataloaders(X_train, y_train_dict, X_val, y_val_dict, batch_size=256, device=None):
-    """Create DataLoaders for multi-target training.
+    """Shuffle and drop incomplete batches for training only, across all models."""
+    gpu = _gpu_resident_device(device)
 
-    On CUDA hosts the full training+val tensors are moved to the GPU once and
-    iterated via :class:`_GPUResidentBatcher` (no DataLoader workers, no H2D
-    copy per batch). The largest position fits in a small fraction of T4's
-    16 GB; trading host RAM for residency removes the dominant residual
-    per-epoch overhead.
-
-    On CPU/MPS hosts the original DataLoader path is preserved bit-for-bit —
-    unit tests run there and the byte-identical-convergence guarantee for the
-    CPU path is what makes the new CUDA path safe to deploy incrementally.
-    ``pin_memory=True`` is a no-op under CPU-only runs; on CUDA it would
-    allocate page-locked host tensors but the CUDA branch above bypasses
-    DataLoader entirely so the flag is no longer relevant there.
-    """
-    gpu_device = _gpu_resident_device(device)
-    if gpu_device is not None:
-        # One-time numpy → tensor → GPU move (see ``_to_gpu_float`` for the
-        # dtype-match-the-Dataset rationale).
-        return _resident_loader_pair(
-            [_to_gpu_float(X_train, gpu_device)],
-            _ydict_to_gpu(y_train_dict, gpu_device),
-            [_to_gpu_float(X_val, gpu_device)],
-            _ydict_to_gpu(y_val_dict, gpu_device),
-            batch_size,
+    def loader(inputs, targets, *, train):
+        data = MultiTargetDataset(inputs, targets)
+        if gpu is not None:
+            # Transfer once per fit. Graphs reuse the same tensor storage.
+            return _GPUResidentBatcher(
+                tuple(x.contiguous().to(gpu) for x in data.features),
+                {k: v.contiguous().to(gpu) for k, v in data.targets.items()},
+                batch_size=batch_size,
+                shuffle=train,
+                drop_last=train,
+            )
+        return DataLoader(
+            data, batch_size=batch_size, shuffle=train, drop_last=train, pin_memory=True
         )
 
-    train_ds = MultiTargetDataset(X_train, y_train_dict)
-    val_ds = MultiTargetDataset(X_val, y_val_dict)
-    return _dataloader_pair(train_ds, val_ds, batch_size)
+    return loader(X_train, y_train_dict, train=True), loader(X_val, y_val_dict, train=False)
 
 
 class MultiHeadTrainer:
-    """Training loop for any multi-head position network.
-
-    Subclass and override _forward_batch() to support different input formats
-    (e.g., attention models with game history).
-    """
+    """Train any multi-head network with batches of (*model_inputs, targets)."""
 
     def __init__(
         self,
@@ -1096,12 +803,15 @@ class MultiHeadTrainer:
         epoch_callback=None,
         use_amp=False,
         selection_metric="weighted_mae",
+        allow_cuda_graph=True,
     ):
         self.model = model
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.criterion = criterion
         self.device = device
+        # Device choice belongs to this fit, even on CUDA-capable hosts.
+        self._allow_cuda_graph = allow_cuda_graph and getattr(device, "type", None) == "cuda"
         self.target_names = target_names
         self.patience = patience
         self.scheduler_per_batch = scheduler_per_batch
@@ -1181,42 +891,47 @@ class MultiHeadTrainer:
         self._graphed_opt = None
         self._graphed_opt_failed = False
 
-    def _autocast(self):
-        """Return the autocast context when AMP is active, else nullcontext.
+    def _autocast(self, *, capture=False):
+        """Captured forwards must reread the updated weights on every replay."""
+        if not self._use_amp:
+            return contextlib.nullcontext()
+        return torch.amp.autocast(
+            device_type="cuda", dtype=self._amp_dtype, cache_enabled=False if capture else None
+        )
 
-        Wrapped around forward + criterion so matmul / linear / attention ops
-        downcast to the selected ``self._amp_dtype`` (BF16 on sm_80+, FP16 on
-        T4); the optimizer step and gradient update happen outside the context
-        so master copies stay in FP32 and GradScaler (FP16 only) can rescale
-        gradients between backward() and step().
-        """
-        if self._use_amp:
-            return torch.amp.autocast(device_type="cuda", dtype=self._amp_dtype)
-        return contextlib.nullcontext()
+    def _capture(self, module, args):
+        """Warm up and capture a model or a full training step."""
+        snapshot = (
+            _snapshot_batchnorm_state(self.model)
+            if _env_truthy(_CUDA_GRAPH_RESTORE_BN_ENV)
+            else None
+        )
+        try:
+            with self._autocast(capture=True):
+                return torch.cuda.make_graphed_callables(
+                    module, args, num_warmup_iters=3, allow_unused_input=True
+                )
+        except Exception as e:
+            if not isinstance(module, _GraphedTrainStep):
+                raise
+            print(
+                f"[cuda-graph] full-step capture failed ({e!r}); "
+                "falling back to model-only capture",
+                flush=True,
+            )
+            return None
+        finally:
+            if snapshot is not None:
+                _restore_batchnorm_state(snapshot)
+
+    def _model_inputs(self, batch) -> tuple:
+        """Use the same positional inputs in eager execution and graph capture."""
+        return tuple(x.to(self.device, non_blocking=True) for x in batch[:-1])
 
     def _forward_batch(self, batch) -> tuple[dict, dict]:
-        """Unpack a DataLoader batch, move to device, and run the forward pass.
-
-        Returns:
-            (preds_dict, targets_dict) — both on device.
-        """
-        X_batch, y_batch = batch
-        X_batch = X_batch.to(self.device, non_blocking=True)
-        y_batch = {k: v.to(self.device, non_blocking=True) for k, v in y_batch.items()}
-        preds = self.model(X_batch)
-        return preds, y_batch
-
-    def _graph_inputs(self, batch) -> tuple:
-        """Device-resident positional tensor args for ``self.model(...)``.
-
-        Mirrors the model-call side of :meth:`_forward_batch`; used only as
-        ``sample_args`` for ``make_graphed_callables`` (:meth:`_maybe_graph_model`).
-        Keep in lockstep with ``_forward_batch`` — the CUDA-graph A/B's Part-1
-        gate (``torch.equal`` on a fixed batch) catches any drift. Subclasses with
-        extra history tensors override this.
-        """
-        X_batch, _ = batch
-        return (X_batch.to(self.device, non_blocking=True),)
+        features = self._model_inputs(batch)
+        targets = {k: v.to(self.device, non_blocking=True) for k, v in batch[-1].items()}
+        return self.model(*features), targets
 
     def _maybe_graph_val(self, val_loader) -> None:
         """Lazily capture the val pass (same FF_CUDA_GRAPH_FULL regime).
@@ -1244,15 +959,7 @@ class MultiHeadTrainer:
             gv = _GraphedValPass(
                 self.model, self.criterion, val_loader, self.target_names, self.device
             )
-            gv.build(
-                lambda: (
-                    torch.amp.autocast(
-                        device_type="cuda", dtype=self._amp_dtype, cache_enabled=False
-                    )
-                    if self._use_amp
-                    else contextlib.nullcontext()
-                )
-            )
+            gv.build(lambda: self._autocast(capture=True))
         except Exception as e:
             print(
                 f"[cuda-graph] val capture failed ({e!r}); keeping the eager val pass",
@@ -1290,7 +997,7 @@ class MultiHeadTrainer:
         if (
             self._graphed
             or self._graphed_step is not None
-            or self.device.type != "cuda"
+            or not self._allow_cuda_graph
             or not cuda_graph_full_enabled()
             or not isinstance(train_loader, _GPUResidentBatcher)
             or not train_loader._drop_last
@@ -1307,34 +1014,9 @@ class MultiHeadTrainer:
         # path keeps capture RNG-free so epoch batch order matches the eager
         # iterator at the same seed).
         sample_idx = torch.arange(train_loader._batch_size, device=self.device)
-        capture_ctx = (
-            torch.amp.autocast(device_type="cuda", dtype=self._amp_dtype, cache_enabled=False)
-            if self._use_amp
-            else contextlib.nullcontext()
-        )
-        bn_snapshot = (
-            _snapshot_batchnorm_state(self.model)
-            if _env_truthy(_CUDA_GRAPH_RESTORE_BN_ENV)
-            else None
-        )
-        try:
-            with capture_ctx:
-                graphed = torch.cuda.make_graphed_callables(
-                    step,
-                    (sample_idx,),
-                    num_warmup_iters=3,
-                    allow_unused_input=True,
-                )
-        except Exception as e:
-            print(
-                f"[cuda-graph] full-step capture failed ({e!r}); "
-                "falling back to model-only capture",
-                flush=True,
-            )
+        graphed = self._capture(step, (sample_idx,))
+        if graphed is None:
             return False
-        finally:
-            if bn_snapshot is not None:
-                _restore_batchnorm_state(bn_snapshot)
         self._graphed_step = graphed
         self._graphed = True
         return True
@@ -1369,7 +1051,7 @@ class MultiHeadTrainer:
             self._graphed_opt is not None
             or self._graphed_opt_failed
             or self._graphed_step is None
-            or self.device.type != "cuda"
+            or not self._allow_cuda_graph
             or not cuda_graph_opt_enabled()
             or self.scheduler_per_batch
             or self._use_amp
@@ -1442,43 +1124,11 @@ class MultiHeadTrainer:
         outside the forward in :meth:`train`) would then need re-validation that it
         sees post-replay state. It is 0 / off in every current config.
         """
-        # Gate on THIS trainer's device, not just the global capability.
-        # cuda_graph_enabled() reports the *host* is sm_80+ CUDA, but a trainer
-        # constructed with device=cpu (FF_DEVICE=cpu runs, and several unit tests)
-        # on a GPU host must NOT be graphed: torch.cuda.make_graphed_callables on
-        # a CPU model captures garbage → NaN MAE / non-decreasing loss. Mirrors
-        # the device.type=="cuda" AMP gate in __init__ and the _cuda guard in
-        # train(); FF_CUDA_GRAPH=1 still can't force capture on a CPU trainer.
-        if self._graphed or self.device.type != "cuda" or not cuda_graph_enabled():
+        if self._graphed or not self._allow_cuda_graph or not cuda_graph_enabled():
             return
-        sample_args = self._graph_inputs(next(iter(train_loader)))
+        sample_args = self._model_inputs(next(iter(train_loader)))
         self.model.train()
-        # make_graphed_callables requires autocast caching disabled; the optimizer
-        # step/GradScaler stay outside the captured fwd+bwd region.
-        capture_ctx = (
-            torch.amp.autocast(device_type="cuda", dtype=self._amp_dtype, cache_enabled=False)
-            if self._use_amp
-            else contextlib.nullcontext()
-        )
-        bn_snapshot = (
-            _snapshot_batchnorm_state(self.model)
-            if _env_truthy(_CUDA_GRAPH_RESTORE_BN_ENV)
-            else None
-        )
-        try:
-            with capture_ctx:
-                # Patches model.forward in place and returns the same module.
-                # allow_unused_input=True: per-position gated/plain head mixes leave
-                # some params unused for a given graph's outputs.
-                self.model = torch.cuda.make_graphed_callables(
-                    self.model,
-                    sample_args,
-                    num_warmup_iters=3,
-                    allow_unused_input=True,
-                )
-        finally:
-            if bn_snapshot is not None:
-                _restore_batchnorm_state(bn_snapshot)
+        self.model = self._capture(self.model, sample_args)
         self._graphed = True
 
     def train(self, train_loader, val_loader, n_epochs) -> dict:
@@ -1894,344 +1544,6 @@ class MultiHeadTrainer:
             ],
         }
         return history
-
-
-class MultiHeadHistoryTrainer(MultiHeadTrainer):
-    """Training loop for the attention-based model with game history input.
-
-    Only overrides _forward_batch to handle the 4-tuple (static, history, mask, targets)
-    batch format from the history DataLoader.
-    """
-
-    def _forward_batch(self, batch) -> tuple[dict, dict]:
-        X_static, X_hist, hist_mask, y_batch = batch
-        X_static = X_static.to(self.device, non_blocking=True)
-        X_hist = X_hist.to(self.device, non_blocking=True)
-        hist_mask = hist_mask.to(self.device, non_blocking=True)
-        y_batch = {k: v.to(self.device, non_blocking=True) for k, v in y_batch.items()}
-        preds = self.model(X_static, X_hist, hist_mask)
-        return preds, y_batch
-
-    def _graph_inputs(self, batch) -> tuple:
-        X_static, X_hist, hist_mask, _ = batch
-        return (
-            X_static.to(self.device, non_blocking=True),
-            X_hist.to(self.device, non_blocking=True),
-            hist_mask.to(self.device, non_blocking=True),
-        )
-
-
-class MultiTargetHistoryWithOppDataset(Dataset):
-    """Dataset for the two-branch attention model.
-
-    Returns ``(X_static, player_history, hist_mask, opp_history, opp_mask, targets)``
-    per sample. Both histories arrive pre-padded to fixed shapes from
-    ``build_game_history_arrays`` / ``build_opp_defense_history_arrays`` so the
-    default PyTorch collate stacks samples directly.
-    """
-
-    def __init__(
-        self,
-        X_static: np.ndarray,
-        X_history: np.ndarray,
-        history_mask: np.ndarray,
-        X_opp_history: np.ndarray,
-        opp_history_mask: np.ndarray,
-        y_dict: dict,
-    ):
-        if len(X_opp_history) != len(X_static):
-            raise ValueError(f"opp history len {len(X_opp_history)} != static len {len(X_static)}")
-        self.X_static = torch.FloatTensor(X_static)
-        self.X_history = torch.FloatTensor(X_history)
-        self.history_mask = torch.from_numpy(np.asarray(history_mask, dtype=bool))
-        self.X_opp_history = torch.FloatTensor(X_opp_history)
-        self.opp_history_mask = torch.from_numpy(np.asarray(opp_history_mask, dtype=bool))
-        self.targets = {k: torch.FloatTensor(v) for k, v in y_dict.items()}
-
-    def __len__(self):
-        return len(self.X_static)
-
-    def __getitem__(self, idx):
-        return (
-            self.X_static[idx],
-            self.X_history[idx],
-            self.history_mask[idx],
-            self.X_opp_history[idx],
-            self.opp_history_mask[idx],
-            {k: v[idx] for k, v in self.targets.items()},
-        )
-
-
-def make_history_with_opp_dataloaders(
-    X_train_static,
-    X_train_history,
-    train_history_mask,
-    X_train_opp_history,
-    train_opp_history_mask,
-    y_train_dict,
-    X_val_static,
-    X_val_history,
-    val_history_mask,
-    X_val_opp_history,
-    val_opp_history_mask,
-    y_val_dict,
-    batch_size=256,
-    device=None,
-):
-    """Create DataLoaders for the two-branch attention model.
-
-    All history tensors must be pre-padded to uniform shapes so the default
-    PyTorch collate can stack samples without per-batch padding.
-
-    On CUDA hosts, the six feature tensors plus targets are moved to the GPU
-    once and iterated by :class:`_GPUResidentBatcher` — see
-    :func:`make_dataloaders` for the rationale. CPU/MPS hosts retain the
-    original DataLoader path bit-for-bit.
-    """
-    gpu_device = _gpu_resident_device(device)
-    if gpu_device is not None:
-        return _resident_loader_pair(
-            [
-                _to_gpu_float(X_train_static, gpu_device),
-                _to_gpu_float(X_train_history, gpu_device),
-                _to_gpu_mask(train_history_mask, gpu_device),
-                _to_gpu_float(X_train_opp_history, gpu_device),
-                _to_gpu_mask(train_opp_history_mask, gpu_device),
-            ],
-            _ydict_to_gpu(y_train_dict, gpu_device),
-            [
-                _to_gpu_float(X_val_static, gpu_device),
-                _to_gpu_float(X_val_history, gpu_device),
-                _to_gpu_mask(val_history_mask, gpu_device),
-                _to_gpu_float(X_val_opp_history, gpu_device),
-                _to_gpu_mask(val_opp_history_mask, gpu_device),
-            ],
-            _ydict_to_gpu(y_val_dict, gpu_device),
-            batch_size,
-        )
-
-    train_ds = MultiTargetHistoryWithOppDataset(
-        X_train_static,
-        X_train_history,
-        train_history_mask,
-        X_train_opp_history,
-        train_opp_history_mask,
-        y_train_dict,
-    )
-    val_ds = MultiTargetHistoryWithOppDataset(
-        X_val_static,
-        X_val_history,
-        val_history_mask,
-        X_val_opp_history,
-        val_opp_history_mask,
-        y_val_dict,
-    )
-    return _dataloader_pair(train_ds, val_ds, batch_size)
-
-
-class MultiHeadHistoryWithOppTrainer(MultiHeadTrainer):
-    """Training loop for the attention model with both player and opp history.
-
-    Overrides ``_forward_batch`` for the 6-tuple
-    ``(static, hist, hist_mask, opp_hist, opp_mask, targets)`` produced by the
-    default collate over :class:`MultiTargetHistoryWithOppDataset`.
-    """
-
-    def _forward_batch(self, batch) -> tuple[dict, dict]:
-        X_static, X_hist, hist_mask, X_opp, opp_mask, y_batch = batch
-        X_static = X_static.to(self.device, non_blocking=True)
-        X_hist = X_hist.to(self.device, non_blocking=True)
-        hist_mask = hist_mask.to(self.device, non_blocking=True)
-        X_opp = X_opp.to(self.device, non_blocking=True)
-        opp_mask = opp_mask.to(self.device, non_blocking=True)
-        y_batch = {k: v.to(self.device, non_blocking=True) for k, v in y_batch.items()}
-        preds = self.model(X_static, X_hist, hist_mask, X_opp, opp_mask)
-        return preds, y_batch
-
-    def _graph_inputs(self, batch) -> tuple:
-        X_static, X_hist, hist_mask, X_opp, opp_mask, _ = batch
-        return (
-            X_static.to(self.device, non_blocking=True),
-            X_hist.to(self.device, non_blocking=True),
-            hist_mask.to(self.device, non_blocking=True),
-            X_opp.to(self.device, non_blocking=True),
-            opp_mask.to(self.device, non_blocking=True),
-        )
-
-
-class MultiTargetNestedKickDataset(Dataset):
-    """Dataset returning static features + nested per-game kick history + targets.
-
-    Unlike MultiTargetHistoryDataset the nested arrays are pre-padded to fixed
-    shape `[G, K, kick_dim]` so the default collate works — no custom collation.
-
-    Optional ``X_history`` adds a pre-padded `[G, game_dim]` per-game aggregate
-    tensor; when present the dataset yields a 6-tuple instead of a 5-tuple and
-    ``MultiHeadNestedHistoryTrainer`` dispatches on the length to pick the
-    right model forward signature.
-    """
-
-    def __init__(
-        self,
-        X_static: np.ndarray,
-        X_kicks: np.ndarray,
-        outer_mask: np.ndarray,
-        inner_mask: np.ndarray,
-        y_dict: dict,
-        X_history: np.ndarray | None = None,
-    ):
-        self.X_static = torch.FloatTensor(X_static)
-        self.X_kicks = torch.FloatTensor(X_kicks)
-        self.outer_mask = torch.from_numpy(np.asarray(outer_mask, dtype=bool))
-        self.inner_mask = torch.from_numpy(np.asarray(inner_mask, dtype=bool))
-        self.X_history = None if X_history is None else torch.FloatTensor(X_history)
-        self.targets = {k: torch.FloatTensor(v) for k, v in y_dict.items()}
-
-    def __len__(self):
-        return len(self.X_static)
-
-    def __getitem__(self, idx):
-        targets = {k: v[idx] for k, v in self.targets.items()}
-        if self.X_history is None:
-            return (
-                self.X_static[idx],
-                self.X_kicks[idx],
-                self.outer_mask[idx],
-                self.inner_mask[idx],
-                targets,
-            )
-        return (
-            self.X_static[idx],
-            self.X_kicks[idx],
-            self.outer_mask[idx],
-            self.inner_mask[idx],
-            self.X_history[idx],
-            targets,
-        )
-
-
-def make_nested_kick_dataloaders(
-    X_train_static,
-    X_train_kicks,
-    train_outer_mask,
-    train_inner_mask,
-    y_train_dict,
-    X_val_static,
-    X_val_kicks,
-    val_outer_mask,
-    val_inner_mask,
-    y_val_dict,
-    batch_size=256,
-    X_train_history=None,
-    X_val_history=None,
-    device=None,
-):
-    """Build train/val DataLoaders for the nested-history attention model.
-
-    Mirrors :class:`MultiTargetNestedKickDataset.__getitem__`'s 5/6-tuple
-    dispatch: when ``X_*_history`` are absent the batcher yields a 5-tuple
-    ``(X_static, X_kicks, outer_mask, inner_mask, y_dict)``; when present the
-    per-game aggregate tensor is inserted between ``inner_mask`` and the
-    target dict, producing a 6-tuple — :class:`MultiHeadNestedHistoryTrainer`
-    branches on ``len(batch)`` to pick the right forward signature.
-
-    On CUDA hosts the GPU-resident batcher replaces the DataLoader path; see
-    :func:`make_dataloaders` for the rationale.
-    """
-    gpu_device = _gpu_resident_device(device)
-    if gpu_device is not None:
-        # Outer/inner masks are bool in ``MultiTargetNestedKickDataset.__init__``.
-        train_feats = [
-            _to_gpu_float(X_train_static, gpu_device),
-            _to_gpu_float(X_train_kicks, gpu_device),
-            _to_gpu_mask(train_outer_mask, gpu_device),
-            _to_gpu_mask(train_inner_mask, gpu_device),
-        ]
-        val_feats = [
-            _to_gpu_float(X_val_static, gpu_device),
-            _to_gpu_float(X_val_kicks, gpu_device),
-            _to_gpu_mask(val_outer_mask, gpu_device),
-            _to_gpu_mask(val_inner_mask, gpu_device),
-        ]
-        if X_train_history is not None:
-            train_feats.append(_to_gpu_float(X_train_history, gpu_device))
-        if X_val_history is not None:
-            val_feats.append(_to_gpu_float(X_val_history, gpu_device))
-        return _resident_loader_pair(
-            train_feats,
-            _ydict_to_gpu(y_train_dict, gpu_device),
-            val_feats,
-            _ydict_to_gpu(y_val_dict, gpu_device),
-            batch_size,
-        )
-
-    train_ds = MultiTargetNestedKickDataset(
-        X_train_static,
-        X_train_kicks,
-        train_outer_mask,
-        train_inner_mask,
-        y_train_dict,
-        X_history=X_train_history,
-    )
-    val_ds = MultiTargetNestedKickDataset(
-        X_val_static,
-        X_val_kicks,
-        val_outer_mask,
-        val_inner_mask,
-        y_val_dict,
-        X_history=X_val_history,
-    )
-    return _dataloader_pair(train_ds, val_ds, batch_size)
-
-
-class MultiHeadNestedHistoryTrainer(MultiHeadTrainer):
-    """Training loop for the nested-attention model.
-
-    Dispatches on tuple length: the 5-tuple (static, kicks, outer_mask,
-    inner_mask, targets) is the legacy K path (no per-game aggregates); the
-    6-tuple inserts ``x_game_history`` between ``inner_mask`` and ``targets``
-    and feeds it through to the model as ``x_game_history``.
-    """
-
-    def _maybe_graph_model(self, train_loader) -> None:
-        """Nested K-style attention intentionally stays eager under FF_CUDA_GRAPH.
-
-        The generic graph wrapper only supports positional tensor arguments.
-        This trainer calls the model with the optional ``x_game_history`` kwarg,
-        and Batch tune jobs enable FF_CUDA_GRAPH globally across all six
-        positions. Treat nested history as an explicit no-op so K tuning runs
-        correctly while the flat-history positions use graph capture.
-        """
-        return
-
-    def _maybe_graph_full_step(self, train_loader) -> bool:
-        """Full-step capture no-ops for the same kwarg/None-leaf reasons as
-        ``_maybe_graph_model`` above — ``_GraphedTrainStep`` calls
-        ``model(*feats)`` positionally and the 5-tuple legacy path carries a
-        ``None`` history leaf. K stays eager under FF_CUDA_GRAPH_FULL too."""
-        return False
-
-    def _maybe_graph_full_opt(self, train_loader) -> bool:
-        """Optimizer-tail capture (Lever A3) no-ops here too: A3 builds on the
-        full-step graph this trainer never engages (above), so it can never fire.
-        Explicit override is a defensive guard against a future base-class change
-        accidentally enabling it for the nested-K kwarg/None-leaf path."""
-        return False
-
-    def _forward_batch(self, batch) -> tuple[dict, dict]:
-        if len(batch) == 5:
-            X_static, X_kicks, outer_mask, inner_mask, y_batch = batch
-            X_history = None
-        else:
-            X_static, X_kicks, outer_mask, inner_mask, X_history, y_batch = batch
-            X_history = X_history.to(self.device, non_blocking=True)
-        X_static = X_static.to(self.device, non_blocking=True)
-        X_kicks = X_kicks.to(self.device, non_blocking=True)
-        outer_mask = outer_mask.to(self.device, non_blocking=True)
-        inner_mask = inner_mask.to(self.device, non_blocking=True)
-        y_batch = {k: v.to(self.device, non_blocking=True) for k, v in y_batch.items()}
-        preds = self.model(X_static, X_kicks, outer_mask, inner_mask, x_game_history=X_history)
-        return preds, y_batch
 
 
 def plot_training_curves(history: dict, target_names: list[str], save_path: str) -> None:

@@ -121,7 +121,7 @@ def history_data_factory():
     ``X_history`` is a fixed-shape ``[n, max_seq_len, game_dim]`` zero-padded
     array and ``history_mask`` is a ``[n, max_seq_len]`` bool mask, matching
     the contract of ``build_game_history_arrays`` and the inputs that
-    ``MultiTargetHistoryDataset`` expects.
+    ``MultiTargetDataset`` expects.
 
     Uses the global numpy RNG so callers can seed externally via
     ``np.random.seed(...)`` before invoking the factory.

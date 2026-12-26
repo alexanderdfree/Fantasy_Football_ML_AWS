@@ -13,34 +13,18 @@ from __future__ import annotations
 
 import pytest
 
-from src.shared.aggregate_targets import aggregate_fn_for
 from src.shared.run_pipeline_factory import build_tiny_config
 from src.training.contracts import resolve_recipe
 from src.wr.config import CONFIG_TINY, POSITION_CONFIG
-from src.wr.data import filter_to_position
-from src.wr.features import add_specific_features, fill_nans, get_feature_columns
-from src.wr.targets import compute_targets
+from tests.wr.conftest import standalone_tiny_config
 
 pytestmark = pytest.mark.unit
-
-
-def _standalone_tiny_cfg() -> dict:
-    """The exact shape the WR e2e/CV fixtures build: CONFIG_TINY plus callables."""
-    return {
-        **CONFIG_TINY,
-        "filter_fn": filter_to_position,
-        "compute_targets_fn": compute_targets,
-        "add_features_fn": add_specific_features,
-        "fill_nans_fn": fill_nans,
-        "get_feature_columns_fn": get_feature_columns,
-        "aggregate_fn": aggregate_fn_for("WR"),
-    }
 
 
 def test_config_tiny_resolves_standalone():
     """No head_losses → every head is Huber, so a delta must exist per target."""
     assert "head_losses" not in CONFIG_TINY
-    recipe = resolve_recipe("WR", _standalone_tiny_cfg(), require_runtime=False)
+    recipe = resolve_recipe("WR", standalone_tiny_config(), require_runtime=False)
     assert set(recipe["huber_deltas"]) == set(POSITION_CONFIG.targets)
     assert (
         recipe["huber_deltas"]["receiving_yards"] == POSITION_CONFIG.huber_deltas["receiving_yards"]

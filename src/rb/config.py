@@ -245,11 +245,8 @@ POSITION_CONFIG = PositionConfig(
     nn_head_hidden=48,
     nn_dropout=0.15,
     nn_non_negative_targets=set(_TARGETS),
-    nn_lr=1e-3,
-    nn_weight_decay=5e-5,
     nn_epochs=300,
     nn_batch_size=256,
-    nn_patience=30,
     # Larger head for the hurdle-NegBin reception head (two value outputs:
     # mu + log_alpha). TD heads moved to plain Poisson NLL (dispersion
     # ~1.03-1.17, no zero-excess) and no longer need the extra capacity
@@ -298,25 +295,18 @@ POSITION_CONFIG = PositionConfig(
     cosine_eta_min=1e-5,
     # === Attention NN (game history variant) ===
     # d_model=32 (proven baseline), n_heads=2 (larger overfits on 15K samples).
-    train_attention_nn=True,
-    attn_d_model=32,
-    attn_n_heads=2,
     # 2-layer nonlinear game encoder (Linear→ReLU→LayerNorm→Linear→ReLU)
     # so each game is a richer event embedding before attention.
     attn_encoder_hidden_dim=32,
-    attn_max_seq_len=17,
     # K/V projections disabled — at d_model=32 the 2K extra params hurt
     # optimization more than they help (tested: 4.330 vs 4.228 without).
     attn_project_kv=False,
-    attn_positional_encoding=True,
-    attn_gated_fusion=False,
     # Season openers (empty in-season history) otherwise get a zero/constant
     # pooled history vector and over-predict off the static prior-season branch
     # (npg==0 bias +1.13). Give that case a learned per-target embedding instead.
     attn_no_history_embedding=True,
     attn_dropout=0.05,
     attn_lr=1.4142135623730952e-3,
-    attn_weight_decay=5e-5,
     attn_batch_size=512,
     attn_patience=20,
     attn_cosine_eta_min=1.4142135623730952e-5,
@@ -379,16 +369,8 @@ POSITION_CONFIG = PositionConfig(
         "receptions_exp",
     ],
     attn_static_features=derive_attn_static_features(_INCLUDE_FEATURES, ATTN_STATIC_CATEGORIES),
-    # opp-defense attention branch disabled 2026-06-15: a 24-seed stacked Batch
-    # A/B (src.tuning.ab_opp_def) showed it does not improve the attention NN
-    # (hurts QB/RB/TE, WR within noise) — see ADR-0004 changelog. Empty ⇒ no opp
-    # tensors ⇒ single-branch NN (pre-#123); static opp_def_*_L5 still feeds
-    # Ridge/LGBM via INCLUDE_FEATURES["defense"].
-    opp_attn_history_stats=[],
     attn_gated=True,
-    attn_gate_hidden=16,
-    attn_gate_weight=1.0,
-    # Context-conditioned attention queries (#121) — ENABLED for RB only. The
+    # Context-conditioned attention queries (#121). The
     # N=24 stacked screen (condq-screen-stacked-80494dd) measured attn-NN FP
     # RMSE −0.051±0.028 (better on 24/24 seeds) with MAE flat (−0.002): condq
     # trims the boom/bust tail by retrieving matchup/game-script-similar past
@@ -402,11 +384,9 @@ POSITION_CONFIG = PositionConfig(
     # flipped from "fair" → "huber" in PR 3 LGBM unification. Holdout vs old
     # fair: Total MAE 4.479 → 4.155 (-0.325), big yards improvements
     # dominate small TD regression.
-    train_lightgbm=True,
     lgbm_n_estimators=2000,
     lgbm_learning_rate=0.0918744,
     lgbm_num_leaves=16,
-    lgbm_max_depth=-1,
     lgbm_subsample=0.547198,
     lgbm_colsample_bytree=0.783541,
     lgbm_reg_lambda=8.2532,
@@ -415,24 +395,8 @@ POSITION_CONFIG = PositionConfig(
     lgbm_min_split_gain=0.315457,
     lgbm_objective="regression",
     # === RB-only TD model variants ===
-    # Production uses ``td_model_type="gated_ordinal"`` below — only
-    # ``gated_ordinal_targets`` is read by ``_rb_classification_targets`` in
-    # ``src/shared/position_pipeline.py``. ``two_stage_targets`` and
-    # ``ordinal_targets`` are kept (rather than deleted) for three reasons:
-    #   1. They preserve tuned hyperparameters for the alternate
-    #      ``td_model_type`` values (``two_stage`` / ``ordinal``) so switching
-    #      the selector for a manual Ridge-side comparison doesn't require
-    #      re-deriving them. (Note: ``src/tuning/ablate_rb_gate.py`` does NOT
-    #      touch ``td_model_type`` or these blocks — it ablates the attention
-    #      NN's sparse-count heads by flipping ``gated_targets`` / ``head_losses``
-    #      / ``loss_weights``, an orthogonal axis.)
-    #   2. ``tests/rb/test_models.py`` reads ``POSITION_CONFIG.ordinal_targets``
-    #      directly (``test_uses_config_from_rb_ordinal_targets``).
-    #   3. Future ablations should not have to re-derive the hyperparameters.
-    # Drift risk: a model-only change here that doesn't re-tune the alternate
-    # variants will leave the dormant blocks stale relative to
-    # ``gated_ordinal_targets``.
-    # Two-stage zero-inflated TD models: both rushing_tds and receiving_tds.
+    # Keep tuned Ridge alternatives for explicit comparisons. The attention
+    # head ablation controls a separate model via gated_targets/head_losses.
     two_stage_targets={
         "rushing_tds": {"clf_C": 0.001, "ridge_alpha": 0.01, "threshold": 0.5},
         "receiving_tds": {"clf_C": 0.001, "ridge_alpha": 0.01, "threshold": 0.5},
@@ -460,24 +424,13 @@ POSITION_CONFIG = PositionConfig(
         },
     },
     td_model_type="gated_ordinal",
-    accepts_dataframes=True,
-    cpu_only=False,
 )
 
 
-# === td_model_type validation ===
-# The TD-model dispatcher in ``src/shared/position_pipeline.py``
-# (``_rb_classification_targets`` / ``_rb_two_stage_targets``) falls through
-# to an empty dict when ``td_model_type`` doesn't match any of the recognised
-# variants. That fall-through silently degrades the model to plain ridge on
-# the TD targets — a typo like ``gated_oridinal`` produces no warning at
-# import time and is only detectable by inspecting the per-target backtest
-# breakdown. Re-validate at module import so the typo raises immediately.
-_VALID_TD_MODEL_TYPES = frozenset({"ridge", "two_stage", "ordinal", "gated_ordinal"})
+# Fail on typos before a misspelled variant silently trains plain Ridge.
+_VALID_TD_MODEL_TYPES = {"ridge", "two_stage", "ordinal", "gated_ordinal"}
 if POSITION_CONFIG.td_model_type not in _VALID_TD_MODEL_TYPES:
     raise ValueError(
         f"src.rb.config: td_model_type={POSITION_CONFIG.td_model_type!r} is not one of "
-        f"{sorted(_VALID_TD_MODEL_TYPES)}. The dispatcher in src/shared/position_pipeline.py "
-        f"silently degrades to plain ridge on unknown variants; re-check for typos "
-        f"(e.g. 'gated_oridinal' -> 'gated_ordinal')."
+        f"{sorted(_VALID_TD_MODEL_TYPES)}"
     )

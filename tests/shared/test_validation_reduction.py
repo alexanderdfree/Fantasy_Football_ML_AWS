@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from src.analysis.verify_validation_reduction import _check_metrics, verify_validation_reduction
 from src.shared.aggregate_targets import POSITION_TARGET_MAP, predictions_to_fantasy_points
 from src.shared.training import (
     MultiHeadTrainer,
@@ -131,21 +132,19 @@ def test_actual_trainer_history_callback_and_plateau_use_sample_mean(kind, batch
 def test_graph_prefix_and_eager_tail_use_sample_counts_on_cpu(batch_size):
     """Execute the real graph body; this verifies math, not CUDA acceptance."""
     weights = {"a": 2.0, "b": 0.5}
-    trainer = _trainer(weights)
+    callbacks = []
+    trainer = _trainer(weights, lambda epoch, value: callbacks.append((epoch, value)))
     val = _loader([1, 1, 1, 10], batch_size, tuple(weights))
     graph = _GraphedValPass(trainer.model, trainer.criterion, val, list(weights), trainer.device)
     first = next(iter(val))
-    _, components = trainer.criterion._compute_loss_components_capturable(
-        trainer.model(first[0]), first[1]
+    _, components = trainer.criterion._compute_loss_components(
+        trainer.model(first[0]), first[1], capturable=True
     )
     graph.comp_sums = {key: torch.zeros(()) for key in components}
     graph._graph = SimpleNamespace(replay=graph._run_body)
     trainer._graphed_val = graph
-    history = trainer.train(_loader([0, 0, 0, 0], 2, tuple(weights)), val, 1)
-    assert history["val_loss"] == pytest.approx([103.0])
-    assert history["val_loss_a"] == pytest.approx([25.75])
-    assert history["val_loss_b"] == pytest.approx([103.0])
-    assert history["val_mae_a"] == pytest.approx([3.25])
+    history = trainer.train(_loader([0, 0, 0, 0], 2, tuple(weights)), val, 2)
+    _check_metrics(trainer, history, callbacks)
 
 
 @pytest.mark.parametrize("batch_size", [2, 3, 4, 8])
@@ -230,16 +229,12 @@ def test_validation_partition_does_not_change_training_gradients_or_checkpoint()
 def test_acceptance_probe_refuses_a_cpu_only_host():
     if torch.cuda.is_available():
         pytest.skip("This control checks the CPU-only refusal")
-    from src.analysis.verify_validation_reduction import verify_validation_reduction
-
     with pytest.raises(RuntimeError, match="requires real CUDA"):
         verify_validation_reduction()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires actual CUDA capture")
 def test_actual_cuda_validation_reduction_acceptance():
-    from src.analysis.verify_validation_reduction import verify_validation_reduction
-
     if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("Graph validation is supported on sm_80+ only")
     proof = verify_validation_reduction()

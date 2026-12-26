@@ -6,6 +6,7 @@ from src.shared.feature_build import (
     fill_nans_with_train_means,
     rolling_agg,
     safe_divide,
+    sort_player_games,
 )
 
 
@@ -89,10 +90,7 @@ def _compute_features(df: pd.DataFrame) -> None:
     reflects the sorted order — same as the previous in-place mutator left
     the frame. Callers that needed the original row order should pass a copy.
     """
-    df_sorted = df.sort_values(["player_id", "season", "week"])
-    for col in df_sorted.columns:
-        df[col] = df_sorted[col].values
-    df.index = df_sorted.index
+    sort_player_games(df)
 
     grp = ["player_id", "season"]
 

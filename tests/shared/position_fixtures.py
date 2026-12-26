@@ -52,11 +52,148 @@ def check_missing_targets(compute, columns, expected):
         assert result[name].iat[0] == pytest.approx(value), name
 
 
-def check_fumble_sources(compute, make_row):
-    for sack, rushing, receiving, expected in [(1, 1, 1, 3), (2, 0, 0, 2)]:
-        row = make_row(
-            sack_fumbles_lost=sack,
-            rushing_fumbles_lost=rushing,
-            receiving_fumbles_lost=receiving,
-        )
-        assert compute(row)["fumbles_lost"].iat[0] == expected
+def check_offense_targets(config, stats, expected_score, capsys):
+    """Use independent raw stat examples and totals for each offensive position."""
+    from src.shared.aggregate_targets import predictions_to_fantasy_points
+    from src.shared.position_pipeline import build_position_callables
+
+    compute = build_position_callables(config.name)["compute_targets_fn"]
+    columns = (
+        "passing_yards",
+        "rushing_yards",
+        "receiving_yards",
+        "receptions",
+        "passing_tds",
+        "rushing_tds",
+        "receiving_tds",
+        "interceptions",
+        "sack_fumbles_lost",
+        "rushing_fumbles_lost",
+        "receiving_fumbles_lost",
+        "passing_2pt_conversions",
+        "rushing_2pt_conversions",
+        "receiving_2pt_conversions",
+    )
+    row = dict.fromkeys(columns, 0.0)
+    sample = pd.DataFrame(
+        [
+            {**row, **stats, "fantasy_points": expected_score, "receiving_2pt_conversions": 1},
+            {**row, "fantasy_points": 0},
+            {
+                **row,
+                "sack_fumbles_lost": 1,
+                "rushing_fumbles_lost": 1,
+                "receiving_fumbles_lost": 1,
+                "fantasy_points": -6,
+            },
+            {**row, "sack_fumbles_lost": 2, "fantasy_points": -4},
+            {**row, "rushing_fumbles_lost": 1, "fantasy_points": -2},
+        ]
+    )
+    check_missing_targets(compute, columns, dict.fromkeys(config.targets, 0.0))
+    original = sample.copy()
+    result = compute(sample)
+    pd.testing.assert_frame_equal(sample, original)
+    for name in config.targets:
+        if name != "fumbles_lost":
+            pd.testing.assert_series_equal(result[name], sample[name])
+    assert result["fumbles_lost"].tolist() == [stats.get("rushing_fumbles_lost", 0), 0, 3, 2, 1]
+    preds = {name: result[name].to_numpy() for name in config.targets}
+    np.testing.assert_allclose(
+        predictions_to_fantasy_points(config.name, preds, "ppr"), sample["fantasy_points"]
+    )
+    assert "target decomposition discrepancy" not in capsys.readouterr().out
+
+    # A trick play may score outside the modeled components. Full fantasy
+    # points must still reconcile, and corrupt upstream rows must trigger a warning.
+    trick = pd.DataFrame(
+        [
+            {
+                **row,
+                "passing_yards": 25,
+                "passing_tds": 1,
+                "interceptions": 1,
+                "rushing_yards": 10,
+                "receiving_yards": 10,
+                "receptions": 1,
+                "fantasy_points": 6.0,
+            }
+        ]
+    )
+    compute(trick)
+    assert "target decomposition discrepancy" not in capsys.readouterr().out
+    compute(trick.assign(fantasy_points=999, fantasy_points_ppr=998))
+    warnings = capsys.readouterr().out
+    assert "target decomposition discrepancy" in warnings
+    assert "differ from nflverse fantasy_points_ppr" in warnings
+
+
+def real_cv_splits(position):
+    """Select 25 high-volume players across all training, validation and test seasons."""
+    from pathlib import Path
+
+    from tests._skip_helpers import require_splits
+
+    root = Path(__file__).resolve().parents[2] / "data" / "splits"
+    require_splits(root)
+
+    def read(name):
+        frame = pd.read_parquet(root / f"{name}.parquet")
+        return frame[frame["position"] == position]
+
+    train = read("train")
+    counts = train.groupby("player_id").size()
+    # Retain each fixture's existing tie ordering.
+    players = (
+        counts.sort_values(ascending=False, kind="mergesort" if position == "RB" else "quicksort")
+        .head(25)
+        .index
+    )
+    train, val, test = (
+        frame[frame["player_id"].isin(players)].copy()
+        for frame in (train, read("val"), read("test"))
+    )
+    return pd.concat([train, val], ignore_index=True), test
+
+
+def check_cross_validation(position, cfg, splits, workdir):
+    """Run all four expanding-window folds once and check the final holdout."""
+    from dataclasses import replace
+    from time import monotonic
+
+    import torch
+
+    from src.shared.pipeline import run_cv_pipeline
+    from src.training.context import RunContext
+
+    full, test = splits
+    np.random.seed(42)
+    torch.manual_seed(42)
+    context = replace(RunContext.defaults(seed=42), output_root=workdir)
+    start = monotonic()
+    result = run_cv_pipeline(position, cfg, full.copy(), test.copy(), context=context)
+    assert monotonic() - start < 180
+    models = ["ridge", "nn"]
+    if cfg.get("train_lightgbm"):
+        models.append("lgbm")
+    for model in models:
+        cv = result["cv_metrics"][model]["total"]
+        for stat in ("mae_mean", "mae_std", "r2_mean", "r2_std"):
+            assert np.isfinite(cv[stat])
+        assert len(cv["mae_per_fold"]) == len(cv["r2_per_fold"]) == 4
+        holdout = result[f"{model}_metrics"]["total"]
+        assert np.isfinite(holdout["mae"]) and np.isfinite(holdout["r2"])
+        assert 0 <= result[f"{model}_ranking"]["season_avg_hit_rate"] <= 1
+
+    # RB's gated-ordinal TD heads don't use Ridge alpha selection.
+    ridge_targets = (
+        set(cfg["targets"])
+        - set(cfg.get("two_stage_targets", {}))
+        - set(cfg.get("classification_targets", {}))
+    )
+    assert ridge_targets
+    for target in ridge_targets:
+        assert result["best_cv_alphas"][target] > 0
+    assert "sim_results" in result
+    assert len(result["history"]["train_loss"]) >= 1
+    assert "val_loss" in result["history"]

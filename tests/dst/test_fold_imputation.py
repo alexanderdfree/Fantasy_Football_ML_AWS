@@ -16,7 +16,7 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def native_sources(monkeypatch):
-    from src.dst import data, run_pipeline
+    from src.dst import data
 
     def extend(frame):
         six_weeks = pd.concat([frame, frame.assign(week=frame["week"] + 3)])
@@ -44,7 +44,6 @@ def native_sources(monkeypatch):
         return frame.assign(_schedule_merged=True, _team_box_score_merged=True, season_type="REG")
 
     monkeypatch.setattr(data, "build_data", build)
-    monkeypatch.setattr(run_pipeline, "build_data", build)
     monkeypatch.setattr(
         data.nfl_source, "teams", lambda: pd.DataFrame({"team_abbr": [], "team_logo_espn": []})
     )
@@ -96,7 +95,9 @@ def test_native_cv_defers_context_until_each_train_partition(native_sources, mon
 
     captured = {}
 
-    def inspect_cv(position, cfg, full, test, seed):
+    from src.config import TRAIN_SEASONS, VAL_SEASONS
+
+    def inspect_cv(position, cfg, full, test, seed, *, context):
         assert position == "DST" and seed == 7
         assert full.loc[full["week"].eq(1), "opp_scoring_L3"].isna().all()
         captured["cfg"] = cfg
@@ -108,13 +109,13 @@ def test_native_cv_defers_context_until_each_train_partition(native_sources, mon
             assert prepared.val.loc[opener, "opp_scoring_L3"].eq(expected).all()
             captured["folds"].append(prepared)
         # The shared CV final refit uses the same cfg with the final train split.
-        train = full[full["season"].isin(native.TRAIN_SEASONS)]
-        val = full[full["season"].isin(native.VAL_SEASONS)]
+        train = full[full["season"].isin(TRAIN_SEASONS)]
+        val = full[full["season"].isin(VAL_SEASONS)]
         captured["final"] = _prepare_position_data(position, cfg, train, val, test)
         return "checked"
 
     original_fill = native.CONFIG["fill_nans_fn"]
-    monkeypatch.setattr(native, "run_cv_pipeline", inspect_cv)
+    monkeypatch.setattr("src.shared.pipeline.run_cv_pipeline", inspect_cv)
     assert native.run_cv(seed=7) == "checked"
     assert len(captured["folds"]) == 4
     assert native.CONFIG["fill_nans_fn"] is original_fill

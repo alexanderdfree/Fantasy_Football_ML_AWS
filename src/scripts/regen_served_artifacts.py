@@ -30,7 +30,7 @@ import subprocess
 from src.analysis.artifact_eval import _producer_model_dir
 from src.config import SPLITS_DIR
 from src.data.split import read_splits
-from src.shared.registry import INFERENCE_REGISTRY, accepts_dataframes, get_runner
+from src.shared.registry import ALL_POSITIONS, accepts_dataframes, get_inference_spec, get_runner
 from src.shared.utils import seed_everything
 
 _METRIC_KEYS = (
@@ -76,7 +76,7 @@ def _build_metrics_blob(pos: str, result: dict, seed: int) -> dict:
 
 def regen(pos: str, seed: int = 42) -> None:
     pos = pos.upper()
-    if pos not in INFERENCE_REGISTRY:
+    if pos not in ALL_POSITIONS:
         raise ValueError(f"unknown position {pos!r}")
     if not accepts_dataframes(pos):
         # K/DST build their own splits (run(seed, config)) and are NOT drift-validatable by the
@@ -86,7 +86,7 @@ def regen(pos: str, seed: int = 42) -> None:
             f"{pos}: regen_served_artifacts supports only the frame-runner positions (QB/RB/WR/TE); "
             f"K/DST self-load their splits and are not drift-validatable here."
         )
-    reg = INFERENCE_REGISTRY[pos]
+    reg = get_inference_spec(pos)
     served = reg["model_dir"]
     producer = _producer_model_dir(pos)
     if os.path.abspath(producer) == os.path.abspath(served):

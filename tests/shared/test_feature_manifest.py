@@ -15,7 +15,7 @@ re-asserted here:
   • attn_static ⊆ include + no temporal leak  -> tests/test_invariants.py,
     tests/test_attn_static_columns.py
   • loss_weight ≈ 2.0 / huber_delta (values)  -> tests/test_invariants.py
-  • config field -> served attn-kwargs (mapped) -> tests/shared/test_registry_coverage.py
+  • config field -> served attn-kwargs (mapped) -> tests/shared/test_registry.py
   • whitelisted cols present in splits         -> .github/workflows/refresh-splits.yml verify gate
   • train/serve feature/NN/scaler hash drift   -> tests/shared/test_smoke_test.py
 """
@@ -77,7 +77,7 @@ def test_positionconfig_fields_are_classified():
     serving" trap (#121 / the 2026-06-15 staleness NaN): a brand-new field lands
     in neither set and trips this test, forcing the author to decide whether it
     changes the feature/model contract (MANIFEST — capture it + thread arch
-    knobs through registry._flat/_nested_attn_kwargs_static) or is a pure
+    knobs through position_config.attention_kwargs) or is a pure
     hyperparameter (IGNORED).
     """
     fields = positionconfig_fields()
@@ -85,7 +85,7 @@ def test_positionconfig_fields_are_classified():
     assert not unclassified, (
         f"PositionConfig grew unclassified field(s): {sorted(unclassified)}.\n"
         "Add each to MANIFEST_FIELDS (changes the feature/model contract — also "
-        "thread any arch knob through registry._flat/_nested_attn_kwargs_static) "
+        "thread any arch knob through position_config.attention_kwargs) "
         "or IGNORED_FIELDS (pure training hyperparameter) in "
         "src/scripts/feature_manifest.py."
     )

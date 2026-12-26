@@ -378,34 +378,6 @@ class TestCapturableLossEquivalence:
         b = branchless(preds, targets, "t")
         assert b.item() == pytest.approx(a.item(), rel=1e-6, abs=1e-7)
 
-    def test_combined_capturable_matches_components_combined(self):
-        loss_fn = MultiTargetLoss(
-            target_names=["a", "b", "t"],
-            loss_weights={"a": 2.0, "b": 0.5, "t": 1.0},
-            head_losses={"a": "huber", "b": "poisson_nll", "t": "hurdle_poisson"},
-            gated_targets=["t"],
-        )
-        preds = {
-            "a": torch.tensor([1.0, 2.0, 3.0, 4.0]),
-            "b": torch.tensor([0.5, 1.5, 2.5, 0.7]),
-            "t_gate_logit": torch.tensor([-0.5, 0.2, 1.0, -1.2]),
-            "t_value_mu": torch.tensor([0.8, 1.2, 2.0, 0.6]),
-            "t_value_log_alpha": torch.tensor([0.0, 0.1, -0.1, 0.2]),
-        }
-        targets = {
-            "a": torch.tensor([1.5, 0.0, 3.0, 5.0]),
-            "b": torch.tensor([1.0, 1.0, 2.0, 1.0]),
-            "t": torch.tensor([0.0, 1.0, 2.0, 0.0]),
-        }
-        branchy, _ = loss_fn._compute_loss_components(preds, targets)
-        branchless = loss_fn.compute_combined_capturable(preds, targets)
-        assert branchless.item() == pytest.approx(branchy.item(), rel=1e-6)
-        # Both paths accumulate in FP32 on purpose (#369 F20) — and via a
-        # device-native torch.zeros, never torch.tensor(0.0, device=) whose
-        # pageable-CPU staging copy aborts CUDA graph capture.
-        assert branchless.dtype == torch.float32
-        assert branchy.dtype == torch.float32
-
     def test_combined_capturable_backward_flows(self):
         loss_fn = MultiTargetLoss(
             target_names=["a"], loss_weights={"a": 1.0}, head_losses={"a": "huber"}
@@ -415,21 +387,6 @@ class TestCapturableLossEquivalence:
         combined.backward()
         assert preds["a"].grad is not None
 
-
-@pytest.mark.unit
-class TestCapturableComponentsEquivalence:
-    """The graphed VAL pass uses ``_compute_loss_components_capturable``;
-    pin (combined, every component) to the branchy original across head
-    families and hurdle data shapes."""
-
-    def _loss_fn(self):
-        return MultiTargetLoss(
-            target_names=["a", "b", "t"],
-            loss_weights={"a": 2.0, "b": 0.5, "t": 1.0},
-            head_losses={"a": "huber", "b": "poisson_nll", "t": "hurdle_poisson"},
-            gated_targets=["t"],
-        )
-
     @pytest.mark.parametrize(
         "t_values",
         [
@@ -438,8 +395,14 @@ class TestCapturableComponentsEquivalence:
             [1.0, 2.0, 3.0, 4.0],  # all positive
         ],
     )
-    def test_components_match_branchy(self, t_values):
-        loss_fn = self._loss_fn()
+    @pytest.mark.parametrize("family", ["hurdle_negbin", "hurdle_poisson"])
+    def test_captured_train_and_validation_match_eager(self, t_values, family):
+        loss_fn = MultiTargetLoss(
+            target_names=["a", "b", "t"],
+            loss_weights={"a": 2.0, "b": 0.5, "t": 1.0},
+            head_losses={"a": "huber", "b": "poisson_nll", "t": family},
+            gated_targets=["t"],
+        )
         preds = {
             "a": torch.tensor([1.0, 2.0, 3.0, 4.0]),
             "b": torch.tensor([0.5, 1.5, 2.5, 0.7]),
@@ -453,7 +416,10 @@ class TestCapturableComponentsEquivalence:
             "t": torch.tensor(t_values),
         }
         b_combined, b_comps = loss_fn._compute_loss_components(preds, targets)
-        c_combined, c_comps = loss_fn._compute_loss_components_capturable(preds, targets)
+        c_combined, c_comps = loss_fn._compute_loss_components(preds, targets, capturable=True)
+        train = loss_fn.compute_combined_capturable(preds, targets)
+        assert torch.equal(train, c_combined)
+        assert train.dtype == b_combined.dtype == torch.float32
         assert c_combined.item() == pytest.approx(b_combined.item(), rel=1e-6)
         assert set(c_comps) == set(b_comps)
         for key in b_comps:

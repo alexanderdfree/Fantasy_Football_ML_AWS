@@ -8,6 +8,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
+from typing import Literal
 
 import matplotlib
 import numpy as np
@@ -66,17 +67,7 @@ from src.shared.neural_net import (
     build_multihead_net_with_history,
     build_multihead_net_with_nested_history,
 )
-from src.shared.training import (
-    MultiHeadHistoryTrainer,
-    MultiHeadHistoryWithOppTrainer,
-    MultiHeadNestedHistoryTrainer,
-    MultiHeadTrainer,
-    MultiTargetLoss,
-    make_dataloaders,
-    make_history_dataloaders,
-    make_history_with_opp_dataloaders,
-    make_nested_kick_dataloaders,
-)
+from src.shared.training import MultiHeadTrainer, MultiTargetLoss, make_dataloaders
 from src.shared.utils import (
     cuda_enabled,
     cuda_graph_opt_enabled,
@@ -289,21 +280,16 @@ def _run_nn_training(
     val_loader,
     cfg: dict,
     targets: list[str],
-    trainer_cls,
-    lr: float,
-    weight_decay: float,
-    patience: int,
-    loss_kwargs: dict | None = None,
-    scheduler_prefix: str = "",
+    attention: Literal["flat", "nested"] | None = None,
 ) -> dict:
-    """Build optimizer / scheduler / loss / trainer, run ``trainer.train``.
+    """Run one base or attention fit with the same settings for holdout and CV."""
+    scheduler_prefix = "attn_" if attention else ""
+    lr, weight_decay, patience = cfg["nn_lr"], cfg["nn_weight_decay"], cfg["nn_patience"]
+    if attention:
+        lr = cfg.get("attn_lr", lr)
+        weight_decay = cfg.get("attn_weight_decay", weight_decay)
+        patience = cfg.get("attn_patience", patience)
 
-    Centralises the four bodies that previously rebuilt this stack inline
-    (``_train_nn``, ``_train_attention_nn``, ``_train_nested_attention_nn``,
-    and ``run_cv_pipeline``'s per-fold loop). Callers construct the model,
-    loaders, and trainer *class* — everything between that and the trained
-    weights lives here.
-    """
     # ``fused=True`` does the whole parameter update in one CUDA kernel instead
     # of the default ``foreach`` multi-tensor path's several launches — a
     # launch-overhead win for this small, host-bound model (~20% GPU util).
@@ -353,24 +339,10 @@ def _run_nn_training(
         huber_deltas=cfg["huber_deltas"],
         poisson_targets=cfg.get("poisson_targets"),
         head_losses=head_losses,
-        **(loss_kwargs or {}),
+        gate_weight=cfg.get("attn_gate_weight", 1.0) if attention else 1.0,
+        gated_targets=cfg.get("gated_targets") if attention else None,
     )
-    # Optuna pruning hook from src/tuning/tune_nn.py. Sourced from cfg so the
-    # run() / run_pipeline() signatures stay untouched. Gated on attention
-    # trainer kinds because the tuner targets attention NN — without this gate
-    # the callback would also fire for the regular MultiHeadNet phase that
-    # runs first in the pipeline, mingling two unrelated loss trajectories
-    # and breaking the pruner's monotonicity assumption.
-    _ATTENTION_TRAINERS = (
-        "MultiHeadHistoryTrainer",
-        "MultiHeadHistoryWithOppTrainer",
-        "MultiHeadNestedHistoryTrainer",
-    )
-    cfg_epoch_cb = (
-        cfg.get("epoch_callback") if trainer_cls.__name__ in _ATTENTION_TRAINERS else None
-    )
-
-    trainer = trainer_cls(
+    trainer = MultiHeadTrainer(
         model=model,
         optimizer=optimizer,
         scheduler=scheduler,
@@ -380,7 +352,10 @@ def _run_nn_training(
         patience=patience,
         scheduler_per_batch=scheduler_per_batch,
         log_every=_resolve_nn_log_every(cfg),
-        epoch_callback=cfg_epoch_cb,
+        # Only the attention phase feeds Optuna's pruning trajectory.
+        epoch_callback=cfg.get("epoch_callback") if attention else None,
+        # Nested kick attention remains eager even on graph-capable hosts.
+        allow_cuda_graph=attention != "nested",
         selection_metric=cfg.get("nn_selection_metric", "weighted_mae"),
         use_amp=cfg.get("nn_use_amp", False),
     )
@@ -563,9 +538,7 @@ def _prepare_position_data_uncached(position, cfg, train_df, val_df, test_df=Non
     """Filter to position, compute targets, add features, build arrays.
 
     Returns:
-        (X_train, X_val, X_test_or_None,
-         y_train_dict, y_val_dict, y_test_dict_or_None,
-         pos_train, pos_val, pos_test_or_None, feature_cols)
+        PreparedDataset with ordered features, raw-stat targets and source frames.
     """
     pos = position
     data_id = feature_cache.cache_key(position, train_df, val_df, test_df, cfg)
@@ -699,344 +672,36 @@ def build_train_matrix(
     return prepared.X_train, prepared.y_train, list(prepared.feature_columns)
 
 
-def _train_nn(
-    X_train,
-    X_val,
-    X_test,
-    y_train_dict,
-    y_val_dict,
-    y_test_dict,
-    cfg,
-    targets,
-    seed,
-    feature_cols=None,
-):
-    """Train a MultiHeadNet and return (model, scaler, test_preds, metrics, history).
-
-    ``feature_cols`` names the columns of ``X_*`` in order; it is only consumed
-    by the ``nn_bounded_flag_range`` scaler override.
-    """
-    seed_everything(seed)
-    cfg = _maybe_force_dropout_zero(cfg)
-    nn_scaler, (X_train_s, X_val_s, X_test_s) = _scale_xs(
-        X_train,
-        X_val,
-        X_test,
-        cfg=cfg,
-        feature_cols=feature_cols
-        if feature_cols is not None
-        else (cfg["get_feature_columns_fn"]() if "get_feature_columns_fn" in cfg else None),
-    )
-
+def _train_nn(prepared, cfg, seed, *, validation=False):
+    """Fit the dense NN and score either the CV validation fold or the holdout."""
+    if not validation:
+        seed_everything(seed)
+        cfg = _maybe_force_dropout_zero(cfg)
+    targets = cfg["targets"]
+    inputs = (prepared.X_train, prepared.X_val)
+    if not validation:
+        inputs += (prepared.X_test,)
+    scaler, scaled = _scale_xs(*inputs, cfg=cfg, feature_cols=list(prepared.feature_columns))
     device = _nn_device()
     train_loader, val_loader = make_dataloaders(
-        X_train_s,
-        y_train_dict,
-        X_val_s,
-        y_val_dict,
+        scaled[0],
+        prepared.y_train,
+        scaled[1],
+        prepared.y_val,
         batch_size=cfg["nn_batch_size"],
         device=device,
     )
-
-    model = build_multihead_net(cfg, input_dim=X_train_s.shape[1], targets=targets).to(device)
-
+    model = build_multihead_net(cfg, input_dim=scaled[0].shape[1], targets=targets).to(device)
     history = _run_nn_training(
         model=_maybe_compile(model),
         train_loader=train_loader,
         val_loader=val_loader,
         cfg=cfg,
         targets=targets,
-        trainer_cls=MultiHeadTrainer,
-        lr=cfg["nn_lr"],
-        weight_decay=cfg["nn_weight_decay"],
-        patience=cfg["nn_patience"],
     )
-
-    test_preds = model.predict_numpy(X_test_s, device)
-    metrics = compute_target_metrics(y_test_dict, test_preds, targets)
-
-    return model, nn_scaler, test_preds, metrics, history
-
-
-def _train_attention_nn(
-    X_train,
-    X_val,
-    X_test,
-    hist_train,
-    mask_train,
-    hist_val,
-    mask_val,
-    hist_test,
-    mask_test,
-    y_train_dict,
-    y_val_dict,
-    y_test_dict,
-    cfg,
-    targets,
-    seed,
-    feature_cols=None,
-    opp_hist_train=None,
-    opp_mask_train=None,
-    opp_hist_val=None,
-    opp_mask_val=None,
-    opp_hist_test=None,
-    opp_mask_test=None,
-    init_state_dict=None,
-):
-    """Train a MultiHeadNetWithHistory and return (model, scaler, test_preds, metrics, history).
-
-    Like _train_nn but feeds both static features and game history sequences.
-    When ``opp_hist_*`` tensors are provided (all six must be set together),
-    a parallel attention branch attends over the opponent defense's per-game
-    history; otherwise the model runs as a single-history net (back-compat).
-    """
-    seed_everything(seed)
-    cfg = _maybe_force_dropout_zero(cfg)
-    use_opp = opp_hist_train is not None
-    if use_opp and (
-        opp_mask_train is None
-        or opp_hist_val is None
-        or opp_mask_val is None
-        or opp_hist_test is None
-        or opp_mask_test is None
-    ):
-        raise ValueError("All opp history + mask tensors must be provided together.")
-
-    # Filter to the per-position whitelist of static-branch features — the
-    # attention branch learns its own temporal representation from raw game
-    # stats, so rolling / EWMA / trend / share / specific categories are
-    # excluded by config (``POSITION_CONFIG.attn_static_features``).
-    if feature_cols is not None:
-        static_whitelist = cfg["attn_static_features"]
-        static_cols = get_attn_static_columns(feature_cols, static_whitelist)
-        static_set = set(static_cols)
-        col_idx = [i for i, c in enumerate(feature_cols) if c in static_set]
-        X_train = X_train[:, col_idx]
-        X_val = X_val[:, col_idx]
-        X_test = X_test[:, col_idx]
-        # ``get_attn_static_columns`` already returns in feature_cols order and
-        # ``col_idx`` is built from that same set, so static_cols is exactly the
-        # column order of the sliced X. It is also the list
-        # ``_attn_saved_static_cols`` persists into the scaler sidecar, so
-        # reusing it here keeps the override and the artifact metadata on one
-        # source of truth.
-        suffix = " (filtered)" if len(col_idx) != len(feature_cols) else ""
-        print(f"  Attention static features: {len(col_idx)}/{len(feature_cols)}{suffix}")
-
-    nn_scaler, (X_train_s, X_val_s, X_test_s) = _scale_xs(
-        X_train,
-        X_val,
-        X_test,
-        cfg=cfg,
-        feature_cols=static_cols,
-    )
-
-    attn_batch_size = cfg.get("attn_batch_size", cfg["nn_batch_size"])
-    device = _nn_device()
-    if use_opp:
-        train_loader, val_loader = make_history_with_opp_dataloaders(
-            X_train_s,
-            hist_train,
-            mask_train,
-            opp_hist_train,
-            opp_mask_train,
-            y_train_dict,
-            X_val_s,
-            hist_val,
-            mask_val,
-            opp_hist_val,
-            opp_mask_val,
-            y_val_dict,
-            batch_size=attn_batch_size,
-            device=device,
-        )
-        trainer_cls = MultiHeadHistoryWithOppTrainer
-    else:
-        train_loader, val_loader = make_history_dataloaders(
-            X_train_s,
-            hist_train,
-            mask_train,
-            y_train_dict,
-            X_val_s,
-            hist_val,
-            mask_val,
-            y_val_dict,
-            batch_size=attn_batch_size,
-            device=device,
-        )
-        trainer_cls = MultiHeadHistoryTrainer
-
-    model = build_multihead_net_with_history(
-        cfg,
-        static_dim=X_train_s.shape[1],
-        game_dim=hist_train.shape[2],
-        targets=targets,
-        opp_game_dim=(opp_hist_train.shape[2] if use_opp else None),
-    ).to(device)
-
-    # Warm-start hook (default-off, numerically inert when None): seed this
-    # fold's weights from a prior fold's trained state instead of the fresh
-    # random init above. Used ONLY by the walk-forward experiment in
-    # src/tuning/warmstart_walkforward.py; production passes None, so this path
-    # is byte-identical to the from-scratch fit. Load onto the raw model before
-    # _maybe_compile so the (optional) compile wrapper sees the warm weights.
-    if init_state_dict is not None:
-        model.load_state_dict(init_state_dict)
-
-    history = _run_nn_training(
-        model=_maybe_compile(model),
-        train_loader=train_loader,
-        val_loader=val_loader,
-        cfg=cfg,
-        targets=targets,
-        trainer_cls=trainer_cls,
-        lr=cfg.get("attn_lr", cfg["nn_lr"]),
-        weight_decay=cfg.get("attn_weight_decay", cfg["nn_weight_decay"]),
-        patience=cfg.get("attn_patience", cfg["nn_patience"]),
-        scheduler_prefix="attn_",
-        loss_kwargs={
-            "gate_weight": cfg.get("attn_gate_weight", 1.0),
-            "gated_targets": cfg.get("gated_targets"),
-        },
-    )
-
-    if use_opp:
-        test_preds = model.predict_numpy(
-            X_test_s,
-            hist_test,
-            mask_test,
-            device,
-            X_opp_history=opp_hist_test,
-            opp_history_mask=opp_mask_test,
-        )
-    else:
-        test_preds = model.predict_numpy(X_test_s, hist_test, mask_test, device)
-    gate_info = build_gate_info(test_preds, cfg.get("gated_targets") or [])
-    metrics = compute_target_metrics(y_test_dict, test_preds, targets, gate_info=gate_info)
-
-    return model, nn_scaler, test_preds, metrics, history
-
-
-def _train_nested_attention_nn(
-    X_train,
-    X_val,
-    X_test,
-    hist_train,
-    outer_train,
-    inner_train,
-    hist_val,
-    outer_val,
-    inner_val,
-    hist_test,
-    outer_test,
-    inner_test,
-    y_train_dict,
-    y_val_dict,
-    y_test_dict,
-    cfg,
-    targets,
-    seed,
-    game_hist_train=None,
-    game_hist_val=None,
-    game_hist_test=None,
-    init_state_dict=None,
-    feature_cols=None,
-):
-    """Train a MultiHeadNetWithNestedHistory on pre-padded nested history.
-
-    Parallel to _train_attention_nn but consumes a 4-D kick tensor plus outer
-    and inner masks. No whitelist filter here: when attn_static_from_df=True
-    the caller has already rebuilt X from the DataFrame using
-    cfg['attn_static_features'].
-
-    The optional ``game_hist_*`` arrays carry pre-computed per-game
-    aggregates (``ATTN_HISTORY_STATS``) aligned to the same outer game order
-    as the nested kick tensor; when provided they are concatenated with the
-    inner-pool output before the outer attention.
-
-    ``feature_cols`` names the columns of ``X_*`` in order (the caller's
-    ``attn_feature_cols``); it is only consumed by the
-    ``nn_bounded_flag_range`` scaler override.
-    """
-    seed_everything(seed)
-    cfg = _maybe_force_dropout_zero(cfg)
-    nn_scaler, (X_train_s, X_val_s, X_test_s) = _scale_xs(
-        X_train,
-        X_val,
-        X_test,
-        cfg=cfg,
-        feature_cols=feature_cols if feature_cols is not None else cfg.get("attn_static_features"),
-    )
-
-    attn_batch_size = cfg.get("attn_batch_size", cfg["nn_batch_size"])
-    device = _nn_device()
-    train_loader, val_loader = make_nested_kick_dataloaders(
-        X_train_s,
-        hist_train,
-        outer_train,
-        inner_train,
-        y_train_dict,
-        X_val_s,
-        hist_val,
-        outer_val,
-        inner_val,
-        y_val_dict,
-        batch_size=attn_batch_size,
-        X_train_history=game_hist_train,
-        X_val_history=game_hist_val,
-        device=device,
-    )
-
-    game_dim = 0 if game_hist_train is None else game_hist_train.shape[-1]
-
-    model = build_multihead_net_with_nested_history(
-        cfg,
-        static_dim=X_train_s.shape[1],
-        kick_dim=hist_train.shape[-1],
-        max_games=hist_train.shape[1],
-        targets=targets,
-        game_dim=game_dim,
-    ).to(device)
-
-    # Warm-start hook (default-off, numerically inert when None) — see the twin
-    # in _train_attention_nn. Production passes None (byte-identical fit).
-    if init_state_dict is not None:
-        model.load_state_dict(init_state_dict)
-
-    history = _run_nn_training(
-        model=_maybe_compile(model),
-        train_loader=train_loader,
-        val_loader=val_loader,
-        cfg=cfg,
-        targets=targets,
-        trainer_cls=MultiHeadNestedHistoryTrainer,
-        lr=cfg.get("attn_lr", cfg["nn_lr"]),
-        weight_decay=cfg.get("attn_weight_decay", cfg["nn_weight_decay"]),
-        patience=cfg.get("attn_patience", cfg["nn_patience"]),
-        scheduler_prefix="attn_",
-        # Thread the gate/gated-target loss config like the flat attention path
-        # (_train_attention_nn) so a nested+gated config trains its gate head
-        # instead of silently dropping it (#392/#422). Inert for today's K
-        # config (no gated_targets → empty gate loop), but it removes the
-        # flat/nested asymmetry that would silently break a future gated
-        # nested head.
-        loss_kwargs={
-            "gate_weight": cfg.get("attn_gate_weight", 1.0),
-            "gated_targets": cfg.get("gated_targets"),
-        },
-    )
-
-    test_preds = model.predict_numpy(
-        X_test_s, hist_test, outer_test, inner_test, device, X_game_history=game_hist_test
-    )
-    # Mirror the flat attention path: surface gate diagnostics for any gated
-    # targets so a nested+gated config doesn't silently lose gate AUC/Brier/
-    # conditional-MAE. ``build_gate_info`` returns ``None`` when no targets are
-    # gated (today's K config), leaving metrics unchanged.
-    gate_info = build_gate_info(test_preds, cfg.get("gated_targets") or [])
-    metrics = compute_target_metrics(y_test_dict, test_preds, targets, gate_info=gate_info)
-
-    return model, nn_scaler, test_preds, metrics, history
+    preds = model.predict_numpy(scaled[-1], device)
+    truth = prepared.y_val if validation else prepared.y_test
+    return model, scaler, preds, compute_target_metrics(truth, preds, targets), history
 
 
 def _splits_stat_key() -> tuple:
@@ -1061,309 +726,151 @@ def _splits_stat_key() -> tuple:
     )
 
 
-def _attn_saved_static_cols(cfg, attn_feature_cols):
-    """Resolve the exact column list the attention scaler was fit on, for
-    persisting checkpoint/scaler metadata. Mirrors the two trainer paths:
-
-    * ``attn_static_from_df=True`` (K): ``_train_nested_attention_nn`` fits
-      on ``attn_feature_cols`` as-is (already ``cfg["attn_static_features"]``).
-    * ``attn_static_from_df=False`` (flat — QB/RB/WR/TE/DST):
-      ``_train_attention_nn`` filters X internally via
-      ``get_attn_static_columns(feature_cols, attn_static_features)`` before
-      fitting the scaler, so mirror that filter here.
-
-    Reusing ``attn_feature_cols`` unconditionally would over-report
-    ``n_features`` for the flat path and trip ``assert_scaler_matches`` at
-    serving load (serving computes the filtered list before enforcing the
-    scaler/checkpoint hashes — src/prediction/historical.py).
-    """
+def _attention_static_inputs(prepared, cfg):
+    """Return the matrices and their exact column order for scaling and publication."""
+    whitelist = cfg["attn_static_features"]
     if cfg.get("attn_static_from_df", False):
-        return attn_feature_cols
-    return get_attn_static_columns(attn_feature_cols, cfg["attn_static_features"])
-
-
-def _train_attention_holdout(
-    position,
-    cfg,
-    targets,
-    seed,
-    X_train,
-    X_val,
-    X_test,
-    y_train_dict,
-    y_val_dict,
-    y_test_dict,
-    pos_train,
-    pos_val,
-    pos_test,
-    feature_cols,
-    opp_source_frames,
-    init_state_dict=None,
-):
-    """Build attention static/history/opp tensors and train the attention NN.
-
-    Shared by both ``run_pipeline`` (flat path) and ``run_cv_pipeline``'s final
-    holdout so the two entry points can't drift on static-feature selection,
-    nested-vs-flat dispatch, or the opponent-history branch. Returns
-    ``(attn_model, attn_nn_scaler, attn_nn_test_preds, attn_nn_metrics,
-    attn_history, attn_feature_cols)``.
-
-    ``opp_source_frames`` is the ``(train_df, val_df, test_df)`` triple of
-    *all-position* frames the "defense" opponent builder concatenates; the
-    "offense" builder ignores it and reads the weekly cache instead.
-    """
-    # Static features: either filter the base matrix (RB-style whitelist)
-    # or rebuild directly from the DataFrame (K-style — its L1 attention
-    # features live outside ALL_FEATURES to stay out of Ridge/base NN).
-    if cfg.get("attn_static_from_df", False):
-        attn_static_cols = cfg["attn_static_features"]
-        X_attn_train = pos_train[attn_static_cols].to_numpy(dtype=np.float32)
-        X_attn_val = pos_val[attn_static_cols].to_numpy(dtype=np.float32)
-        X_attn_test = pos_test[attn_static_cols].to_numpy(dtype=np.float32)
-        attn_feature_cols = list(attn_static_cols)
-    else:
-        X_attn_train, X_attn_val, X_attn_test = X_train, X_val, X_test
-        attn_feature_cols = feature_cols
-
-    structure = cfg.get("attn_history_structure", "flat")
-    if structure == "nested":
-        builder_fn = cfg["attn_history_builder_fn"]
-        hist_train, outer_train, inner_train = builder_fn(pos_train)
-        hist_val, outer_val, inner_val = builder_fn(pos_val)
-        hist_test, outer_test, inner_test = builder_fn(pos_test)
-        print(
-            f"  Nested history shape: {hist_train.shape} "
-            f"(max_games={hist_train.shape[1]}, "
-            f"max_kicks={hist_train.shape[2]}, "
-            f"kick_dim={hist_train.shape[3]})"
+        # K has static inputs outside the base feature matrix.
+        frames = prepared.train, prepared.val, prepared.test
+        return list(whitelist), tuple(
+            frame[whitelist].to_numpy(dtype=np.float32) for frame in frames
         )
+    columns = get_attn_static_columns(prepared.feature_columns, whitelist)
+    selected = set(columns)
+    indices = [i for i, col in enumerate(prepared.feature_columns) if col in selected]
+    matrices = prepared.X_train, prepared.X_val, prepared.X_test
+    return columns, tuple(x[:, indices] for x in matrices)
 
-        # Optional per-game aggregate branch ("ATTN_HISTORY_STATS" for the
-        # nested path). Built with the same build_game_history_arrays helper the
-        # flat positions use, but capped to the nested model's max_games so the
-        # outer sequence length matches the kick tensor.
-        game_history_stats = cfg.get("attn_history_stats")
-        game_hist_train = game_hist_val = game_hist_test = None
-        if game_history_stats:
-            nested_max_games = hist_train.shape[1]
-            game_hist_train, _ = build_game_history_arrays(
-                pos_train, history_stats=game_history_stats, max_seq_len=nested_max_games
-            )
-            game_hist_val, _ = build_game_history_arrays(
-                pos_val, history_stats=game_history_stats, max_seq_len=nested_max_games
-            )
-            game_hist_test, _ = build_game_history_arrays(
-                pos_test, history_stats=game_history_stats, max_seq_len=nested_max_games
-            )
-            print(
-                f"  Per-game history shape: {game_hist_train.shape} "
-                f"(game_dim={game_hist_train.shape[-1]})"
-            )
 
-        return (
-            *_train_nested_attention_nn(
-                X_attn_train,
-                X_attn_val,
-                X_attn_test,
-                hist_train,
-                outer_train,
-                inner_train,
-                hist_val,
-                outer_val,
-                inner_val,
-                hist_test,
-                outer_test,
-                inner_test,
-                y_train_dict,
-                y_val_dict,
-                y_test_dict,
-                cfg,
-                targets,
-                seed,
-                game_hist_train=game_hist_train,
-                game_hist_val=game_hist_val,
-                game_hist_test=game_hist_test,
-                init_state_dict=init_state_dict,
-                feature_cols=attn_feature_cols,
-            ),
-            attn_feature_cols,
-        )
+def _nested_histories(frames, cfg):
+    """Keep each kick tensor with its masks and optional per-game features."""
+    histories = []
+    for frame in frames:
+        kicks, outer, inner = cfg["attn_history_builder_fn"](frame)
+        histories.append((kicks, np.asarray(outer, dtype=bool), np.asarray(inner, dtype=bool)))
+    stats = cfg.get("attn_history_stats")
+    if stats:
+        window = histories[0][0].shape[1]
+        histories = [
+            (*history, build_game_history_arrays(frame, history_stats=stats, max_seq_len=window)[0])
+            for frame, history in zip(frames, histories, strict=True)
+        ]
+    return histories
 
-    history_stats = cfg.get("attn_history_stats", None)
-    max_seq_len = cfg.get("attn_max_seq_len", 17)
 
-    # Per-worker trial-data memo (see run_pipeline): the history/opp arrays
-    # depend only on the prepared frames + the attn cfg below — never on
-    # sampled trial hyperparams — so trials 2+ of a tune worker reuse them.
-    # The fingerprint (attn cfg + prepared-data content) guards cfg drift and a
-    # same-position different-frames caller; consumers are read-only
-    # (tensors are index_select'd / narrow'd, never written).
+def _flat_histories(position, cfg, frames, opp_source_frames):
+    """Build one tuple of positional model inputs per split, including any opponent stream."""
+    stats = cfg.get("attn_history_stats")
+    window = cfg.get("attn_max_seq_len", 17)
+    opp_stats = cfg.get("opp_attn_history_stats")
+    opp_window = cfg.get("opp_attn_max_seq_len", window)
+    kind = cfg.get("opp_attn_kind", "defense")
+    weekly = f"{raw_data_dir(CACHE_DIR)}/weekly_{SEASONS[0]}_{SEASONS[-1]}.parquet"
     memo = None if feature_cache._disabled() else trial_memo(cfg)
-    attn_fp = None
-    cached_arrays = None
     if memo is not None:
-        attn_fp = {
-            "history_stats": list(history_stats or []),
-            "max_seq_len": max_seq_len,
-            "opp_history_stats": list(cfg.get("opp_attn_history_stats") or []),
-            "opp_max_seq_len": cfg.get("opp_attn_max_seq_len"),
-            "opp_kind": cfg.get("opp_attn_kind", "defense"),
-            "n_rows": (len(pos_train), len(pos_val), len(pos_test)),
-            "prepared_data_id": feature_cache.cache_key(
-                position, pos_train, pos_val, pos_test, cfg
-            ),
+        fingerprint = {
+            "history_stats": list(stats or []),
+            "max_seq_len": window,
+            "opp_history_stats": list(opp_stats or []),
+            "opp_max_seq_len": opp_window,
+            "opp_kind": kind,
+            "prepared_data_id": feature_cache.cache_key(position, *frames, cfg),
         }
-        if cfg.get("opp_attn_history_stats"):
-            attn_fp["opponent_source"] = (
-                feature_cache._file_fingerprint(
-                    f"{raw_data_dir(CACHE_DIR)}/weekly_{SEASONS[0]}_{SEASONS[-1]}.parquet"
-                )
-                if cfg.get("opp_attn_kind", "defense") == "offense"
+        if opp_stats:
+            fingerprint["opponent_source"] = (
+                feature_cache._file_fingerprint(weekly)
+                if kind == "offense"
                 else [feature_cache._df_fingerprint(frame) for frame in opp_source_frames]
             )
         entry = memo.get(("attn_arrays", position))
-        if entry is not None and entry["fp"] == attn_fp:
-            cached_arrays = entry
-    if cached_arrays is not None:
-        hist_train, mask_train, hist_val, mask_val, hist_test, mask_test = cached_arrays["hist"]
-        (
-            opp_hist_train,
-            opp_mask_train,
-            opp_hist_val,
-            opp_mask_val,
-            opp_hist_test,
-            opp_mask_test,
-        ) = cached_arrays["opp"]
-        print(f"  History shape: {hist_train.shape} (game_dim={hist_train.shape[2]}) [trial_memo]")
-        return (
-            *_train_attention_nn(
-                X_attn_train,
-                X_attn_val,
-                X_attn_test,
-                hist_train,
-                mask_train,
-                hist_val,
-                mask_val,
-                hist_test,
-                mask_test,
-                y_train_dict,
-                y_val_dict,
-                y_test_dict,
-                cfg,
-                targets,
-                seed,
-                feature_cols=attn_feature_cols,
-                opp_hist_train=opp_hist_train,
-                opp_mask_train=opp_mask_train,
-                opp_hist_val=opp_hist_val,
-                opp_mask_val=opp_mask_val,
-                opp_hist_test=opp_hist_test,
-                opp_mask_test=opp_mask_test,
-                init_state_dict=init_state_dict,
-            ),
-            attn_feature_cols,
-        )
+        if entry is not None and entry["fp"] == fingerprint:
+            return entry["histories"]
 
-    hist_train, mask_train = build_game_history_arrays(
-        pos_train, history_stats=history_stats, max_seq_len=max_seq_len
-    )
-    hist_val, mask_val = build_game_history_arrays(
-        pos_val, history_stats=history_stats, max_seq_len=max_seq_len
-    )
-    hist_test, mask_test = build_game_history_arrays(
-        pos_test, history_stats=history_stats, max_seq_len=max_seq_len
-    )
-    print(f"  History shape: {hist_train.shape} (game_dim={hist_train.shape[2]})")
-
-    # Optional second attention branch: opponent-side game log. Kind-based
-    # dispatch via OPP_ATTN_PER_GAME_BUILDERS — "defense" (QB/RB/WR/TE)
-    # aggregates over the all-position concat of train/val/test; "offense"
-    # (DST) loads the raw player-week cache because DST's train/val/test frames
-    # are team-level and lack the offensive columns the offense aggregation
-    # needs. Either way the downstream `build_opp_defense_history_arrays` call
-    # is reused unchanged — it's generic over the per-game frame and stat list.
-    opp_history_stats = cfg.get("opp_attn_history_stats")
-    opp_hist_train = opp_mask_train = None
-    opp_hist_val = opp_mask_val = None
-    opp_hist_test = opp_mask_test = None
-    if opp_history_stats:
-        opp_max_seq_len = cfg.get("opp_attn_max_seq_len", max_seq_len)
-        opp_attn_kind = cfg.get("opp_attn_kind", "defense")
-        builder = OPP_ATTN_PER_GAME_BUILDERS[opp_attn_kind]
-        if opp_attn_kind == "offense":
-            weekly_cache_path = (
-                f"{raw_data_dir(CACHE_DIR)}/weekly_{SEASONS[0]}_{SEASONS[-1]}.parquet"
-            )
-            opp_source_df = pd.read_parquet(weekly_cache_path)
-            # The raw weekly cache is written unfiltered (src/data/loader.py
-            # ``_fetch_weekly``), so it carries postseason rows. Every other
-            # signal in this pipeline is REG-only — the "defense" branch below
-            # concats the already-``read_split``-filtered frames. Drop playoff
-            # rows here too so DST's opp-offense per-game aggregates align with
-            # the rest of the REG-only worldview instead of mixing in playoff
-            # games (#424). Guarded like ``read_split`` for frames/tests that
-            # lack the column.
-            if "season_type" in opp_source_df.columns:
-                opp_source_df = opp_source_df[opp_source_df["season_type"] == "REG"].copy()
+    histories = [
+        build_game_history_arrays(frame, history_stats=stats, max_seq_len=window)
+        for frame in frames
+    ]
+    if opp_stats:
+        if kind == "offense":
+            # DST frames lack offensive stats. Match the regular-season split filter.
+            source = pd.read_parquet(weekly)
+            if "season_type" in source:
+                source = source[source["season_type"] == "REG"].copy()
         else:
-            opp_source_df = pd.concat(list(opp_source_frames), ignore_index=True)
-        opp_per_game = builder(opp_source_df)
-        opp_hist_train, opp_mask_train = build_opp_defense_history_arrays(
-            pos_train, opp_per_game, opp_history_stats, opp_max_seq_len
-        )
-        opp_hist_val, opp_mask_val = build_opp_defense_history_arrays(
-            pos_val, opp_per_game, opp_history_stats, opp_max_seq_len
-        )
-        opp_hist_test, opp_mask_test = build_opp_defense_history_arrays(
-            pos_test, opp_per_game, opp_history_stats, opp_max_seq_len
-        )
-        print(
-            f"  Opp-{opp_attn_kind} history shape: {opp_hist_train.shape} "
-            f"(opp_dim={opp_hist_train.shape[2]})"
-        )
-
+            source = pd.concat(opp_source_frames, ignore_index=True)
+        per_game = OPP_ATTN_PER_GAME_BUILDERS[kind](source)
+        histories = [
+            (*history, *build_opp_defense_history_arrays(frame, per_game, opp_stats, opp_window))
+            for frame, history in zip(frames, histories, strict=True)
+        ]
     if memo is not None:
-        memo[("attn_arrays", position)] = {
-            "fp": attn_fp,
-            "hist": (hist_train, mask_train, hist_val, mask_val, hist_test, mask_test),
-            "opp": (
-                opp_hist_train,
-                opp_mask_train,
-                opp_hist_val,
-                opp_mask_val,
-                opp_hist_test,
-                opp_mask_test,
-            ),
-        }
+        memo[("attn_arrays", position)] = {"fp": fingerprint, "histories": histories}
+    return histories
 
-    return (
-        *_train_attention_nn(
-            X_attn_train,
-            X_attn_val,
-            X_attn_test,
-            hist_train,
-            mask_train,
-            hist_val,
-            mask_val,
-            hist_test,
-            mask_test,
-            y_train_dict,
-            y_val_dict,
-            y_test_dict,
-            cfg,
-            targets,
-            seed,
-            feature_cols=attn_feature_cols,
-            opp_hist_train=opp_hist_train,
-            opp_mask_train=opp_mask_train,
-            opp_hist_val=opp_hist_val,
-            opp_mask_val=opp_mask_val,
-            opp_hist_test=opp_hist_test,
-            opp_mask_test=opp_mask_test,
-            init_state_dict=init_state_dict,
-        ),
-        attn_feature_cols,
+
+def _train_attention_holdout(
+    position, cfg, seed, prepared, opp_source_frames, init_state_dict=None
+):
+    """Fit flat or nested attention using the exact same inputs on cache hits and misses."""
+    frames = prepared.train, prepared.val, prepared.test
+    columns, matrices = _attention_static_inputs(prepared, cfg)
+    structure = cfg.get("attn_history_structure", "flat")
+    train, val, test = (
+        _nested_histories(frames, cfg)
+        if structure == "nested"
+        else _flat_histories(position, cfg, frames, opp_source_frames)
     )
+    print(f"  {structure} history shape: {train[0].shape}, {len(columns)} static features")
+    seed_everything(seed)
+    cfg = _maybe_force_dropout_zero(cfg)
+    targets = cfg["targets"]
+    scaler, (x_train, x_val, x_test) = _scale_xs(*matrices, cfg=cfg, feature_cols=columns)
+    device = _nn_device()
+    train_loader, val_loader = make_dataloaders(
+        (x_train, *train),
+        prepared.y_train,
+        (x_val, *val),
+        prepared.y_val,
+        batch_size=cfg.get("attn_batch_size", cfg["nn_batch_size"]),
+        device=device,
+    )
+    if structure == "nested":
+        model = build_multihead_net_with_nested_history(
+            cfg,
+            static_dim=x_train.shape[1],
+            targets=targets,
+            kick_dim=train[0].shape[-1],
+            max_games=train[0].shape[1],
+            game_dim=train[3].shape[-1] if len(train) == 4 else 0,
+        )
+    else:
+        model = build_multihead_net_with_history(
+            cfg,
+            static_dim=x_train.shape[1],
+            targets=targets,
+            game_dim=train[0].shape[-1],
+            opp_game_dim=train[2].shape[-1] if len(train) == 4 else None,
+        )
+    model = model.to(device)
+    if init_state_dict is not None:
+        model.load_state_dict(init_state_dict)
+    history = _run_nn_training(
+        model=_maybe_compile(model),
+        train_loader=train_loader,
+        val_loader=val_loader,
+        cfg=cfg,
+        targets=targets,
+        attention=structure,
+    )
+    if structure == "nested":
+        kicks, outer, inner, *game = test
+        predictions = model.predict_numpy(x_test, kicks, outer, inner, device, *game)
+    else:
+        games, mask, *opponent = test
+        predictions = model.predict_numpy(x_test, games, mask, device, *opponent)
+    gates = build_gate_info(predictions, cfg.get("gated_targets") or [])
+    metrics = compute_target_metrics(prepared.y_test, predictions, targets, gate_info=gates)
+    return model, scaler, predictions, metrics, history, columns
 
 
 def _build_lgbm(targets, cfg, seed, n_jobs):
@@ -1398,33 +905,6 @@ def _build_lgbm(targets, cfg, seed, n_jobs):
     )
 
 
-def _train_lightgbm(
-    X_train,
-    X_val,
-    X_test,
-    y_train_dict,
-    y_val_dict,
-    y_test_dict,
-    cfg,
-    targets,
-    feature_cols,
-    seed,
-    n_jobs=None,
-):
-    """Train a LightGBM multi-target model. Returns (model, test_preds, metrics)."""
-    model = _build_lgbm(targets, cfg, seed, n_jobs)
-    model.fit(X_train, y_train_dict, X_val, y_val_dict, feature_names=feature_cols)
-
-    # Mirror the NN/Ridge paths: honor the position's per-head
-    # non-negative set so LGBM heads clamp like every other model instead of
-    # leaking negative raw-stat predictions into fantasy-point aggregation.
-    # ``None`` (a position that never set the knob) preserves the prior
-    # clamp-every-head default inside ``LightGBMMultiTarget.predict``.
-    test_preds = model.predict(X_test, non_negative_targets=cfg.get("nn_non_negative_targets"))
-    metrics = compute_target_metrics(y_test_dict, test_preds, targets)
-    return model, test_preds, metrics
-
-
 def _build_tabpfn(targets, cfg, seed):
     """Construct a ``TabPFNMultiTarget`` from cfg hyperparameters.
 
@@ -1448,29 +928,54 @@ def _build_tabpfn(targets, cfg, seed):
     )
 
 
-def _train_tabpfn(
-    X_train,
-    X_val,
-    X_test,
-    y_train_dict,
-    y_val_dict,
-    y_test_dict,
-    cfg,
-    targets,
-    feature_cols,
-    seed,
-):
-    """Train a TabPFN multi-target model. Returns (model, test_preds, metrics).
+def _select_ridge(prepared, cfg):
+    """Tune linear heads on the same PCA basis and folds used for fitting."""
+    special = set(cfg.get("two_stage_targets", {})) | set(cfg.get("classification_targets", {}))
+    targets = [t for t in cfg["targets"] if t not in special]
+    selection = {}
+    if not targets:
+        return {}, selection
+    with lease_cores("ridge_cv") as jobs:
+        alphas = _tune_ridge_alphas_cv(
+            prepared.X_train,
+            prepared.y_train,
+            prepared.train[cfg.get("cv_split_column", "season")].values,
+            targets=targets,
+            alpha_grids={t: cfg["ridge_alpha_grids"][t] for t in targets},
+            n_cv_folds=cfg.get("ridge_cv_folds", 4),
+            refine_points=cfg.get("ridge_refine_points", 5),
+            pca_n_components=cfg.get("ridge_pca_components"),
+            n_jobs=jobs,
+            cfg=cfg,
+            selection_info=selection,
+        )
+    return alphas, selection
 
-    ``X_val`` / ``y_val_dict`` are unused (TabPFN is in-context — no gradient
-    training or early stopping) but kept in the signature to mirror
-    ``_train_lightgbm`` so the holdout call site reads identically.
-    """
-    model = _build_tabpfn(targets, cfg, seed)
-    model.fit(X_train, y_train_dict, feature_names=feature_cols)
-    test_preds = model.predict(X_test, non_negative_targets=cfg.get("nn_non_negative_targets"))
-    metrics = compute_target_metrics(y_test_dict, test_preds, targets)
-    return model, test_preds, metrics
+
+def _fit_ridge(prepared, cfg, alphas):
+    model = RidgeMultiTarget(
+        target_names=cfg["targets"],
+        alpha=alphas,
+        two_stage_targets=cfg.get("two_stage_targets", {}),
+        classification_targets=cfg.get("classification_targets", {}),
+        pca_n_components=cfg.get("ridge_pca_components"),
+        non_negative_targets=cfg.get("nn_non_negative_targets"),
+    )
+    model.fit(prepared.X_train, prepared.y_train)
+    return model
+
+
+def _fit_lightgbm(prepared, cfg, seed):
+    with lease_cores("lgbm", default=None) as jobs:
+        model = _build_lgbm(cfg["targets"], cfg, seed, jobs)
+        model.fit(
+            prepared.X_train,
+            prepared.y_train,
+            prepared.X_val,
+            prepared.y_val,
+            feature_names=list(prepared.feature_columns),
+        )
+    return model
 
 
 def _reporting_frame(frame, cfg, y_true_dict, *, position):
@@ -1658,49 +1163,9 @@ def _report_predictions(
 
 @training_entrypoint
 def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=42, *, context=None):
-    """Run the full position model pipeline.
-
-    Args:
-        position: Position abbreviation (e.g. "QB", "RB", "WR", "TE", "K", "DST")
-        cfg: Dict with keys:
-            # Targets & features
-            targets: list[str]
-            ridge_alpha_grids: dict[str, list[float]]
-            specific_features: list[str]
-            # Position-specific callables
-            filter_fn: callable(df) -> df
-            compute_targets_fn: callable(df) -> df
-            add_features_fn: callable(train, val, test) -> (train, val, test)
-            fill_nans_fn: callable(train, val, test, features) -> (train, val, test)
-            get_feature_columns_fn: callable() -> list[str]
-            # Neural net architecture
-            nn_backbone_layers: list[int]
-            nn_head_hidden: int
-            nn_dropout: float
-            nn_head_hidden_overrides: dict | None
-            nn_lr: float
-            nn_weight_decay: float
-            nn_epochs: int
-            nn_batch_size: int
-            nn_patience: int
-            # Loss
-            loss_weights: dict[str, float]
-            huber_deltas: dict[str, float]
-            # Scheduler
-            scheduler_type: str  ("onecycle" | "cosine_warm_restarts" | "plateau")
-            + scheduler-specific keys (onecycle_max_lr, etc.)
-    """
+    """Prepare a position once, then fit the selected families on the holdout split."""
     seed_everything(seed)
-
-    pos = position
-    targets = cfg["targets"]
-    output_dir = str(context.output_dir(position))
     splits_dir = context.splits_dir
-
-    # Per-phase wall-clock breakdown returned in the result dict so the EC2
-    # entrypoint (src/batch/train.py) can fold it into benchmark_metrics.json.
-    # Without this, the `[timing]` log lines from inside run_pipeline are only
-    # observable via CloudWatch scrape and not persisted alongside metrics.
     phase_seconds: dict[str, float] = {}
 
     # --- Load data ---
@@ -1736,7 +1201,7 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
         train_df, val_df, test_df = read_splits(splits_dir)
 
     # --- Prepare position data ---
-    print(f"Preparing {pos} data...")
+    print(f"Preparing {position} data...")
     with timed("prepare_data", store=phase_seconds):
         if prepared is None:
             prepared = _prepare_position_data(position, cfg, train_df, val_df, test_df)
@@ -1752,268 +1217,129 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
                     "frames": (train_df, val_df, test_df),
                     "prepared": prepared,
                 }
-        feature_cols = list(prepared.feature_columns)
 
+    return _fit_holdout(
+        position,
+        cfg,
+        prepared,
+        (train_df, val_df, test_df),
+        seed,
+        context,
+        phase_seconds=phase_seconds,
+    )
+
+
+def _fit_holdout(
+    pos,
+    cfg,
+    prepared,
+    frames,
+    seed,
+    context,
+    *,
+    phase_seconds=None,
+    cv_metrics=None,
+    ridge_choice=None,
+):
+    """One final fit, backtest and artifact writer for holdout, CV and split jobs."""
+    cv = cv_metrics is not None
+    targets = cfg["targets"]
+    output_dir = str(context.output_dir(pos))
+    feature_cols = list(prepared.feature_columns)
     print(f"  Feature matrix shape: {prepared.X_train.shape}")
-
-    # --- Baseline ---
-    print(f"\n=== {pos} Baseline ===")
     report_test = _reporting_frame(prepared.test, cfg, prepared.y_test, position=pos)
     baseline_preds, baseline_metrics = _reporting_baseline(report_test)
     print(f"  Season Avg Baseline MAE: {baseline_metrics['total']['mae']:.3f}")
 
-    # --- Trained-model branches (CPU and GPU run concurrently) ---
-    # Ridge and LightGBM are CPU-bound (BLAS, scikit-learn, LightGBM's
-    # C++ trainer — all release the GIL); base NN and Attention NN are GPU-bound
-    # (PyTorch CUDA kernels release the GIL too). Their outputs are independent
-    # and only meet at the ``comparison`` dict below, so we overlap the two
-    # branches via a single worker thread. Wall-clock collapses from
-    # ``cpu + gpu`` to roughly ``max(cpu, gpu)``. ``phase_seconds`` is mutated
-    # from both branches; CPython's GIL makes the per-key writes atomic and the
-    # keys don't overlap.
+    def score(model, **kwargs):
+        preds = model.predict(prepared.X_test, **kwargs)
+        return preds, compute_target_metrics(prepared.y_test, preds, targets)
 
-    cv_col = cfg.get("cv_split_column", "season")
-    two_stage_targets = cfg.get("two_stage_targets", {})
-    classification_targets = cfg.get("classification_targets", {})
-    pca_n = cfg.get("ridge_pca_components")
-    special_targets = set(two_stage_targets) | set(classification_targets)
-    ridge_tune_targets = [t for t in targets if t not in special_targets]
-    ridge_tune_grids = {t: cfg["ridge_alpha_grids"][t] for t in ridge_tune_targets}
-
-    def _cpu_branch():
-        # --- Ridge multi-target with per-target alpha tuning ---
-        ridge_model = None
-        ridge_test_preds = None
-        ridge_metrics = None
-        ridge_selection = {}
-        if cfg.get("train_ridge", True):
-            print(f"\n=== {pos} Ridge Multi-Target (Per-Target CV Tuning) ===")
-            with lease_cores("ridge_cv") as _nj, timed("ridge_tune", store=phase_seconds):
-                best_alphas = (
-                    _tune_ridge_alphas_cv(
-                        prepared.X_train,
-                        prepared.y_train,
-                        prepared.train[cv_col].values,
-                        targets=ridge_tune_targets,
-                        alpha_grids=ridge_tune_grids,
-                        n_cv_folds=cfg.get("ridge_cv_folds", 4),
-                        refine_points=cfg.get("ridge_refine_points", 5),
-                        pca_n_components=pca_n,
-                        n_jobs=_nj,
-                        cfg=cfg,
-                        selection_info=ridge_selection,
-                    )
-                    if ridge_tune_targets
-                    else {}
-                )
-            if two_stage_targets:
-                print(f"  Two-stage targets: {list(two_stage_targets.keys())}")
-            if classification_targets:
-                print(f"  Ordinal classification targets: {list(classification_targets.keys())}")
-            if pca_n:
-                print(f"  PCR: {pca_n} components")
-            ridge_non_neg = cfg.get("nn_non_negative_targets")
+    def fit_cpu():
+        ridge = lgbm = None
+        scores = {}
+        if cv or cfg.get("train_ridge", True):
+            choice = ridge_choice
+            if choice is None:
+                with timed("ridge_tune", store=phase_seconds):
+                    choice = _select_ridge(prepared, cfg)
+            alphas, selection = choice
             with timed("ridge_fit", store=phase_seconds):
-                ridge_model = RidgeMultiTarget(
-                    target_names=targets,
-                    alpha=best_alphas,
-                    two_stage_targets=two_stage_targets,
-                    classification_targets=classification_targets,
-                    pca_n_components=pca_n,
-                    non_negative_targets=ridge_non_neg,
-                )
-                ridge_model.fit(prepared.X_train, prepared.y_train)
-                ridge_model.selection_info = ridge_selection or None
-                ridge_test_preds = ridge_model.predict(prepared.X_test)
-                ridge_metrics = compute_target_metrics(prepared.y_test, ridge_test_preds, targets)
-
-        # --- LightGBM Multi-Target (conditional) ---
-        lgbm_test_preds = None
-        lgbm_metrics = None
-        lgbm_model = None
+                ridge = _fit_ridge(prepared, cfg, alphas)
+                ridge.selection_info = selection or None
+                scores["ridge"] = score(ridge)
+        clamp = cfg.get("nn_non_negative_targets")
         if cfg.get("train_lightgbm", False):
-            print(f"\n=== {pos} LightGBM Multi-Target ===")
-            with lease_cores("lgbm", default=None) as _nj, timed("lgbm_train", store=phase_seconds):
-                lgbm_model, lgbm_test_preds, lgbm_metrics = _train_lightgbm(
-                    prepared.X_train,
-                    prepared.X_val,
-                    prepared.X_test,
-                    prepared.y_train,
-                    prepared.y_val,
-                    prepared.y_test,
-                    cfg,
-                    targets,
-                    feature_cols,
-                    seed,
-                    n_jobs=_nj,
-                )
-
-        # --- TabPFN Multi-Target (conditional; pretrained tabular transformer) ---
-        tabpfn_test_preds = None
-        tabpfn_metrics = None
-        if cfg.get("train_tabpfn", False):
-            print(f"\n=== {pos} TabPFN Multi-Target ===")
+            with timed("lgbm_train", store=phase_seconds):
+                lgbm = _fit_lightgbm(prepared, cfg, seed)
+                scores["lgbm"] = score(lgbm, non_negative_targets=clamp)
+        if not cv and cfg.get("train_tabpfn", False):
             with timed("tabpfn_train", store=phase_seconds):
-                _, tabpfn_test_preds, tabpfn_metrics = _train_tabpfn(
-                    prepared.X_train,
-                    prepared.X_val,
-                    prepared.X_test,
-                    prepared.y_train,
-                    prepared.y_val,
-                    prepared.y_test,
-                    cfg,
-                    targets,
-                    feature_cols,
-                    seed,
-                )
+                tabpfn = _build_tabpfn(targets, cfg, seed)
+                tabpfn.fit(prepared.X_train, prepared.y_train, feature_names=feature_cols)
+                scores["tabpfn"] = score(tabpfn, non_negative_targets=clamp)
+        return ridge, lgbm, scores
 
-        return {
-            "ridge_model": ridge_model,
-            "ridge_test_preds": ridge_test_preds,
-            "ridge_metrics": ridge_metrics,
-            "lgbm_model": lgbm_model,
-            "lgbm_test_preds": lgbm_test_preds,
-            "lgbm_metrics": lgbm_metrics,
-            "tabpfn_test_preds": tabpfn_test_preds,
-            "tabpfn_metrics": tabpfn_metrics,
-        }
-
-    def _gpu_branch():
-        # --- Multi-head NN ---
-        model = None
-        nn_scaler = None
-        nn_test_preds = None
-        nn_metrics = None
-        history = None
-        if cfg.get("train_base_nn", True):
-            print(f"\n=== {pos} Multi-Head Neural Net ===")
-            with timed("nn_train", store=phase_seconds):
-                model, nn_scaler, nn_test_preds, nn_metrics, history = _train_nn(
-                    prepared.X_train,
-                    prepared.X_val,
-                    prepared.X_test,
-                    prepared.y_train,
-                    prepared.y_val,
-                    prepared.y_test,
-                    cfg,
-                    targets,
-                    seed,
-                    feature_cols=feature_cols,
-                )
-
-        # --- Attention NN (game history as variable-length sequences) ---
-        attn_nn_test_preds = None
-        attn_nn_metrics = None
-        attn_model = None
-        attn_nn_scaler = None
-        attn_history = None
-        attn_feature_cols = None
-        if cfg.get("train_attention_nn", False):
-            print(f"\n=== {pos} Attention Multi-Head Neural Net ===")
-            with timed("attn_nn_train", store=phase_seconds):
-                (
-                    attn_model,
-                    attn_nn_scaler,
-                    attn_nn_test_preds,
-                    attn_nn_metrics,
-                    attn_history,
-                    attn_feature_cols,
-                ) = _train_attention_holdout(
-                    position,
-                    cfg,
-                    targets,
-                    seed,
-                    prepared.X_train,
-                    prepared.X_val,
-                    prepared.X_test,
-                    prepared.y_train,
-                    prepared.y_val,
-                    prepared.y_test,
-                    prepared.train,
-                    prepared.val,
-                    prepared.test,
-                    feature_cols,
-                    opp_source_frames=(train_df, val_df, test_df),
-                )
-
-        return {
-            "model": model,
-            "nn_scaler": nn_scaler,
-            "nn_test_preds": nn_test_preds,
-            "nn_metrics": nn_metrics,
-            "history": history,
-            "attn_model": attn_model,
-            "attn_nn_scaler": attn_nn_scaler,
-            "attn_nn_test_preds": attn_nn_test_preds,
-            "attn_nn_metrics": attn_nn_metrics,
-            "attn_history": attn_history,
-            "attn_feature_cols": attn_feature_cols,
-        }
-
+    # The two independent branches overlap on ordinary runs. CV uses its preselected
+    # alphas and keeps the final fit sequential, as in the fold loop.
+    model = scaler = history = attention = attn_scaler = attn_history = None
+    attn_columns = ()
+    outputs = dict.fromkeys(("ridge", "nn", "attn_nn", "lgbm", "tabpfn"), (None, None))
     with (
         timed("train_models_total", store=phase_seconds),
-        ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpu-branch") as ex,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpu-branch")
+        if not cv
+        else nullcontext() as executor,
     ):
-        cpu_future = ex.submit(copy_context().run, _cpu_branch)
-        gpu_results = _gpu_branch()
-        cpu_results = cpu_future.result()  # propagates exceptions from worker
-
-    ridge_model = cpu_results["ridge_model"]
-    ridge_test_preds = cpu_results["ridge_test_preds"]
-    ridge_metrics = cpu_results["ridge_metrics"]
-    lgbm_model = cpu_results["lgbm_model"]
-    lgbm_test_preds = cpu_results["lgbm_test_preds"]
-    lgbm_metrics = cpu_results["lgbm_metrics"]
-    tabpfn_test_preds = cpu_results["tabpfn_test_preds"]
-    tabpfn_metrics = cpu_results["tabpfn_metrics"]
-    model = gpu_results["model"]
-    nn_scaler = gpu_results["nn_scaler"]
-    nn_test_preds = gpu_results["nn_test_preds"]
-    nn_metrics = gpu_results["nn_metrics"]
-    history = gpu_results["history"]
-    attn_model = gpu_results["attn_model"]
-    attn_nn_scaler = gpu_results["attn_nn_scaler"]
-    attn_nn_test_preds = gpu_results["attn_nn_test_preds"]
-    attn_nn_metrics = gpu_results["attn_nn_metrics"]
-    attn_history = gpu_results["attn_history"]
-    attn_feature_cols = gpu_results["attn_feature_cols"]
-
-    models = {"ridge": ridge_model, "nn": model, "attn_nn": attn_model, "lgbm": lgbm_model}
+        if cv:
+            ridge, lgbm, scores = fit_cpu()
+        else:
+            future = executor.submit(copy_context().run, fit_cpu)
+        if cv or cfg.get("train_base_nn", True):
+            with timed("nn_train", store=phase_seconds):
+                model, scaler, preds, metrics, history = _train_nn(prepared, cfg, seed)
+                outputs["nn"] = preds, metrics
+        if cfg.get("train_attention_nn", False):
+            with timed("attn_nn_train", store=phase_seconds):
+                attention, attn_scaler, preds, metrics, attn_history, attn_columns = (
+                    _train_attention_holdout(pos, cfg, seed, prepared, frames)
+                )
+                outputs["attn_nn"] = preds, metrics
+        if not cv:
+            ridge, lgbm, scores = future.result()
+    outputs.update(scores)
+    models = {"ridge": ridge, "nn": model, "attn_nn": attention, "lgbm": lgbm}
     result = _report_predictions(
         pos,
         cfg,
         report_test,
-        {
-            "ridge": (ridge_test_preds, ridge_metrics),
-            "nn": (nn_test_preds, nn_metrics),
-            "attn_nn": (attn_nn_test_preds, attn_nn_metrics),
-            "lgbm": (lgbm_test_preds, lgbm_metrics),
-            "tabpfn": (tabpfn_test_preds, tabpfn_metrics),
-        },
+        outputs,
         baseline_preds,
         baseline_metrics,
+        cv=cv,
         phase_seconds=phase_seconds,
     )
     result.update(
-        ridge_selection=getattr(ridge_model, "selection_info", None),
-        lgbm_selection=getattr(lgbm_model, "selection_info", None),
+        ridge_selection=getattr(ridge, "selection_info", None),
         history=history,
-        phase_seconds=phase_seconds,
+        cohorts=_reporting_cohorts(pos, report_test, prior_frames=(prepared.train, prepared.val)),
     )
-    if attn_nn_metrics is not None:
-        # Optuna reads per-epoch validation losses from the attention history.
-        result["attn_history"] = attn_history
-    result["cohorts"] = _reporting_cohorts(
-        pos, report_test, prior_frames=(prepared.train, prepared.val)
-    )
+    if cv:
+        result.update(cv_metrics=cv_metrics, best_cv_alphas=ridge_choice[0])
+    else:
+        result["phase_seconds"] = phase_seconds
+        if attention is not None:
+            result["attn_history"] = attn_history
+    if lgbm is not None or not cv:
+        result["lgbm_selection"] = getattr(lgbm, "selection_info", None)
 
     full = "sim_results" in result
-    artifact_branch = cfg.get("_artifact_branch")
+    branch = cfg.get("_artifact_branch")
     bundle_ids = {}
-    if full or artifact_branch in {"cpu", "nn"}:
-        if artifact_branch == "cpu" and ridge_model is None:
+    if full or branch in {"cpu", "nn"}:
+        if branch == "cpu" and ridge is None:
             raise RuntimeError("CPU split branch did not train Ridge artifacts")
-        if artifact_branch == "nn" and (model is None or nn_scaler is None):
+        if branch == "nn" and (model is None or scaler is None):
             raise RuntimeError("NN split branch did not train base NN artifacts")
         with timed("save_artifacts", store=phase_seconds):
             bundle_ids = context.emit_artifacts(
@@ -2023,32 +1349,27 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
                     cfg,
                     prepared,
                     models,
-                    {"nn": nn_scaler, "attn_nn": attn_nn_scaler},
-                    _attn_saved_static_cols(cfg, attn_feature_cols)
-                    if attn_model is not None
-                    else (),
+                    {"nn": scaler, "attn_nn": attn_scaler},
+                    attn_columns,
                 )
             )
-    if not full:
-        return training_result(result, cfg, prepared, models, context, bundle_ids)
-
-    with timed("figures", store=phase_seconds):
-        context.emit_report(
-            lambda: save_figures(
-                output_dir,
-                pos,
-                targets,
-                feature_cols,
-                models,
-                history,
-                result["sim_results"],
-                prepared.y_test,
-                nn_test_preds,
-                attn_history,
+    if full:
+        with timed("figures", store=phase_seconds):
+            context.emit_report(
+                lambda: save_figures(
+                    output_dir,
+                    pos,
+                    targets,
+                    feature_cols,
+                    models,
+                    history,
+                    result["sim_results"],
+                    prepared.y_test,
+                    outputs["nn"][0],
+                    None if cv else attn_history,
+                )
             )
-        )
-
-    print(f"\n{pos} pipeline complete. Outputs saved to {output_dir}/")
+        print(f"\n{pos} pipeline complete. Outputs saved to {output_dir}/")
     return training_result(result, cfg, prepared, models, context, bundle_ids)
 
 
@@ -2072,7 +1393,6 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
 
     pos = position
     targets = cfg["targets"]
-    output_dir = str(context.output_dir(position))
     splits_dir = context.splits_dir
 
     # --- Load data ---
@@ -2100,121 +1420,31 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         alpha_train_df,
         alpha_val_df,
     )
-    cv_col = cfg.get("cv_split_column", "season")
-    cv_special = set(cfg.get("two_stage_targets", {})) | set(cfg.get("classification_targets", {}))
-    cv_ridge_targets = [t for t in targets if t not in cv_special]
-    cv_ridge_grids = {t: cfg["ridge_alpha_grids"][t] for t in cv_ridge_targets}
-    # Lease cores around the parallel alpha CV (mirrors run_pipeline's
-    # ``lease_cores("ridge_cv")``) and tune on the SAME PCA basis the fold +
-    # final Ridge models are fit on — without ``pca_n_components`` the alphas
-    # were selected on the raw-feature basis while the models use PCA, so for
-    # PCA positions (RB/WR/DST) CV picked alphas for the wrong basis (#386).
-    ridge_selection = {}
-    with lease_cores("ridge_cv") as _nj:
-        best_alphas = _tune_ridge_alphas_cv(
-            alpha_data.X_train,
-            alpha_data.y_train,
-            alpha_data.train[cv_col].values,
-            targets=cv_ridge_targets,
-            alpha_grids=cv_ridge_grids,
-            n_cv_folds=cfg.get("ridge_cv_folds", 4),
-            refine_points=cfg.get("ridge_refine_points", 5),
-            pca_n_components=cfg.get("ridge_pca_components"),
-            n_jobs=_nj,
-            cfg=cfg,
-            selection_info=ridge_selection,
-        )
-
-    # --- Per-fold training ---
-    fold_nn_metrics = []
-    fold_ridge_metrics = []
-    fold_lgbm_metrics = []
+    ridge_choice = _select_ridge(alpha_data, cfg)
+    fold_metrics = {"ridge": [], "nn": []}
+    if cfg.get("train_lightgbm", False):
+        fold_metrics["lgbm"] = []
 
     for fold_idx, fold_train_df, fold_val_df in folds:
         print(f"\n--- Fold {fold_idx + 1} ---")
         seed_everything(seed)
-
         fold = _prepare_position_data(position, cfg, fold_train_df, fold_val_df)
-        feature_cols = list(fold.feature_columns)
-
-        ridge_fold = RidgeMultiTarget(
-            target_names=targets,
-            alpha=best_alphas,
-            two_stage_targets=cfg.get("two_stage_targets", {}),
-            classification_targets=cfg.get("classification_targets", {}),
-            pca_n_components=cfg.get("ridge_pca_components"),
-            non_negative_targets=cfg.get("nn_non_negative_targets"),
+        ridge = _fit_ridge(fold, cfg, ridge_choice[0])
+        fold_metrics["ridge"].append(
+            compute_target_metrics(fold.y_val, ridge.predict(fold.X_val), targets)
         )
-        ridge_fold.fit(fold.X_train, fold.y_train)
-        ridge_val_preds = ridge_fold.predict(fold.X_val)
-        fold_ridge_metrics.append(compute_target_metrics(fold.y_val, ridge_val_preds, targets))
-
-        # NN training for this fold
-        _, (X_train_s, X_val_s) = _scale_xs(
-            fold.X_train,
-            fold.X_val,
-            cfg=cfg,
-            feature_cols=feature_cols,
-        )
-
-        device = _nn_device()
-        train_loader, val_loader = make_dataloaders(
-            X_train_s,
-            fold.y_train,
-            X_val_s,
-            fold.y_val,
-            batch_size=cfg["nn_batch_size"],
-            device=device,
-        )
-
-        model = build_multihead_net(cfg, input_dim=X_train_s.shape[1], targets=targets).to(device)
-
-        _run_nn_training(
-            model=_maybe_compile(model),
-            train_loader=train_loader,
-            val_loader=val_loader,
-            cfg=cfg,
-            targets=targets,
-            trainer_cls=MultiHeadTrainer,
-            lr=cfg["nn_lr"],
-            weight_decay=cfg["nn_weight_decay"],
-            patience=cfg["nn_patience"],
-        )
-
-        nn_val_preds = model.predict_numpy(X_val_s, device)
-        fold_nn_metrics.append(compute_target_metrics(fold.y_val, nn_val_preds, targets))
-
-        # LightGBM for this fold
-        if cfg.get("train_lightgbm", False):
-            # Lease cores + thread n_jobs/LGBM_N_JOBS like the holdout path
-            # (#818/#819); clamp the val preds with non_negative_targets so the
-            # CV-fold metrics match the holdout predict, which supplies it
-            # (#479/#787).
-            with lease_cores("lgbm", default=None) as _nj:
-                lgbm_fold = _build_lgbm(targets, cfg, seed, _nj)
-                lgbm_fold.fit(
-                    fold.X_train, fold.y_train, fold.X_val, fold.y_val, feature_names=feature_cols
-                )
-            lgbm_val_preds = lgbm_fold.predict(
+        _, _, _, metrics, _ = _train_nn(fold, cfg, seed, validation=True)
+        fold_metrics["nn"].append(metrics)
+        if "lgbm" in fold_metrics:
+            lgbm = _fit_lightgbm(fold, cfg, seed)
+            preds = lgbm.predict(
                 fold.X_val, non_negative_targets=cfg.get("nn_non_negative_targets")
             )
-            fold_lgbm_metrics.append(compute_target_metrics(fold.y_val, lgbm_val_preds, targets))
+            fold_metrics["lgbm"].append(compute_target_metrics(fold.y_val, preds, targets))
 
-    # --- Aggregate CV results ---
-    print(f"\n{'=' * 60}")
-    print(f"  {pos} Cross-Validation Results ({len(folds)} folds)")
-    print(f"{'=' * 60}")
-
-    # Final per-target alphas: tune on full pre-test training data
-    print("\nFinal per-target Ridge alpha tuning (full training data)...")
-
-    # Aggregate per-fold metrics
-    cv_metrics = {"ridge": {}, "nn": {}}
-    model_fold_pairs = [("ridge", fold_ridge_metrics), ("nn", fold_nn_metrics)]
-    if fold_lgbm_metrics:
-        cv_metrics["lgbm"] = {}
-        model_fold_pairs.append(("lgbm", fold_lgbm_metrics))
-    for model_name, fold_metrics_list in model_fold_pairs:
+    print(f"\n{pos} Cross-Validation Results ({len(folds)} folds)")
+    cv_metrics = {family: {} for family in fold_metrics}
+    for model_name, fold_metrics_list in fold_metrics.items():
         for key in ["total"] + targets:
             maes = [fm[key]["mae"] for fm in fold_metrics_list]
             r2s = [fm[key]["r2"] for fm in fold_metrics_list]
@@ -2227,171 +1457,24 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
                 "r2_per_fold": r2s,
             }
 
-    cv_model_names = ["ridge", "nn"] + (["lgbm"] if fold_lgbm_metrics else [])
     print(f"\n{'Model':<12} {'MAE (mean +/- std)':>22} {'R2 (mean +/- std)':>22}")
     print("-" * 58)
-    for model_name in cv_model_names:
+    for model_name in cv_metrics:
         m = cv_metrics[model_name]["total"]
         print(
             f"{model_name.upper():<12} {m['mae_mean']:>8.3f} +/- {m['mae_std']:<8.3f} "
             f"{m['r2_mean']:>8.3f} +/- {m['r2_std']:<8.3f}"
         )
 
-    # --- Final holdout evaluation ---
-    print(f"\n{'=' * 60}")
-    print(f"  {pos} Final Holdout Evaluation (test on 2025)")
-    print(f"{'=' * 60}")
-
-    # Build final train = all pre-test data, val = last CV fold (2024) for NN early stopping
-    final_train_seasons = TRAIN_SEASONS
-    final_val_seasons = VAL_SEASONS
-    final_train_df = full_df[full_df["season"].isin(final_train_seasons)].copy()
-    final_val_df = full_df[full_df["season"].isin(final_val_seasons)].copy()
-
-    prepared = _prepare_position_data(position, cfg, final_train_df, final_val_df, test_df)
-    feature_cols = list(prepared.feature_columns)
-
-    # Baseline
-    report_test = _reporting_frame(prepared.test, cfg, prepared.y_test, position=pos)
-    baseline_preds, baseline_metrics = _reporting_baseline(report_test)
-
-    # Ridge with per-target CV alphas tuned on full training data
-    best_cv_alphas = best_alphas
-
-    ridge_model = RidgeMultiTarget(
-        target_names=targets,
-        alpha=best_cv_alphas,
-        two_stage_targets=cfg.get("two_stage_targets", {}),
-        classification_targets=cfg.get("classification_targets", {}),
-        pca_n_components=cfg.get("ridge_pca_components"),
-        non_negative_targets=cfg.get("nn_non_negative_targets"),
-    )
-    ridge_model.fit(prepared.X_train, prepared.y_train)
-    ridge_model.selection_info = ridge_selection or None
-    ridge_test_preds = ridge_model.predict(prepared.X_test)
-    ridge_metrics = compute_target_metrics(prepared.y_test, ridge_test_preds, targets)
-
-    # NN
-    print(f"\n=== {pos} Multi-Head NN (Final Holdout) ===")
-    model, nn_scaler, nn_test_preds, nn_metrics, history = _train_nn(
-        prepared.X_train,
-        prepared.X_val,
-        prepared.X_test,
-        prepared.y_train,
-        prepared.y_val,
-        prepared.y_test,
+    frames = (alpha_train_df, alpha_val_df, test_df)
+    prepared = _prepare_position_data(position, cfg, *frames)
+    return _fit_holdout(
+        position,
         cfg,
-        targets,
+        prepared,
+        frames,
         seed,
-        feature_cols=feature_cols,
-    )
-
-    # Attention NN (game history as sequences) — mirrors run_pipeline so CV mode
-    # reports attention metrics when train_attention_nn=True (QB/RB/WR in prod).
-    # All-position frames for the opponent-defense builder are the season-sliced
-    # full frames + holdout test (they retain every position, unlike pos_*).
-    attn_nn_metrics = None
-    attn_test_preds = None
-    attn_model = None
-    attn_nn_scaler = None
-    attn_feature_cols = None
-    if cfg.get("train_attention_nn", False):
-        print(f"\n=== {pos} Attention Multi-Head Neural Net (Final Holdout) ===")
-        (
-            attn_model,
-            attn_nn_scaler,
-            attn_test_preds,
-            attn_nn_metrics,
-            _attn_history,
-            attn_feature_cols,
-        ) = _train_attention_holdout(
-            position,
-            cfg,
-            targets,
-            seed,
-            prepared.X_train,
-            prepared.X_val,
-            prepared.X_test,
-            prepared.y_train,
-            prepared.y_val,
-            prepared.y_test,
-            prepared.train,
-            prepared.val,
-            prepared.test,
-            feature_cols,
-            opp_source_frames=(final_train_df, final_val_df, test_df),
-        )
-
-    # LightGBM
-    lgbm_test_preds = None
-    lgbm_metrics = None
-    lgbm_model = None
-    if cfg.get("train_lightgbm", False):
-        print(f"\n=== {pos} LightGBM Multi-Target (Final Holdout) ===")
-        # Lease cores + thread n_jobs like the holdout path (#818/#819).
-        with lease_cores("lgbm", default=None) as _nj:
-            lgbm_model, lgbm_test_preds, lgbm_metrics = _train_lightgbm(
-                prepared.X_train,
-                prepared.X_val,
-                prepared.X_test,
-                prepared.y_train,
-                prepared.y_val,
-                prepared.y_test,
-                cfg,
-                targets,
-                feature_cols,
-                seed,
-                n_jobs=_nj,
-            )
-
-    result = _report_predictions(
-        pos,
-        cfg,
-        report_test,
-        {
-            "ridge": (ridge_test_preds, ridge_metrics),
-            "nn": (nn_test_preds, nn_metrics),
-            "attn_nn": (attn_test_preds, attn_nn_metrics),
-            "lgbm": (lgbm_test_preds, lgbm_metrics),
-        },
-        baseline_preds,
-        baseline_metrics,
-        cv=True,
-    )
-    models = {"ridge": ridge_model, "nn": model, "attn_nn": attn_model, "lgbm": lgbm_model}
-    bundle_ids = context.emit_artifacts(
-        lambda: save_artifacts(
-            output_dir,
-            pos,
-            cfg,
-            prepared,
-            models,
-            {"nn": nn_scaler, "attn_nn": attn_nn_scaler},
-            _attn_saved_static_cols(cfg, attn_feature_cols) if attn_model is not None else (),
-        )
-    )
-    context.emit_report(
-        lambda: save_figures(
-            output_dir,
-            pos,
-            targets,
-            feature_cols,
-            models,
-            history,
-            result["sim_results"],
-            prepared.y_test,
-            nn_test_preds,
-        )
-    )
-
-    print(f"\n{pos} CV pipeline complete. Outputs saved to {output_dir}/")
-    result.update(
+        context,
         cv_metrics=cv_metrics,
-        best_cv_alphas=best_cv_alphas,
-        ridge_selection=ridge_selection or None,
-        history=history,
-        cohorts=_reporting_cohorts(pos, report_test, prior_frames=(prepared.train, prepared.val)),
+        ridge_choice=ridge_choice,
     )
-    if lgbm_metrics is not None:
-        result["lgbm_selection"] = lgbm_model.selection_info
-    return training_result(result, cfg, prepared, models, context, bundle_ids)
