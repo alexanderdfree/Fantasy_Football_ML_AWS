@@ -122,6 +122,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Check the selected worker revision even if main has advanced.
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
