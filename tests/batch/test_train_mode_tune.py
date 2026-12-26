@@ -111,14 +111,13 @@ def test_mode_tune_forwards_parallel_backend_and_n_jobs(monkeypatch):
     "conflicting",
     [
         ["--ablation", "rb-gate"],
-        ["--sweep"],
         ["--dry-run"],
     ],
 )
 def test_mode_tune_rejects_conflicting_flags(monkeypatch, conflicting):
-    """--mode=tune is mutually exclusive with --ablation / --sweep / --dry-run.
+    """--mode=tune is mutually exclusive with --ablation / --dry-run.
     The dispatcher should error out instead of running a half-pipeline."""
-    pos = "RB" if conflicting[0] == "--ablation" else "WR" if conflicting[0] == "--sweep" else "QB"
+    pos = "RB" if conflicting[0] == "--ablation" else "QB"
     monkeypatch.setattr(
         "sys.argv",
         ["train", "--position", pos, "--mode", "tune"] + conflicting,

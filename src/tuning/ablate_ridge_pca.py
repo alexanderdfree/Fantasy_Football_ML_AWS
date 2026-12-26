@@ -103,7 +103,7 @@ from typing import Any
 import pandas as pd
 
 from src.config import SPLITS_DIR
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import ALL_POSITIONS, get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -150,14 +150,13 @@ def _make_cfg(
 ) -> dict[str, Any]:
     """Return a deep-copied Ridge-only config with ``ridge_pca_components`` set.
 
-    PCA feeds ONLY the Ridge path. Disabling NN/attention/LightGBM/ElasticNet
+    PCA feeds ONLY the Ridge path. Disabling NN/attention/LightGBM
     makes the A/B exact (byte-identical Ridge feature matrix) and GPU-free.
     """
     cfg = copy.deepcopy(base_cfg)
     cfg["train_base_nn"] = False
     cfg["train_attention_nn"] = False
     cfg["train_lightgbm"] = False
-    cfg["train_elasticnet"] = False
     cfg["train_ridge"] = True
     cfg["ridge_pca_components"] = pca_n
     return cfg
@@ -402,15 +401,6 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
         print(f"  -> {pos_summary['recommendation']}")
 
 
-def _parse_positions(raw_positions: list[str]) -> list[str]:
-    all_valid = ("QB", "RB", "WR", "TE", "K", "DST")
-    positions = [pos.upper() for pos in raw_positions]
-    unknown = [pos for pos in positions if pos not in all_valid]
-    if unknown:
-        raise ValueError(f"unknown position(s): {unknown}; choose from {list(all_valid)}")
-    return positions
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n")[0],
@@ -419,6 +409,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--positions",
         nargs="+",
+        type=str.upper,
+        choices=ALL_POSITIONS,
         default=list(DEFAULT_POSITIONS),
         help="Positions to run (default: QB TE)",
     )
@@ -457,7 +449,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     try:
-        positions = _parse_positions(args.positions)
+        positions = args.positions
         seeds = parse_seed_list(args.seeds)
         variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
     except ValueError as exc:

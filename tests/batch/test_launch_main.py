@@ -29,7 +29,7 @@ def identified_training_request(monkeypatch):
 
     monkeypatch.setattr(launch, "JOB_DEFINITION_REVISION", "1")
     monkeypatch.setattr(launch, "register_submission_source", lambda *_: None)
-    monkeypatch.setattr(launch, "create_run", lambda *_, **__: "unit-history-run")
+    monkeypatch.setattr(launch.run_history, "create_run", lambda *_, **__: "unit-history-run")
 
 
 @pytest.mark.unit
@@ -109,8 +109,8 @@ def _main_happy_stubs(monkeypatch):
 
     monkeypatch.setattr(lm.boto3, "client", _fake_boto_client)
 
-    def _upload(bucket, s3_client=None, force=False):
-        calls.append({"upload": bucket, "force": force})
+    def _upload(bucket, s3_client=None):
+        calls.append({"upload": bucket})
 
     def _submit(pos, seed, batch_client=None, *, history_run_id=None, binding=None):
         calls.append({"submit": pos, "seed": seed})
@@ -120,7 +120,7 @@ def _main_happy_stubs(monkeypatch):
         calls.append({"wait_for": list(job_ids.keys())})
         return {p: ("SUCCEEDED", 123456789) for p in job_ids}
 
-    def _download(positions, stopped_at_by_pos=None, s3_client=None):
+    def _download(positions, s3_client=None):
         calls.append({"download": positions})
 
     monkeypatch.setattr(lm, "upload_data", _upload)
@@ -193,7 +193,7 @@ def test_main_failed_jobs_branch(monkeypatch, capsys):
     calls: list[dict] = []
     monkeypatch.setattr(lm.boto3, "client", lambda *a, **k: mock.MagicMock())
     monkeypatch.setattr(lm, "upload_data", lambda *a, **k: None)
-    monkeypatch.setattr(lm, "submit_job", lambda p, s, c, **kw: (p, f"j-{p}"))
+    monkeypatch.setattr(lm, "submit_job", lambda p, s, **kw: (p, f"j-{p}"))
 
     def _wait(job_ids, timeout_seconds=None, batch_client=None):
         out = {p: ("SUCCEEDED", 0) for p in job_ids}
@@ -202,7 +202,7 @@ def test_main_failed_jobs_branch(monkeypatch, capsys):
 
     monkeypatch.setattr(lm, "wait_for_jobs", _wait)
 
-    def _download(positions, stopped_at_by_pos=None, s3_client=None):
+    def _download(positions, s3_client=None):
         calls.append({"download": list(positions)})
 
     monkeypatch.setattr(lm, "download_artifacts", _download)
@@ -247,7 +247,7 @@ def test_main_submit_exception_is_logged(monkeypatch, capsys):
 
     downloaded: list[list[str]] = []
 
-    def _download(positions, stopped_at_by_pos=None, s3_client=None):
+    def _download(positions, s3_client=None):
         downloaded.append(list(positions))
 
     monkeypatch.setattr(lm, "submit_job", _bad_submit)
@@ -278,7 +278,7 @@ def test_main_wait_timeout_override(monkeypatch, capsys):
 
     monkeypatch.setattr(lm.boto3, "client", lambda *a, **k: mock.MagicMock())
     monkeypatch.setattr(lm, "upload_data", lambda *a, **k: None)
-    monkeypatch.setattr(lm, "submit_job", lambda p, s, c, **kw: (p, f"j-{p}"))
+    monkeypatch.setattr(lm, "submit_job", lambda p, s, **kw: (p, f"j-{p}"))
     monkeypatch.setattr(lm, "download_artifacts", lambda *a, **k: None)
 
     captured_timeouts: list[int | None] = []

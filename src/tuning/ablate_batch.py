@@ -75,16 +75,18 @@ from types import ModuleType
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.tuning.ab_batch import _list_done_cells as _list_done_cells
-from src.tuning.ab_batch import _provenance as _provenance
-from src.tuning.ab_batch import _split_env_csv as _split_env_csv
-from src.tuning.ab_batch import cell_result_key as cell_result_key
+from src.tuning.ab_batch import (
+    _list_done_cells,
+    _provenance,
+    _require_env,
+    _split_env_csv,
+    cell_result_key,
+)
 from src.tuning.ablation_runner import (  # noqa: E402
     AblationJob,
     _run_job,
     parse_seed_list,
     result_to_dict,
-    select_variants,
 )
 
 ENV_MOD = "FF_TUNE_ABLATE_MOD"
@@ -99,13 +101,6 @@ def cell_key(position: str, variant: str, seed: int) -> str:
     """Stable per-cell identity shared by the runner and the launcher's
     collector. Mirrors ``ab_harness`` cell keys (``{pos}-{variant}-{seed}``)."""
     return f"{position}-{variant}-{seed}"
-
-
-def _require_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise SystemExit(f"[ablate-batch] {name} is required in the job environment")
-    return value
 
 
 def load_ablation_module(dotted: str) -> ModuleType:
@@ -123,16 +118,17 @@ def load_ablation_module(dotted: str) -> ModuleType:
     return module
 
 
+def selected_variants(module: ModuleType, only: list[str] | None) -> list[str]:
+    """Use the same baseline-first grid in the job, manifest and collector."""
+    requested = only or list(module.VARIANTS)
+    unknown = [name for name in requested if name not in module.VARIANTS]
+    if unknown:
+        raise SystemExit(f"unknown variant(s) {unknown}; choose from {sorted(module.VARIANTS)}")
+    return [module.BASELINE, *(name for name in requested if name != module.BASELINE)]
+
+
 def resolve_grid(module: ModuleType, *, position: str, seeds, variants) -> list[AblationJob]:
-    """Build this position's ``AblationJob``s, always including the baseline so
-    the per-seed paired deltas have a reference (mirrors each ablation ``main``)."""
-    selected = select_variants(
-        ",".join(variants) if variants else None,
-        module.VARIANTS,
-        [module.BASELINE, *(k for k in module.VARIANTS if k != module.BASELINE)],
-    )
-    if module.BASELINE not in selected:
-        selected = [module.BASELINE, *selected]
+    selected = selected_variants(module, variants)
     return module._build_jobs(position=position, seeds=seeds, variants=selected)
 
 

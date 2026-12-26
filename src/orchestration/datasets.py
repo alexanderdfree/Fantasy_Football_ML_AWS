@@ -20,11 +20,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from src.data.release import DATA_PRODUCER_PATHS as SOURCE_PATHS
+from src.data.release import SPLIT_NAMES as SPLITS
 
 SCHEMA_VERSION = 1
-SPLITS = ("train.parquet", "val.parquet", "test.parquet")
-# Kept in sync with refresh-splits.yml push.paths by a contract test. These
-# cover the actual regeneration imports and its schema-verification inputs.
 
 DATA_RELEASE_FORMAT = "data-release-v1"
 LEGACY_DATASET_FORMAT = "dataset-v1"
@@ -177,12 +175,8 @@ def load_dataset(s3, bucket: str, dataset_id: str, *, data_format=DATA_RELEASE_F
     }
 
 
-def publish_dataset(s3, bucket: str, repo: Path, source_id: str, *, workers: int = 4) -> str:
-    """Compatibility entrypoint for the sole sealed-release publisher.
-
-    It never writes datasets/sources or silently seals arbitrary local files.
-    The producer must finish all inputs and seal them before calling upload.
-    """
+def publish_dataset(s3, bucket: str, repo: Path, source_id: str) -> str:
+    """Verify the checkout and publish only its sealed inputs."""
     from src.data.release import data_producer_hashes, producer_fingerprint, publish_release
 
     require_id(source_id, "source ID")
@@ -196,65 +190,39 @@ def publish_dataset(s3, bucket: str, repo: Path, source_id: str, *, workers: int
 def select_dataset(
     s3,
     bucket: str,
-    source_id: str,
     *,
-    expected_hashes=None,
-    revision=None,
+    revision: str,
+    repo: Path = Path("."),
     timeout: float = 1200,
     poll: float = 15,
     clock=time.monotonic,
     sleep=time.sleep,
-) -> str:
-    """Select one release from the canonical producer index; missing fails closed."""
-    from src.data.release import producer_fingerprint, resolve_release
+) -> tuple[str, str]:
+    """Use the deployment gate to select the image's exact producer and release."""
+    from src.data.release import producer_fingerprint
+    from src.scripts.wait_data_release import producer_hashes_at_revision, wait_for_release
 
-    require_id(source_id, "source ID")
-    if expected_hashes is not None and producer_fingerprint(expected_hashes) != source_id:
-        raise DatasetError("Expected producer hashes differ from the selected source identity")
-    if expected_hashes is not None:
-        from src.scripts.wait_data_release import wait_for_release
-
-        class Reader:
-            def get_object(self, **kwargs):
-                try:
-                    return s3.get_object(**kwargs)
-                except Exception as error:
-                    if _missing(error):
-                        raise FileNotFoundError(kwargs["Key"]) from error
-                    raise
-
-        return wait_for_release(
-            Reader(),
-            bucket,
-            revision=revision or source_id,
-            expected_hashes=expected_hashes,
-            timeout=timeout,
-            interval=poll,
-            clock=clock,
-            sleep=sleep,
-        )
-    deadline = clock() + timeout
-    while True:
-        try:
-            pointer = read_json(s3, bucket, f"data/by-producer/{source_id}/manifest.json")
-            if pointer.get("schema_version") != 1:
-                raise DatasetError("Invalid data release producer index")
-            selected, manifest = resolve_release(
-                s3, bucket, release_id=require_id(pointer.get("release_id"), "data release ID")
-            )
-            if manifest.get("data_producer_sha256") != source_id:
-                raise DatasetError("Selected release was built from a different producer")
-            return selected
-        except Exception as error:
-            if not _missing(error):
+    class Reader:
+        def get_object(self, **kwargs):
+            try:
+                return s3.get_object(**kwargs)
+            except Exception as error:
+                if _missing(error):
+                    raise FileNotFoundError(kwargs["Key"]) from error
                 raise
-        remaining = deadline - clock()
-        if remaining <= 0:
-            raise DatasetError(
-                f"No completed data release for source {source_id}; refresh-splits must complete "
-                "before training. Mutable data/ fallback is disabled."
-            )
-        sleep(min(poll, remaining))
+
+    hashes = producer_hashes_at_revision(revision, repo_root=repo)
+    selected = wait_for_release(
+        Reader(),
+        bucket,
+        revision=revision,
+        expected_hashes=hashes,
+        timeout=timeout,
+        interval=poll,
+        clock=clock,
+        sleep=sleep,
+    )
+    return producer_fingerprint(hashes), selected
 
 
 def materialize_dataset(
@@ -345,19 +313,13 @@ def main(argv=None) -> None:
     import boto3
 
     s3 = boto3.client("s3")
-    source_id = source_identity(args.repo, args.revision)
     if args.action == "publish":
         assert_source_checkout(args.repo, args.revision)
+        source_id = source_identity(args.repo, args.revision)
         dataset_id = publish_dataset(s3, args.bucket, args.repo, source_id)
     else:
-        from src.scripts.wait_data_release import producer_hashes_at_revision
-
-        dataset_id = select_dataset(
-            s3,
-            args.bucket,
-            source_id,
-            timeout=args.timeout,
-            expected_hashes=producer_hashes_at_revision(args.revision, repo_root=args.repo),
+        source_id, dataset_id = select_dataset(
+            s3, args.bucket, revision=args.revision, repo=args.repo, timeout=args.timeout
         )
     result = {
         "source_id": source_id,

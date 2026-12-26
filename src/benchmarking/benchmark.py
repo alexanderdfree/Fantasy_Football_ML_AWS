@@ -23,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from src.contracts.api import MODEL_SOURCES
 from src.scripts.bench_fingerprint import collect_code_fingerprints
 from src.shared.benchmark_utils import (
     append_to_history,
@@ -32,6 +33,7 @@ from src.shared.benchmark_utils import (
     summarize_pipeline_result,
     utc_now_iso,
 )
+from src.shared.position import Position
 
 RESULTS_FILE = "benchmark_results.json"
 HISTORY_DIR = "benchmark_history"
@@ -82,30 +84,28 @@ def collect_pos_config(pos):
     return cfg
 
 
-def run_one(position, *, context=None):
-    """Run a single position pipeline and return its metrics dict.
-
-    The single-split path only; ``--cv`` was collapsed into ``--rolling-origin``
-    (PR #719), so the rolling-origin branch in ``main`` calls
-    ``run_rolling_origin`` and never reaches here with a CV request — the old
-    ``cv`` parameter (which dispatched to each position's ``run_cv``) was
-    unreachable and has been removed.
-    """
+def score_single_split(position, *, significance=False):
+    """Train and summarize one position identically in-process and in a worker."""
     from src.shared.registry import get_runner
     from src.shared.utils import seed_everything
     from src.training.context import RunContext, use_context
 
     seed_everything(42)
-    runner = get_runner(position)
-    with use_context(context or RunContext.defaults()):
-        return runner(seed=context.seed) if context is not None else runner()
+    with use_context(RunContext.defaults()):
+        result = get_runner(position)()
+    summary = summarize_pipeline_result(position, result)
+    if significance:
+        block = _significance_block(result)
+        if block is not None:
+            summary["significance"] = block
+    return summary
 
 
 def _maybe_upload_to_s3(local_path: str) -> None:
     """Mirror one local benchmark JSON to S3 so the run reaches the website's History tab.
 
     The serving container downloads ``s3://{bucket}/{prefix}/benchmark_history/*.json`` at
-    boot (``src/shared/model_sync.py::sync_benchmark_history_from_s3``) and serves it via
+    boot (``src/artifacts/model_sync.py::sync_benchmark_history_from_s3``) and serves it via
     ``/api/benchmark_history``; uploading here is what makes a *local* run eventually appear
     on the site. Env-gated on ``FF_MODEL_S3_BUCKET`` (no-op for pure-local dev without a
     bucket configured) and writes the same ``{prefix}/benchmark_history/{basename}`` key the
@@ -147,7 +147,7 @@ def _maybe_upload_to_s3(local_path: str) -> None:
         print(f"WARNING: benchmark S3 sync failed ({exc}); local JSON kept at {local_path}")
 
 
-def _significance_block(position, result):
+def _significance_block(result):
     """Compact within-season bootstrap CI on the best model's MAE gaps, for history fold-in.
 
     Schema-safe: the website History tab (``src/serving/benchmark_history.py::_benchmark_row``) and
@@ -168,45 +168,6 @@ def _significance_block(position, result):
         return None
     boot = paired_bootstrap(test_df, pred_cols, n_boot=2000)
     return compact_significance(boot)
-
-
-def _cohorts_block(position, result):
-    """Compatibility entry point; every producer uses the shared cohort schema."""
-    from src.shared.evaluation_cohorts import build_cohorts
-
-    return result.get("cohorts") or build_cohorts(position, result.get("test_df"))
-
-
-# --- Rolling-origin (walk-forward) multi-season TEST evaluation ---------------
-# Score each origin in ROLLING_ORIGIN_TEST_SEASONS (train [..T-2] / val T-1 /
-# test T) and report per-model MAE/R2/top-12 as mean±std across origins. The
-# final origin (test=2025) reproduces the production single split, so a
-# rolling-origin run is directly comparable to a normal benchmark. Headline /
-# operator-invoked only (~N_origins x the single-split cost), not per-PR.
-
-_RO_MODELS = ("ridge", "nn", "elasticnet", "attn_nn", "lgbm")
-
-
-def _load_full_featured_frame():
-    """Reconstruct the full featured frame from the 3 on-disk split parquets.
-
-    Every engineered column is split-independent (see ``rolling_origin_folds``),
-    so concatenating train+val+test and re-slicing by season is leakage-free and
-    avoids rebuilding features.
-    """
-    import pandas as pd
-
-    from src.config import SPLITS_DIR
-    from src.shared.pipeline import _read_split
-
-    return pd.concat(
-        [
-            _read_split(f"{SPLITS_DIR}/train.parquet"),
-            _read_split(f"{SPLITS_DIR}/val.parquet"),
-            _read_split(f"{SPLITS_DIR}/test.parquet"),
-        ],
-        ignore_index=True,
-    )
 
 
 def _slice_origin(df, test_season, min_train_season=None):
@@ -276,11 +237,11 @@ def _rolling_origin_inputs(position):
     (``None`` for dataframe positions, which go through ``get_runner``).
     """
     from src.config import ROLLING_ORIGIN_TEST_SEASONS
-    from src.data.split import rolling_origin_folds
+    from src.data.split import read_featured_frame, rolling_origin_folds
     from src.shared.registry import accepts_dataframes
 
     if accepts_dataframes(position):
-        full_df = _load_full_featured_frame()
+        full_df = read_featured_frame()
         folds = rolling_origin_folds(full_df)
         origins = [(ROLLING_ORIGIN_TEST_SEASONS[i], tr, va, te) for (i, tr, va, te) in folds]
         return origins, None
@@ -337,7 +298,7 @@ def _aggregate_rolling_origin(per_origin):
     """
     summaries = [s for _, s in per_origin]
     aggregate = {}
-    for m in _RO_MODELS:
+    for m in MODEL_SOURCES:
         if not all(f"{m}_mae" in s for s in summaries):
             continue
         mae_mean, mae_std = _mean_std([s.get(f"{m}_mae") for s in summaries])
@@ -356,7 +317,7 @@ def _aggregate_rolling_origin(per_origin):
         row = {"test_season": ts}
         if "cohorts" in s:
             row["cohorts"] = s["cohorts"]
-        for m in _RO_MODELS:
+        for m in MODEL_SOURCES:
             for suff in ("mae", "r2", "top12"):
                 key = f"{m}_{suff}"
                 if key in s:
@@ -446,20 +407,63 @@ def _print_rolling_origin_table(summaries):
     print("=" * 72)
 
 
-def main(argv=None):
+def _record_and_sync(
+    summaries: list[dict],
+    positions: list[str],
+    note: str,
+    no_sync: bool,
+    total_wall_sec: float | None = None,
+    rolling_origin: bool = False,
+    code_fingerprints: dict[str, str] | None = None,
+) -> None:
+    """Publish one local history entry, omitting partial or stale training evidence."""
+    if rolling_origin:
+        _print_rolling_origin_table(summaries)
+    print_comparison_table(summaries, header="MAE Comparison (test set)", show_time=True)
+    with open(RESULTS_FILE, "w") as f:
+        json.dump(summaries, f, indent=2)
+    print(f"\nResults saved to {RESULTS_FILE}")
+
+    git_hash = get_git_hash()
+    now = utc_now_iso()
+    entry = {
+        "run_id": f"{now}_{git_hash}",
+        "timestamp": now,
+        "git_hash": git_hash,
+        "note": note,
+        "positions": positions,
+        "config": {
+            "global": collect_global_config(),
+            **{p.lower(): collect_pos_config(p) for p in positions},
+        },
+        "results": summaries,
+    }
+    if total_wall_sec is not None:
+        entry["total_wall_sec"] = total_wall_sec
+    if code_fingerprints:
+        # Recheck all dispatched positions for mid-run edits, including failed cells.
+        if collect_code_fingerprints(code_fingerprints) == code_fingerprints:
+            entry["code_fingerprints"] = {p: code_fingerprints[p] for p in positions}
+        else:
+            print("WARNING: gated code changed during the run; omitting code_fingerprints")
+    if rolling_origin:
+        entry["mode"] = "rolling_origin"
+    written_path = append_to_history(HISTORY_DIR, entry)
+    if not no_sync:
+        _maybe_upload_to_s3(written_path)
+    print_history_comparison(HISTORY_DIR, summaries, exclude_path=written_path)
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Benchmark NN pipelines")
     parser.add_argument(
         "positions",
         nargs="*",
-        default=["QB", "RB", "WR", "TE", "K", "DST"],
+        type=lambda p: Position(p.upper()).value,
+        default=Position.values(),
         help="Positions to benchmark (e.g. RB QB)",
     )
     parser.add_argument("--note", default="", help="Describe what changed in this run")
-    parser.add_argument(
-        "--cv",
-        action="store_true",
-        help="Deprecated benchmark-reporting alias for --rolling-origin.",
-    )
     parser.add_argument(
         "--no-sync",
         action="store_true",
@@ -470,14 +474,14 @@ def main(argv=None):
         "--significance",
         action="store_true",
         help="Attach a within-season paired-bootstrap CI on the best model's MAE gap vs Ridge "
-        "and vs the baseline (src/analysis/significance.py). Single-split only; ignored for --cv.",
+        "and vs the baseline (src/analysis/significance.py). Single-split only.",
     )
     parser.add_argument(
         "--rolling-origin",
         action="store_true",
         help="Walk-forward multi-season TEST eval over ROLLING_ORIGIN_TEST_SEASONS (train "
         "[..T-2] / val T-1 / test T per origin); reports per-model MAE/R2/top-12 as mean±std. "
-        "~N_origins x the single-split cost — headline eval, not per-PR. Overrides --cv.",
+        "~N_origins x the single-split cost — headline eval, not per-PR.",
     )
     parser.add_argument(
         "-j",
@@ -489,69 +493,40 @@ def main(argv=None):
         "else sequential. Reuses the parallel runner (src/benchmarking/parallel_train.py).",
     )
     parser.add_argument(
-        "--sequential",
-        action="store_true",
-        help="Force the in-process sequential loop (equivalent to -j 1), bypassing autodetect.",
-    )
-    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print the run plan (core-pool layout + dispatch order) and launch nothing.",
     )
-    args = parser.parse_args(argv)
-    rolling_origin_mode = args.rolling_origin or args.cv
-    if args.cv and not args.rolling_origin:
-        print("DEPRECATED: benchmark --cv now aliases --rolling-origin walk-forward reporting.")
+    return parser
 
-    positions = args.positions
 
-    # Number of training runs this invocation dispatches: one per position for a
-    # single-split run, but ``len(ROLLING_ORIGIN_TEST_SEASONS)`` per position for a
-    # rolling-origin run (each origin is its own train+score). The orchestrator
-    # flattens rolling-origin work into a (position × origin) grid, so concurrency is
-    # sized on cells, not positions.
+def main(argv=None):
+    from src.benchmarking import parallel_train
     from src.config import ROLLING_ORIGIN_TEST_SEASONS
 
-    n_origins = len(ROLLING_ORIGIN_TEST_SEASONS) if rolling_origin_mode else 1
-    n_cells = len(positions) * n_origins
+    parser = _build_parser()
+    parser.add_argument(
+        "--sequential",
+        action="store_true",
+        help="Force the in-process loop (equivalent to -j 1), bypassing autodetect.",
+    )
+    args = parser.parse_args(argv)
+    positions = args.positions
 
-    # Concurrency dispatch. By default autodetect: on a many-core CUDA box the
-    # measured-optimal regime is to saturate the GPU's idle gaps with parallel training
-    # runs (the GPU is launch-bound — todo/gpu_launch_bound_levers.md), elsewhere
-    # sequential. ``--sequential``/``-j 1`` forces the in-process loop below. The parallel
-    # engine lives in ``parallel_train`` (which imports from this module), so these imports
-    # are function-local to avoid a circular import at load time. For rolling-origin we cap
-    # at the GPU-saturating slot count (``_default_jobs(6)``), NOT the position count, so a
-    # single-position rolling-origin run still fans its origins out concurrently.
-    if args.sequential:
-        jobs = 1
-    elif args.jobs is not None:
-        jobs = args.jobs
-    else:
-        from src.benchmarking.parallel_train import _default_jobs
-
-        if rolling_origin_mode:
-            slots = _default_jobs(6)  # 6 on a capable CUDA box, 1 off-CUDA
-            jobs = min(slots, n_cells) if slots > 1 else 1
-        else:
-            jobs = _default_jobs(len(positions))
-
-    if jobs > 1 and n_cells > 1:
-        from src.benchmarking import parallel_train
-
-        passthrough = []
-        if rolling_origin_mode:
-            passthrough.append("--rolling-origin")
-        if args.significance:
-            passthrough.append("--significance")
+    # A single position can still occupy multiple GPU slots in rolling-origin mode.
+    cells = len(positions) * (len(ROLLING_ORIGIN_TEST_SEASONS) if args.rolling_origin else 1)
+    jobs = 1 if args.sequential else args.jobs
+    if jobs is None:
+        jobs = parallel_train._default_jobs(min(cells, len(Position)))
+    if jobs > 1 and cells > 1:
         return parallel_train.orchestrate(
             positions,
             jobs,
-            passthrough,
+            args.significance,
             args.note,
             args.no_sync,
             args.dry_run,
-            rolling_origin=rolling_origin_mode,
+            rolling_origin=args.rolling_origin,
         )
 
     if args.dry_run:
@@ -565,71 +540,27 @@ def main(argv=None):
     summaries = []
     for pos in positions:
         t0 = time.time()
-        mode = "ROLLING-ORIGIN" if rolling_origin_mode else "SINGLE-SPLIT"
+        mode = "ROLLING-ORIGIN" if args.rolling_origin else "SINGLE-SPLIT"
         print(f"\n{'#' * 60}")
         print(f"# BENCHMARKING {pos} ({mode})")
         print(f"{'#' * 60}")
-        if rolling_origin_mode:
+        if args.rolling_origin:
             s = run_rolling_origin(pos)
         else:
-            result = run_one(pos)
-            s = summarize_pipeline_result(pos, result)
-            if args.significance and not args.cv:
-                sig_block = _significance_block(pos, result)
-                if sig_block is not None:
-                    s["significance"] = sig_block
-            cohorts = _cohorts_block(pos, result)
-            if cohorts is not None:
-                s["cohorts"] = cohorts
+            s = score_single_split(pos, significance=args.significance)
         elapsed = time.time() - t0
         s["elapsed_sec"] = round(elapsed, 1)
         summaries.append(s)
         print(f"\n  [{pos}] Completed in {elapsed:.1f}s")
 
-    if rolling_origin_mode:
-        _print_rolling_origin_table(summaries)
-    print_comparison_table(summaries, header="MAE Comparison (test set)", show_time=True)
-
-    # Save latest results (backwards compat)
-    with open(RESULTS_FILE, "w") as f:
-        json.dump(summaries, f, indent=2)
-    print(f"\nResults saved to {RESULTS_FILE}")
-
-    # Append to history
-    git_hash = get_git_hash()
-    now = utc_now_iso()
-    entry = {
-        "run_id": f"{now}_{git_hash}",
-        "timestamp": now,
-        "git_hash": git_hash,
-        "note": args.note,
-        "positions": positions,
-        "config": {
-            "global": collect_global_config(),
-            **{p.lower(): collect_pos_config(p) for p in positions},
-        },
-        "results": summaries,
-    }
-    if code_fps:
-        # Re-fingerprint after training: an edit that landed mid-run and
-        # persisted to run end means some positions trained different code
-        # than the snapshot — omit rather than record laundered evidence.
-        # (Two-point check: an intra-run edit reverted before run end is not
-        # detectable here.)
-        if collect_code_fingerprints(positions) == code_fps:
-            entry["code_fingerprints"] = code_fps
-        else:
-            print("WARNING: gated code changed during the run; omitting code_fingerprints")
-    # Additive marker so the History tab can badge walk-forward runs; old
-    # readers (and single-split runs) simply lack the key.
-    if rolling_origin_mode:
-        entry["mode"] = "rolling_origin"
-    written_path = append_to_history(HISTORY_DIR, entry)
-
-    if not args.no_sync:
-        _maybe_upload_to_s3(written_path)
-
-    print_history_comparison(HISTORY_DIR, summaries, exclude_path=written_path)
+    _record_and_sync(
+        summaries,
+        positions,
+        args.note,
+        args.no_sync,
+        rolling_origin=args.rolling_origin,
+        code_fingerprints=code_fps,
+    )
     return 0
 
 

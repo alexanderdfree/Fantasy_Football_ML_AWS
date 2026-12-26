@@ -48,13 +48,11 @@ or ``benchmark_history/``.
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import os
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -62,13 +60,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from src.batch.launch import (  # noqa: E402
     AWS_REGION,
     JOB_QUEUE,
-    POLL_INTERVAL_SECONDS,
     RETRY_STRATEGY,
     S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     data_release_environment,
     pin_data_release,
-    wait_for_jobs,
+    submit_positions,
 )
 from src.scripts.resolve_training_image import resolve_definition  # noqa: E402
 from src.tuning.ablate_batch import (  # noqa: E402
@@ -81,6 +78,7 @@ from src.tuning.ablate_batch import (  # noqa: E402
     cell_key,
     cell_result_key,
     load_ablation_module,
+    selected_variants,
 )
 from src.tuning.ablation_runner import AblationResult  # noqa: E402
 
@@ -96,24 +94,11 @@ from src.tuning.launch_ab import (  # noqa: E402
     resolve_job_definition,
     write_run_manifest,
 )
+from src.tuning.launch_tune import wait_for_positions
 
 # Project floor for small NN deltas (single-seed overall-MAE is noise); the eager
 # runner has no Optuna-style default, so default to the 8-seed set.
 DEFAULT_SEEDS = [42, 7, 123, 5, 99, 17, 31, 8]
-
-
-def _selected_variants(module, only: list[str] | None) -> list[str]:
-    """Baseline + the requested variant subset (all variants when --only is
-    absent). Validated against the module's VARIANTS so a typo fails locally."""
-    baseline = module.BASELINE
-    if not only:
-        return [baseline, *(k for k in module.VARIANTS if k != baseline)]
-    unknown = [v for v in only if v not in module.VARIANTS]
-    if unknown:
-        raise SystemExit(
-            f"--only has unknown variant(s) {unknown}; choose from {sorted(module.VARIANTS)}"
-        )
-    return [baseline, *(v for v in only if v != baseline)]
 
 
 def submit_ablate_job(
@@ -228,22 +213,15 @@ def collect_results(
 
 
 def _report(module, by_pos: dict[str, list[AblationResult]], variants: list[str]) -> int:
-    """Print each position's decision table via the module's own print_summary
-    (3-arg attn_arch shape, 2-arg backbone_norm shape — detected). Returns the
-    number of cells that errored across all positions."""
+    """Print the decision table and count failed cells across positions."""
     from src.shared.registry import get_config
 
-    print_summary = module.print_summary
-    n_params = len(inspect.signature(print_summary).parameters)
     n_failed = 0
     for pos, rows in by_pos.items():
         n_failed += sum(1 for r in rows if r.error is not None)
         targets = get_config(pos)["targets"]
         print(f"\n########## {pos} ({module.ABLATION_NAME}) ##########")
-        if n_params >= 3:
-            print_summary(rows, targets, variants)
-        else:
-            print_summary(rows, targets)
+        module.print_summary(rows, targets, variants)
     return n_failed
 
 
@@ -365,7 +343,7 @@ def main() -> None:
     if not hasattr(module, "print_summary"):
         raise SystemExit(f"--mod {args.mod} has no print_summary; cannot aggregate on the launcher")
     positions = [p.upper() for p in args.positions]
-    variants = _selected_variants(module, args.only)
+    variants = selected_variants(module, args.only)
     seeds = list(args.seeds)
     n_cells = len(positions) * len(variants) * len(seeds)
     if n_cells > args.max_cells:
@@ -426,34 +404,20 @@ def main() -> None:
     pin_data_release(s3, source_ref=binding["image_sha"])
 
     print(f"Submitting {len(positions)} eager-ablation jobs (run_id={run_id}): {positions}")
-    job_ids: dict[str, str] = {}
-    submit_failures: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(positions)) as pool:
-        futures = {
-            pool.submit(
-                submit_ablate_job,
-                position=pos,
-                mod_dotted=args.mod,
-                run_id=run_id,
-                s3_prefix=args.s3_prefix,
-                job_definition=job_definition,
-                image_sha=image_sha,
-                seeds=seeds,
-                only=args.only,
-                cuda_graph=args.cuda_graph,
-                attempt_timeout=args.attempt_timeout,
-                batch_client=batch,
-            ): pos
-            for pos in positions
-        }
-        for future in as_completed(futures):
-            pos = futures[future]
-            try:
-                pos, job_id = future.result()
-                job_ids[pos] = job_id
-            except Exception as e:  # noqa: BLE001 — surface per-position submit failures
-                print(f"[{pos}] FAILED to submit: {e}")
-                submit_failures.append(pos)
+    job_ids, submit_failures = submit_positions(
+        positions,
+        submit_ablate_job,
+        mod_dotted=args.mod,
+        run_id=run_id,
+        s3_prefix=args.s3_prefix,
+        job_definition=job_definition,
+        image_sha=image_sha,
+        seeds=seeds,
+        only=args.only,
+        cuda_graph=args.cuda_graph,
+        attempt_timeout=args.attempt_timeout,
+        batch_client=batch,
+    )
 
     write_run_manifest(
         s3,
@@ -486,17 +450,7 @@ def main() -> None:
             sys.exit(1)
         return
 
-    print(
-        f"\nWaiting for {len(job_ids)} jobs (polling every {POLL_INTERVAL_SECONDS}s, "
-        f"timeout {wait_timeout}s)..."
-    )
-    statuses = wait_for_jobs(job_ids, timeout_seconds=wait_timeout, batch_client=batch)
-    failed = [p for p, (status, _) in statuses.items() if status == "FAILED"]
-    timed_out = [p for p, (status, _) in statuses.items() if status == "TIMED_OUT"]
-    if failed:
-        print(f"\nFailed positions: {failed}")
-    if timed_out:
-        print(f"\nTimed-out positions: {timed_out}")
+    succeeded = wait_for_positions(job_ids, wait_timeout, batch)
 
     by_pos = collect_results(
         positions=positions,
@@ -510,7 +464,7 @@ def main() -> None:
     n_failed_cells = _report(module, by_pos, variants)
 
     print("\nAll done.")
-    if failed or timed_out or submit_failures or n_failed_cells:
+    if submit_failures or len(succeeded) != len(positions) or n_failed_cells:
         sys.exit(1)
 
 

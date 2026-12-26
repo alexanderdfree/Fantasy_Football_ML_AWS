@@ -38,7 +38,7 @@ not pre-judge):
     positions" stop-rule): selfattn. Expect a regression; one run to confirm,
     then delete as dead code.
 
-Method (mirrors ablate_backbone_norm.py):
+Method:
   * Baseline = all extensions OFF (production attention) — the never-benchmarked
     reference; always run so every flag gets a paired per-seed delta.
   * Each variant deep-copies the production config and toggles exactly one flag

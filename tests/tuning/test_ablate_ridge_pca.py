@@ -32,7 +32,6 @@ def _base_cfg(**updates):
         "train_ridge": True,
         "train_base_nn": True,
         "train_attention_nn": True,
-        "train_elasticnet": True,
         "train_lightgbm": True,
         "ridge_alpha_grids": {"passing_yards": [0.1, 1.0, 10.0]},
         "ridge_cv_folds": 5,
@@ -113,7 +112,6 @@ def test_make_cfg_baseline_sets_pca_none_and_disables_nonridge():
     assert cfg["train_base_nn"] is False
     assert cfg["train_attention_nn"] is False
     assert cfg["train_lightgbm"] is False
-    assert cfg["train_elasticnet"] is False
 
 
 def test_make_cfg_sets_pca_n_for_pca_variants():
@@ -123,7 +121,6 @@ def test_make_cfg_sets_pca_n_for_pca_variants():
     assert cfg["train_base_nn"] is False
     assert cfg["train_attention_nn"] is False
     assert cfg["train_lightgbm"] is False
-    assert cfg["train_elasticnet"] is False
 
 
 def test_make_cfg_deep_copies_base():

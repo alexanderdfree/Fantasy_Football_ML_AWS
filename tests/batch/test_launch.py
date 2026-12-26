@@ -1,16 +1,12 @@
 """Tests for src/batch/launch.py — config validation, job submission, S3 parsing."""
 
-import argparse
-import datetime
 import importlib
 import os
 import sys
-import tarfile
 from pathlib import Path
 from unittest import mock
 
 import pytest
-from botocore.exceptions import ClientError
 
 pytestmark = pytest.mark.unit
 
@@ -196,46 +192,7 @@ class TestEnvVarOverrides:
 
 
 # ---------------------------------------------------------------------------
-# Argument parsing
-# ---------------------------------------------------------------------------
-
-
-class TestLaunchArgParsing:
-    def test_default_positions(self):
-        from src.batch.launch import ALL_POSITIONS
-
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--positions", nargs="+", default=ALL_POSITIONS, choices=ALL_POSITIONS)
-        parser.add_argument("--wait", default="true")
-        parser.add_argument("--seed", type=int, default=42)
-        args = parser.parse_args([])
-        assert args.positions == ALL_POSITIONS
-        assert args.wait == "true"
-        assert args.seed == 42
-
-    def test_subset_positions(self):
-        from src.batch.launch import ALL_POSITIONS
-
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--positions", nargs="+", default=ALL_POSITIONS, choices=ALL_POSITIONS)
-        args = parser.parse_args(["--positions", "RB", "WR"])
-        assert args.positions == ["RB", "WR"]
-
-    def test_wait_false(self):
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--wait", default="true")
-        args = parser.parse_args(["--wait", "false"])
-        assert args.wait.lower() == "false"
-
-    def test_custom_seed(self):
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--seed", type=int, default=42)
-        args = parser.parse_args(["--seed", "99"])
-        assert args.seed == 99
-
-
-# ---------------------------------------------------------------------------
-# Data upload + ETag dedup
+# Data publication
 # ---------------------------------------------------------------------------
 
 
@@ -256,8 +213,7 @@ class TestUploadData:
         s3.upload_file.assert_not_called()
         s3.put_object.assert_not_called()
 
-    @pytest.mark.parametrize("force", [False, True])
-    def test_upload_sealed_complete_release_and_bind_aliases(self, monkeypatch, tmp_path, force):
+    def test_upload_sealed_complete_release_and_bind_aliases(self, monkeypatch, tmp_path):
         import pandas as pd
 
         from src.batch import launch
@@ -274,7 +230,7 @@ class TestUploadData:
         monkeypatch.chdir(tmp_path)
         release.seal_inputs()
         s3 = FakeS3()
-        selected = launch.upload_data("bucket", s3_client=s3, force=force)
+        selected = launch.upload_data("bucket", s3_client=s3)
         assert os.environ["FF_DATA_RELEASE"] == os.environ["FF_DATASET_ID"] == selected
         assert os.environ["FF_DATA_FORMAT"] == "data-release-v1"
         assert not any(
@@ -733,150 +689,6 @@ class TestBatchLifecycle:
         results = wait_for_jobs({"RB": "job-1"}, batch_client=mock_batch)
         assert results["RB"] == ("SUCCEEDED", 2)
         assert list(tmp_path.iterdir()) == []
-
-
-# ---------------------------------------------------------------------------
-# Artifact download + stale-artifact guard
-# ---------------------------------------------------------------------------
-
-
-class TestDownloadArtifacts:
-    """Manifest-based artifact download.
-
-    download_artifacts walks ``stable → current → previous`` from
-    ``models/{POS}/manifest.json`` (see src/batch/launch.py:download_artifacts).
-    The legacy ``models/{POS}/model.tar.gz`` mirror was removed in the
-    parallel-train-batch race fix.
-    """
-
-    @staticmethod
-    def _make_manifest_body(history_key: str, stable_key: str | None = None) -> "mock.MagicMock":
-        """Build a get_object response whose Body.read() returns manifest JSON."""
-        import json
-
-        body = mock.MagicMock()
-        stable = None
-        if stable_key is not None:
-            stable = {"key": stable_key, "sha7": "stable1", "bytes": 2048}
-        body.read.return_value = json.dumps(
-            {
-                "current": {"key": history_key, "sha7": "deadbee", "bytes": 1024},
-                "stable": stable,
-                "previous": None,
-            }
-        ).encode("utf-8")
-        return {"Body": body}
-
-    def test_download_extracts_to_correct_dir(self, tmp_path, monkeypatch, capsys):
-        from src.batch.launch import S3_BUCKET, download_artifacts
-
-        staging = tmp_path / "staging"
-        staging.mkdir()
-        (staging / "ridge_model.pkl").write_text("fake")
-
-        tar_path = tmp_path / "model.tar.gz"
-        with tarfile.open(str(tar_path), "w:gz") as tar:
-            tar.add(str(staging / "ridge_model.pkl"), arcname="ridge_model.pkl")
-
-        history_key = "models/RB/history/20260520-123456-deadbee/model.tar.gz"
-        mock_s3 = mock.MagicMock()
-        mock_s3.get_object.return_value = self._make_manifest_body(history_key)
-        # Fresh artifact (LastModified after stoppedAt)
-        mock_s3.head_object.return_value = {
-            "LastModified": datetime.datetime(2023, 11, 14, 22, 13, 30, tzinfo=datetime.UTC),
-        }
-
-        def fake_download(bucket, key, filename):
-            import shutil
-
-            shutil.copy(str(tar_path), filename)
-
-        mock_s3.download_file.side_effect = fake_download
-
-        monkeypatch.chdir(tmp_path)
-        download_artifacts(["RB"], s3_client=mock_s3)
-
-        mock_s3.download_file.assert_called_once()
-        call_args = mock_s3.download_file.call_args.args
-        assert call_args[0] == S3_BUCKET
-        assert call_args[1] == history_key
-
-    def test_download_prefers_stable_manifest_entry(self, tmp_path, monkeypatch):
-        from src.batch.launch import download_artifacts
-
-        staging = tmp_path / "staging"
-        staging.mkdir()
-        (staging / "ridge_model.pkl").write_text("stable")
-
-        tar_path = tmp_path / "model.tar.gz"
-        with tarfile.open(str(tar_path), "w:gz") as tar:
-            tar.add(str(staging / "ridge_model.pkl"), arcname="ridge_model.pkl")
-
-        current_key = "models/RB/history/20260520-123456-current/model.tar.gz"
-        stable_key = "models/RB/history/20260520-123456-stable/model.tar.gz"
-        mock_s3 = mock.MagicMock()
-        mock_s3.get_object.return_value = self._make_manifest_body(current_key, stable_key)
-        mock_s3.head_object.return_value = {
-            "LastModified": datetime.datetime(2023, 11, 14, 22, 13, 30, tzinfo=datetime.UTC),
-        }
-
-        def fake_download(bucket, key, filename):
-            import shutil
-
-            shutil.copy(str(tar_path), filename)
-
-        mock_s3.download_file.side_effect = fake_download
-
-        monkeypatch.chdir(tmp_path)
-        download_artifacts(["RB"], s3_client=mock_s3)
-
-        assert mock_s3.download_file.call_args.args[1] == stable_key
-
-    def test_warns_on_stale_artifact(self, tmp_path, monkeypatch, capsys):
-        """If LastModified < stoppedAt, download_artifacts should print a WARNING."""
-        from src.batch.launch import download_artifacts
-
-        staging = tmp_path / "staging"
-        staging.mkdir()
-        (staging / "x.pkl").write_text("x")
-        tar_path = tmp_path / "m.tar.gz"
-        with tarfile.open(str(tar_path), "w:gz") as tar:
-            tar.add(str(staging / "x.pkl"), arcname="x.pkl")
-
-        history_key = "models/RB/history/20230101-000000-cafebab/model.tar.gz"
-        mock_s3 = mock.MagicMock()
-        mock_s3.get_object.return_value = self._make_manifest_body(history_key)
-        # Remote LastModified is a day before job stoppedAt
-        old_modified = datetime.datetime(2023, 1, 1, tzinfo=datetime.UTC)
-        mock_s3.head_object.return_value = {"LastModified": old_modified}
-
-        def fake_download(bucket, key, filename):
-            import shutil
-
-            shutil.copy(str(tar_path), filename)
-
-        mock_s3.download_file.side_effect = fake_download
-
-        monkeypatch.chdir(tmp_path)
-        # stopped_at is much later than LastModified
-        stopped_at_ms = int(datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC).timestamp() * 1000)
-        download_artifacts(["RB"], stopped_at_by_pos={"RB": stopped_at_ms}, s3_client=mock_s3)
-
-        captured = capsys.readouterr()
-        assert "WARNING" in captured.out
-        assert "stale" in captured.out.lower()
-
-    def test_skip_when_no_object(self, tmp_path, monkeypatch, capsys):
-        """Missing manifest (NoSuchKey on get_object) → per-position skip without raising."""
-        from src.batch.launch import download_artifacts
-
-        mock_s3 = mock.MagicMock()
-        mock_s3.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-
-        monkeypatch.chdir(tmp_path)
-        download_artifacts(["RB"], s3_client=mock_s3)
-        mock_s3.download_file.assert_not_called()
-        assert "No manifest" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

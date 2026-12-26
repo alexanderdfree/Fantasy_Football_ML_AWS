@@ -49,14 +49,12 @@ import statistics
 import subprocess
 from datetime import UTC, datetime
 
-import pandas as pd
 import torch
 
-from src.config import ROLLING_ORIGIN_TEST_SEASONS, SPLITS_DIR
-from src.data.split import rolling_origin_folds
+from src.config import ROLLING_ORIGIN_TEST_SEASONS
+from src.data.split import read_featured_frame, rolling_origin_folds
 from src.shared.pipeline import (
     _prepare_position_data,
-    _read_split,
     _train_attention_holdout,
 )
 from src.shared.registry import get_config
@@ -90,21 +88,6 @@ def _configure_runtime_env():
         os.environ.setdefault(var, "8")
 
 
-def _load_full_featured_frame() -> pd.DataFrame:
-    """Concat the three on-disk split parquets into one all-season, all-position
-    featured frame. Every engineered column is split-independent (see
-    ``rolling_origin_folds``'s docstring), so re-slicing by season is leakage
-    free. Mirrors ``benchmark.py::_load_full_featured_frame``."""
-    return pd.concat(
-        [
-            _read_split(f"{SPLITS_DIR}/train.parquet"),
-            _read_split(f"{SPLITS_DIR}/val.parquet"),
-            _read_split(f"{SPLITS_DIR}/test.parquet"),
-        ],
-        ignore_index=True,
-    )
-
-
 def _state_to_cpu(model) -> dict:
     """Detached CPU clone of a model's state_dict — safe to carry to the next
     fold without holding GPU memory or aliasing live parameters. ``load_state_dict``
@@ -131,18 +114,6 @@ def _run_arm(position, cfg, folds, seed, *, warm, epochs_warm):
         )
 
         prep = _prepare_position_data(position, cfg, fold_train_df, fold_val_df, fold_test_df)
-        (
-            X_train,
-            X_val,
-            X_test,
-            y_train_dict,
-            y_val_dict,
-            y_test_dict,
-            pos_train,
-            pos_val,
-            pos_test,
-            feature_cols,
-        ) = prep
 
         # Same seed each origin so the COLD arm matches standard rolling-origin;
         # for the WARM arm the loaded weights override the post-seed random init,
@@ -160,16 +131,16 @@ def _run_arm(position, cfg, folds, seed, *, warm, epochs_warm):
             run_cfg,
             targets,
             seed,
-            X_train,
-            X_val,
-            X_test,
-            y_train_dict,
-            y_val_dict,
-            y_test_dict,
-            pos_train,
-            pos_val,
-            pos_test,
-            feature_cols,
+            prep.X_train,
+            prep.X_val,
+            prep.X_test,
+            prep.y_train,
+            prep.y_val,
+            prep.y_test,
+            prep.train,
+            prep.val,
+            prep.test,
+            list(prep.feature_columns),
             opp_source_frames=(fold_train_df, fold_val_df, fold_test_df),
             init_state_dict=carry,
         )
@@ -180,7 +151,7 @@ def _run_arm(position, cfg, folds, seed, *, warm, epochs_warm):
                 "origin": fold_idx,
                 "test_season": test_season,
                 "warm_started": carry is not None,
-                "n_test": int(len(X_test)),
+                "n_test": int(len(prep.X_test)),
                 "mae": float(total["mae"]),
                 "rmse": float(total["rmse"]),
                 "r2": float(total["r2"]),
@@ -393,7 +364,7 @@ def main(argv=None):
     # Set runtime env only now — after validation (so the error path never
     # mutates a caller's/pytest's env) and before any training/feature work.
     _configure_runtime_env()
-    full_df = _load_full_featured_frame()
+    full_df = read_featured_frame()
 
     os.makedirs(args.out_dir, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S")

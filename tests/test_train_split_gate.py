@@ -70,9 +70,11 @@ def test_train_waits_for_fresh_splits(wf, job, train_step):
 
 
 @pytest.mark.parametrize("legacy_marker", [None, "pending", "ready"])
-def test_batch_selection_timeout_never_accepts_legacy_markers_or_mutable_splits(legacy_marker):
-    from src.orchestration.datasets import DatasetError, select_dataset
-    from tests.orchestration.test_datasets import MemoryS3
+def test_batch_selection_timeout_never_accepts_legacy_markers_or_mutable_splits(
+    legacy_marker, monkeypatch
+):
+    from src.orchestration.datasets import select_dataset
+    from tests.orchestration.test_datasets import PRODUCER_HASHES, MemoryS3
 
     class TrackedS3(MemoryS3):
         def __init__(self):
@@ -84,7 +86,10 @@ def test_batch_selection_timeout_never_accepts_legacy_markers_or_mutable_splits(
             return super().get_object(Bucket, Key)
 
     s3 = TrackedS3()
-    source_id = "a" * 64
+    monkeypatch.setattr(
+        "src.scripts.wait_data_release.producer_hashes_at_revision",
+        lambda *a, **kw: PRODUCER_HASHES,
+    )
     s3.objects["data/train.parquet"] = b"old mutable splits"
     if legacy_marker:
         s3.objects[f"splits-rebuild-markers/{legacy_marker}/image-sha.txt"] = b"old marker"
@@ -93,9 +98,10 @@ def test_batch_selection_timeout_never_accepts_legacy_markers_or_mutable_splits(
     def sleep(duration):
         now[0] += duration
 
-    with pytest.raises(DatasetError, match="fallback is disabled"):
+    with pytest.raises(TimeoutError, match="No compatible training data"):
         select_dataset(
-            s3, "bucket", source_id, timeout=2, poll=1, clock=lambda: now[0], sleep=sleep
+            s3, "bucket", revision="image-sha", timeout=2, poll=1, clock=lambda: now[0], sleep=sleep
         )
     assert now[0] == 2
-    assert s3.reads == [f"data/by-producer/{source_id}/manifest.json"] * 3
+    assert "data/train.parquet" not in s3.reads
+    assert "splits-rebuild-markers/pending/image-sha.txt" in s3.reads

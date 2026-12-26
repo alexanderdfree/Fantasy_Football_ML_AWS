@@ -1,4 +1,4 @@
-"""Unit tests for ``benchmark._cohorts_block`` (tracked cohort metrics, #1102/#1106).
+"""Unit tests for ``build_cohorts`` (tracked cohort metrics, #1102/#1106).
 
 The block computes per-cohort, per-model fantasy-point bias/MAE from
 ``result["test_df"]`` at benchmark time. These tests pin the mask semantics,
@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.benchmarking.benchmark import _cohorts_block
+from src.shared.evaluation_cohorts import build_cohorts
 
 pytestmark = pytest.mark.unit
 
@@ -54,7 +54,7 @@ def _frame(**overrides) -> pd.DataFrame:
 
 
 def test_block_masks_and_bias():
-    block = _cohorts_block("QB", {"test_df": _frame()})
+    block = build_cohorts("QB", _frame())
     assert set(block) == {
         "week1",
         "returning",
@@ -79,14 +79,14 @@ def test_block_masks_and_bias():
 
 def test_missing_column_omits_cohort_only():
     df = _frame().drop(columns=["inherited_opportunity", "is_returning_from_absence"])
-    block = _cohorts_block("RB", {"test_df": df})
+    block = build_cohorts("RB", df)
     assert "inheritor" not in block
     assert "returning" not in block
     assert block["week1"]["n"] == 2
 
 
 def test_empty_cohort_reports_n_zero():
-    block = _cohorts_block("QB", {"test_df": _frame(game_status=1.0)})
+    block = build_cohorts("QB", _frame(game_status=1.0))
     assert block["questionable"]["n"] == 0
     assert block["questionable"]["models"] == {}
     assert block["questionable"]["actual_basis"] == "shared_projected_components_v2"
@@ -109,13 +109,13 @@ def test_elite_top24_caps_at_24_players():
             "prior_season_mean_shared_component_points": np.arange(n, dtype=float),
         }
     )
-    block = _cohorts_block("WR", {"test_df": df})
+    block = build_cohorts("WR", df)
     assert block["elite_top24"]["n"] == 24
 
 
 def test_degenerate_results_report_unavailable_instead_of_disappearing():
-    for result in ({}, {"test_df": None}, {"test_df": _frame().drop(columns="fantasy_points")}):
-        block = _cohorts_block("QB", result)
+    for result in (None, _frame().drop(columns="fantasy_points")):
+        block = build_cohorts("QB", result)
         assert block["elite_top24"]["status"] == "unavailable"
         assert block["elite_top24"]["n"] is None
         assert block["elite_top24"]["reason"] == "held_out_rows_missing"

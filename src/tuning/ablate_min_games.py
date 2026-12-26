@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import SPLITS_DIR
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import ALL_POSITIONS, get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -198,7 +198,6 @@ def _make_cfg(
     if skip_nn:
         cfg["nn_epochs"] = 2
         cfg["train_attention_nn"] = False
-        cfg["train_elasticnet"] = False
     metadata: dict[str, Any] = {
         "threshold": threshold,
         "skip_nn": skip_nn,
@@ -421,16 +420,6 @@ def _summarize_results(
     return out
 
 
-def _parse_positions(raw_positions: list[str]) -> list[str]:
-    from src.shared.registry import ALL_POSITIONS
-
-    positions = [pos.upper() for pos in raw_positions]
-    unknown = [pos for pos in positions if pos not in ALL_POSITIONS]
-    if unknown:
-        raise ValueError(f"unknown position(s): {unknown}; choose from {sorted(ALL_POSITIONS)}")
-    return positions
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -438,6 +427,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--positions",
         nargs="+",
+        type=str.upper,
+        choices=ALL_POSITIONS,
         default=list(DEFAULT_POSITIONS),
         help="Positions to run (default: RB WR)",
     )
@@ -499,7 +490,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     try:
-        positions = _parse_positions(args.positions)
+        positions = args.positions
         seeds = parse_seed_list(args.seeds)
         variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
     except ValueError as exc:

@@ -27,27 +27,26 @@ import os
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.batch.launch import (  # noqa: E402
+    ALL_POSITIONS,
     AWS_REGION,
     JOB_DEFINITION,
     JOB_QUEUE,
-    POLL_INTERVAL_SECONDS,
     RETRY_STRATEGY,
     S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     data_release_environment,
     pin_data_release,
     resolve_launch_binding,
-    wait_for_jobs,
+    submit_positions,
 )
+from src.tuning.launch_tune import wait_for_positions
 
-SUPPORTED_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
 DEFAULT_SEEDS = "42,43,44"
 # 3 seeds x 3 schedulers = 9 full pipeline runs/position (no LightGBM). On
 # Batch GPU pool each run is ~1-3 min, so ~10-30 min/position. 2h attempt cap leaves
@@ -125,9 +124,9 @@ def main():
     parser.add_argument(
         "--positions",
         nargs="+",
-        default=list(SUPPORTED_POSITIONS),
-        choices=list(SUPPORTED_POSITIONS),
-        help=f"Positions to ablate (default: all {len(SUPPORTED_POSITIONS)})",
+        default=ALL_POSITIONS,
+        choices=ALL_POSITIONS,
+        help=f"Positions to ablate (default: all {len(ALL_POSITIONS)})",
     )
     parser.add_argument(
         "--seeds",
@@ -168,28 +167,14 @@ def main():
     binding = resolve_launch_binding(batch_client, s3, positions, gpu_only=True)
     pin_data_release(s3, source_ref=binding["image_sha"])
     print(f"Submitting {len(positions)} scheduler-type ablation jobs: {positions}")
-    job_ids: dict[str, str] = {}
-    submit_failures: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(positions)) as pool:
-        futures = {
-            pool.submit(
-                submit_ablate_job,
-                position=pos,
-                seeds=args.seeds,
-                attempt_timeout=args.attempt_timeout,
-                batch_client=batch_client,
-                binding=binding,
-            ): pos
-            for pos in positions
-        }
-        for future in as_completed(futures):
-            pos = futures[future]
-            try:
-                pos, job_id = future.result()
-                job_ids[pos] = job_id
-            except Exception as e:
-                print(f"[{pos}] FAILED to submit: {e}")
-                submit_failures.append(pos)
+    job_ids, submit_failures = submit_positions(
+        positions,
+        submit_ablate_job,
+        seeds=args.seeds,
+        attempt_timeout=args.attempt_timeout,
+        batch_client=batch_client,
+        binding=binding,
+    )
 
     if not wait:
         print("\nJobs submitted. Use 'aws batch describe-jobs' to check status.")
@@ -198,25 +183,14 @@ def main():
             raise SystemExit(f"Failed to submit scheduler ablations: {submit_failures}")
         return
 
-    print(
-        f"\nWaiting for {len(job_ids)} jobs to complete (polling every "
-        f"{POLL_INTERVAL_SECONDS}s, timeout {wait_timeout}s)..."
-    )
-    results = wait_for_jobs(job_ids, timeout_seconds=wait_timeout, batch_client=batch_client)
-    succeeded = [p for p, (status, _) in results.items() if status == "SUCCEEDED"]
-    failed = [p for p, (status, _) in results.items() if status == "FAILED"]
-    timed_out = [p for p, (status, _) in results.items() if status == "TIMED_OUT"]
-    if failed:
-        print(f"\nFailed positions: {failed}")
-    if timed_out:
-        print(f"\nTimed-out positions: {timed_out}")
+    succeeded = wait_for_positions(job_ids, wait_timeout, batch_client)
     if succeeded:
         print(f"\nSucceeded positions: {succeeded}")
         print(f"  Per-position results: s3://{S3_BUCKET}/{RESULT_PREFIX}/{{pos}}/result.json")
         print("  Run `python -m src.tuning.aggregate_scheduler` to merge per-position JSONs.")
 
     # A partially completed fleet run must fail the caller's completion gate.
-    if failed or timed_out or submit_failures or len(succeeded) != len(positions):
+    if submit_failures or len(succeeded) != len(positions):
         raise SystemExit(
             "Scheduler-type ablation incomplete: not every requested position succeeded."
         )

@@ -94,9 +94,10 @@ from dataclasses import dataclass, replace
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.evaluation.records import record_for_result
+from src.shared.registry import ALL_POSITIONS, get_config, get_runner
 from src.tuning._execution import isolated_outputs, run_tasks
+from src.tuning.tune_nn_storage import ENSEMBLE_POSITIONS, stacked_default_seed_list
 
-ALL_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
 DEFAULT_SEEDS = (42, 123, 7)  # 3-seed default for FP-MAE A/Bs (AGENTS.md)
 RIDGE_MODEL = "Ridge"  # evaluation.metrics.MODELS key
 _RIDGE_TOL = 1e-9  # |ΔRidge MAE| below this == data-identical
@@ -166,6 +167,7 @@ class Spec:
     dotted: str | None = None  # importable module path; required for parallel mode
     name: str = "ab"
     supports_stacked: bool = True
+    summary_fn: Callable | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -273,6 +275,7 @@ def resolve_spec(
         dotted,
         name,
         getattr(spec, "SUPPORTS_STACKED", True),
+        getattr(spec, "summary_fn", None),
     )
 
 
@@ -345,16 +348,12 @@ def _load_general_splits():
     Resolve the input root from the current RunContext. Returns position-unfiltered frames — a
     frame-injector that needs within-position grouping does that itself.
     """
-    from src.shared.pipeline import SPLITS_DIR, _read_split
+    from src.config import SPLITS_DIR
+    from src.data.split import read_splits
     from src.training.context import current_context
 
-    split_dir = current_context().splits_dir if current_context() is not None else SPLITS_DIR
-
-    return (
-        _read_split(f"{split_dir}/train.parquet"),
-        _read_split(f"{split_dir}/val.parquet"),
-        _read_split(f"{split_dir}/test.parquet"),
-    )
+    context = current_context()
+    return read_splits(context.splits_dir if context is not None else SPLITS_DIR)
 
 
 def run_cell(
@@ -373,12 +372,8 @@ def run_cell(
     """
     pos = cell.position
     if run_fn is None:
-        run_fn = importlib.import_module(f"src.{pos.lower()}.run_pipeline").run
-        base_cfg = importlib.import_module(f"src.{pos.lower()}.run_pipeline").CONFIG
-    else:
-        base_cfg = importlib.import_module(f"src.{pos.lower()}.run_pipeline").CONFIG
-
-    cfg = _apply_config(variant, base_cfg)
+        run_fn = get_runner(pos)
+    cfg = _apply_config(variant, get_config(pos))
     parameters = inspect.signature(run_fn).parameters
     context_aware = "context" in parameters
     with isolated_outputs(data_dir, legacy_cwd=not context_aware, seed=cell.seed) as context:
@@ -441,7 +436,6 @@ def run_cell(
 # within-mode consistent; NOT seed-comparable to eager runs — never mix arms
 # across modes in one comparison (see the ab_ensemble_seeds module banner).
 # --------------------------------------------------------------------------- #
-_STACKED_POSITIONS = ("QB", "RB", "WR", "TE")  # flat-history only (= ENSEMBLE_POSITIONS)
 DEFAULT_STACKED_EPOCHS = 30  # the established fixed-epochs A/B-isolation regime
 
 
@@ -467,13 +461,13 @@ def build_stacked_units(spec: Spec) -> tuple[list[Group], list[Cell]]:
     groups = [
         Group(p, v, tuple(spec.seeds))
         for p in spec.positions
-        if p in _STACKED_POSITIONS
+        if p in ENSEMBLE_POSITIONS
         for v in spec.variants
     ]
     cells = [
         Cell(p, v, s)
         for p in spec.positions
-        if p not in _STACKED_POSITIONS
+        if p not in ENSEMBLE_POSITIONS
         for v in spec.variants
         for s in spec.seeds
     ]
@@ -514,12 +508,9 @@ def run_group_stacked(
     )
 
     pos = group.position
-    mod = importlib.import_module(f"src.{pos.lower()}.run_pipeline")
     if run_fn is None:
-        run_fn = mod.run
-    base_cfg = mod.CONFIG
-    cfg = _apply_config(variant, base_cfg)
-
+        run_fn = get_runner(pos)
+    cfg = _apply_config(variant, get_config(pos))
     context_aware = "context" in inspect.signature(run_fn).parameters
     with isolated_outputs(data_dir, legacy_cwd=not context_aware, seed=group.seeds[0]) as context:
         reuse_context = replace(context, reuse_results=True)
@@ -530,24 +521,13 @@ def run_group_stacked(
         cfg_a = copy.deepcopy(cfg)
         cfg_a["train_attention_nn"] = False  # Phase B supplies attention
         seed0 = group.seeds[0]
-        if frames is not None:
-            result0 = run_fn(
-                frames[0].copy(),
-                frames[1].copy(),
-                frames[2].copy(),
-                seed=seed0,
-                config=cfg_a,
-                **({"context": reuse_context} if context_aware else {}),
-            )
-        else:
-            result0 = run_fn(
-                None,
-                None,
-                None,
-                seed=seed0,
-                config=cfg_a,
-                **({"context": reuse_context} if context_aware else {}),
-            )
+        phase_a = tuple(frame.copy() for frame in frames) if frames is not None else (None,) * 3
+        result0 = run_fn(
+            *phase_a,
+            seed=seed0,
+            config=cfg_a,
+            **({"context": reuse_context} if context_aware else {}),
+        )
         # metric_fn is NOT called on the Phase-A result: its test_df has no
         # attention column yet, and a custom metric_fn may require it. Each
         # per-seed metrics_k below carries the (constant) Ridge value instead.
@@ -591,90 +571,55 @@ def run_group_stacked(
         return out
 
 
-def _group_failed(group: Group, variant: Variant, exc: BaseException) -> list[dict]:
+def _failed_rows(work: Cell | Group, variant: Variant, exc: BaseException) -> list[dict]:
+    """Report every affected seed, including failures before a worker starts."""
+    seeds = work.seeds if isinstance(work, Group) else (work.seed,)
     return [
         {
-            "position": group.position,
-            "variant": group.variant,
-            "seed": s,
-            "label": variant.label or group.variant,
+            "position": work.position,
+            "variant": work.variant,
+            "seed": seed,
+            "label": variant.label or work.variant,
             "ok": False,
             "metrics": {},
             "ridge_mae": None,
             "error": f"{type(exc).__name__}: {exc}",
-            "stacked": True,
+            **({"stacked": True} if isinstance(work, Group) else {}),
         }
-        for s in group.seeds
+        for seed in seeds
     ]
 
 
-# --------------------------------------------------------------------------- #
-# Sequential (in-process) orchestration
-# --------------------------------------------------------------------------- #
-def _cell_failed(cell: Cell, variant: Variant, exc: BaseException) -> dict:
-    return {
-        "position": cell.position,
-        "variant": cell.variant,
-        "seed": cell.seed,
-        "label": variant.label or cell.variant,
-        "ok": False,
-        "metrics": {},
-        "ridge_mae": None,
-        "error": f"{type(exc).__name__}: {exc}",
-    }
-
-
-def run_sequential(spec: Spec, cells: list[Cell], data_dir: str) -> list[dict]:
-    """Run cells one at a time, in-process. The low-core fallback and the
-    test/CI path; each cell still has its own RunContext."""
-    results = []
-    for i, cell in enumerate(cells, 1):
-        variant = spec.variants[cell.variant]
-        print(f"[ab] cell {i}/{len(cells)}: {cell.key}", flush=True)
-        try:
-            results.append(run_cell(cell, variant, spec.metric_fn, data_dir=data_dir))
-        except Exception as exc:  # noqa: BLE001 — one cell's failure must not sink the run
-            print(f"[ab] cell {cell.key} FAILED: {exc}", file=sys.stderr, flush=True)
-            results.append(_cell_failed(cell, variant, exc))
-    return results
-
-
-def run_sequential_stacked(
-    spec: Spec, groups: list[Group], cells: list[Cell], data_dir: str, stacked_epochs: int
-) -> list[dict]:
-    """Stacked groups + leftover eager cells, one at a time, in-process."""
-    results: list[dict] = []
-    total = len(groups) + len(cells)
-    for i, group in enumerate(groups, 1):
-        variant = spec.variants[group.variant]
-        print(f"[ab] group {i}/{total}: {group.key}", flush=True)
-        try:
-            results.extend(
-                run_group_stacked(
-                    group,
-                    variant,
-                    spec.metric_fn,
-                    data_dir=data_dir,
-                    stacked_epochs=stacked_epochs,
-                )  # fmt: skip
+def run_unit(spec: Spec, work: Cell | Group, data_dir: str, stacked_epochs: int) -> list[dict]:
+    """Execute a cell or an indivisible stacked group, returning one row per seed."""
+    variant = spec.variants[work.variant]
+    try:
+        if isinstance(work, Group):
+            return run_group_stacked(
+                work, variant, spec.metric_fn, data_dir=data_dir, stacked_epochs=stacked_epochs
             )
-        except Exception as exc:  # noqa: BLE001 — one group's failure must not sink the run
-            print(f"[ab] group {group.key} FAILED: {exc}", file=sys.stderr, flush=True)
-            results.extend(_group_failed(group, variant, exc))
-    for j, cell in enumerate(cells, len(groups) + 1):
-        variant = spec.variants[cell.variant]
-        print(f"[ab] cell {j}/{total}: {cell.key} (eager fallback)", flush=True)
-        try:
-            results.append(run_cell(cell, variant, spec.metric_fn, data_dir=data_dir))
-        except Exception as exc:  # noqa: BLE001
-            print(f"[ab] cell {cell.key} FAILED: {exc}", file=sys.stderr, flush=True)
-            results.append(_cell_failed(cell, variant, exc))
+        return [run_cell(work, variant, spec.metric_fn, data_dir=data_dir)]
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc()
+        return _failed_rows(work, variant, exc)
+
+
+def run_sequential(
+    spec: Spec,
+    units: list[Cell | Group],
+    data_dir: str,
+    stacked_epochs: int = DEFAULT_STACKED_EPOCHS,
+) -> list[dict]:
+    """Execute in process for the single-worker fallback and non-importable specs."""
+    results = []
+    for i, work in enumerate(units, 1):
+        print(f"[ab] {i}/{len(units)}: {work.key}", flush=True)
+        results.extend(run_unit(spec, work, data_dir, stacked_epochs))
     return results
 
 
-# --------------------------------------------------------------------------- #
-# Parallel (subprocess-per-cell) orchestration
-# --------------------------------------------------------------------------- #
 def _init_spec_worker(cores, nice, pool_addr):
     from src.shared.core_pool import ENV_ADDR, ENV_POS
 
@@ -688,20 +633,16 @@ def _init_spec_worker(cores, nice, pool_addr):
 
 
 def _spec_task_failure(task, exc, variant=None) -> list[dict]:
-    kind, work, _dotted, _data_dir, _epochs, log_path = task
-    variant = variant or Variant(work.variant)
-    results = (
-        _group_failed(work, variant, exc) if kind == "group" else [_cell_failed(work, variant, exc)]
-    )
+    work, _dotted, _data_dir, _epochs, log_path = task
+    results = _failed_rows(work, variant or Variant(work.variant), exc)
     for row in results:
         row["log_path"] = log_path
     return results
 
 
 def _execute_spec_task(task) -> list[dict]:
-    kind, work, dotted, data_dir, epochs, log_path = task
+    work, dotted, data_dir, epochs, log_path = task
     start = time.time()
-    variant = None
     os.environ.setdefault(_ENV_CACHE_DISABLE, "1")
     from src.shared.core_pool import ENV_POS
 
@@ -713,24 +654,22 @@ def _execute_spec_task(task) -> list[dict]:
     ):
         try:
             spec = resolve_spec(dotted, positions=[work.position])
-            variant = spec.variants[work.variant]
-            if kind == "group":
-                results = run_group_stacked(
-                    work, variant, spec.metric_fn, data_dir=data_dir, stacked_epochs=epochs
-                )
-            else:
-                results = [run_cell(work, variant, spec.metric_fn, data_dir=data_dir)]
         except Exception as exc:
             import traceback
 
             traceback.print_exc()
-            results = _spec_task_failure(task, exc, variant)
+            results = _spec_task_failure(task, exc)
+        else:
+            results = run_unit(spec, work, data_dir, epochs)
+            for row in results:
+                if not row["ok"]:
+                    row["log_path"] = log_path
     for row in results:
         row["elapsed_sec"] = round(time.time() - start, 1)
     return results
 
 
-def _run_parallel_units(spec, units, jobs, data_dir, stacked_epochs) -> list[dict]:
+def run_parallel(spec, units, jobs, data_dir, stacked_epochs) -> list[dict]:
     if not spec.dotted:
         raise ValueError(
             "parallel mode needs an importable spec (a dotted module path); pass the spec "
@@ -747,14 +686,13 @@ def _run_parallel_units(spec, units, jobs, data_dir, stacked_epochs) -> list[dic
         pool_addr, set_active_count, pool_stop = start_coordinator(phys, tmpdir)
         tasks = [
             (
-                kind,
                 work,
                 spec.dotted,
                 data_dir,
                 stacked_epochs,
                 os.path.join(logdir, f"ab-{work.key}.log"),
             )
-            for kind, work in units
+            for work in units
         ]
         print(
             f"[ab] {len(tasks)} units, -j {jobs}; core pool {pool_addr}; logs -> {logdir}",
@@ -767,7 +705,7 @@ def _run_parallel_units(spec, units, jobs, data_dir, stacked_epochs) -> list[dic
             completed += 1
             set_active_count(min(jobs, len(tasks) - completed))
             status = "ok" if all(r.get("ok") for r in rows) else "FAILED"
-            print(f"[ab] {units[index][1].key} {status} (log: {tasks[index][-1]})", flush=True)
+            print(f"[ab] {units[index].key} {status} (log: {tasks[index][-1]})", flush=True)
 
         try:
             set_active_count(min(jobs, len(tasks)))
@@ -776,7 +714,7 @@ def _run_parallel_units(spec, units, jobs, data_dir, stacked_epochs) -> list[dic
                 _execute_spec_task,
                 max_workers=jobs,
                 on_error=lambda task, exc: _spec_task_failure(
-                    task, exc, spec.variants[task[1].variant]
+                    task, exc, spec.variants[task[0].variant]
                 ),
                 on_result=report,
                 initializer=_init_spec_worker,
@@ -799,26 +737,6 @@ def _run_parallel_units(spec, units, jobs, data_dir, stacked_epochs) -> list[dic
         finally:
             pool_stop()
     return [row for batch in batches for row in batch]
-
-
-def run_parallel(spec: Spec, cells: list[Cell], jobs: int, data_dir: str) -> list[dict]:
-    """Execute eager cells through the shared fresh-process grid runner."""
-    return _run_parallel_units(
-        spec, [("cell", c) for c in cells], jobs, data_dir, DEFAULT_STACKED_EPOCHS
-    )
-
-
-def run_parallel_stacked(
-    spec: Spec,
-    groups: list[Group],
-    cells: list[Cell],
-    jobs: int,
-    data_dir: str,
-    stacked_epochs: int,
-) -> list[dict]:
-    """Execute stacked groups and eager fallback cells through the same runner."""
-    units = [("group", group) for group in groups] + [("cell", cell) for cell in cells]
-    return _run_parallel_units(spec, units, jobs, data_dir, stacked_epochs)
 
 
 # --------------------------------------------------------------------------- #
@@ -891,7 +809,10 @@ def aggregate(spec: Spec, results: list[dict]) -> dict:
                     )
 
     sentinel = _ridge_sentinel(spec, idx)
-    return {"table": table, "sentinel": sentinel, "n_ok": len(ok), "failed": failed}
+    summary = {"table": table, "sentinel": sentinel, "n_ok": len(ok), "failed": failed}
+    if spec.summary_fn:
+        summary["diagnostics"] = spec.summary_fn(spec, results, sentinel)
+    return summary
 
 
 def _ridge_sentinel(spec: Spec, idx: dict) -> list[dict]:
@@ -977,6 +898,11 @@ def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "mae") -> N
                 f"Δ={s['delta']:+.5f}  {tell:14} ({exp}){mark}"
             )
 
+    if "diagnostics" in agg:
+        import json
+
+        print(json.dumps(agg["diagnostics"], indent=2))
+
     # No silent truncation: always say what ran / was dropped.
     failed = agg["failed"]
     print(f"\n[ab] {agg['n_ok']} cells ok, {len(failed)} failed; "
@@ -1027,7 +953,6 @@ def run_ab(
     default, so a CPU/CI run is unchanged.
     """
     from src.shared.utils import cuda_enabled
-    from src.tuning.ab_ensemble_seeds import stacked_default_seed_list
 
     requested_stacking = stacked_seeds
     if stacked_seeds is None:
@@ -1054,34 +979,22 @@ def run_ab(
                 "(nested-history / own-splits run()); their cells run eager.",
                 flush=True,
             )
-        jobs = resolve_jobs(len(groups) + len(leftover), jobs, sequential=sequential)
+        units = [*groups, *leftover]
     else:
-        cells = build_cells(resolved)
-        jobs = resolve_jobs(len(cells), jobs, sequential=sequential)
+        units = build_cells(resolved)
+    jobs = resolve_jobs(len(units), jobs, sequential=sequential)
 
-    # Disable the feature cache by default (it keys on data, not code → a sibling
-    # variant could silently reuse features → false Δ=0). Set it *explicitly*
-    # (not just when disabling) so subprocess workers inherit the right value and
-    # ``--feature-cache`` is honoured in parallel mode too, not only sequential.
+    # Set the cache policy explicitly for both in-process and spawned workers.
     prev_cache = os.environ.get(_ENV_CACHE_DISABLE)
     prev_fresh = os.environ.get("FF_FRESH")
     if fresh:
         os.environ["FF_FRESH"] = "1"
     os.environ[_ENV_CACHE_DISABLE] = "0" if feature_cache else "1"
     try:
-        if stacked_seeds:
-            if jobs <= 1:
-                results = run_sequential_stacked(
-                    resolved, groups, leftover, data_dir, stacked_epochs
-                )
-            else:
-                results = run_parallel_stacked(
-                    resolved, groups, leftover, jobs, data_dir, stacked_epochs
-                )
-        elif jobs <= 1:
-            results = run_sequential(resolved, cells, data_dir)
+        if jobs <= 1:
+            results = run_sequential(resolved, units, data_dir, stacked_epochs)
         else:
-            results = run_parallel(resolved, cells, jobs, data_dir)
+            results = run_parallel(resolved, units, jobs, data_dir, stacked_epochs)
     finally:
         if prev_fresh is None:
             os.environ.pop("FF_FRESH", None)
@@ -1108,6 +1021,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Shared parallel A/B / ablation harness (device-autodetect, artifact-isolated)."
     )
+    p.add_argument("--no-history", action="store_true", help="Skip local diagnostic history")
     p.add_argument("--spec", help="Dotted module path of the A/B spec (e.g. src.tuning.ab_example)")
     p.add_argument(
         "--fresh", action="store_true", help="Bypass exact result reuse for fresh training evidence"
@@ -1161,7 +1075,6 @@ def main(argv: list[str] | None = None, *, default_spec: str | None = None) -> i
 
     if args.list:
         from src.shared.utils import cuda_enabled
-        from src.tuning.ab_ensemble_seeds import stacked_default_seed_list
 
         stacked = cuda_enabled() if args.stacked_seeds is None else args.stacked_seeds
         spec = resolve_spec(
@@ -1194,7 +1107,7 @@ def main(argv: list[str] | None = None, *, default_spec: str | None = None) -> i
             print(f"{len(cells)} cells, -j {jobs}")
         return 0
 
-    run_ab(
+    agg = run_ab(
         spec_ref,
         positions=args.positions,
         seeds=args.seeds,
@@ -1206,6 +1119,10 @@ def main(argv: list[str] | None = None, *, default_spec: str | None = None) -> i
         stacked_epochs=args.stacked_epochs,
         fresh=args.fresh,
     )
+    if not args.no_history and agg.get("diagnostics"):
+        from src.tuning.history import append_tuning_run
+
+        append_tuning_run(spec_ref.rsplit(".", 1)[-1], agg["diagnostics"])
     return 0
 
 

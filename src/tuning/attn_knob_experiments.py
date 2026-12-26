@@ -1,33 +1,20 @@
-"""Issue #720 attention-knob experiments.
+"""Attention-knob fANOVA studies and design inputs for A/B screens.
 
-Two expensive, operator-triggered experiment designs live here:
-
-* ``fanova``: repeated Optuna studies over eight attention-only knobs, scored on
-  attention-NN test fantasy-point MAE, then summarized with Optuna fANOVA
-  importances.
-* ``doe``: a 12-run Plackett-Burman main-effects screen over the same eight
-  knobs, repeated across seeds.
-
-These are research diagnostics, not production tuning. They deliberately score
-test MAE because issue #720 asks for post-hoc knob attribution; do not use these
-numbers as a direct config-selection objective without a held-out confirmation
-run.
-
-Examples:
+Run repeated Optuna studies over eight attention-only knobs with
     python -m src.tuning.attn_knob_experiments fanova --position RB
-    python -m src.tuning.attn_knob_experiments doe --position RB --seeds 42,43
-    python -m src.tuning.attn_knob_experiments doe --dry-run
+
+These are post-hoc test-MAE diagnostics. Confirm on held-out data before
+selecting a production config. For the Plackett–Burman screen use
+    python -m src.tuning.ab_knob_doe --positions RB --no-stacked-seeds
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
-import importlib
 import os
-import statistics
 import sys
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -96,7 +83,6 @@ def _make_cfg(base_cfg: dict, overrides: dict[str, Any], *, ridge_sentinel: bool
 
     cfg = copy.deepcopy(base_cfg)
     cfg.update(overrides)
-    cfg["train_elasticnet"] = False
     cfg["train_lightgbm"] = False
     cfg["train_base_nn"] = False
     cfg["train_ridge"] = bool(ridge_sentinel)
@@ -122,8 +108,9 @@ def _parse_seeds(raw: str) -> list[int]:
 
 
 def _load_position(position: str):
-    mod = importlib.import_module(f"src.{position.lower()}.run_pipeline")
-    return mod.CONFIG, mod.run
+    from src.shared.registry import get_config, get_runner
+
+    return get_config(position.upper()), get_runner(position.upper())
 
 
 @contextmanager
@@ -192,43 +179,6 @@ def doe_overrides(signs: list[int]) -> dict[str, Any]:
     }
 
 
-def estimate_doe_effects(rows: list[dict]) -> dict[str, dict[str, float]]:
-    """Estimate high-minus-low main effects from completed DoE rows."""
-
-    effects: dict[str, list[float]] = {name: [] for name in KNOB_NAMES}
-    seeds = sorted({row["seed"] for row in rows})
-    for seed in seeds:
-        seed_rows = [row for row in rows if row["seed"] == seed]
-        for name in KNOB_NAMES:
-            hi = [r["attn_test_mae"] for r in seed_rows if r["signs"][name] > 0]
-            lo = [r["attn_test_mae"] for r in seed_rows if r["signs"][name] < 0]
-            if hi and lo:
-                effects[name].append(statistics.mean(hi) - statistics.mean(lo))
-
-    summary = {}
-    for name, vals in effects.items():
-        if not vals:
-            continue
-        summary[name] = {
-            "mean_effect": statistics.mean(vals),
-            "std_effect": statistics.stdev(vals) if len(vals) > 1 else 0.0,
-            "n_seeds": len(vals),
-        }
-    return summary
-
-
-def ridge_sentinel_ok(rows: list[dict], *, atol: float = 1e-9) -> bool:
-    """Ridge is attention-free, so it must be identical within each seed."""
-
-    seeds = sorted({row["seed"] for row in rows})
-    for seed in seeds:
-        vals = [row["ridge_mae"] for row in rows if row["seed"] == seed]
-        vals = [v for v in vals if v is not None]
-        if vals and max(vals) - min(vals) > atol:
-            return False
-    return True
-
-
 def _set_fanova_rf_n_jobs(evaluator: FanovaImportanceEvaluator, n_jobs: int) -> None:
     """Thread Optuna fANOVA's sklearn random forest through the core-pool lease."""
 
@@ -252,55 +202,6 @@ def _fanova_param_importances(study: optuna.Study, *, seed: int) -> dict[str, fl
         if n_jobs is not None and n_jobs > 0:
             _set_fanova_rf_n_jobs(evaluator, n_jobs)
         return get_param_importances(study, evaluator=evaluator)
-
-
-def run_doe(position: str, seeds: list[int], *, ridge_sentinel: bool, n_jobs: int) -> dict:
-    design = plackett_burman_design(len(ATTN_KNOBS))
-    rows = []
-    tasks = [
-        (seed, run_idx, signs, doe_overrides(signs))
-        for seed in seeds
-        for run_idx, signs in enumerate(design, start=1)
-    ]
-
-    def finish_row(run_idx: int, signs: list[int], row: dict) -> dict:
-        row["run_idx"] = run_idx
-        row["signs"] = dict(zip(KNOB_NAMES, signs, strict=True))
-        return row
-
-    if n_jobs <= 1:
-        for seed, run_idx, signs, overrides in tasks:
-            print(f"[doe] {position.upper()} seed={seed} run={run_idx}/{len(design)} {overrides}")
-            row = _run_one(position, seed, overrides, ridge_sentinel=ridge_sentinel)
-            rows.append(finish_row(run_idx, signs, row))
-    else:
-        _prime_feature_cache(position)
-        with ProcessPoolExecutor(max_workers=n_jobs) as pool:
-            futures = {}
-            for seed, run_idx, signs, overrides in tasks:
-                print(
-                    f"[doe] {position.upper()} seed={seed} run={run_idx}/{len(design)} {overrides}"
-                )
-                fut = pool.submit(
-                    _run_one,
-                    position,
-                    seed,
-                    overrides,
-                    ridge_sentinel=ridge_sentinel,
-                )
-                futures[fut] = (seed, run_idx, signs)
-            for fut in as_completed(futures):
-                _seed, run_idx, signs = futures[fut]
-                rows.append(finish_row(run_idx, signs, fut.result()))
-        rows.sort(key=lambda r: (r["seed"], r["run_idx"]))
-
-    return {
-        "design": "plackett_burman_12",
-        "knobs": [knob.__dict__ for knob in ATTN_KNOBS],
-        "rows": rows,
-        "effects": estimate_doe_effects(rows),
-        "ridge_sentinel_ok": ridge_sentinel_ok(rows) if ridge_sentinel else None,
-    }
 
 
 def run_fanova(
@@ -385,23 +286,11 @@ def run_fanova(
     }
 
 
-def print_dry_run(mode: str, position: str, seeds: list[int], n_trials: int) -> None:
-    print(f"mode={mode} position={position.upper()} seeds={seeds}")
-    print(f"knobs={KNOB_NAMES}")
-    if mode == "fanova":
-        print(f"planned pipeline runs: {len(seeds) * n_trials}")
-    else:
-        design = plackett_burman_design(len(ATTN_KNOBS))
-        print(f"design=plackett_burman_12 planned pipeline runs: {len(seeds) * len(design)}")
-        for idx, signs in enumerate(design, start=1):
-            print(f"  run {idx:02d}: {dict(zip(KNOB_NAMES, signs, strict=True))}")
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument("mode", choices=("fanova", "doe"))
+    parser.add_argument("mode", choices=["fanova"])
     parser.add_argument("--position", default="RB", help="Position to run (default: RB)")
     parser.add_argument(
         "--seeds",
@@ -433,34 +322,25 @@ def main(argv: list[str] | None = None) -> None:
     if args.n_jobs < 1:
         parser.error("--n-jobs must be >= 1")
     if args.dry_run:
-        print_dry_run(args.mode, position, seeds, args.n_trials)
+        print(f"mode=fanova position={position} seeds={seeds}")
+        print(f"knobs={KNOB_NAMES}")
+        print(f"planned pipeline runs: {len(seeds) * args.n_trials}")
         return
 
-    if args.mode == "fanova":
-        results = run_fanova(
-            position,
-            seeds,
-            n_trials=args.n_trials,
-            sampler_seed=args.sampler_seed,
-            ridge_sentinel=args.ridge_sentinel,
-            n_jobs=args.n_jobs,
-        )
-    else:
-        results = run_doe(
-            position,
-            seeds,
-            ridge_sentinel=args.ridge_sentinel,
-            n_jobs=args.n_jobs,
-        )
-
+    results = run_fanova(
+        position,
+        seeds,
+        n_trials=args.n_trials,
+        sampler_seed=args.sampler_seed,
+        ridge_sentinel=args.ridge_sentinel,
+        n_jobs=args.n_jobs,
+    )
     print(results)
     if not args.no_history:
         append_tuning_run(
-            f"attn_knob_{args.mode}",
+            "attn_knob_fanova",
             {position: results},
-            n_trials=args.n_trials
-            if args.mode == "fanova"
-            else len(plackett_burman_design(len(ATTN_KNOBS))),
+            n_trials=args.n_trials,
             positions=[position],
             note="Issue #720 attention-knob experiment runner; test-MAE research diagnostic.",
         )

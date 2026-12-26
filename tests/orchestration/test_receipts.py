@@ -33,7 +33,7 @@ def _published_artifact(published):
         "smoke_passed": True,
     }
     s3.objects[entry["key"]] = data
-    receipts.publish_receipt(s3, "bucket", plan_id, "QB", entry)
+    receipts.claim_successful_output(s3, "bucket", "models", "QB", entry)
     return s3, plan_id, entry, metrics
 
 
@@ -69,7 +69,9 @@ def test_benchmark_plan_mode_uses_receipt_and_refuses_fallback(published, monkey
     monkeypatch.setenv("FF_BUILD_PLAN_ID", plan_id)
     monkeypatch.setattr(benchmark.boto3, "client", lambda *_, **__: s3)
     monkeypatch.setattr(benchmark, "S3_BUCKET", "bucket")
-    monkeypatch.setattr(benchmark, "load_manifest", lambda *_: pytest.fail("mutable manifest used"))
+    monkeypatch.setattr(
+        model_sync, "_resolve_manifest_extract", lambda *_: pytest.fail("mutable manifest used")
+    )
     assert benchmark.download_metrics(["QB"]) == {"QB": metrics}
     del s3.objects[receipts.receipt_key(plan_id, "QB")]
     with pytest.raises(Exception, match="NoSuchKey"):

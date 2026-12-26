@@ -148,13 +148,12 @@ def _build_team_week_table(seasons: list[int], cache_dir: str | None = None) -> 
     # the launcher runner, and only this function runs in the Batch container.
     from src.config import CACHE_DIR
     from src.data import nfl_source
-    from src.data.cache_io import atomic_write_parquet
-    from src.data.external_sources import _seasons_cache_signature
+    from src.data.cache_io import atomic_write_parquet, cache_signature
     from src.training.context import raw_data_dir
 
     cache_dir = cache_dir or raw_data_dir(CACHE_DIR)
     os.makedirs(cache_dir, exist_ok=True)
-    sig = _seasons_cache_signature(sorted(set(int(s) for s in seasons)))
+    sig = cache_signature(sorted(set(int(s) for s in seasons)))
     cache_path = f"{cache_dir}/proe_pace_teamweek_{_CACHE_VERSION}_{sig}.parquet"
     if os.path.exists(cache_path):
         cached = pd.read_parquet(cache_path)

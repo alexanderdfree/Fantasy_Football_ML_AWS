@@ -44,7 +44,7 @@ import numpy as np
 import pandas as pd
 
 # Launcher-safe module imports only (os/numpy/pandas/ab_harness + the launcher-safe
-# ab_oline_continuity helpers). The heavy frame builders (_load_full_featured_frame,
+# ab_oline_continuity helpers). The heavy frame builders (read_featured_frame,
 # rolling_origin_folds, _inject_oline) are imported inside the injector closure /
 # metric_fn, which run only in the Batch container. Pinned by test_ab_oline_confirm.
 from src.tuning.ab_harness import Variant, ab_main

@@ -55,8 +55,9 @@ def test_cuda_auto_mode_keeps_checkpoint_spec_eager(monkeypatch, tmp_path):
 
     monkeypatch.setattr("src.shared.utils.cuda_enabled", lambda: True)
     calls = []
-    monkeypatch.setattr(ab_harness, "run_sequential", lambda *args: calls.append("eager") or [])
-    monkeypatch.setattr(ab_harness, "run_sequential_stacked", lambda *args: pytest.fail("stacked"))
+    monkeypatch.setattr(
+        ab_harness, "run_sequential", lambda spec, units, *args: calls.extend(units) or []
+    )
     ab_harness.run_ab(
         "src.tuning.ab_checkpoint_metric",
         positions=["RB"],
@@ -64,7 +65,7 @@ def test_cuda_auto_mode_keeps_checkpoint_spec_eager(monkeypatch, tmp_path):
         data_dir=str(tmp_path),
         jobs=1,
     )
-    assert calls == ["eager"]
+    assert calls and all(isinstance(work, ab_harness.Cell) for work in calls)
     with pytest.raises(ValueError, match="does not support stacked"):
         ab_harness.run_ab(
             "src.tuning.ab_checkpoint_metric",

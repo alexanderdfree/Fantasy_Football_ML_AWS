@@ -1,48 +1,10 @@
 """Parallel local trainer — fan all six positions across the box's physical cores.
 
-``src.benchmarking.benchmark`` loops positions *sequentially* in one process; on a
-many-core CUDA box (the WSL2 / RTX 5080 / 9950X3D dev machine) that wastes the GPU.
-Each position only drives the GPU to ~20% util because the small attention model is
-launch/host-bound, so running every position as its **own process** (own GIL) lets one
-process's kernels run while another's Python preps its next batch — the GPU's idle gaps
-fill in and total wall-clock drops ~3-4x.
-
-The only real hazard is CPU oversubscription: each position's Ridge alpha-CV fans out
-over ``joblib.Parallel(prefer="threads")`` (``src/shared/pipeline.py``) and LightGBM uses
-``LGBM_N_JOBS`` threads, so six positions each grabbing all 16 cores thrash. This
-orchestrator starts a **work-conserving core pool** (``src/shared/core_pool.py``): a
-coordinator owns the box's physical cores and each position leases its fair share
-(``ceil(total / active)``) for the duration of a CPU stage, releasing on stage exit. As
-positions finish, the orchestrator lowers the active count and the survivors' next leases
-widen — so the thread *count*, not just affinity, follows the work. (The old static
-per-slice ``LGBM_N_JOBS`` was immutable post-spawn, so freed cores were stranded; this
-fixes that.) When ``-j`` is below the position count, the next queued position dispatches
-into the freed slot.
-
-By default, outputs are identical to a sequential ``benchmark QB RB …`` run: each worker
-trains its position once (which writes ``{pos}/outputs/`` artifacts via the shared
-pipeline's unconditional save block) and emits its metrics summary to a unique temp file
-— **no shared-file writes during the parallel phase**. The orchestrator then merges the
-summaries into one ``benchmark_results.json`` + one ``benchmark_history/{run_id}.json``
-entry and mirrors it to S3 (the website History tab), reusing ``benchmark.py``'s helpers.
-``--rolling-origin`` flattens the run into a (position × origin) cell grid — each cell is
-one origin's train+score, dispatched to the SAME work-conserving core pool — so a single
-position's origins run concurrently and a full 6-position run stays GPU-saturated to the
-end (no single-position tail). The orchestrator merges each position's per-origin
-summaries via ``finalize_rolling_origin`` into one walk-forward history record, the same
-shape as ``benchmark --rolling-origin``; deprecated ``--cv`` is an alias for that mode.
-
-Usage::
-
-    python -m src.benchmarking.parallel_train                 # all 6, -j auto
-    python -m src.benchmarking.parallel_train QB RB WR        # subset
-    python -m src.benchmarking.parallel_train -j 4            # cap concurrency
-    python -m src.benchmarking.parallel_train --rolling-origin # walk-forward report
-    python -m src.benchmarking.parallel_train --dry-run       # show the plan, launch nothing
-    python -m src.benchmarking.parallel_train --no-sync       # don't touch the website
-
-Prefer the ``scripts/train-local-parallel.sh`` wrapper, which sources ``scripts/wsl-env.sh``
-(BLAS caps + ``FF_MODEL_S3_BUCKET`` for the History sync) before invoking this module.
+The benchmark CLI selects this executor automatically on many-core CUDA hosts.
+The standalone command and scripts/train-local-parallel.sh always use subprocesses,
+even at -j 1. Each worker leases its share of physical cores for CPU-bound stages,
+leaving other workers free to overlap GPU work. Rolling-origin workers score one
+position/season each. Only the orchestrator publishes history.
 """
 
 import argparse
@@ -58,32 +20,9 @@ from collections import OrderedDict, deque
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.benchmarking.benchmark import (  # noqa: E402 — after sys.path bootstrap
-    HISTORY_DIR,
-    RESULTS_FILE,
-    _cohorts_block,
-    _maybe_upload_to_s3,
-    _print_rolling_origin_table,
-    _significance_block,
-    collect_global_config,
-    collect_pos_config,
-    finalize_rolling_origin,
-    run_one,
-    run_rolling_origin,
-    score_one_origin,
-)
-from src.scripts.bench_fingerprint import collect_code_fingerprints  # noqa: E402
-from src.shared.benchmark_utils import (  # noqa: E402
-    append_to_history,
-    get_git_hash,
-    print_comparison_table,
-    print_history_comparison,
-    summarize_pipeline_result,
-    utc_now_iso,
-)
+from src.benchmarking import benchmark
+from src.scripts.bench_fingerprint import collect_code_fingerprints
 from src.shared.core_pool import ENV_ADDR, ENV_POS, start_coordinator  # noqa: E402
-
-ALL_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
 
 # Fallback heaviest-first dispatch order, used only when ``benchmark_history`` carries no
 # usable per-position ``elapsed_sec`` for ``_history_cost_order`` to derive a measured order
@@ -124,18 +63,6 @@ def physical_cores() -> list[int]:
     return list(range(max(1, n // 2)))
 
 
-def _split_cores(phys: list[int], n: int) -> list[list[int]]:
-    """Partition ``phys`` into ``n`` contiguous chunks, the larger chunks first."""
-    n = max(1, min(n, len(phys)))
-    base, extra = divmod(len(phys), n)
-    chunks, i = [], 0
-    for k in range(n):
-        size = base + (1 if k < extra else 0)
-        chunks.append(phys[i : i + size])
-        i += size
-    return chunks
-
-
 def _pin_self(cores: list[int]):
     """Return an affinity ``preexec_fn`` only on platforms supporting that API."""
     if not hasattr(os, "sched_setaffinity"):
@@ -150,7 +77,7 @@ def _pin_self(cores: list[int]):
     return _fn
 
 
-def _history_cost_order(history_dir: str = HISTORY_DIR) -> list[str] | None:
+def _history_cost_order(history_dir: str = benchmark.HISTORY_DIR) -> list[str] | None:
     """Heaviest-first order from the most recent history entry with per-position timings.
 
     Reads the newest ``benchmark_history/*.json`` whose ``results`` carry ``elapsed_sec``
@@ -208,45 +135,16 @@ def _default_jobs(n_positions: int) -> int:
 # ----------------------------------------------------------------------- worker
 
 
-def _run_worker(
-    pos: str,
-    summary_out: str,
-    rolling_origin: bool,
-    significance: bool,
-    origin: str | None = None,
-) -> int:
-    """Train one work unit, write only its metrics summary to ``summary_out`` (JSON).
-
-    The unit is ONE position for a single-split run; for a rolling-origin run it is
-    ONE (position × origin) cell when ``origin`` (a test season) is supplied — the
-    worker then scores just that origin and writes its single-origin summary, and the
-    orchestrator merges the per-position origins via ``finalize_rolling_origin``. A
-    rolling-origin worker WITHOUT an ``origin`` (the ``-j 1`` / non-CUDA fallback)
-    scores every origin in-process via ``run_rolling_origin``.
-
-    No ``benchmark_results.json`` / history / S3 writes here — those are the
-    orchestrator's single-threaded merge step, so concurrent workers never collide.
-    """
-    if rolling_origin:
+def _run_worker(pos, summary_out, *, significance, origin=None) -> int:
+    """Write one cell summary. The orchestrator owns combined results and history."""
+    if origin is not None:
         from src.tuning._execution import isolated_outputs
 
-        # Production pipelines also save models/scalers under {pos}/outputs.
-        # Origins for the same position must not share those destinations.
+        # Keep relative-path outputs from concurrent folds apart as well.
         with isolated_outputs(os.path.abspath("data"), legacy_cwd=True):
-            if origin is not None:
-                _ts, summary = score_one_origin(pos, int(origin))
-            else:
-                summary = run_rolling_origin(pos)
+            _, summary = benchmark.score_one_origin(pos, origin)
     else:
-        result = run_one(pos)
-        summary = summarize_pipeline_result(pos, result)
-        if significance:
-            sig = _significance_block(pos, result)
-            if sig is not None:
-                summary["significance"] = sig
-        cohorts = _cohorts_block(pos, result)
-        if cohorts is not None:
-            summary["cohorts"] = cohorts
+        summary = benchmark.score_single_split(pos, significance=significance)
     with open(summary_out, "w") as f:
         json.dump(summary, f, indent=2)
     tag = f"{pos}:{origin}" if origin is not None else pos
@@ -262,7 +160,7 @@ def _cell_slug(cell_key: str) -> str:
     return cell_key.replace(":", "-")
 
 
-def _launch(cell_key, pos, origin, cores, tmpdir, logdir, passthrough, pool_addr):
+def _launch(cell_key, pos, origin, cores, tmpdir, logdir, significance, pool_addr):
     """Launch one work-unit worker (a position, or a (position × origin) cell).
 
     ``cell_key`` is the orchestrator's bookkeeping key (``"RB"`` for a single-split
@@ -284,7 +182,6 @@ def _launch(cell_key, pos, origin, cores, tmpdir, logdir, passthrough, pool_addr
     env[ENV_POS] = cell_key
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env.setdefault(k, "1")
-    env.setdefault("FF_DEVICE", "cuda")
     argv = [
         sys.executable,
         "-m",
@@ -293,8 +190,9 @@ def _launch(cell_key, pos, origin, cores, tmpdir, logdir, passthrough, pool_addr
         pos,
         "--summary-out",
         summary_path,
-        *passthrough,
     ]
+    if significance:
+        argv.append("--significance")
     if origin is not None:
         argv += ["--origin", str(origin)]
     # Kept open for the subprocess's lifetime (closed in the orchestrator on exit), so a
@@ -324,58 +222,6 @@ def _read_summary(path: str):
         return None
 
 
-def _record_and_sync(
-    summaries: list[dict],
-    positions: list[str],
-    note: str,
-    no_sync: bool,
-    total_wall_sec: float | None = None,
-    rolling_origin: bool = False,
-    code_fingerprints: dict[str, str] | None = None,
-) -> None:
-    """Mirror of ``benchmark.py``'s post-loop block: table, results file, history, S3.
-
-    ``total_wall_sec`` is the orchestrator's measured end-to-end run time (launch of the
-    first worker → last worker done); it is recorded on the history entry so the headline
-    parallel-run wall-clock is captured automatically, without an external stopwatch. It
-    differs from each position's ``elapsed_sec`` (which only sums to the total at ``-j``
-    ≥ position count, where every worker launches at once)."""
-    if rolling_origin:
-        _print_rolling_origin_table(summaries)
-    print_comparison_table(summaries, header="MAE Comparison (test set)", show_time=True)
-    with open(RESULTS_FILE, "w") as f:
-        json.dump(summaries, f, indent=2)
-    print(f"\nResults saved to {RESULTS_FILE}")
-
-    git_hash = get_git_hash()
-    now = utc_now_iso()
-    entry = {
-        "run_id": f"{now}_{git_hash}",
-        "timestamp": now,
-        "git_hash": git_hash,
-        "note": note,
-        "positions": positions,
-        "config": {
-            "global": collect_global_config(),
-            **{p.lower(): collect_pos_config(p) for p in positions},
-        },
-        "results": summaries,
-        "total_wall_sec": total_wall_sec,
-    }
-    if code_fingerprints:
-        # Only the positions actually recorded — a failed cell's fingerprint
-        # must not masquerade as benchmark evidence for that position.
-        recorded = {p: code_fingerprints[p] for p in positions if p in code_fingerprints}
-        if recorded:
-            entry["code_fingerprints"] = recorded
-    if rolling_origin:
-        entry["mode"] = "rolling_origin"
-    written_path = append_to_history(HISTORY_DIR, entry)
-    if not no_sync:
-        _maybe_upload_to_s3(written_path)
-    print_history_comparison(HISTORY_DIR, summaries, exclude_path=written_path)
-
-
 def _build_cells(positions, rolling_origin):
     """Flatten the run into ``[(cell_key, pos, origin), ...]`` work units, heaviest-first.
 
@@ -395,7 +241,7 @@ def _build_cells(positions, rolling_origin):
     ]
 
 
-def orchestrate(positions, jobs, passthrough, note, no_sync, dry_run, rolling_origin=False) -> int:
+def orchestrate(positions, jobs, significance, note, no_sync, dry_run, rolling_origin=False) -> int:
     phys = physical_cores()
     cells = _build_cells(positions, rolling_origin)
     cell_keys = [ck for ck, _, _ in cells]
@@ -412,15 +258,16 @@ def orchestrate(positions, jobs, passthrough, note, no_sync, dry_run, rolling_or
 
     if dry_run:
         first = cell_keys[:jobs]
-        init_cap = _split_cores(phys, len(first))  # indicative initial per-cell cap
+        from src.shared.core_pool import CoreAllocator
+
+        cap = CoreAllocator.fair_cap(len(phys), jobs)
         print(f"[dry-run] physical cores ({len(phys)}): {phys}")
         print(f"[dry-run] -j {jobs}; {cells_desc}; dispatch order {cell_keys}")
         print(
             f"[dry-run] core pool: each CPU stage leases up to ceil({len(phys)}/active) cores; "
             "the cap widens as cells finish"
         )
-        for ck, chunk in zip(first, init_cap, strict=False):
-            print(f"[dry-run]   {ck:<10} ~{len(chunk)} cores initially")
+        print(f"[dry-run] initial cells {first}, up to {cap} cores per stage")
         if len(cell_keys) > jobs:
             print(f"[dry-run] queued (dispatched as cells finish): {cell_keys[jobs:]}")
         return 0
@@ -451,7 +298,7 @@ def orchestrate(positions, jobs, passthrough, note, no_sync, dry_run, rolling_or
                 while queue and len(active) < jobs:
                     cell_key, pos, origin = queue.popleft()
                     active[cell_key] = _launch(
-                        cell_key, pos, origin, phys, tmpdir, logdir, passthrough, pool_addr
+                        cell_key, pos, origin, phys, tmpdir, logdir, significance, pool_addr
                     )
                     print(f"[{cell_key}] launched (pid {active[cell_key]['proc'].pid})", flush=True)
                 # Tell the pool how many cells now contend so its per-stage fair-share
@@ -492,17 +339,7 @@ def orchestrate(positions, jobs, passthrough, note, no_sync, dry_run, rolling_or
     if not ordered:
         print("[parallel_train] all positions failed — nothing recorded.", file=sys.stderr)
         return 1
-    if code_fps and collect_code_fingerprints(positions) != code_fps:
-        # An edit landed mid-run and persisted to run end: cells trained code
-        # that differs from the snapshot — omit rather than record laundered
-        # evidence. (Two-point check: an intra-run edit REVERTED before run
-        # end is not detectable here; catching it would need per-cell
-        # fingerprinting inside each worker.)
-        print(
-            "[parallel_train] WARNING: gated code changed during the run; omitting code_fingerprints"
-        )
-        code_fps = None
-    _record_and_sync(
+    benchmark._record_and_sync(
         summaries,
         ordered,
         note,
@@ -545,7 +382,7 @@ def _merge_cell_results(positions, cells, results, rolling_origin):
             if (pos, ts) in by_cell and by_cell[(pos, ts)] is not None
         ]
         if len(per_origin) == len(ROLLING_ORIGIN_TEST_SEASONS):
-            summaries.append(finalize_rolling_origin(pos, per_origin))
+            summaries.append(benchmark.finalize_rolling_origin(pos, per_origin))
             ordered.append(pos)
         else:
             failed.append(pos)
@@ -555,92 +392,27 @@ def _merge_cell_results(positions, cells, results, rolling_origin):
 # -------------------------------------------------------------------------- cli
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="Train all positions in parallel across the box's physical cores, then "
-        "merge into one benchmark record and sync to the website History tab."
-    )
-    p.add_argument(
-        "positions", nargs="*", default=list(ALL_POSITIONS), help="Positions (default: all 6)"
-    )
-    p.add_argument(
-        "-j",
-        "--jobs",
-        type=int,
-        default=None,
-        help="Max concurrent positions (default: autodetect)",
-    )
-    p.add_argument("--note", default="", help="Describe what changed in this run")
-    p.add_argument(
-        "--cv",
-        action="store_true",
-        help="Deprecated local-benchmark alias for --rolling-origin.",
-    )
-    p.add_argument(
-        "--rolling-origin",
-        action="store_true",
-        help="Walk-forward multi-season TEST eval; fans each position's origins out as "
-        "(position × origin) cells and reports rolling-origin history.",
-    )
-    p.add_argument(
-        "--significance", action="store_true", help="Attach paired-bootstrap CI (single-split only)"
-    )
-    p.add_argument(
-        "--no-sync",
-        action="store_true",
-        help="Skip the S3/History mirror (local files still written)",
-    )
-    p.add_argument("--dry-run", action="store_true", help="Print the plan and launch nothing")
-    # Internal: a single-position worker invocation spawned by the orchestrator.
-    p.add_argument("--worker", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--summary-out", default=None, help=argparse.SUPPRESS)
-    # Internal: when set, the worker scores ONE rolling origin (this test season)
-    # rather than looping every origin in-process — the (position × origin) cell.
-    p.add_argument("--origin", default=None, help=argparse.SUPPRESS)
-    return p
-
-
 def main(argv=None) -> int:
-    args = _build_parser().parse_args(argv)
-
-    rolling_origin_mode = args.rolling_origin or args.cv
-    if args.cv and not args.rolling_origin:
-        print(
-            "DEPRECATED: parallel_train --cv now aliases --rolling-origin walk-forward reporting."
-        )
-
+    parser = benchmark._build_parser()
+    parser.add_argument("--worker", help=argparse.SUPPRESS)
+    parser.add_argument("--summary-out", help=argparse.SUPPRESS)
+    parser.add_argument("--origin", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
     if args.worker:
         return _run_worker(
             args.worker.upper(),
             args.summary_out,
-            rolling_origin_mode,
-            args.significance,
-            args.origin,
+            significance=args.significance,
+            origin=args.origin,
         )
-
-    requested = [p.upper() for p in (args.positions or ALL_POSITIONS)]
-    unknown = [p for p in requested if p not in ALL_POSITIONS]
-    if unknown:
-        print(f"[parallel_train] ignoring unknown positions: {unknown}", file=sys.stderr)
-    positions = [p for p in requested if p in ALL_POSITIONS]
-    if not positions:
-        print("[parallel_train] no valid positions given.", file=sys.stderr)
-        return 1
-
-    jobs = args.jobs if args.jobs else _default_jobs(len(positions))
-    passthrough = []
-    if rolling_origin_mode:
-        passthrough.append("--rolling-origin")
-    if args.significance:
-        passthrough.append("--significance")
     return orchestrate(
-        positions,
-        jobs,
-        passthrough,
+        args.positions,
+        args.jobs or _default_jobs(len(args.positions)),
+        args.significance,
         args.note,
         args.no_sync,
         args.dry_run,
-        rolling_origin=rolling_origin_mode,
+        rolling_origin=args.rolling_origin,
     )
 
 

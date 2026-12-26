@@ -34,7 +34,6 @@ def _tiny_config(cfg):
         ridge_pca_components=None,
         train_base_nn=True,
         train_ridge=True,
-        train_elasticnet=False,
         train_lightgbm=False,
         train_attention_nn=False,
     )

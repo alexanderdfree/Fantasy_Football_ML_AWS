@@ -23,7 +23,6 @@ def _base_cfg(**updates):
         "cosine_eta_min": 1e-5,
         "train_ridge": True,
         "train_base_nn": True,
-        "train_elasticnet": True,
         "train_lightgbm": True,
         "train_attention_nn": True,
         "huber_deltas": {"passing_yards": 15.0},
@@ -44,7 +43,6 @@ def test_make_cfg_deep_copies_and_scales_cosine_scheduler():
     assert cfg["cosine_t_mult"] == 2
     assert cfg["train_ridge"] is False
     assert cfg["train_base_nn"] is False
-    assert cfg["train_elasticnet"] is False
     assert cfg["train_lightgbm"] is False
     assert cfg["train_attention_nn"] is True
     assert meta["base_attn_batch_size"] == 256
