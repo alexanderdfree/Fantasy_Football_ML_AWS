@@ -110,6 +110,88 @@ def test_nb_probability_and_parameter_gradients_match_decimal(dtype, truncated):
     assert torch.all(got <= 0)
 
 
+@pytest.mark.parametrize("truncated", [False, True])
+def test_invalid_nb_counts_have_no_mass_or_parameter_gradient(truncated):
+    y = torch.tensor([-1.0, float("nan"), 0.0])
+    mu = torch.ones_like(y, requires_grad=True)
+    alpha = torch.full_like(y, 0.25, requires_grad=True)
+    result = ztnb2_log_prob(y, mu, alpha.log()) if truncated else negbin2_log_prob(y, mu, alpha)
+    assert result[0].isneginf() and result[1].isnan()
+    if truncated:
+        assert result[2].isneginf()
+    else:
+        assert result[2].item() == pytest.approx(-4 * math.log1p(0.25))
+    for grad in torch.autograd.grad(result.sum(), (mu, alpha)):
+        assert torch.equal(grad[:2], torch.zeros_like(grad[:2]))
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_fp32_log_dispersion_floor_and_adjacent_values_match_decimal(truncated):
+    floor = torch.tensor(math.log(1e-6), dtype=torch.float32)
+    log_alpha = torch.stack(
+        [torch.nextafter(floor, floor - 1), floor, torch.nextafter(floor, floor + 1)]
+    ).requires_grad_()
+    mu = torch.full_like(log_alpha, 20.0, requires_grad=True)
+    y = torch.ones_like(mu)
+    values = (
+        ztnb2_log_prob(y, mu, log_alpha) if truncated else negbin2_log_prob(y, mu, log_alpha.exp())
+    )
+    gradients = torch.autograd.grad(values.sum(), (mu, log_alpha))
+    expected = torch.tensor(
+        [_reference(1, 20.0, a, truncated=truncated) for a in log_alpha.detach().tolist()]
+    )
+    for actual, reference in zip((values, *gradients), expected.T, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=1.2e-4, atol=1e-9)
+    assert gradients[1].ne(0).tolist() == [False, False, True]
+
+
+def test_direct_alpha_just_above_floor_keeps_gradient_when_log_rounds_down():
+    alpha = torch.nextafter(torch.tensor(1e-6), torch.tensor(1.0)).requires_grad_()
+    assert alpha.log().exp().item() < 1e-6 < alpha.item()
+    value = negbin2_log_prob(torch.tensor(0.0), torch.tensor(20.0), alpha)
+    (gradient,) = torch.autograd.grad(value, alpha)
+    reference = _reference(0, 20.0, math.log(alpha.item()), truncated=False)
+    assert gradient.item() == pytest.approx(reference[2] / alpha.item(), rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(
+            "mps",
+            id="native_mps",
+            marks=pytest.mark.skipif(
+                not torch.backends.mps.is_available(), reason="Requires actual MPS"
+            ),
+        ),
+        pytest.param(
+            "cuda",
+            id="native_cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires actual CUDA"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("scalar", [0, 1, 2], ids=["count", "rate", "dispersion"])
+def test_cpu_scalar_broadcast_with_accelerator_parameters(device, truncated, scalar):
+    likelihood = ztnb2_log_prob if truncated else negbin2_log_prob
+    values = [1.0, 0.75, -1.0 if truncated else 0.25]
+    operands = [
+        torch.full((), x) if i == scalar else torch.full((2,), x, device=device)
+        for i, x in enumerate(values)
+    ]
+    on_device = [t.to(device).detach().requires_grad_(i > 0) for i, t in enumerate(operands)]
+    for t in operands[1:]:
+        t.requires_grad_()
+    actual = likelihood(*operands)
+    expected = likelihood(*on_device)
+    torch.testing.assert_close(actual, expected)
+    gradients = torch.autograd.grad(actual.sum(), operands[1:])
+    reference = torch.autograd.grad(expected.sum(), on_device[1:])
+    for grad, want in zip(gradients, reference, strict=True):
+        torch.testing.assert_close(grad.cpu(), want.cpu())
+
+
 @pytest.mark.parametrize("family", ["nb", "poisson"])
 @pytest.mark.parametrize("mu_value", [2e-10, 2e-6, 1e-5])
 def test_small_rate_p1_and_gradient_are_accurate_without_probability_clamping(family, mu_value):
