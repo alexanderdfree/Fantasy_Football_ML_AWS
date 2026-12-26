@@ -67,7 +67,7 @@ def test_cached_fit_preserves_cell_identity_and_reloads_saved_models(tmp_path, m
         f"heads.{target}._ztnb_mean_version": torch.tensor(0)
         for target in spec.get_config("WR")["gated_targets"]
     }
-    torch.save(markers, model_dir / spec.INFERENCE_REGISTRY["WR"]["attn_nn_file"])
+    torch.save(markers, model_dir / spec.get_inference_spec("WR")["attn_nn_file"])
     reload_options = []
 
     def reconstruct(position, train, val, test, **kwargs):

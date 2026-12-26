@@ -26,7 +26,7 @@ from src.shared.neural_net import (
     load_warm_start_state,
     ztnb2_conditional_mean,
 )
-from src.shared.registry import ALL_POSITIONS, INFERENCE_REGISTRY, get_config
+from src.shared.registry import ALL_POSITIONS, get_config, get_inference_spec
 from src.shared.training import ztnb2_log_prob
 
 pytestmark = pytest.mark.unit
@@ -238,7 +238,7 @@ def test_warm_start_keeps_new_training_recipe_while_reusing_legacy_weights(legac
 def test_all_six_factory_and_serving_configs_agree(position, tmp_path):
     cfg = get_config(position)
     assert cfg["nn_correct_ztnb_mean"] is True
-    reg = INFERENCE_REGISTRY[position]
+    reg = get_inference_spec(position)
     if reg.get("attn_history_structure") == "nested":
         assert position == "K"
         trained = build_multihead_net_with_nested_history(
