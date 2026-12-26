@@ -8,9 +8,9 @@
 
 - 2026-10-18 · Resolve remaining live practice, inactive-roster identity and roof gaps through attributed official sources, preserving derived-absence and event-time semantics · (PR #1653; follow-up to PR #1649) · → ADR-0018
 
-- 2026-09-25 · Comparison verdicts grade the served model (ADR-0003 head selection) against the best expert with the best-of-four gap as context; season-leader and expert-reference cohorts carry no verdict; the backtest information set is disclosed on the tab and Timeline · (PR pending) · → ADR-0024
+- 2026-09-25 · Comparison verdicts grade the served model (ADR-0003 head selection) against the best expert with the best-of-four gap as context; season-leader and expert-reference cohorts carry no verdict; the backtest information set is disclosed on the tab and Timeline · (PR #1641) · → ADR-0024
 
-- 2026-09-25 · Fairness re-audit: all-zero provider rows count as missing; NFL.com offense, a stale RotoWire copy, is no longer graded; forecast-free depth-chart and prior-season headline cohorts; a RotoWire-only secondary reference (v4); paired bootstrap intervals with a both-metrics winner rule; Timeline graded on RotoWire+ESPN with edge intervals; 2025 labelled a development-season backtest; cache schema 12 · (PR #1595) · → ADR-0024
+- 2026-09-25 · Fairness re-audit — all-zero provider rows count as missing; NFL.com offense, a stale RotoWire copy, is no longer graded; forecast-free depth-chart and prior-season headline cohorts; a secondary RotoWire reference (ESPN for K, v4); paired bootstrap intervals with a both-metrics winner rule; Timeline graded on RotoWire+ESPN with edge intervals; 2025 labelled a development-season backtest; cache schema 12 · (PR #1595) · → ADR-0024
 
 - 2026-09-23 · Enforce DST synthetic-export cache compatibility before loading and preserve observed zero opponent counts · (PR #1599) · → ADR-0029
 
@@ -30,7 +30,7 @@
 
 - 2026-09-18 · Replay QB synthetic cohorts against saved checkpoints with exported forecast context, per-family readiness and recorded responses · (PR #1590) · → ADR-0029
 
-- 2026-09-17 · Exact experiment result reuse and fresh validation boundaries · (PR pending) · → ADR-0030
+- 2026-09-17 · Exact experiment result reuse and fresh validation boundaries · (PR #1589) · → ADR-0030
 
 - 2026-09-17 · Extract verified ECR digest pins for isolated A/B images while retaining source-SHA compatibility · (PR #1584) · → ADR-0020
 

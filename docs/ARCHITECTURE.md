@@ -1,110 +1,102 @@
 # ADR-001: Fantasy Football Predictor — Consolidated Architecture
 
-**Status:** Accepted · **Date:** 2026-04-16
+**Status** Accepted on 2026-04-16. This page summarizes the system and indexes
+the individual architecture decision records (ADRs). D1 links to ADR-0001.
 
 ### Update history
 
-The architecture changelog lives under [docs/adr/](adr/): recent changes in [adr/CHANGELOG.md](adr/CHANGELOG.md) (terse) and per-decision detail in each ADR's `## Changelog`. The full pre-2026-05-31 history is frozen verbatim in [architecture-history.md](architecture-history.md).
+See the [ADR changelog](adr/CHANGELOG.md) for recent changes and each decision's
+changelog for evidence and trade-offs. The [original update history](architecture-history.md)
+covers the period before the index split on 2026-05-31.
 
 ## Table of Contents
 
 1. [Context](#1-context)
 2. [System Overview](#2-system-overview)
-3. [Decision Log](#3-decision-log) — full per-decision index table below; files under [docs/adr/](adr/)
+3. [Decision Log](#3-decision-log)
 4. [Cross-Cutting Consequences](#4-cross-cutting-consequences)
-5. [Open Issues / Follow-Ups](#5-open-issues--follow-ups)
+5. [Open Issues / Follow-Ups](#5-open-issues-and-follow-ups)
 6. [References](#6-references)
-
----
 
 ## 1. Context
 
-**Problem.** Predict weekly fantasy football points for individual NFL players across six positions (QB, RB, WR, TE, K, DST) for the 2025 season, using 2013–2024 as training/validation history (2012 is loaded only for prior-season context, not trained on). Primary output is a per-player point projection (regression); ranking metrics (top-12 hit rate, Spearman correlation) are derived from projections post-hoc.
+The project predicts weekly NFL stat lines for quarterbacks, running backs, wide
+receivers, tight ends, kickers and team defenses. The dashboard shows historical
+performance and a separate forecast for the next unplayed week. It supports
+Standard, Half-PPR and PPR scoring. Lineup optimization, salary constraints and
+betting recommendations are outside the scope of these projections.
 
-**Constraints.**
-- Personal project, single maintainer, modest scope.
-- Small-sample ML regime: after position filtering and the per-position games-per-season minimum (global default ≥6, with position overrides), roughly 200–600 player-seasons per position — orders of magnitude smaller than datasets most modern NN architectures assume.
-- Public data only — `nflreadpy` ([nflverse](https://github.com/nflverse)) weekly stats, rosters, schedules, snap counts. The configured archive includes 2012 context; the 2026-09-10 source audit found that year's snap feed empty. Data-release coverage distinguishes missing history from observed zero participation (D26).
-- Documenting design decisions with technical trade-offs is what this ADR satisfies.
+Three constraints shape the design.
 
-**Scope.**
-- In: per-player weekly projections, three scoring formats (Standard / Half-PPR / Full-PPR), a Flask dashboard for lookup, automated training on AWS Batch.
-- Out: lineup optimization, DFS salary-aware construction, betting odds beyond what's embedded as features.
-
-**Forces driving the architecture.**
-- The positions are not the same sport — QB and DST share maybe 10% of meaningful features. A one-model-fits-all approach under-fits all of them.
-- Fantasy points are a *sum* of component stats (rushing yards, TDs, receptions). Modeling the sum directly wastes structure that modeling the components preserves.
-- Training is cheap (~2 min on a GPU per position), but inference must run in a standard ECS container with no CUDA. This asymmetry shapes the whole deployment story.
-
----
+- **Time matters.** The [configured split](../src/config.py) uses 2012 for
+  context, 2013–2023 for training, 2024 for validation and 2025 for testing.
+  Repeated use of 2025 for development makes it a backtest. Live inputs for
+  later weeks leave these season boundaries intact. The 2026-09-10 source
+  audit found an empty 2012 snap feed. [Coverage](adr/0026-coherent-training-data-releases.md)
+  distinguishes missing observations from zero participation.
+- **Positions have different signals and limited histories.** Each has its own
+  feature lists, training eligibility and targets. The models predict component
+  stats. [Scoring](../src/shared/aggregate_targets.py) then applies weights,
+  penalties and tiers. Changing the display format needs no retraining.
+- **Training and web requests have different resource needs.** The training
+  image can fit models on GPUs. Offline jobs build predictions. The slim
+  [serving image](../Dockerfile) reads published results on CPU.
 
 ## 2. System Overview
 
-ADR-0027 adds explicit ownership across this flow: identified datasets and build
-plans feed training; versioned bundles feed the shared predictor; CI publishes a
-complete immutable serving generation. Production ECS hydrates that generation
-without model training or inference. The diagram below describes the model
-families and deployment split; the [current contracts](adr/0027-versioned-prediction-and-execution-contracts.md)
-define publication, request consistency and migration behavior.
-
-```
-                    ┌─────────────────────────┐
-  nflverse API ───▶ │ Data ingest + features  │ ─┐
-  (2012–2025)       │  src/data, src/features │  │
-                    └─────────────────────────┘  │
-                                                 ▼
-                    ┌──────────────────────────────────────────┐
-                    │   Three model families (per position)    │
-                    │  ┌────────┐ ┌─────────┐ ┌──────────────┐ │
-                    │  │ Ridge  │ │ Multi-  │ │ Attention NN │ │
-                    │  │ (base) │ │ HeadNet │ │ (all pos.)   │ │
-                    │  └────────┘ └─────────┘ └──────────────┘ │
-                    │  + LightGBM (all positions)              │
-                    └──────────────────────────────────────────┘
-                                         │
-                       Compared, not     │
-                       ensembled ──────▶ │
-                                         ▼
-         ┌──────────────────────┐  ┌────────────────────┐
-         │ 6× g6/g5 Spot (Batch)│  │ Flask app (serve)  │
-         │ Dockerfile.train     │  │ Dockerfile (slim)  │
-         │ one position / host  │  │ ECS, CPU-only      │
-         │ ~15 min parallel     │  │                    │
-         └──────────────────────┘  └────────────────────┘
-                    │                          ▲
-                    │   model artifacts → S3 → │
-                    └──────────────────────────┘
+```text
+Historical sources → verified data release → position training
+                                               ↓
+                                      smoke-tested bundles
+                                               ↓
+                         ┌─────────────────────┴───────────────────┐
+                         ↓                                         ↓
+             Historical prediction builder             Live inputs + history
+                         ↓                                         ↓
+              Immutable serving generation                Upcoming-week JSON
+                         ↓                                         ↓
+                         └───────────── Flask on ECS ──────────────┘
 ```
 
-> **Rollback path:** the warm-EC2 implementation ([docs/ec2_design.md](ec2_design.md)) stays provisioned and is reactivated by `gh variable set BATCH_ACTIVE --body "false"` on the next push. D13 explains why the active default flipped to Batch; D7/D9 cover the warm-EC2 fallback.
-
-A training run triggered by a push to `main` uses
-[train-batch.yml](../.github/workflows/train-batch.yml) when `BATCH_ACTIVE=true`.
-The workflow selects an immutable dataset and a build plan, submits position
-jobs to the Spot fleet, and verifies each plan's exact output receipt before
-recording benchmark history. Full and split CPU/NN jobs share those identities;
-split-job merging rejects incompatible inputs. D13 describes the fleet design.
-When `BATCH_ACTIVE != 'true'`, the
-[warm-EC2 trainer](../.github/workflows/train-ec2.yml) retains its legacy input
-selection. Both paths build the historical serving generation before rollout.
-The separately built Flask service on ECS downloads verified generation files,
-hydrates request snapshots and exposes the dashboard. `/ready` requires a
-completed artifact; `/health` remains a liveness probe. See
-[the build-plan runbook](training-build-plans.md) for input and output contracts.
-
----
+1. **Prepare the data.** [Release manifests](../src/data/release.py) identify
+   raw inputs and splits. The [build plan](../src/orchestration/build_plan.py)
+   binds a Batch run to its code, image, release, positions and expected outputs.
+2. **Fit and compare.** The [pipeline](../src/shared/pipeline.py) compares
+   Ridge, LightGBM and neural networks. The base NN and attention NN give two
+   independent neural predictions. No ensemble combines the four columns.
+   [Comparison scoring](../src/shared/comparison_scoring.py) uses the same
+   projected components and regular-season player-weeks across sources.
+   See [D24](adr/0024-fair-comparison-and-evaluation-cohorts.md) for eligibility,
+   ranking and uncertainty.
+3. **Publish models.** For automatic training after a successful image build,
+   `BATCH_ACTIVE=true` selects [Batch](../.github/workflows/train-batch.yml).
+   Otherwise the [EC2 workflow](../.github/workflows/train-ec2.yml) handles
+   eligible runs. Batch can split CPU and NN work, then validate the merge.
+   Both paths pin data and verify the run's own output receipts. See the
+   [build-plan runbook](training-build-plans.md) for plan and standalone identities.
+4. **Build two outputs.** The [historical builder](../src/prediction/build_snapshot.py)
+   publishes predictions, metrics, fingerprint and browser snapshot together.
+   The [upcoming-week builder](../src/prediction/upcoming.py) combines historical
+   data with an isolated live overlay. The [refresh workflow](../.github/workflows/refresh-upcoming-week.yml)
+   yields to [scheduled AWS maintenance](adr/0028-scheduled-data-maintenance.md)
+   when configured. Check the effective flags and artifacts before describing
+   a deployment.
+5. **Serve requests.** Production uses `FF_ALLOW_RUNTIME_INFERENCE=0`. Workers
+   load a verified [generation](../src/artifacts/serving_snapshot.py), capture
+   one consistent snapshot per request and download the [live artifact](../src/artifacts/upcoming.py)
+   separately. `/health` reports liveness. `/ready` requires a loaded historical
+   artifact. Check live forecast freshness separately.
 
 ## 3. Decision Log
 
-Each decision below follows the same structure: what was decided, the forces at play, options considered, the chosen option's trade-offs, why the rejected alternatives were rejected, and references to code.
-
----
+The status column records design decisions. Deployment flags and job receipts
+determine which paths ran for a particular release.
 
 | # | Decision | Status |
 |---|---|---|
 | D1 | [Temporal split (2013–23 train / 2024 val / 2025 test)](adr/0001-temporal-split.md) | Accepted |
 | D2 | [Multi-target decomposition with shared NN backbone](adr/0002-multi-target-decomposition-with-shared-nn-backbone.md) | Accepted |
-| D3 | [Three-way model comparison, no ensemble](adr/0003-three-way-model-comparison-no-ensemble.md) | Accepted |
+| D3 | [Three model families, independent predictions](adr/0003-three-way-model-comparison-no-ensemble.md) | Accepted |
 | D4 | [Attention over game history (all positions)](adr/0004-attention-over-game-history.md) | Accepted |
 | D5 | [Output-constraint stack](adr/0005-output-constraint-stack.md) | Accepted |
 | D6 | [Explicit per-position feature allowlist](adr/0006-explicit-per-position-feature-allowlist.md) | Accepted |
@@ -112,15 +104,15 @@ Each decision below follows the same structure: what was decided, the forces at 
 | D8 | [Two Docker images](adr/0008-two-docker-images.md) | Accepted |
 | D9 | [Warm training host](adr/0009-warm-training-host.md) | Accepted |
 | D10 | [Trunk-based CI/CD with test-gated deploys](adr/0010-trunk-based-ci-cd-with-test-gated-deploys.md) | Accepted |
-| D11 | [Smoke-test gate + always-stable artifact (manifest v2)](adr/0011-smoke-test-gate-always-stable-artifact.md) | Accepted |
+| D11 | [Smoke-test gate + always-stable artifact (manifest v3)](adr/0011-smoke-test-gate-always-stable-artifact.md) | Accepted |
 | D12 | [Training-step perf composition (torch.compile rejected on T4)](adr/0012-training-step-perf-composition.md) | Accepted |
 | D13 | [Spot fan-out via AWS Batch (overrides D7 when BATCH_ACTIVE=true)](adr/0013-spot-fan-out-via-aws-batch.md) | Accepted |
-| D14 | [Serving prediction-cache + post_fork pre-warm](adr/0014-serving-prediction-cache-post-fork-pre-warm.md) | Superseded by D27 |
-| D15 | [Attention-NN hyperparameter tuning via Optuna + Batch Spot fan-out](adr/0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md) | Accepted |
+| D14 | [Serving prediction cache and post-fork warm-up](adr/0014-serving-prediction-cache-post-fork-pre-warm.md) | Superseded by D27 |
+| D15 | [Optuna tuning and Batch Spot fan-out](adr/0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md) | Accepted |
 | D16 | [External opportunity / quality / value signals (ff_opportunity, ESPN QBR, contracts)](adr/0016-external-opportunity-quality-value-signals.md) | Accepted |
 | D17 | [Platform autodetection & per-arch optimization policy](adr/0017-platform-autodetection-per-arch-optimization-policy.md) | Accepted |
 | D18 | [Live upcoming-week predictions via ESPN + S3 artifact build](adr/0018-live-upcoming-week-predictions-espn.md) | Accepted |
-| D19 | [Split Batch training: GPU NN + c8a CPU Ridge/LightGBM](adr/0019-split-batch-training-gpu-nn-cpu-ridge-lgbm.md) | Accepted |
+| D19 | [Split Batch training: GPU NN and CPU Ridge/LightGBM](adr/0019-split-batch-training-gpu-nn-cpu-ridge-lgbm.md) | Accepted |
 | D20 | [Batch GPU execution path for the shared A/B harness](adr/0020-batch-gpu-execution-path-for-ab-harness.md) | Accepted |
 | D21 | [Systematic knob + feature-family screens as stacked A/B-harness specs](adr/0021-systematic-doe-screens-on-ab-harness.md) | Proposed |
 | D22 | [Warm pre-pulled GPU AMI for Batch cold-start](adr/0022-warm-prepulled-ami-cold-start.md) | Accepted |
@@ -129,69 +121,71 @@ Each decision below follows the same structure: what was decided, the forces at 
 | D25 | [Scoped agent guidance and incident retrieval](adr/0025-scoped-agent-guidance-and-incident-retrieval.md) | Accepted |
 | D26 | [Coherent training-data releases and isolated live overlays](adr/0026-coherent-training-data-releases.md) | Accepted |
 | D27 | [Versioned prediction, execution and serving contracts](adr/0027-versioned-prediction-and-execution-contracts.md) | Accepted |
-| D28 | [Scheduled data maintenance and inference](adr/0028-scheduled-data-maintenance.md) | Accepted; opt-in |
+| D28 | [Scheduled data maintenance and inference](adr/0028-scheduled-data-maintenance.md) | Accepted, opt-in |
 | D29 | [Synthetic player-history diagnostics](adr/0029-synthetic-player-history-diagnostics.md) | Accepted |
 | D30 | [Exact experiment result reuse](adr/0030-exact-experiment-result-reuse.md) | Accepted |
 
 ## 4. Cross-Cutting Consequences
 
-**What becomes easier.**
-- *Parallel iteration per position.* A change to RB features affects only RB's training job, only RB's models, only RB's tests. D2 (multi-head), D6 (allowlist), and D13 (parallel Batch jobs on the active path) compose into position-independent evolution.
-- *Reproducible serving.* The Flask image is immutable and SHA-tagged (D10); model artifacts are deliberately excluded from the image and synced from S3 at container boot (gunicorn `on_starting` → `sync_models_from_s3`), pinned by D11's always-stable manifest pointer. No "it worked yesterday" class of bugs.
-- *Audit trail for leakage.* The allowlist (D6) plus the temporal split (D1) plus the ±4σ clip (D5) means any new feature has to survive three independent checks before it affects training.
-- *Visibility into perf regressions.* Phase-level timings emitted under D12 make a slow-down at any pipeline stage visible in the next benchmark JSON without an explicit perf-test job.
-- *Bounded blast radius for a bad artifact.* D11's smoke-test gate + always-stable manifest pointer means a NaN-emitting or shape-mismatched model lands in `current`/`history` but never replaces the live `stable` pointer; rollback is a single `promote.py` invocation against the manifest, no S3 surgery required.
+- **A position-specific change can stay local.** Shared loaders, targets,
+  preparation and prediction contracts have multiple callers. Check
+  [change scope](../src/scripts/scope_positions.py) before estimating retraining.
+  Keep the position configs, fixtures and inference inputs aligned.
+- **Feature checks have different purposes.** The temporal split and explicit
+  allowlists help expose leakage. Clipping limits outliers after scaling.
+  Validate feature availability and timing independently of clipping.
+- **Model approval and serving release are separate.** A candidate can appear
+  in `current` without approval. Model consumers use `stable` and
+  `previous_stable`. A promotion or rollback alone leaves the published
+  dashboard generation unchanged. [D11](adr/0011-smoke-test-gate-always-stable-artifact.md)
+  covers model approval and [D27](adr/0027-versioned-prediction-and-execution-contracts.md)
+  covers snapshot publication, consistency and rollout.
+- **Reproducibility depends on inputs and execution.** Model bundles retain
+  ordered features and fitted transforms. Benchmarks record phase timings.
+  [D30](adr/0030-exact-experiment-result-reuse.md) allows eligible experiments
+  to reuse complete fits and rescore predictions. Distinguish lookup time from
+  the original fit time when reporting performance.
+- **The two images have different dependencies.** Keep the generated training
+  and serving requirements consistent with [pyproject.toml](../pyproject.toml).
+  Serving must work without the training stack.
 
-**What becomes harder.**
-- *Six configuration surfaces instead of one.* Each position has its own config, targets, loss weights. A framework-level change (e.g., a new regularizer) needs propagation to six places. This is a deliberate trade (D2/D6) but real.
-- *Training-inference skew.* The Flask app must run the same preprocessing as the training pipeline, or models get zeros for features they were trained on. This happened once already (weather/Vegas features missing at inference, fixed after the fact — see [TODO.md](../TODO.md)).
-- *Two images to maintain.* D8 doubles the Dockerfile surface; a requirements bump in one does not automatically propagate to the other.
-- *Two-channel artifact pointer to reason about.* Under D11, "did training succeed?" splits into `current` (always advances) and `stable` (advances on smoke-pass only). Operator scripts and consumers must read the right pointer for their use case — model_sync clients want `stable`, forensics tooling wants `history[]`/`previous`.
+<a id="5-open-issues--follow-ups"></a>
+<a id="5-open-issues-follow-ups"></a>
 
-**What we'll need to revisit.**
-- K-position features use cross-season rolling windows (see [TODO.md](../TODO.md) "Open"). Technically a leakage source; currently justified by the specialist-role-stability argument, but worth re-measuring once the 2025 season completes.
-- Single-format (PPR) training models. The scoring-format flexibility is only at the fantasy-points *computation* layer; the models themselves are trained on PPR. Retraining per format is straightforward but not automated.
-- No lineup-construction layer. Per-player projections alone aren't a DFS product.
+## 5. Open Issues and Follow-Ups
 
----
-
-## 5. Open Issues / Follow-Ups
-
-Standing follow-ups, mapped to decisions (item 1 is also tracked in the [TODO.md](../TODO.md) "Open" list):
-
-1. **K cross-season rolling leakage** — related to D1 (temporal split) and D5 (per-position non-negative targets). Requires either collecting more K games or accepting the bias.
-2. **PPR-only training** — related to D2 (multi-target). Needs a training-matrix flag for scoring format and re-running six position pipelines.
-3. **No lineup optimizer** — out of scope for this ADR; tracked as a follow-up project, not a revision of D1–D22.
-
----
+Use [TODO.md](../TODO.md) for ongoing work. One deliberate exception to seasonal
+resets is the [kicker rolling window](../src/k/features.py). It uses earlier games
+across seasons to increase the sample size. A change in team or role can make
+that context stale. The [rolling helper](../src/shared/feature_build.py) shifts
+the series before computing each window, excluding the current game.
 
 ## 6. References
 
 ### Source files by subsystem
 
-- **Data & features:** [src/data/loader.py](../src/data/loader.py), [src/data/split.py](../src/data/split.py), [src/data/preprocessing.py](../src/data/preprocessing.py), [src/features/engineer.py](../src/features/engineer.py), [src/shared/weather_features.py](../src/shared/weather_features.py).
-- **Models:** [src/shared/models.py](../src/shared/models.py) (Ridge, LightGBM, ordinal, two-stage, baselines), [src/shared/neural_net.py](../src/shared/neural_net.py) (MultiHeadNet, attention, gated TD head).
-- **Training:** [src/shared/training.py](../src/shared/training.py) (MultiTargetLoss, trainer, schedulers), [src/shared/pipeline.py](../src/shared/pipeline.py) (pipeline orchestrator).
-- **Per-position configs:** `src/qb/config.py`, `src/rb/config.py`, `src/wr/config.py`, `src/te/config.py`, `src/k/config.py`, `src/dst/config.py`.
-- **Serving:** [src/serving/app.py](../src/serving/app.py), [Dockerfile](../Dockerfile).
-- **Training infra (active, Batch):** [infra/batch/](../infra/batch/), [src/batch/launch.py](../src/batch/launch.py), [src/batch/train.py](../src/batch/train.py), [src/batch/Dockerfile.train](../src/batch/Dockerfile.train), [src/batch/build_and_push.sh](../src/batch/build_and_push.sh), [.github/workflows/train-batch.yml](../.github/workflows/train-batch.yml), [.github/workflows/batch-image.yml](../.github/workflows/batch-image.yml).
-- **Training infra (rollback, EC2):** [infra/ec2/](../infra/ec2/), [.github/workflows/train-ec2.yml](../.github/workflows/train-ec2.yml). Reuses the same `src/batch/train.py` entrypoint and Dockerfile.
-- **CI:** [.github/workflows/tests.yml](../.github/workflows/tests.yml), [train-batch.yml](../.github/workflows/train-batch.yml), [train-ec2.yml](../.github/workflows/train-ec2.yml), [batch-image.yml](../.github/workflows/batch-image.yml), [deploy.yml](../.github/workflows/deploy.yml).
+| Responsibility | Start here |
+|---|---|
+| Inputs and features | [Loader](../src/data/loader.py), [preprocessing](../src/data/preprocessing.py), [splits](../src/data/split.py), [engineering](../src/features/engineer.py), [weather](../src/shared/weather_features.py) |
+| Position configs | [QB](../src/qb/config.py), [RB](../src/rb/config.py), [WR](../src/wr/config.py), [TE](../src/te/config.py), [K](../src/k/config.py), [DST](../src/dst/config.py) |
+| Model implementations | [Linear and tree models](../src/shared/models.py), [neural networks](../src/shared/neural_net.py), [losses and training](../src/shared/training.py) |
+| Execution and prediction | [Training context](../src/training/context.py), [bundles](../src/prediction/bundle.py), [predictor](../src/prediction/predictor.py), [evaluation](../src/evaluation/) |
+| Serving and clients | [Flask app](../src/serving/app.py), [routes](../src/serving/routes.py), [API contract](../src/contracts/api.py), [dashboard](../src/serving/frontend/README.md), [iOS](../ios/README.md) |
+| Training infrastructure | [Image](../src/batch/Dockerfile.train), [launcher](../src/batch/launch.py), [training entrypoint](../src/batch/train.py), [Batch](../infra/batch/README.md), [EC2](../infra/ec2/README.md) |
+| CI and deployment | [Tests](../.github/workflows/tests.yml), [training image](../.github/workflows/batch-image.yml), [deploy](../.github/workflows/deploy.yml), [ECS runbook](../infra/aws/README.md) |
 
 ### Related design docs
 
-- [docs/method_contracts.md](method_contracts.md) — function signatures + data-layer contracts.
-- [docs/batch_design.md](batch_design.md) — Batch + Spot fan-out design, cold-start optimizations, cost breakdown (authoritative for D13, the active push-driven path).
-- [docs/ec2_design.md](ec2_design.md) — warm-host training design (authoritative for the D7 / D9 rollback path).
-- [infra/aws/README.md](../infra/aws/README.md) — ECS + ALB + domain runbook (authoritative for D8 serving ops).
-- [infra/ec2/README.md](../infra/ec2/README.md) — EC2 warm-host runbook (authoritative for D9 ops).
-- [docs/archive/design_weather_and_odds.md](archive/design_weather_and_odds.md) — weather/Vegas feature rationale (folded into D6).
-- [docs/archive/design_lstm_multihead.md](archive/design_lstm_multihead.md) — LSTM exploration, kept as artifact of the rejection under D4.
-- [docs/archive/design_xgboost_ensemble.md](archive/design_xgboost_ensemble.md) — ensembling consideration, rejected under D3.
-- [docs/expert_comparison.md](expert_comparison.md) — benchmark against published projections (evaluation evidence).
-- [TODO.md](../TODO.md) — open issue log; the Fixed archive is at [todo/fixed-archive.md](../todo/fixed-archive.md).
+- [Method contracts](method_contracts.md) and [validation evidence](design-contracts-validation.md)
+- [Batch design](batch_design.md) and [warm EC2 design](ec2_design.md)
+- [Expert comparison](expert_comparison.md) and [RB feature history](rb_feature_history.md)
+- [Archived designs](archive/README.md) for weather, recurrent networks and ensembles
+- [Resolved incidents](../todo/fixed-archive.md) for evidence and recovery notes
 
 ### Commit timeline of inflection points
+
+These milestones describe the implementation at the time. Later changes are
+indexed in the [ADR changelog](adr/CHANGELOG.md).
 
 | Commit | Phase | What changed |
 |---|---|---|

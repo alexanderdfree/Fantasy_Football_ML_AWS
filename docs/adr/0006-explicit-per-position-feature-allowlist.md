@@ -2,9 +2,14 @@
 
 **Status:** Accepted
 
-**Decision.** Every position has an explicit allowlist on its `POSITION_CONFIG` (`include_features` for QB/RB/WR/TE, `all_features` / `specific_features` for K/DST). The feature engineer computes ~155 features; the trainer uses *only* what's on the allowlist. Adding a feature to training requires changing a config.
+**Decision.** Every position chooses training inputs explicitly in
+`POSITION_CONFIG`. QB/RB/WR/TE use `include_features`. K and DST combine
+`specific_features` and `contextual_features` in `all_features`. Adding a
+column to a builder alone leaves it outside the training inputs.
 
-**Context.** Feature leakage is the single most common source of "my model works in training and collapses in production" in time-series ML. Opt-out allowlists (compute everything, exclude the bad ones) are easy to get wrong silently — one new feature that accidentally peeks into the current week breaks everything, and nobody notices until deployment.
+**Context.** If the model accepts every new column by default, a feature
+builder can accidentally leak an outcome from the week being predicted.
+An explicit list makes the model inputs visible during review.
 
 **Options considered.**
 
@@ -14,17 +19,54 @@
 | Opt-out blocklist | Medium | Medium | Medium |
 | Opt-in allowlist (chosen) | **High** | Lower | High |
 
-**Chosen: opt-in allowlist.** A reviewer can diff a PR and see exactly what features the model sees. Adding a feature is a deliberate act. The inconvenience (a config edit per experiment) is the point — it forces intentionality.
+**Chosen approach.** Require a deliberate configuration edit to add a feature.
+Review the field's availability at prediction time and update both training
+and inference inputs and their fixtures.
 
-**Extension: per-position attention-static allowlist.** When D4 grew to cover all six positions, the Ridge/base-NN allowlist turned out not to be enough. The attention branch already consumes temporal signal through its game-history channel, so feeding it the *same* rolling/EWMA/trend features again is both redundant and a leakage risk (the rolling features reach back farther than the attention window, so they silently smuggle older-season information past what's on the visible sequence). Landed in commit `2500ecc`: every position now exposes `POSITION_CONFIG.attn_static_features`, distinct from the Ridge/base-NN feature allowlist. Rolling, EWMA, and trend columns are explicitly kept out. Example: DST's attention static branch sees only non-temporal context and prior-season columns — see [src/dst/config.py](../../src/dst/config.py); K swaps its rolling features out for contextual / shift-1 "last-game" features because everything further back is in the inner kick sequence anyway.
+**Attention inputs.** The [attention NN](0004-attention-over-game-history.md)
+has separate static and sequence allowlists. Check both when changing a feature.
 
-K was the lone exception until PR #199 (`dff43fb`): when the convention landed in `2500ecc`, K still carried a separate `ATTN_L1_FEATURES` block that pushed L1-rolling columns into the attention static channel. The nested per-kick attention (D4) was already learning the same per-game aggregates the L1 rollups encoded, so the columns were redundant signal — and they violated the rule the other five positions followed. Removing them made the convention uniform across all six positions; this is the kind of residue a cross-cutting refactor leaves behind, and the lesson is to audit every position's config for it rather than trusting the touched-files list (TODO archive entry on the K `ATTN_L1_FEATURES` violation).
+| Input | What belongs there |
+|---|---|
+| Tabular models and base NN | Explicit position features, including approved rolling, EWMA and trend summaries |
+| `attn_static_features` | Context for the game being predicted, such as matchup, venue and prior-season information |
+| `attn_history_stats` | Stats and context from individual earlier games, including usage and realized game conditions |
 
-**Extension: context-augmented history tokens.** The static-vs-history split D6 establishes (rolling/EWMA/trend live in static, raw per-game stats live in history) doesn't pin down where *per-game raw context* belongs — Vegas implied totals, home/away, days rest, team-level box score for that game. Under the original RB schema these reached the model only through the static branch (carrying the *target week's* values), which meant the attention encoder had to assume every historical game shared the prediction week's environment. For RB that's a meaningful gap: usage is driven by game script, and a 12-carry game in a -7 road dog spot is different signal than the same line in a +10 home favorite spot. RB's `ATTN_HISTORY_STATS` now includes four game-script columns and eight team box-score columns alongside the player's own per-game stats; D6's "no double-counting" rule is satisfied because these are per-game raw values, not rolling/EWMA/trend. The columns are materialised by `src/shared/team_box_score.py::merge_team_box_score_features` (Vegas/home/rest already plumbed per-row by [merge_schedule_features](../../src/shared/weather_features.py)) and consumed automatically by `build_game_history_arrays` once they're listed in the position's `ATTN_HISTORY_STATS`. QB/WR/TE/K/DST configs deliberately do not opt in — the pattern is RB-first, with other positions to follow if benchmarks warrant.
+Keep rolling, EWMA and trend columns out of **both** attention inputs.
+The sequence already supplies the temporal information. Repeating summaries
+can double-count that history and reach beyond the visible window.
 
-**Rejected.** Opt-out was the earlier pattern and was exactly how the feature-clipping bug and the schedule-features-at-inference bug slipped in. Allowlist refactor landed in commit `18170a6` alongside the gated TD change.
+The static allowlist arrived in `2500ecc`. K initially retained a separate
+`ATTN_L1_FEATURES` block that repeated information from the inner kick pool.
+[PR #199](../../todo/fixed-archive/fixed-k-attn-l1-features-violated-the-per-position-attention-static-conventi-d1371a56.md)
+removed it (`dff43fb`). K's static list now contains only contextual features.
 
-**References.** [src/qb/config.py::POSITION_CONFIG](../../src/qb/config.py) (`include_features` + `attn_static_features` fields on the position-config object), [src/te/config.py](../../src/te/config.py), [src/dst/config.py:274-283](../../src/dst/config.py), [src/k/config.py:39](../../src/k/config.py), [src/shared/pipeline.py](../../src/shared/pipeline.py). Weather/Vegas features (from [docs/archive/design_weather_and_odds.md](../archive/design_weather_and_odds.md)) are opted in per-position through the same mechanism.
+**Context in prior games.** An RB's 12 carries as a road underdog and 12 as a
+home favorite can reflect different roles. The original RB sequence lacked
+that context. The [RB history list](../../src/rb/config.py) now includes
+four game-script columns and eight team box-score columns. A historical
+implied total describes that earlier game. The static value describes the
+game being predicted. The target game's realized score never enters history.
+
+QB, WR and TE also include game context and prior final scores. K includes
+the team's own score, venue and weather alongside the kick sequence. DST
+uses `opp_qb_epa` and a separate opponent-offense history. The
+[schedule](../../src/shared/weather_features.py) and
+[team box-score](../../src/shared/team_box_score.py) merges supply context
+where applicable. [`build_game_history_arrays`](../../src/features/engineer.py)
+reads the declared columns in order and masks padding.
+
+**Rejected.** An exclusion list makes new columns active by default.
+The feature-clipping and schedule-at-inference incidents exposed how easily
+preprocessing can drift. The allowlist refactor landed in `18170a6` with
+the gated TD change.
+
+**References.** Compare the position configurations for [QB](../../src/qb/config.py),
+[RB](../../src/rb/config.py), [WR](../../src/wr/config.py), [TE](../../src/te/config.py),
+[K](../../src/k/config.py) and [DST](../../src/dst/config.py) with the
+[pipeline configuration builder](../../src/shared/position_pipeline.py).
+The [weather and odds design](../archive/design_weather_and_odds.md) records
+the rationale for opting into those features by position.
 
 ## Changelog
 

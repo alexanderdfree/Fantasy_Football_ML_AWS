@@ -2,22 +2,60 @@
 
 **Status:** Accepted
 
-**Decision.** Combine four constraints on NN outputs: (a) Huber loss with per-target deltas, (b) per-head `clamp(min=0)` controlled by a `non_negative_targets` set, (c) a gated TD head that models P(TD>0) and E[TD|TD>0] separately, (d) ±4σ feature clipping after StandardScaler.
+**Decision.** Set the loss, weight and output constraint for each raw-stat
+head in its position's `POSITION_CONFIG`. Some counts are rare, while yards
+can vary by hundreds. Applying the same unweighted loss to every head would
+let large errors in one unit dominate the shared backbone.
 
-**Context.** Fantasy targets have three nasty properties: they're zero-inflated (most players don't score a TD on a given week), non-negative (with one exception — DST `pts_allowed_bonus`, which runs −4 to +10), and have outliers (40+ point games do happen). Vanilla MSE regression with no output bound produces nonsense.
+**Losses in production.** [`MultiTargetLoss`](../../src/shared/training.py)
+combines the weighted component losses and adds binary cross-entropy on
+`stat > 0` for each configured gate.
 
-**Options considered.** Rather than a single option table, each constraint has its own rationale, and several replaced earlier bugs:
+| Position | Component losses |
+|---|---|
+| [QB](../../src/qb/config.py) | MSE for yards and Poisson negative log-likelihood for TDs, interceptions and lost fumbles |
+| [RB](../../src/rb/config.py), [WR](../../src/wr/config.py), [TE](../../src/te/config.py) | MSE for yards, Poisson for TDs and lost fumbles, and an architecture-specific reception loss |
+| [K](../../src/k/config.py) | MSE for all four heads |
+| [DST](../../src/dst/config.py) | Poisson for safeties, defensive TDs, blocked kicks and special-teams TDs. MSE for the six other heads |
 
-- **Huber over MSE.** Outlier games dominate MSE gradients. Huber with per-target delta (≈1.5–3.0) caps the penalty.
-- **Clamp instead of Softplus.** An earlier version used Softplus on head outputs, which has a floor of `softplus(0) ≈ 0.693`. Across three heads that's a ~2-point floor no player could drop below, and it created a scale mismatch with Ridge's `np.maximum(·, 0)`. Clamp allows exact zeros. (Fixed in commit `fe507e0`.)
-- **`non_negative_targets` parameter, not a global clamp.** DST's `pts_allowed_bonus` is legitimately negative when the defense gives up a lot of points. A global clamp broke DST; making the set configurable per-position fixed it.
-- **Gated TD head.** TDs are discrete and mostly zero. Binary gate + value head reflects the actual data-generating process. (Added in commit `18170a6`.)
-- **Hurdle loss families.** Two zero-inflated value losses available alongside the gate: `hurdle_negbin` (zero-truncated NB-2, fits overdispersed counts like receptions where var/mean ≈ 2) and `hurdle_poisson` (zero-truncated Poisson, fits dispersion-≈1 counts like RB TDs and fumbles_lost). Both train the value head on positives only, scaling by fraction-positive so loss magnitude stays comparable to neighbouring Huber/Poisson heads. `hurdle_poisson` was added 2026-05-20 specifically to mirror Ridge's `gated_ordinal` decomposition for sparse Poisson-shaped count heads.
-- **±4σ feature clip.** Test-set outliers were producing z-scores up to ~19, sending NN outputs off a cliff. Clipping after scale catches 0.3% of values and prevents catastrophic extrapolation.
+The original Huber losses limited the influence of outliers. PR #870 switched
+the continuous heads to MSE to give large errors more weight. Retained Huber
+deltas have no effect on an MSE head. Keep the head weights calibrated to
+the error scales when comparing loss families.
 
-**Chosen rationale.** Each constraint was added in response to a specific observed failure, not as a precaution. This ADR captures them together because they form a *coherent* stack — remove any one and a specific failure mode returns. Choosing *which* hurdle family to use on which head is a per-position config call (see RB ablation in [todo/fixed-archive.md](../../todo/fixed-archive.md)).
+**Gates and hurdle losses.** The attention NN uses [`GatedHead`](../../src/shared/neural_net.py)
+for RB/WR/TE receptions and receiving TDs, plus RB rushing TDs. It multiplies
+a sigmoid gate by a positive value. TD gates (`18170a6`) accompany a Poisson
+loss on the prediction. Receptions use `hurdle_negbin`, a zero-truncated
+negative-binomial loss evaluated on positive counts and scaled by the fraction
+of positive examples. The [training pipeline](../../src/shared/pipeline.py)
+substitutes Huber for hurdle losses on networks without a gate, including
+the base NN's reception heads. QB, K and DST have no gated heads.
 
-**References.** [src/shared/neural_net.py:274-305](../../src/shared/neural_net.py) (`non_negative_targets` set + per-head clamp), [src/shared/training.py](../../src/shared/training.py) (`MultiTargetLoss` with Huber; `hurdle_negbin_value_loss` / `hurdle_poisson_value_loss` + their ZTNB/ZTP log-pmfs), [src/dst/config.py:174](../../src/dst/config.py) (`nn_non_negative_targets=set(_TARGETS)` — after the commit `cc0c627` migration all 10 raw DST heads are non-negative, so the set is simply the full target list; the `pts_allowed_bonus` head that used to warrant DST opting out of the global clamp is no longer a head — its negative values are produced downstream by the tier-lookup in `src/shared/aggregate_targets.py`), feature clipping in [src/shared/pipeline.py](../../src/shared/pipeline.py). The `GatedHead` is now parameterized over a list of gated targets (`RB` has three: `receptions`, `rushing_tds`, `receiving_tds`; `WR`/`TE` have two: `receptions`, `receiving_tds`; `QB`, `K`, and `DST` have none — see D2). See also [todo/fixed-archive.md](../../todo/fixed-archive.md) for each bug history.
+The alternative `hurdle_poisson` uses the same positive-example weighting.
+It was introduced on 2026-05-20 to mirror Ridge's gated ordinal decomposition.
+The [RB ablation](../../todo/fixed-archive/tested-rejected-rb-hurdle-poisson-on-sparse-count-heads-regressed-fp-mae-bb986b83.md)
+improved sparse-count MAE but regressed fantasy-point MAE, so that option
+remains disabled.
+
+**Output constraints.** All six positions explicitly set
+`nn_non_negative_targets=set(_TARGETS)`. Plain heads apply
+`torch.clamp(min=0)` to the selected outputs. This permits exact zeros.
+The [earlier Softplus transform](../../todo/fixed-archive/fixed-softplus-floor-inflated-low-scoring-predictions-twice-1515c024.md)
+returned about 0.693 at a zero input, which inflated low predictions
+(`fe507e0`). Gated heads retain a positive value branch.
+
+The setting is per head because DST once had a signed `pts_allowed_bonus`
+target. Since `cc0c627`, its ten heads predict raw stats.
+[Scoring](../../src/shared/aggregate_targets.py) applies signed tiers for
+points and yards allowed after prediction. See [ADR-0002](0002-multi-target-decomposition-with-shared-nn-backbone.md)
+for the complete target lists.
+
+**Input clipping.** [`scale_and_clip`](../../src/shared/feature_build.py)
+bounds standardized tabular inputs to `[-4, 4]` after scaling. This limits
+extrapolation when a test value lies far outside the training distribution.
+The [original incident](../../todo/fixed-archive/fixed-no-feature-clipping-after-standardscaler-3dbe8ff1.md)
+recorded z-scores as high as 19.5.
 
 ## Changelog
 

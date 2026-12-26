@@ -33,7 +33,10 @@ The UI reports common sample sizes and missing data. Quartile bias uses the same
 common sample. Ranking metrics evaluate each source's own selections on that
 shared slate.
 
-Five cohort definitions remain separate:
+The [Comparison tab](../../src/prediction/comparison.py) and
+[offline reports](../../src/shared/evaluation_cohorts.py) share selection
+rules. Their named views differ. The tab also includes `all`, the common
+eligible regular-season sample.
 
 | Name | Selection | Purpose |
 |---|---|---|
@@ -64,38 +67,38 @@ the cache as a display column. RotoWire and ESPN are the graded experts.
 
 ### Uncertainty and winner rule
 
-Forecast-free cohort cells carry a paired, player-clustered bootstrap interval
-(`src/shared/comparison_uncertainty.py`: 2,000 seeded replicates). Each replicate
-resamples whole players and recomputes every source on that draw, and the best
-expert is chosen inside each replicate. A row names a winner, and highlights one
-cell, only when the served-model-minus-best-expert interval excludes zero in the
-same direction under both MAE and RMSE. Otherwise it is a statistical tie. The
-best-of-four gap is reported as context only. Both metrics are required because the points are
-right-skewed and MAE rewards median-like forecasts, while published projections
-estimate expected points (RMSE's target). Cells also report signed bias, which
-is never ranked. The graded season is the configured test season used for A/B
-decisions, so both surfaces label it a development-season backtest.
+Use the first graded model in the [Next Week ranking chain](../../src/contracts/api.py)
+for the position. Disclose when this falls back from `SERVED_MODEL`. Without
+a served-model result the snapshot carries no verdict. The minimum over all
+four models is context only, even when recomputed on every draw, because the
+model family gets four chances.
 
-The row verdict grades the **served model** against the best expert: the model
-the Next Week board ranks first for the position (ADR-0003 head selection,
-`SERVED_MODEL` in `src/contracts/api.py`), with the best expert still chosen
-inside each replicate. The best-of-four gap is reported beneath it as context
-only: its minimum is taken inside each replicate, but it still gives the model
-family four draws. On the 2026-09-25 replay of generation `a475355f` it hid that
-the served LightGBM loses WR (all rows) on both metrics (+0.15 MAE [+0.07, +0.23],
-+0.10 RMSE [+0.02, +0.19]) and that the served models trail on RMSE alone at RB
-(all rows) and TE, while the served K model, Ridge, is ahead on MAE alone (a
-tie). When the chain's first model has no graded forecasts the verdict falls
-through the chain, as the board does, and says so; a snapshot without a served
-block carries no verdict. The best expert is still the minimum inside each
-replicate, which favors the experts (simulated false "Experts ahead" 5.4% against
-2.5% nominal); a pairwise expert rule is an open follow-up. Cohorts selected on outcomes (`top12`, `top30`) or by
-a graded expert's own forecasts (`weekly_reference_top24`) report cells and bias
-but carry no interval and no verdict (`NOT_APPLICABLE_COHORTS`). Both surfaces
-also disclose the backtest information set (`INFORMATION_SET_NOTE`): realized QB
-participation, closing lines, game-time weather and game-day roster status on the
-graded rows, the played-only population, and the experts' undocumented capture
-time.
+The [paired bootstrap](../../src/shared/comparison_uncertainty.py) resamples
+whole players with their weeks together. Each of 2,000 seeded replicates
+recomputes all sources and selects the best expert for each metric. A row
+names a winner and highlights one cell only when the 95% intervals for the
+served model minus the best expert exclude zero in the same direction for
+**both MAE and RMSE**. Otherwise the result is a statistical tie. MAE rewards
+median forecasts and RMSE rewards mean forecasts. Those can differ for
+right-skewed fantasy scores. Report signed bias without ranking it.
+
+- `top12` and `top30` select on realized outcomes. `weekly_reference_top24`
+  selects on a graded expert's own forecasts. All three report cells and
+  bias without intervals or verdicts (`NOT_APPLICABLE_COHORTS`).
+- The 2025 test season informed A/B decisions. Both surfaces label it a
+  development-season backtest and disclose the information set
+  (`INFORMATION_SET_NOTE`). It includes realized QB participation, closing
+  lines, game-time weather, game-day roster status, the played-only
+  population and experts' undocumented capture times.
+- Selecting the best expert within each replicate favors the experts.
+  A simulation observed a 5.4% false “Experts ahead” rate against 2.5%
+  nominal. A pairwise expert rule remains an open follow-up.
+
+**Replay evidence (2026-09-25).** On generation `a475355f`, the best-of-four
+gap hid a WR loss on all rows. The served LightGBM trailed by +0.15 MAE
+[+0.07, +0.23] and +0.10 RMSE [+0.02, +0.19]. The served models trailed on
+RMSE alone at RB (all rows) and TE. Ridge led at K on MAE alone. These
+one-metric differences did not establish a winner.
 
 ## Timeline records
 
@@ -142,10 +145,11 @@ totals.
 `data/raw/weekly_evaluation_reference_v1.parquet` contains only player/week keys,
 position, pregame reference score/rank, source recipe, and generation metadata.
 The current recipe, `shared_components_v4`, ranks archived RotoWire forecasts for
-QB/RB/WR/TE and DST, and ESPN for K. A provider row with every published stat at
-zero is a missing forecast; a genuine forecast whose production lies outside the
-shared set keeps its 0.0 shared total. NFL.com is not a reference source: its offense
-archive is RotoWire's series at uncontrolled capture times (v3 averaged the two).
+QB/RB/WR/TE and DST, and ESPN for K. [All-zero provider placeholders](../../src/shared/comparison_scoring.py)
+are unavailable. A forecast with published production outside the shared set
+can still have a valid shared total of zero, such as a rushing-only WR.
+The reference excludes NFL.com's offense archive because it duplicates
+RotoWire at uncontrolled capture times (v3 averaged the two).
 Old recipe rows are preserved in the versioned parquet. NFL.com K is excluded
 because its native bucket total cannot represent our made-yardage and miss
 targets. ESPN supplies those targets. This is a single-provider reference, not a
@@ -160,21 +164,23 @@ The NFL.com cutoff is also enforced at projection and metric boundaries through
 `src/shared/expert_eligibility.py`, including cached and injected forecast totals.
 Raw archives remain readable for provenance diagnostics.
 
-`python -m src.scripts.build_evaluation_reference --seasons 2025 --upload`
-builds/publishes the artifact from the existing source loaders. The existing
-off-container serving-cache builder refreshes it too. The normal S3 raw-data
-hydration already delivers this parquet to Batch and serving. No requests or
-training occur in the metric helper; the artifact is never a model feature.
-Reference publication failure retains the old archive and does not discard a
-valid serving prediction cache.
-Refreshes are restricted to the exact requested, provider-supported seasons;
-replacements that lose archived player-week coverage are rejected before writing.
-Other seasons and recipe versions remain intact.
+The [release producer](../../src/data/release.py) builds the reference for the
+configured test seasons and seals it with the raw inputs. The
+[snapshot builder](../../src/prediction/build_snapshot.py) reads that release's
+reference without fetching a newer slate. Neither the metric helper nor the
+models fetch provider data. The reference is used only for evaluation.
+
+In an unpinned producer directory,
+`python -m src.scripts.build_evaluation_reference --seasons 2025` rebuilds
+the local reference. The [standalone command](../../src/scripts/build_evaluation_reference.py)
+can also upload to the legacy raw prefix, which cannot update a sealed release.
+Refreshes preserve other seasons and recipe versions and reject replacements
+that lose archived player-week coverage.
 
 ## Serialization and validation
 
-The actual basis is `shared_projected_components_v2`. The serving cache schema
-is 12: schema 10 first persisted dedicated DST comparison totals computed before
+The actual basis is `shared_projected_components_v2`. The [serving cache](../../src/artifacts/serving_snapshot.py)
+uses schema 12. Schema 10 first persisted dedicated DST comparison totals computed before
 rounding raw heads for display, 11 separated display and comparison totals, and
 12 added the placeholder rule and the forecast-free cohort inputs. Native totals
 and old rounded heads are never a fallback. Missing dedicated totals make DST
@@ -246,7 +252,7 @@ to the corrected primary metric without rerunning their evaluation.
   (ADR-0003 head selection) against the best expert, with the best-of-four gap
   as context; `top12`, `top30` and `weekly_reference_top24` carry no verdict;
   both surfaces disclose the backtest information set; stale cohort count and
-  schema/recipe lines corrected (PR pending).
+  schema/recipe lines corrected (PR #1641).
 
 - 2026-09-25 — Fairness re-audit (PR #1595):
   - Treat all-zero provider rows as missing forecasts.
@@ -254,8 +260,8 @@ to the corrected primary metric without rerunning their evaluation.
     captures before the final injury report.
   - Head the tab with the forecast-free `weekly_depth_starters` and serve
     `elite_top24`.
-  - Make the expert reference RotoWire-only (`shared_components_v4`) and
-    secondary.
+  - Use RotoWire (ESPN for K) as a secondary reference
+    (`shared_components_v4`).
   - Add paired player-clustered bootstrap intervals and a both-metrics winner
     rule, bias cells, and Timeline edge intervals.
   - Grade the Timeline on RotoWire and ESPN like the tab, label 2025 a
