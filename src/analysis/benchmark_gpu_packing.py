@@ -354,6 +354,17 @@ def _verified_release(root):
         raise ValueError("Unsupported split seal schema")
     if json.loads(marker.read_bytes()).get("release_id") != release_id:
         raise ValueError("Raw release marker disagrees with split seal")
+    # The data producer is a subset of the broader snapshot provenance. Match
+    # create_plan's compatibility rule even in an image without a Git checkout.
+    expected = release.data_producer_hashes(Path(release.__file__).resolve().parents[2])
+    producer = manifest.get("producer")
+    if (
+        not expected
+        or not isinstance(producer, dict)
+        or release.producer_fingerprint(expected) != manifest.get("data_producer_sha256")
+        or any(producer.get(name) != digest for name, digest in expected.items())
+    ):
+        raise ValueError("Release producer differs from the executing training code")
     for name in ("FF_DATA_RELEASE", "FF_DATASET_ID"):
         if os.environ.get(name) and os.environ[name] != release_id:
             raise ValueError(f"{name} disagrees with materialized release")
@@ -392,22 +403,25 @@ def main(argv=None):
     if args.output is None or args.output.exists():
         parser.error("Specify a new --output directory")
     args.data_root = args.data_root.resolve()
-    release_id = _verified_release(args.data_root)
     from src.artifacts.source import image_source_sha
     from src.training.context import RunContext
     from src.training.reuse_identity import data_identity
 
+    context = RunContext(output_root=args.output, data_root=args.data_root)
+    baseline = data_identity(context)
+    release_id = _verified_release(args.data_root)
     platform, cores = _preflight(max(args.widths))
+    if data_identity(context) != baseline:
+        raise ValueError("Raw inputs or splits changed during preflight")
     args.output.mkdir(parents=True)
     # Check the actual bytes outside timed windows, including raw kick/defense
     # histories. A release marker alone cannot detect modified local inputs.
-    context = RunContext(output_root=args.output, data_root=args.data_root)
     report = {
         "platform": platform,
         "cores": cores,
         "source": image_source_sha(),
         "release_id": release_id,
-        "data": data_identity(context),
+        "data": baseline,
         "branch": args.branch,
         "packs": [],
         "ok": False,

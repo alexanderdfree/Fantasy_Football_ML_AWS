@@ -96,8 +96,10 @@ def exercise(root, *, count, clients, refresh, generations):
             generation is not None or path not in ("/health", "/ready")
         ):
             raise RuntimeError(f"{path} returned a missing or unexpected snapshot generation")
-        if path == "/ready" and json.loads(body)["generation"] not in allowed:
-            raise RuntimeError("Unexpected readiness generation")
+        if path == "/ready":
+            reported = json.loads(body)["generation"]
+            if reported not in allowed or (generation is not None and generation != reported):
+                raise RuntimeError("Unexpected or inconsistent readiness generation")
         if path == "/api/snapshot" and hashlib.sha256(body).hexdigest() != digests[generation]:
             raise RuntimeError("Snapshot checksum mismatch")
         if path == "/warm":

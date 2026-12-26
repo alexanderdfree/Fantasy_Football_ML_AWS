@@ -131,10 +131,13 @@ def release_id(tmp_path, monkeypatch):
     for name in release.SPLIT_NAMES:
         (splits / name).write_bytes(name.encode())
     seal = splits / release.SEAL_NAME
+    producer = release.data_producer_hashes(Path(release.__file__).resolve().parents[2])
     release._atomic_json(
         seal,
         {
             "schema_version": release.SCHEMA_VERSION,
+            "producer": producer,
+            "data_producer_sha256": release.producer_fingerprint(producer),
             "files": {k: release._record(p) for k, p in release._input_files(raw, splits).items()},
         },
     )
@@ -147,6 +150,35 @@ def release_id(tmp_path, monkeypatch):
         },
     )
     return selected
+
+
+@pytest.mark.parametrize("field", ["producer", "data_producer_sha256"])
+def test_wrong_producer_in_consistently_sealed_release(tmp_path, monkeypatch, release_id, field):
+    from src.data import release
+
+    seal = tmp_path / "splits" / release.SEAL_NAME
+    manifest = json.loads(seal.read_bytes())
+    if field == "producer":
+        manifest[field]["src/features/engineer.py"] = "b" * 64
+    else:
+        manifest[field] = "b" * 64
+    release._atomic_json(seal, manifest)
+    release._atomic_json(tmp_path / "raw/.release.json", {"release_id": release._hash(seal)})
+    monkeypatch.setattr(bench, "_preflight", lambda w: pytest.fail("GPU accessed"))
+    with pytest.raises(ValueError, match="producer differs"):
+        bench.main(["--data-root", str(tmp_path), "--output", str(tmp_path / "run")])
+
+
+def test_preflight_cannot_redefine_input_baseline(tmp_path, monkeypatch, release_id):
+    def change_data(width):
+        (tmp_path / "splits/train.parquet").write_bytes(b"switched")
+        return "test", [0, 1]
+
+    monkeypatch.setattr(bench, "_preflight", change_data)
+    monkeypatch.setattr(bench, "_run_pack", lambda *args: pytest.fail("Fit started"))
+    with pytest.raises(ValueError, match="changed during preflight"):
+        bench.main(["--data-root", str(tmp_path), "--output", str(tmp_path / "run")])
+    assert not (tmp_path / "run").exists()
 
 
 @pytest.mark.parametrize(

@@ -185,6 +185,38 @@ def test_handoff_allows_only_approved_generations_until_deadline(
             load.exercise(root, count=2, clients=2, refresh=True, generations=ids)
 
 
+@pytest.mark.parametrize("header", ["old", "new", None])
+def test_handoff_checks_readiness_header_matches_body_when_present(tmp_path, monkeypatch, header):
+    first, second, root = (tmp_path / name for name in ("first", "second", "scratch"))
+    old, new = _publish(first, 1), _publish(second, 2)
+    ids, _ = capacity._stage(root, (first, second))
+    probes = []
+
+    def get(path):
+        active = old if (root / "next.json").exists() else new
+        if path == "/api/snapshot":
+            return 200, active.name, (active / "snapshot.json").read_bytes()
+        if path == "/ready" and active == new and not probes:
+            probes.append(path)
+            value = {"old": old.name, "new": new.name, None: None}[header]
+            return 200, value, json.dumps({"generation": new.name}).encode()
+        body = {
+            "generation": active.name,
+            "fingerprint": active.name[:12],
+            "degraded_positions": [],
+        }
+        return 200, active.name, json.dumps(body).encode()
+
+    monkeypatch.setattr(load, "_get", get)
+    monkeypatch.setattr(load.time, "sleep", lambda _: None)
+    if header == "old":
+        with pytest.raises(RuntimeError, match="readiness generation"):
+            load.exercise(root, count=2, clients=2, refresh=True, generations=ids)
+    else:
+        load.exercise(root, count=2, clients=2, refresh=True, generations=ids)
+    assert probes == ["/ready"]
+
+
 def test_reload_cannot_adopt_stale_staging_pointer(tmp_path):
     old = _publish(tmp_path, 1)
     with pytest.raises(RuntimeError, match="staged serving generation"):

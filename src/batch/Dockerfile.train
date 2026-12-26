@@ -68,6 +68,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # loading is validated by the post-build Batch smoke run (docs/batch_design.md).
 RUN python -c "import os, torch, lightgbm, sklearn, scipy, pandas, numpy, pyarrow; assert (torch.version.cuda is None) == (os.environ['TRAIN_DEVICE'] == 'cpu'), torch.__version__; print('import smoke OK; torch', torch.__version__)"
 
+# The packing diagnostic checks the same producer inputs as create_plan.
+# Copy these after wheel installation so a workflow edit cannot reinstall torch.
+COPY requirements.txt ./
+COPY .github/workflows/refresh-splits.yml .github/workflows/refresh-splits.yml
+
 # All Python source lives under src/. .dockerignore handles coarse exclusions
 # (Flask UI, scratch scripts, tests); src/ is the only Python copy needed.
 COPY src/ src/

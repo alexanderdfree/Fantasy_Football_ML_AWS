@@ -35,6 +35,21 @@ _EXECUTION_ENV = (
     "FF_FEATURE_CACHE_DISABLE",
     "FF_FEATHER_CACHE_DISABLE",
 )
+# launch.submit_job sets these for every canonical build-plan submission.
+# Compare the plan and source ancestry directly, never an inherited default
+# that cannot reach the worker (or the necessarily different run IDs).
+_PINNED_OVERRIDES = {
+    "S3_BUCKET",
+    "S3_DATA_PREFIX",
+    "LOG_EVERY",
+    "FF_TRAIN_GIT_SHA",
+    "FF_BUILD_PLAN_ID",
+    "FF_DATASET_ID",
+    "FF_TRAIN_IMAGE_ID",
+    "FF_REQUIRE_BUILD_PLAN",
+    "FF_DATA_RELEASE",
+    "FF_DATA_FORMAT",
+}
 
 
 def _image_roles(plan):
@@ -85,19 +100,29 @@ def _execution_id(plan, revisions):
         inherited = {entry["name"]: entry["value"] for entry in entries}
         if len(inherited) != len(entries):
             raise ValueError("Ambiguous Batch worker environment")
-        # Mirror launch.submit_job: empty graph overrides preserve the revision's
-        # defaults. Every other operator setting (including AMP, optimizer graph
-        # and future environment names) participates unless actually overridden.
+        for name in _PINNED_OVERRIDES:
+            inherited.pop(name, None)
+        if split:
+            inherited.pop("FF_SPLIT_RUN_ID", None)
+        # Empty overrides are filtered by submit_job. Preserve the inherited
+        # value when the launcher sends nothing.
+        if prefix := os.getenv("FF_MODEL_S3_PREFIX", "").strip():
+            inherited["FF_MODEL_S3_PREFIX"] = prefix
         for name in ("FF_CUDA_GRAPH", "FF_CUDA_GRAPH_FULL"):
             if value := os.getenv(name):
                 inherited[name] = value
         for branch in jobs:
             flags, resources = _worker_options(branch, pinned_split=split)
             cpu = cpu_branch_environment(4) if branch == "cpu" else {}
+            effective = {**inherited, **cpu, **flags}
+            # CI always registers history, but only the publishing branch
+            # receives the history run ID. CPU and NN inherit their defaults.
+            if branch in {"full", "merge"}:
+                effective.pop("FF_BENCHMARK_RUN_ID", None)
             workers[branch] = {
                 "definition": definition,
                 "container": {**container, **resources},
-                "environment": {**inherited, **cpu, **flags},
+                "environment": effective,
             }
     return content_id(workers)
 

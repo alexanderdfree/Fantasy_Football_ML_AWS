@@ -186,6 +186,9 @@ def test_non_split_plans_only_compare_the_gpu_revisions(tmp_path, batch):
     publish(s3, new, plan, tmp_path)
     rows = batch.describe_job_definitions.return_value["jobDefinitions"]
     rows[:] = [row for row in rows if row["jobDefinitionName"] == "train-gpu"]
+    rows[0]["containerProperties"]["environment"] = [
+        {"name": "FF_BENCHMARK_RUN_ID", "value": "stale"}
+    ]
     assert coalesce_batch.coalesce(s3, BUCKET, old, batch=batch) == new
     batch.describe_job_definitions.assert_called_once_with(
         jobDefinitions=[pins(OLD)["gpu"]["arn"], pins(NEW)["gpu"]["arn"]]
@@ -253,23 +256,65 @@ def test_pinned_execution_mismatch_or_unavailable_revision_trains(
 def test_effective_overrides_and_environment_order_match(tmp_path, monkeypatch, batch):
     monkeypatch.setenv("FF_CUDA_GRAPH", "0")
     monkeypatch.setenv("FF_FEATURE_CACHE_DISABLE", "1")
+    monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
     s3 = Index()
     new, plan = make_plan(s3, NEW, lineage=[NEW, OLD])
     old, _ = make_plan(s3, OLD)
     assert coalesce_batch.coalesce(s3, BUCKET, new) is None
     publish(s3, new, plan, tmp_path)
-    gpu, _, old_gpu, _ = batch.describe_job_definitions.return_value["jobDefinitions"]
+    gpu, cpu, old_gpu, _ = batch.describe_job_definitions.return_value["jobDefinitions"]
     common = [
         {"name": "FF_AMP_DTYPE", "value": "fp32"},
         {"name": "FF_CUDA_GRAPH_OPT", "value": "1"},
     ]
     gpu["containerProperties"]["environment"] = [
         *common,
+        {"name": "LOG_EVERY", "value": "1"},
+        {"name": "FF_TRAIN_GIT_SHA", "value": OLD},
+        {"name": "FF_TRAIN_IMAGE_ID", "value": "registry/old"},
+        {"name": "FF_MODEL_S3_PREFIX", "value": "stale"},
         {"name": "FF_CUDA_GRAPH", "value": "1"},
         {"name": "FF_FEATURE_CACHE_DISABLE", "value": "0"},
     ]
+    cpu["containerProperties"]["environment"] = [
+        {"name": name, "value": "stale"}
+        for name in (
+            "S3_BUCKET",
+            "S3_DATA_PREFIX",
+            "FF_BUILD_PLAN_ID",
+            "FF_REQUIRE_BUILD_PLAN",
+            "FF_DATASET_ID",
+            "FF_DATA_RELEASE",
+            "FF_DATA_FORMAT",
+            "FF_SPLIT_RUN_ID",
+        )
+    ]
     old_gpu["containerProperties"]["environment"] = list(reversed(common))
     assert coalesce_batch.coalesce(s3, BUCKET, old, batch=batch) == new
+
+
+@pytest.mark.parametrize(
+    ("role", "name"),
+    [
+        ("gpu", "FF_MODEL_S3_PREFIX"),  # Blank launcher prefix leaves the worker default.
+        ("gpu", "FF_BENCHMARK_RUN_ID"),  # NN does not receive the merge's history ID.
+        ("cpu", "FF_BENCHMARK_RUN_ID"),  # CPU fit still inherits this.
+        ("cpu", "FF_CPU_BRANCH_CORES"),  # A regular merge still inherits this.
+        ("cpu", "FF_FEATURE_CACHE_DISABLE"),  # Cache overrides apply only to trainers.
+    ],
+)
+def test_split_only_ignores_defaults_overridden_on_every_branch(monkeypatch, batch, role, name):
+    monkeypatch.setenv("FF_MODEL_S3_PREFIX", "   ")
+    monkeypatch.setenv("FF_BENCHMARK_RUN_ID", "train-200-1")
+    monkeypatch.setenv("FF_BATCH_COMPACT_MERGE", "0")
+    monkeypatch.setenv("FF_FEATURE_CACHE_DISABLE", "1")
+    s3 = Index()
+    _, old = make_plan(s3, OLD)
+    _, new = make_plan(s3, NEW, lineage=[NEW, OLD])
+    rows = batch.describe_job_definitions.return_value["jobDefinitions"]
+    revision = next(row for row in rows if row["jobDefinitionArn"] == pins(NEW)[role]["arn"])
+    revision["containerProperties"]["environment"] = [{"name": name, "value": "stale"}]
+    assert not coalesce_batch._same_execution(batch, old, new)
 
 
 @pytest.mark.parametrize(

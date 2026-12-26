@@ -71,9 +71,13 @@ def test_image_entrypoint_records_actual_source_and_uses_identifiable_default_ta
     assert Path(env["CAPTURE_DOCKER_PASSWORD"]).read_text() == "test-password\n"
 
 
-def test_dirty_source_fails_before_aws_or_docker(build_repo):
+@pytest.mark.parametrize(
+    "path", ["src/model.py", "requirements.txt", ".github/workflows/refresh-splits.yml"]
+)
+def test_dirty_source_fails_before_aws_or_docker(build_repo, path):
     repo, _, env = build_repo
-    (repo / "src/model.py").write_text("MODEL = 2\n")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("changed\n")
     result = subprocess.run(
         ["bash", "src/batch/build_and_push.sh"], cwd=repo, env=env, capture_output=True, text=True
     )

@@ -280,6 +280,34 @@ def test_cold_metrics_request_pins_generation_published_during_request(
     assert state.current_snapshot() is None
 
 
+@pytest.mark.parametrize("path", ["/ready", "/health?readiness=1"])
+def test_readiness_reports_the_generation_captured_before_a_refresh(tmp_path, monkeypatch, path):
+    first = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+
+    def hydrate():
+        with app.app_context():
+            core._ensure_metrics()
+
+    hydrate()
+    second = _write_generation(tmp_path, _cache(2))
+
+    @app.before_request
+    def refresh_after_capture():
+        if state.current_snapshot().generation == first:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(hydrate).result()
+            assert state.current_state().snapshots.current().generation == second
+
+    client = app.test_client()
+    for expected in (first, second):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["X-FFP-Snapshot-Generation"] == expected
+        assert response.get_json()["generation"] == expected
+
+
 @pytest.mark.parametrize("artifact", ["absent", "valid", "corrupt", "revoked"])
 def test_legacy_health_query_uses_strict_artifact_readiness(tmp_path, monkeypatch, artifact):
     if artifact != "absent":

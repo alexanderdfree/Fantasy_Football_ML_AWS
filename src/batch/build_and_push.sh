@@ -29,7 +29,7 @@ BUILD_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$BUILD_ROOT"
 source infra/batch/training-ecr.sh
 TRAIN_GIT_SHA=$(git rev-parse --verify HEAD)
-if [[ -n "$(git status --porcelain --untracked-files=normal -- src .dockerignore)" ]]; then
+if [[ -n "$(git status --porcelain --untracked-files=normal -- src .dockerignore requirements.txt .github/workflows/refresh-splits.yml)" ]]; then
   echo "ERROR: commit source changes before building an identified training image" >&2
   exit 1
 fi
