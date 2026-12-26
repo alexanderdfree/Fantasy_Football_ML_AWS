@@ -8,6 +8,16 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.unit
+HAS_JQ = any(
+    shutil.which(candidate)
+    for candidate in (
+        "jq",
+        "/usr/bin/jq",
+        "/usr/local/bin/jq",
+        "/opt/homebrew/bin/jq",
+        "/home/linuxbrew/.linuxbrew/bin/jq",
+    )
+)
 
 
 def _git(root, *args):
@@ -97,16 +107,32 @@ def test_guards_compare_resolved_paths(repos, tmp_path, provider, case):
     assert result.returncode == expected, result.stderr
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
-def test_formatter_handles_spaces_and_skips_symlink_escape(repos, provider):
+@pytest.mark.parametrize(
+    "provider,filename",
+    [
+        ("claude", "my file.py"),
+        pytest.param(
+            "claude",
+            "first.py\nsecond.py",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Unix filename"),
+        ),
+        ("codex", "my file.py"),
+        ("gemini", "my file.py"),
+    ],
+)
+def test_formatter_preserves_paths_and_skips_symlink_escape(repos, provider, filename):
+    if provider != "gemini" and not HAS_JQ:
+        pytest.skip("Claude and Codex formatter hooks require jq")
     main, worktree = repos
-    target = worktree / "my file.py"
+    target = worktree / filename
+    for component in filename.splitlines():
+        (worktree / component).touch()
     target.write_text("x=1")
     (main / "outside.py").write_text("x=1")
     (worktree / "escape.py").symlink_to(main / "outside.py")
     ruff = main / ".venv/Scripts/ruff.exe"
     ruff.parent.mkdir(parents=True)
-    ruff.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> calls\n')
+    ruff.write_text('#!/bin/sh\nprintf "%s\\0" "$@" >> calls\n')
     ruff.chmod(0o755)
     key = "TargetFile" if provider == "gemini" else "file_path"
     for path in ["escape.py", target.name]:
@@ -123,7 +149,7 @@ def test_formatter_handles_spaces_and_skips_symlink_escape(repos, provider):
             capture_output=True,
         )
         assert result.returncode == 0, result.stderr
-    assert (worktree / "calls").read_text().splitlines() == ["format", "--no-cache", str(target)]
+    assert (worktree / "calls").read_text().split("\0") == ["format", "--no-cache", str(target), ""]
 
 
 def _merge_hook(provider, worktree, metadata, response):
@@ -151,6 +177,7 @@ def _merge_hook(provider, worktree, metadata, response):
     )
 
 
+@pytest.mark.skipif(not HAS_JQ, reason="Merge hooks require jq to verify the PR")
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 @pytest.mark.parametrize(
     "case",
