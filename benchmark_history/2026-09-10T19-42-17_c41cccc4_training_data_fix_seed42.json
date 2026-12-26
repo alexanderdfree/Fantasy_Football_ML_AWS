@@ -870,5 +870,5 @@
     "K": "f6bed43ba82b0c1d95ba4ac78a3165a05c65e9ca17f4a11b7c8c078dbfc68cb8",
     "DST": "4affbc82c93c3e0efc34416c82f19092091a6518f9eca889831bfdeb4557c2f4"
   },
-  "validation_artifact_dir": "/private/tmp/training-data-fix-validation-1e2d/merge_refresh_outputs"
+  "validation_artifact_dir": "${TMPDIR}/training-data-fix-validation/merge_refresh_outputs"
 }

@@ -1,13 +1,13 @@
 {
-  "bucket": "ff-predictor-training",
+  "bucket": "${S3_BUCKET}",
   "files": {
     "README.md": {
-      "bytes": 5332,
-      "sha256": "96e6a97d175a81765b802cacc3b83302b25235ac90b8225218cb80aaed2f0252"
+      "bytes": 5935,
+      "sha256": "840b00bf6f15d49b80ca8b3bd84ef11b808c6d76bad55d7ed97d88010c26f92d"
     },
     "execution.json": {
-      "bytes": 14221,
-      "sha256": "53a1cb6e89c604c27877cb8f11fde83b43c5a4aeddf83f7f4f2d1529c7779f02"
+      "bytes": 14128,
+      "sha256": "d118553800437b529ad676133a2b805577d08660751e43e5554a4f8d246ebd4e"
     },
     "findings.md": {
       "bytes": 6416,
@@ -15,11 +15,11 @@
     },
     "input-manifest.json": {
       "bytes": 82137,
-      "sha256": "2fae99fea6ac4054cb7bf6323f27533cdc92b10f6c65aaf27257a7b1ae69ccdd"
+      "sha256": "5ad7f78b3ac2106b501b2dee59c9555b82b65b5faa755b9e3fc88236dec22569"
     },
     "recovery.json": {
-      "bytes": 29250,
-      "sha256": "6b6384b19cade23f820d5be2358d26614439c61ff6d898291aed2a40bc7ebea8"
+      "bytes": 28425,
+      "sha256": "82e104d5ec3aab9c92ba2ab375c85186c1e637e45605c3304ae3887e6b661798"
     },
     "results.json": {
       "bytes": 142297,

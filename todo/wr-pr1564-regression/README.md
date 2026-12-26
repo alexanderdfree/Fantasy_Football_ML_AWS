@@ -51,16 +51,22 @@ isolated experiment inputs; no canonical data pointer is modified.
 ## Reproduction
 
 The recovery tool, launcher, experiment, reporter and tests are archived in
-[the #1588 checkout](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/tree/8f88c8a1d129c04686c8adaf2f29993975c38b51).
+the #1588 checkout (`8f88c8a1d129c04686c8adaf2f29993975c38b51`).
 Use that checkout for the commands below. The input builder still requires the
 separate historical worker identified above.
 
-The archived object identities are in `archive/`; the verified retrieval receipt
-is `recovery.json`. Recover into a private directory:
+The public `archive/` and `recovery.json` use stable labels for private S3
+versions. Execution records also omit live job and log identifiers. Recovery
+requires the original private version records and bucket configuration.
+File checksums in `publication.json` cover the public copies. The input archive
+and embedded manifest digests still identify the original objects, while
+`redacted_manifest_sha256` identifies the public input manifest.
+
+Recover into a private directory using the original records.
 
 ```bash
 python -m src.analysis.wr_pr1564_recovery \
-  --archive todo/wr-pr1564-regression/archive --output /tmp/wr-pr1564-recovered
+  --archive "$PRIVATE_ARCHIVE" --output /tmp/wr-pr1564-recovered
 ```
 
 Run `src.analysis.wr_pr1564_inputs` **from the pinned historical worker checkout**,
@@ -71,7 +77,7 @@ input manifest records every generated file and the numerical source hashes.
 The immutable prepared archive is:
 
 ```
-s3://ff-predictor-training/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz
+s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz
 ```
 
 The worker image is pinned to source `9f4dae30ca55d79985176ab7e7f767d2c592cc43`
@@ -88,7 +94,7 @@ and uses `--max-cells 4`. Use fresh run IDs for new executions.
 The verified smoke is under `ab_runs/wr-pr1564-smoke-20260918/`. Full run prefixes
 are `ab_runs/wr-pr1564-full-seed42-20260918/`,
 `ab_runs/wr-pr1564-full-seed123-20260918/`, and
-`ab_runs/wr-pr1564-full-seed7-20260918/` in `ff-predictor-training`.
+`ab_runs/wr-pr1564-full-seed7-20260918/` in `${S3_BUCKET}`.
 Each contains immutable `evidence/` records and content-addressed `rows/` files.
 Download these two subdirectories from all three prefixes into one local root,
 then run the read-only reporter:

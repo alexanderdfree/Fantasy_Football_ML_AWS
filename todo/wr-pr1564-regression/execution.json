@@ -234,15 +234,16 @@
   "input_archive": {
     "bytes": 216571446,
     "manifest_sha256": "2fae99fea6ac4054cb7bf6323f27533cdc92b10f6c65aaf27257a7b1ae69ccdd",
+    "redacted_manifest_sha256": "5ad7f78b3ac2106b501b2dee59c9555b82b65b5faa755b9e3fc88236dec22569",
     "sha256": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-    "uri": "s3://ff-predictor-training/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+    "uri": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
     "worker_source": "9f4dae30ca55d79985176ab7e7f767d2c592cc43"
   },
   "jobs": [
     {
       "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
-      "job_id": "fa536e4f-b105-4a6e-85e3-9ccb2434d3c3",
-      "log_stream": "ff-training/default/615fc2af100e4fee81db6194f93dd5a3",
+      "job_id": "<batch-job-17>",
+      "log_stream": "ff-training/default/<task-01>",
       "settings": {
         "FF_AB_RUN_ID": "wr-pr1564-full-seed7-20260918",
         "FF_AB_S3_PREFIX": "ab_runs",
@@ -257,7 +258,7 @@
         "FF_TRAIN_GIT_SHA": "9f4dae30ca55d79985176ab7e7f767d2c592cc43",
         "FF_TUNE_AB_SPEC": "src.tuning.ab_wr_pr1564",
         "FF_WR1564_INPUT_SHA": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-        "FF_WR1564_INPUT_URI": "s3://ff-predictor-training/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+        "FF_WR1564_INPUT_URI": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
         "S3_DATA_PREFIX": "data"
       },
       "started_at": 1789700037134,
@@ -266,8 +267,8 @@
     },
     {
       "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
-      "job_id": "f4a6620e-6f23-46ae-bebf-e382154053f4",
-      "log_stream": "ff-training/default/7230be4939ba4c10aab4cf37eb5c97b6",
+      "job_id": "<batch-job-18>",
+      "log_stream": "ff-training/default/<task-02>",
       "settings": {
         "FF_AB_RUN_ID": "wr-pr1564-full-seed42-20260918",
         "FF_AB_S3_PREFIX": "ab_runs",
@@ -282,7 +283,7 @@
         "FF_TRAIN_GIT_SHA": "9f4dae30ca55d79985176ab7e7f767d2c592cc43",
         "FF_TUNE_AB_SPEC": "src.tuning.ab_wr_pr1564",
         "FF_WR1564_INPUT_SHA": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-        "FF_WR1564_INPUT_URI": "s3://ff-predictor-training/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+        "FF_WR1564_INPUT_URI": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
         "S3_DATA_PREFIX": "data"
       },
       "started_at": 1789700007732,
@@ -291,8 +292,8 @@
     },
     {
       "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/ff-training:9f4dae30ca55d79985176ab7e7f767d2c592cc43@sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e",
-      "job_id": "e08fd66e-32d5-44d9-b0d0-c8862c450120",
-      "log_stream": "ff-training/default/e422e99381184d04822173c9876d5ace",
+      "job_id": "<batch-job-19>",
+      "log_stream": "ff-training/default/<task-03>",
       "settings": {
         "FF_AB_RUN_ID": "wr-pr1564-full-seed123-20260918",
         "FF_AB_S3_PREFIX": "ab_runs",
@@ -307,7 +308,7 @@
         "FF_TRAIN_GIT_SHA": "9f4dae30ca55d79985176ab7e7f767d2c592cc43",
         "FF_TUNE_AB_SPEC": "src.tuning.ab_wr_pr1564",
         "FF_WR1564_INPUT_SHA": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-        "FF_WR1564_INPUT_URI": "s3://ff-predictor-training/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+        "FF_WR1564_INPUT_URI": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
         "S3_DATA_PREFIX": "data"
       },
       "started_at": 1789700011901,
@@ -316,6 +317,6 @@
     }
   ],
   "smoke_gate": true,
-  "smoke_job": "275f9f4c-f606-4c73-a853-ece3b205c550",
+  "smoke_job": "<batch-job-20>",
   "source": "9f4dae30ca55d79985176ab7e7f767d2c592cc43"
 }

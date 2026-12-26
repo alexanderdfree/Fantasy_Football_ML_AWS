@@ -15,21 +15,21 @@
   },
   {
     "key": "data/raw/depth_charts_v2_2012_2025.parquet",
-    "version": "YmnJUKaiJuGcznFmBnuanBdWeY3.b3KA",
+    "version": "<s3-version-04>",
     "size": 956421,
     "modified": "2026-06-08 16:29:36+00:00",
     "original_download_sha256": "92a2468b2962b5ee126a97e84680bd7e2c2c3dd55a2befd4490fe80d3ae906b8"
   },
   {
     "key": "data/raw/fftoday_projections_joined_v2_2013_2025_mr90.parquet",
-    "version": "r1z6uhJJtoifMDVYIiQTTia6miFIXV0l",
+    "version": "<s3-version-05>",
     "size": 357151,
     "modified": "2026-07-06 07:15:05+00:00",
     "original_download_sha256": "e1981ac23a44d3f4d2f0166df68264d4e54b8ddc992d457a242f5818f73b84e4"
   },
   {
     "key": "data/raw/fftoday_projections_v2_2013_2025_w1-18.parquet",
-    "version": "gNxv3pThMHCmuXtpOaSuOXmYiszQEYns",
+    "version": "<s3-version-06>",
     "size": 324558,
     "modified": "2026-07-06 07:14:16+00:00",
     "original_download_sha256": "e8d46ea9968a6b1fdd42fbbe47a767a4eae2de90e64d2cd9e68e70356c8b8003"
@@ -50,14 +50,14 @@
   },
   {
     "key": "data/raw/kicker_kicks_pbp_2015_2025.parquet",
-    "version": "4j8DpwlKZox99dHA6u2A.jPw8fwBlIIK",
+    "version": "<s3-version-07>",
     "size": 238944,
     "modified": "2026-04-27 04:25:43+00:00",
     "original_download_sha256": "890b749c2270d3bee45cdd08b6b25dc5809f18667d394073cef4253718f7990f"
   },
   {
     "key": "data/raw/kicker_pbp_2015_2024.parquet",
-    "version": "2vBXUhOIkeNXVFm.XzaonZkktMdyekQJ",
+    "version": "<s3-version-08>",
     "size": 124217,
     "modified": "2026-06-08 16:29:38+00:00",
     "original_download_sha256": "a4c13ec5914418e697107e87ff3204dc7ec928fd328848b367a00f483aad1a8c"
@@ -78,7 +78,7 @@
   },
   {
     "key": "data/raw/rotowire_slate_ppr_2018_2025.parquet",
-    "version": "cehGCLlwsIcka5WTlYECsWNfZQL6RbGh",
+    "version": "<s3-version-09>",
     "size": 281531,
     "modified": "2026-07-06 11:11:59+00:00",
     "original_download_sha256": "9144e3f2034a54830c8c1e045762c4c23e186fe2df59a3f6435832c97c370573"
@@ -113,7 +113,7 @@
   },
   {
     "key": "data/raw/team_stats_2012_2025.parquet",
-    "version": "Rh0mrjYRqaXWOj0RZFohnqmUcw6YKxoc",
+    "version": "<s3-version-10>",
     "size": 744165,
     "modified": "2026-06-08 16:29:39+00:00",
     "original_download_sha256": "6c0611ad16684ef4d16203946d2ded38bacb3eb408efa19bee5bf6bcce705918"
@@ -134,7 +134,7 @@
   },
   {
     "key": "data/raw/weekly_evaluation_reference_v1.parquet",
-    "version": "J4UUuOulrZFGiXA_2gR27qxiEOAu8mWZ",
+    "version": "<s3-version-11>",
     "size": 87678,
     "modified": "2026-09-10 11:21:56+00:00",
     "original_download_sha256": "f538395845d77a659a763a2a33079685c25a7cad635bc57ea4a23a3244418d76"

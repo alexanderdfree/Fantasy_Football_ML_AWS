@@ -370,62 +370,62 @@
     {
       "file": "selector-budget-dev-2022-7d0132c8-061e34f2cf79a3e34245a1d7873068cd13176c87a4a4234908580f9b60997ea2-manifest.json",
       "sha256": "061e34f2cf79a3e34245a1d7873068cd13176c87a4a4234908580f9b60997ea2",
-      "batch_job_id": "0b66888f-4ee3-43c1-9a79-dd840f96d60a"
+      "batch_job_id": "<batch-job-07>"
     },
     {
       "file": "selector-budget-dev-2022-7d0132c8-1bd2bec2bb83e5e21ad9fa75c7455588a70bf2da2f4bd3639b4ada74b1d43228-manifest.json",
       "sha256": "1bd2bec2bb83e5e21ad9fa75c7455588a70bf2da2f4bd3639b4ada74b1d43228",
-      "batch_job_id": "0b66888f-4ee3-43c1-9a79-dd840f96d60a"
+      "batch_job_id": "<batch-job-07>"
     },
     {
       "file": "selector-budget-dev-2022-7d0132c8-7a08cbbb4b6cf8d05f8a101bd757df7b0d8a9d81cfc2e390cfd2a6652d3925bf-manifest.json",
       "sha256": "7a08cbbb4b6cf8d05f8a101bd757df7b0d8a9d81cfc2e390cfd2a6652d3925bf",
-      "batch_job_id": "53c9fcc2-bd27-4197-a3c9-3950c411a242"
+      "batch_job_id": "<batch-job-08>"
     },
     {
       "file": "selector-budget-dev-2022-7d0132c8-9d9e249672bef72b76bf47c3cd47bf2732d367b675c9d4ed92793cc3aedcfe3a-manifest.json",
       "sha256": "9d9e249672bef72b76bf47c3cd47bf2732d367b675c9d4ed92793cc3aedcfe3a",
-      "batch_job_id": "53c9fcc2-bd27-4197-a3c9-3950c411a242"
+      "batch_job_id": "<batch-job-08>"
     },
     {
       "file": "selector-budget-dev-2022-7d0132c8-c2fb1f3b1664e6e128c32332d812204acdb7664772f8faa34ff84b17f6f7d6f7-manifest.json",
       "sha256": "c2fb1f3b1664e6e128c32332d812204acdb7664772f8faa34ff84b17f6f7d6f7",
-      "batch_job_id": "0b66888f-4ee3-43c1-9a79-dd840f96d60a"
+      "batch_job_id": "<batch-job-07>"
     },
     {
       "file": "selector-budget-dev-2022-7d0132c8-e31554c8668b89346d37ecf548e985a5e58d9644b5f4bedb9e970c1fffebfde6-manifest.json",
       "sha256": "e31554c8668b89346d37ecf548e985a5e58d9644b5f4bedb9e970c1fffebfde6",
-      "batch_job_id": "53c9fcc2-bd27-4197-a3c9-3950c411a242"
+      "batch_job_id": "<batch-job-08>"
     },
     {
       "file": "selector-budget-dev-2023-7d0132c8-035a4f1fa2a76c7a69222f0cade5bae685c8e1e8666e785f2be8418e03370796-manifest.json",
       "sha256": "035a4f1fa2a76c7a69222f0cade5bae685c8e1e8666e785f2be8418e03370796",
-      "batch_job_id": "f1d97567-9bd1-4e73-bfbc-58860d441158"
+      "batch_job_id": "<batch-job-09>"
     },
     {
       "file": "selector-budget-dev-2023-7d0132c8-0d68c97c3a3979d7fb306281962751517528f3c6d42ff00c10d0846b9064df3e-manifest.json",
       "sha256": "0d68c97c3a3979d7fb306281962751517528f3c6d42ff00c10d0846b9064df3e",
-      "batch_job_id": "c83d76b9-861f-47ff-b9f0-0522d0bcab0f"
+      "batch_job_id": "<batch-job-10>"
     },
     {
       "file": "selector-budget-dev-2023-7d0132c8-5417c60d96649bdca29212356b419d4fcef67cdec5e231d7c22de623fec709a2-manifest.json",
       "sha256": "5417c60d96649bdca29212356b419d4fcef67cdec5e231d7c22de623fec709a2",
-      "batch_job_id": "f1d97567-9bd1-4e73-bfbc-58860d441158"
+      "batch_job_id": "<batch-job-09>"
     },
     {
       "file": "selector-budget-dev-2023-7d0132c8-99a46d163bfcd7a3613d0af934fd87585e2ae07e484d5dc0c2b6d99864db0ea0-manifest.json",
       "sha256": "99a46d163bfcd7a3613d0af934fd87585e2ae07e484d5dc0c2b6d99864db0ea0",
-      "batch_job_id": "c83d76b9-861f-47ff-b9f0-0522d0bcab0f"
+      "batch_job_id": "<batch-job-10>"
     },
     {
       "file": "selector-budget-dev-2023-7d0132c8-afcb9ff2441e248d38789e793ed630d108db4f80a281fd6bc78ce84d5a54eb0f-manifest.json",
       "sha256": "afcb9ff2441e248d38789e793ed630d108db4f80a281fd6bc78ce84d5a54eb0f",
-      "batch_job_id": "c83d76b9-861f-47ff-b9f0-0522d0bcab0f"
+      "batch_job_id": "<batch-job-10>"
     },
     {
       "file": "selector-budget-dev-2023-7d0132c8-cc6ec3fb072da829f0cebd18fe646583407882c48c4d7078b9c6089e1fda4185-manifest.json",
       "sha256": "cc6ec3fb072da829f0cebd18fe646583407882c48c4d7078b9c6089e1fda4185",
-      "batch_job_id": "f1d97567-9bd1-4e73-bfbc-58860d441158"
+      "batch_job_id": "<batch-job-09>"
     }
   ]
 }

@@ -1,6 +1,6 @@
 # LR-scheduler-type A/B — all six positions (2026-06-07)
 
-Raw per-position results: `s3://ff-predictor-training/ablate_scheduler/{POS}/result.json`
+Raw per-position results: `s3://${S3_BUCKET}/ablate_scheduler/{POS}/result.json`
 Merged: `2026-06-07_scheduler_type_results.json` (this dir).
 
 ## Run scope

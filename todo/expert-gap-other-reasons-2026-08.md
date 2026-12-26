@@ -30,7 +30,7 @@ Ordered by plausibility × testability within each section.
 ### A1. Every expert head-to-head grades the season's final rest-noise week — #615 was never wired into the expert comparisons — **HIGH, trivially testable**
 - **Code reality:** [src/analysis/analysis_expert_comparison.py](../src/analysis/analysis_expert_comparison.py)
   joins on all `(player_id, season, week)` overlap with **no max-week filter**; same for the
-  rolling-origin study ([src/tuning/ab_rolling_origin_rotowire.py](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/tuning/ab_rolling_origin_rotowire.py))
+  rolling-origin study (`e7be5987e097:src/tuning/ab_rolling_origin_rotowire.py`)
   and the Comparison-tab metrics path (`src/shared/evaluation.py` iterates every
   `test_df['week'].unique()` — the known #615
   deferral, tracked in TODO.md "Late-week eval exclusion").

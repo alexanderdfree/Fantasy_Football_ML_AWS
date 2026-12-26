@@ -293,8 +293,8 @@
     "source_data_unchanged": true
   },
   "preprocess": {
-    "old_code": "/var/folders/lb/5gkmj44x5z1c5w60kmrjk1mm0000gn/T/consolidated-review-20260911-efhe4ood/pr1566",
-    "fixed_code": "/var/folders/lb/5gkmj44x5z1c5w60kmrjk1mm0000gn/T/consolidated-fixes-20260911-fpiih6u_/evidence/benchmark-source-28002bb8",
+    "old_code": "${TMPDIR}/consolidated-review-20260911/pr1566",
+    "fixed_code": "${TMPDIR}/consolidated-fixes-20260911/evidence/benchmark-source-28002bb8",
     "old_rows": 95652,
     "fixed_rows": 95675,
     "common_rows": 95652,

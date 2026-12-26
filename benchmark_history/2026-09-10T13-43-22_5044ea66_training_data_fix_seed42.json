@@ -2762,5 +2762,5 @@
     "K": "4cdca0c0b88fd8a96d2c17ce812273d836f1955703bde7a5bfe64172711d4a9b",
     "DST": "b2be0cfb07d32c942159d2a2b55167396cfc86931900a0982606469ac62b724a"
   },
-  "validation_artifact_dir": "/private/tmp/training-data-fix-validation-1e2d/fixed_outputs"
+  "validation_artifact_dir": "${TMPDIR}/training-data-fix-validation/fixed_outputs"
 }

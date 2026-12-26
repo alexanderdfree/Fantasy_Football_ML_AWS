@@ -167,7 +167,7 @@ when written, raised to 64 on 2026-06-11), host-CPU per trial is the only lever 
 raises per-host tune throughput — the quota raise multiplies hosts, not trials-per-host.
 
 **Gate results (2026-06-11, RB on g6.xlarge, mps n_jobs=4, 20-complete-trial smokes):**
-- **First smoke caught a capture-aborting bug** (job `97a8cf3c`): every trial logged
+- **First smoke caught a capture-aborting bug**: every trial logged
   `Cannot copy between CPU and CUDA tensors during CUDA graph capture` and fell back to the
   model-only graph — `torch.tensor(0.0, device=cuda)` in the loss accumulators stages a
   Python scalar through pageable CPU memory. The fallback held perfectly (52 trials, 0
@@ -175,7 +175,7 @@ raises per-host tune throughput — the quota raise multiplies hosts, not trials
   feature, and its study was deleted as regime-mislabeled. Fixed with device-native
   `torch.zeros((), dtype=float32)` at both accumulator sites (also removes a hidden
   per-step pageable H2D from the eager path); dtype pinned by test.
-- **(i) step-ms: PASS ~2.4×** (job `0174f61c`, zero capture failures across 58 trials).
+- **(i) step-ms: PASS ~2.4×** (zero capture failures across 58 trials).
   Same-config trial pairs across the fallback/fixed runs (identical worker seed streams from
   empty studies): bs512-class 0.40–0.42 → **0.16–0.18 s/epoch**; bs256-class 0.76–0.80 →
   0.30–0.37; bs128-class 1.3–1.6 → 0.61–0.69. ≈5 ms/step at bs512 under 4-way contention
@@ -414,7 +414,7 @@ sub-ULP level; fp32+Adam amplifies into macroscopic forks). Verdict: keep the
 **1 trial : 1 vCPU** doctrine for everything (tune already runs `--n-jobs auto` → 1:1;
 multi-seed A/Bs stay process-parallel eager via ab_harness, which IS per-seed
 deterministic). E2 (`ab_harness --stacked-seeds`) is NOT built.
-Reports from both gate runs: `s3://ff-predictor-training/ensemble_ab/RB/report.json`.
+Reports from both gate runs: `s3://${S3_BUCKET}/ensemble_ab/RB/report.json`.
 Archive entry: [todo/fixed-archive.md](fixed-archive.md) "[TESTED, REJECTED] vmap
 stacked seed-ensemble training (Lever C)".
 
@@ -444,7 +444,7 @@ contracts hold — attention rows show per-seed variation, non-attention rows st
 sentinel verified `expect=identical` with Δ=+0.00000, env restored between groups. CPU is
 correctness-only — stacking has no CPU throughput win (compute-bound; no idle engine to
 hide host cost in); CPU multi-seed A/Bs stay process-parallel eager.
-**(b) Batch stacked tune smoke** (job aea5aeec: RB, `--stacked-seeds 4`, target 8 completes,
+**(b) Batch stacked tune smoke** (RB, `--stacked-seeds 4`, target 8 completes,
 n_jobs=4): SUCCEEDED in 513.7 s — 8 complete + 27 Hyperband-pruned trials (per-epoch
 seed-averaged val reports drive the pruner correctly), namespace
 `scheduler_v2_mps_ens4x30`, provenance records stacked_seeds/epochs + graphs-off.
@@ -452,14 +452,14 @@ Resources: `cpu_util_cores 3.82/4` (≈0.95 core/lane at 4 concurrent lanes — 
 model holds under contention), `cgroup_peak 6.91 GiB / 14.65` (≈1.7 GiB/lane all-in; worker
 peak RSS 2.09 GiB), parent-process GPU counters read 0 (KNOWN probe limitation: workers own
 the CUDA contexts; per-lane VRAM comes from (c)).
-**(c) instrumented ensemble run** (job 1e35bd8d: 8 seeds × 30 epochs, parity off):
+**(c) instrumented ensemble run** (8 seeds × 30 epochs, parity off):
 SUCCEEDED — capture 33.9 s + stacked train 23.2 s; **one 8-seed lane = `cpu_util_cores`
 1.0 flat, cgroup peak 1.53 GiB, GPU 0.64 alloc / 0.83 GiB reserved of 24**.
 **Packing math (g6.xlarge):** cores bind first (4 lanes × 1.0 core), RAM second
 (~1.7-2.5 GiB/lane → ~6-8 lanes if oversubscription ever paid, which the n_jobs=5 probe says
 it doesn't), VRAM never at doctrine widths.
 
-**Width-scaling curve MEASURED (2026-06-11, jobs b12a4b6a/330a698a, RB × 30 epochs, L4,
+**Width-scaling curve MEASURED (2026-06-11, RB × 30 epochs, L4,
 one lane):**
 
 | N (seeds) | stacked train | s/seed | CPU cores | cgroup RAM | GPU reserved |
@@ -556,7 +556,7 @@ the measured result closed the proposal.
 
 **Prototype (2026-06-07) — runs the benchmark gate, no production change:** a standalone,
 no-retrain measurement harness for the single-process round-robin is built —
-[src/analysis/streams_6pos_prototype.py](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/analysis/streams_6pos_prototype.py). It
+`e7be5987e097:src/analysis/streams_6pos_prototype.py`. It
 reuses the *real* per-position construction (it runs `_train_attention_holdout` with
 `MultiHeadTrainer.train` monkeypatched to **capture** the fully-built trainer + GPU-resident
 loaders instead of training them — so only the ~30-line per-step body is copied, not the
@@ -624,7 +624,7 @@ Graph compatibility, parity and a speedup on the current regime remain subject
 to the process/MPS benchmark gate.
 
 Standalone benchmark harness (does NOT touch the production pipeline ⇒ no
-retrain): [src/analysis/overlap_base_attn_prototype.py](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/analysis/overlap_base_attn_prototype.py).
+retrain): `e7be5987e097:src/analysis/overlap_base_attn_prototype.py`.
 Run on a CUDA box with `data/splits`:
 `python -m src.analysis.overlap_base_attn_prototype --position QB --seed 42` — it
 reports solo-vs-concurrent per-model train time, the contention factor, the

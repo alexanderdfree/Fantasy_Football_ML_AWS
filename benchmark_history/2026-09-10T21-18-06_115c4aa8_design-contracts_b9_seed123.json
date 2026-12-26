@@ -3680,13 +3680,13 @@
     "driver": "candidate_grid",
     "regime": "cpu-eager",
     "jobs": 3,
-    "source_snapshot": "/tmp/design-main1564-validation.84Item/candidate_build/data",
-    "provider_cache": "/tmp/final-project-design-validation.w5j6s05c/provider_cache",
-    "result_root": "/tmp/design-main1564-validation.84Item/results/candidate",
+    "source_snapshot": "${TMPDIR}/design-main1564-validation/candidate_build/data",
+    "provider_cache": "${TMPDIR}/final-project-design-validation/provider_cache",
+    "result_root": "${TMPDIR}/design-main1564-validation/results/candidate",
     "baseline_revision": "b9d24f9259c7fd261ab1a4e77d4212d821726420",
     "cells_per_arm": 18,
-    "preparation_comparison": "/tmp/design-main1564-validation.84Item/preparation-comparison.json",
-    "evidence": "/tmp/design-main1564-validation.84Item/final_validation.json",
+    "preparation_comparison": "${TMPDIR}/design-main1564-validation/preparation-comparison.json",
+    "evidence": "${TMPDIR}/design-main1564-validation/final_validation.json",
     "archived_reference_reused": true,
     "raw_files_unchanged": 25
   }
