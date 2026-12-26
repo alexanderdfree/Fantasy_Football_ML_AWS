@@ -135,6 +135,37 @@ def test_incomplete_provider_fetch_cannot_thin_the_reference(monkeypatch):
     assert builder.build_reference([2025]).empty
 
 
+def test_diagnostic_can_recover_other_source_years_when_one_has_no_pages(tmp_path):
+    from src.data.expert_sources import load_sleeper_projections
+    from src.data.release import DataReleaseError
+
+    def rotowire(years):
+        if years == [2024]:
+            return load_sleeper_projections(years, tmp_path, weeks=[1], reader=lambda _: [])
+        return rows()
+
+    def espn(years):
+        return rows().assign(
+            season=years[0], position="K", fg_yard_points=5, pat_points=2, fg_misses=0, xp_misses=0
+        )
+
+    providers = {"rotowire_loader": rotowire, "espn_loader": espn}
+    result = builder.build_reference([2024, 2025], **providers)
+    assert result.groupby(["season", "position"]).size().to_dict() == {
+        (2024, "K"): 3,
+        (2025, "K"): 3,
+        (2025, "WR"): 3,
+    }
+    with pytest.raises(DataReleaseError, match="Incomplete rotowire fetch for 2024"):
+        builder.build_reference([2024, 2025], require_coverage=True, **providers)
+
+    def broken(years):
+        raise RuntimeError("malformed cache")
+
+    with pytest.raises(RuntimeError, match="malformed cache"):
+        builder.build_reference([2024], rotowire_loader=broken, espn_loader=espn)
+
+
 @pytest.mark.parametrize("failure", ["missing", "partial", "wrong_year", "missing_week"])
 def test_known_2022_kicker_gap_does_not_hide_failed_espn_fetch(failure):
     from src.data.release import DataReleaseError
@@ -192,6 +223,29 @@ def test_selective_upload_requires_full_merged_archive(tmp_path, monkeypatch):
     saved = builder.write_reference([2024], upload=True)
     assert len(saved) == len(ranked)
     assert uploads == [(str(path), "test-bucket", f"data/raw/{builder.REFERENCE_FILENAME}")]
+
+
+def test_selective_upload_rejects_excluded_kicker_week_even_with_27_ranks(tmp_path, monkeypatch):
+    from src.data.release import DataReleaseError
+
+    path = tmp_path / "reference.parquet"
+    monkeypatch.setattr(builder, "reference_path", lambda: path)
+    monkeypatch.setattr(builder, "POSITIONS", ["K"])
+    monkeypatch.setattr(builder, "ROLLING_ORIGIN_TEST_SEASONS", [2023, 2024])
+    slate = pd.MultiIndex.from_product(
+        [range(1, 19), range(1, 28)], names=["week", "reference_rank"]
+    ).to_frame(index=False)
+    slate = slate.assign(
+        player_id=slate.reference_rank.astype(str),
+        position="K",
+        reference_version=REFERENCE_VERSION,
+    )
+    slate.assign(season=2023).to_parquet(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(builder, "build_reference", lambda *a, **k: slate.assign(season=2024))
+    with pytest.raises(DataReleaseError, match="excluded ESPN K 2023 W1"):
+        builder.write_reference([2024], upload=True)
+    assert path.read_bytes() == before
 
 
 def test_loaders_receive_only_supported_seasons():
@@ -296,7 +350,7 @@ def test_missing_kicker_week_exception_never_accepts_a_short_slate(monkeypatch, 
             "reference_version": REFERENCE_VERSION,
         }
     )
-    with pytest.raises(DataReleaseError, match="Evaluation reference unavailable"):
+    with pytest.raises(DataReleaseError, match="Evaluation reference"):
         builder._validate_coverage(pd.concat([data, short]), [season])
 
 

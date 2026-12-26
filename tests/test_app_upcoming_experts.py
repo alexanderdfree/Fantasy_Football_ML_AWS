@@ -87,6 +87,31 @@ class TestApplyUpcomingExperts:
 
 
 class TestFetchWrappers:
+    def test_live_rotowire_refresh_uses_only_the_live_cache(self, monkeypatch, tmp_path):
+        from src.data.release import DataReleaseError, assert_source_fetch_allowed
+
+        monkeypatch.setenv("FF_DATA_RELEASE", "a" * 64)
+        live = tmp_path / "live"
+        monkeypatch.setattr(uw, "CACHE_DIR", str(live))
+
+        def refresh(seasons, *, weeks, force_refresh):
+            assert force_refresh
+            assert_source_fetch_allowed(live / "week.parquet")
+            with pytest.raises(DataReleaseError):
+                assert_source_fetch_allowed(tmp_path / "historical" / "season.parquet")
+            return _rotowire_raw()
+
+        _, forecasts, _ = uw._fetch_upcoming_expert_frames(
+            2026,
+            1,
+            nflcom_loader=lambda *a, **k: None,
+            rotowire_loader=refresh,
+            espn_loader=lambda *a, **k: None,
+        )
+        pd.testing.assert_frame_equal(forecasts, _rotowire_raw())
+        with pytest.raises(DataReleaseError):
+            assert_source_fetch_allowed(live / "week.parquet")
+
     def test_unverified_current_nflcom_archive_is_not_requested(self, monkeypatch):
         monkeypatch.delenv("FF_UPCOMING_NFLCOM", raising=False)
 

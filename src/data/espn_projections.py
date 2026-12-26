@@ -20,7 +20,8 @@ import pandas as pd
 from src.config import CACHE_DIR
 from src.data import espn_live, nfl_source
 from src.data.cache_io import atomic_write_parquet
-from src.data.expert_sources import score_offensive_projections
+from src.data.expert_sources import NoProjectionRows, score_offensive_projections
+from src.data.release import assert_source_fetch_allowed
 from src.shared.aggregate_targets import (
     DST_TARGETS,
     K_TARGETS,
@@ -217,11 +218,14 @@ def load_espn_projections(
         path = Path(cache_dir) / f"espn_projections_v2_{season}.parquet"
         if path.exists() and not force_refresh:
             return pd.read_parquet(path)
+        assert_source_fetch_allowed(path)
         frame = _normalize_season(
             reader(espn_live._fantasy_projections_url(season, 1), headers=headers), season
         )
         if frame.empty:
-            raise RuntimeError(f"No ESPN projections for {season}; not caching an empty response")
+            raise NoProjectionRows(
+                f"No ESPN projections for {season}; not caching an empty response"
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_parquet(frame, path)
         return frame

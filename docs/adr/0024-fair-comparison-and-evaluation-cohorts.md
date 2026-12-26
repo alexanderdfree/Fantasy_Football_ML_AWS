@@ -168,7 +168,9 @@ Raw archives remain readable for provenance diagnostics.
 The [release producer](../../src/data/release.py) builds the reference for
 every configured rolling origin (2022–2025) and seals it with the raw inputs.
 Request one season at a time so the release also contains the exact single-season
-RotoWire cache used for offline dashboard replay. Before replacing the artifact,
+RotoWire cache used for offline dashboard replay. Multi-year analyses can
+combine complete matching seasonal caches in memory. Missing historical
+caches in a pinned release cannot trigger a fresh pull. Before replacing the artifact,
 require 24 distinct current-recipe ranks in every regular-season position-week.
 Two ESPN limitations are allowed at build time and remain visible to grading.
 

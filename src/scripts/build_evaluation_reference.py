@@ -15,7 +15,11 @@ import pandas as pd
 
 from src.config import POSITIONS, ROLLING_ORIGIN_TEST_SEASONS
 from src.data.espn_projections import ESPN_EXCLUDED_WEEKS, load_espn_with_gsis_id
-from src.data.expert_sources import load_sleeper_with_gsis_id, project_expert_comparison
+from src.data.expert_sources import (
+    NoProjectionRows,
+    load_sleeper_with_gsis_id,
+    project_expert_comparison,
+)
 from src.shared.evaluation_cohorts import (
     KEYS,
     REFERENCE_FILENAME,
@@ -34,7 +38,13 @@ def _rank_season(season, loaders, *, require_coverage):
     # to replay the historical dashboard from a sealed release.
     raw = {}
     for source, load in loaders.items():
-        forecasts = load([season])
+        try:
+            forecasts = load([season])
+        except NoProjectionRows as exc:
+            if require_coverage:
+                raise DataReleaseError(f"Incomplete {source} fetch for {season}") from exc
+            print(f"Skipping {source} {season}: {exc}")
+            continue
         # A partial fetch cannot silently narrow the slate.
         if (
             forecasts is None
@@ -108,6 +118,13 @@ def build_reference(
 def _validate_coverage(frame, seasons):
     """Refuse unexpected holes before replacing any part of the reference."""
     from src.data.release import DataReleaseError
+
+    # Selective uploads retain other seasons without re-running their loaders.
+    # A contaminated archive can have 24 ranks even in an excluded week.
+    kickers = frame[frame["position"].eq("K") & frame["reference_version"].eq(REFERENCE_VERSION)]
+    for year, week in ESPN_EXCLUDED_WEEKS:
+        if (kickers["season"].eq(year) & kickers["week"].eq(week)).any():
+            raise DataReleaseError(f"Evaluation reference contains excluded ESPN K {year} W{week}")
 
     failures = []
     for year in seasons:

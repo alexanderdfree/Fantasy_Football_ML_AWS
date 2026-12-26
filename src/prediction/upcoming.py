@@ -592,9 +592,10 @@ def _fetch_upcoming_expert_frames(
         nfl = core._load_expert(
             "nflcom", nflcom_loader or load_nflcom_with_gsis_id, [season], **kwargs
         )
-    rw = core._load_expert(
-        "rotowire", rotowire_loader or load_sleeper_with_gsis_id, [season], **kwargs
-    )
+    with live_source_cache(CACHE_DIR):
+        rw = core._load_expert(
+            "rotowire", rotowire_loader or load_sleeper_with_gsis_id, [season], **kwargs
+        )
     espn = core._load_expert(
         "espn",
         espn_loader or espn_live.fetch_fantasy_projections,
