@@ -300,6 +300,42 @@ def test_ambiguous_same_name_and_birthday_remains_unresolved(sources):
     assert frame.attrs["source_metadata"]["unresolved_players"][0]["reason"] == "ambiguous_identity"
 
 
+@pytest.mark.parametrize("birthday", ["2002-01-21", None])
+@pytest.mark.parametrize(
+    ("espn_id", "reason"),
+    [
+        (4431346.0, "ambiguous_identity"),
+        ("123", "conflicting_espn_identity"),
+        ("not-a-number", "conflicting_espn_identity"),
+    ],
+)
+def test_weekly_id_conflict_survives_birthday_filter(sources, birthday, espn_id, reason):
+    _, reference = sources
+    other = reference.assign(player_id="00-0099999", espn_id=espn_id, birth_date=birthday)
+    verify = Mock(side_effect=AssertionError("Identity conflicts cannot establish exclusion"))
+    frame = espn_live.fetch_active_rosters(
+        {"9": "GB"},
+        season=2026,
+        week=1,
+        rosters_df=pd.concat([reference, other], ignore_index=True),
+        official_roster_verifier=SimpleNamespace(verify_inactive_identity=verify),
+    )
+    assert frame.empty
+    assert frame.attrs["recovered_ids"] == {}
+    metadata = frame.attrs["source_metadata"]
+    assert metadata["status"] == "partial"
+    assert metadata["unresolved_players"][0]["reason"] == reason
+    assert metadata["verified_exclusions"] == []
+    verify.assert_not_called()
+
+
+def test_birthday_still_disambiguates_namesakes_without_weekly_id_evidence(sources):
+    _, reference = sources
+    other = reference.assign(player_id="00-0099999", birth_date="2002-01-21")
+    frame = fetch(pd.concat([other, reference], ignore_index=True))
+    assert frame.attrs["recovered_ids"] == {"4431346": "00-0040598"}
+
+
 @pytest.mark.parametrize("status", ["EXE", "INA", "RES", "UNKNOWN"])
 def test_fallback_cannot_turn_uncertain_eligibility_into_active_player(sources, status):
     _, reference = sources

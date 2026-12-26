@@ -65,10 +65,17 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
     if player.get("crosswalk_name"):
         query_names.add(name_key(player["crosswalk_name"]))
     candidates = []
+    explicit_ids = set()
     for row in group.to_dict("records"):
         if not (query_names & _names(row)):
             continue
         espn = pd.to_numeric(row.get("espn_id"), errors="coerce")
+        # A missing or different birthday prevents active recovery, but cannot
+        # erase a weekly ID binding and let a namesake claim that identity.
+        if player_id(row.get("espn_id")) is not None:
+            if pd.isna(espn) or espn <= 0 or espn % 1 or str(int(espn)) != player["espn_id"]:
+                return None, "conflicting_espn_identity"
+            explicit_ids.add(row["player_id"])
         row_birthday = _birth_date(row.get("birth_date"))
         if row_birthday is None or birthday is None:
             continue
@@ -78,12 +85,12 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
             row.get("status") in {"DEV", "CUT"} and pd.notna(espn)
         ):
             continue
-        if pd.notna(espn) and (espn % 1 or str(int(espn)) != player["espn_id"]):
-            return None, "conflicting_espn_identity"
         candidates.append(row)
     identities = {row["player_id"] for row in candidates}
-    if len(identities) != 1:
-        return None, "ambiguous_identity" if identities else "unmatched_identity"
+    if len(identities | explicit_ids) > 1:
+        return None, "ambiguous_identity"
+    if not identities:
+        return None, "unmatched_identity"
     pid = next(iter(identities))
     # An exempt/reserve player can remain in ESPN's offense group. A fallback
     # requires corroborated active eligibility; don't silently add that player.
