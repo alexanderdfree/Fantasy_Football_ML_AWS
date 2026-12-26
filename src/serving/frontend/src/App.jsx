@@ -11,7 +11,7 @@ import { fetchJSON } from "./api.js";
 import { contract } from "./api-contract.js";
 import { applyChartTheme } from "./lib/chartTheme.js";
 import { Header } from "./Header.jsx";
-import { Navigation, PageLink, PageIcon } from "./Navigation.jsx";
+import { Navigation, PageLink, PageIcon, hashForView } from "./Navigation.jsx";
 import { PlayerModal } from "./PlayerModal.jsx";
 import { NextWeekView } from "./views/NextWeek.jsx";
 import { SeasonLeadersView } from "./views/SeasonLeaders.jsx";
@@ -91,11 +91,6 @@ function viewFromHash(hash) {
     if (hash.startsWith("#wiki:") || hash === "#wiki") return "wiki";
     const v = hash.slice(1);
     return PAGES.has(v) ? v : "homepage";
-}
-
-function hashForView(view) {
-    if (view === "homepage") return "";
-    return `#${view}`;
 }
 
 export function App() {
