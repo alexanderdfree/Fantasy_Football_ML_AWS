@@ -93,6 +93,7 @@
     --radius-lg: 12px;
     --radius-pill: 20px;
     --shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+    --content-max: 1400px;
 }
 
 /* ---- OLED "pitch black" night mode (html[data-theme="oled"]) — pure-black
