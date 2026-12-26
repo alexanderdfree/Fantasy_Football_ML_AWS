@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from io import BytesIO
 from unittest.mock import MagicMock
 
 import pytest
@@ -144,6 +145,33 @@ def test_run_batch_entry_resume_skips_completed_cells(batch_env, monkeypatch):
 
     assert ran == ["TE-baseline-123", "TE-nn_dropout=0-123"]
     assert s3.put_object.call_count == 2
+
+
+def test_campaign_resume_rechecks_cell_contents_and_ownership(batch_env, monkeypatch):
+    monkeypatch.setenv("FF_CAMPAIGN_ID", "smoke")
+    monkeypatch.setenv("FF_CAMPAIGN_MANIFEST_ID", "a" * 64)
+    monkeypatch.setenv("FF_CAMPAIGN_STEP", "paired")
+    monkeypatch.setattr("src.tuning.ab_harness.run_cell", _ok_result)
+    initial = _fake_s3()
+    monkeypatch.setattr("boto3.client", lambda *a, **k: initial)
+    ab_batch.run_batch_entry("TE")
+    files = {c.kwargs["Key"]: c.kwargs for c in initial.put_object.call_args_list}
+    intact, damaged, foreign, misplaced = files
+    files[damaged]["Body"] = b'{"ok":true}'
+    files[foreign]["Metadata"]["manifest"] = "b" * 64
+    files[misplaced] = files[intact]
+    resumed = _fake_s3(existing_keys=files)
+    resumed.get_object.side_effect = lambda Bucket, Key: {
+        "Body": BytesIO(files[Key]["Body"]),
+        "Metadata": files[Key]["Metadata"],
+    }
+    monkeypatch.setattr("boto3.client", lambda *a, **k: resumed)
+    ab_batch.run_batch_entry("TE")
+    assert {c.kwargs["Key"] for c in resumed.put_object.call_args_list} == {
+        damaged,
+        foreign,
+        misplaced,
+    }
 
 
 def test_run_batch_entry_uploads_failure_and_exits_nonzero(batch_env, monkeypatch):

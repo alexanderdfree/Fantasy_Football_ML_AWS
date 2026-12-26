@@ -84,15 +84,17 @@ def collect_pos_config(pos):
     return cfg
 
 
-def score_single_split(position, *, significance=False):
+def score_single_split(position, *, significance=False, context=None):
     """Train and summarize one position identically in-process and in a worker."""
     from src.shared.registry import get_runner
     from src.shared.utils import seed_everything
     from src.training.context import RunContext, use_context
 
-    seed_everything(42)
-    with use_context(RunContext.defaults()):
-        result = get_runner(position)()
+    execution = context or RunContext.defaults()
+    seed_everything(execution.seed)
+    with use_context(execution):
+        runner = get_runner(position)
+        result = runner(seed=execution.seed) if context is not None else runner()
     summary = summarize_pipeline_result(position, result)
     if significance:
         block = _significance_block(result)
