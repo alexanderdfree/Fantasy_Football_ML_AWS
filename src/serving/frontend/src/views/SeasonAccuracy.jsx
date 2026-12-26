@@ -81,7 +81,7 @@ function validReport(data, scoring) {
 // A game can have graded model forecasts and no eligible expert projection.
 function expertGame(game, source) {
     const counts = game.experts?.[source];
-    if (!validCounts(counts) || (counts.projected && !pregame(game))) return null;
+    if (!validCounts(counts) || counts.projected > game.projected || (counts.projected && !pregame(game))) return null;
     let status = game.status;
     if (counts.n) status = "graded";
     else if (counts.projected) status = game.status === "pending_results" ? "pending_results" : "no_matches";
@@ -95,7 +95,7 @@ function selectedReport(data, source, position) {
         const row = byPosition[position];
         if (source === "models") return { n: row.n, projected: row.projected, series: row.models };
         const stats = row.experts?.[source];
-        if (!validCounts(stats) || !validMetrics(stats, stats.n)) return null;
+        if (!validCounts(stats) || stats.projected > row.projected || !validMetrics(stats, stats.n)) return null;
         return { n: stats.n, projected: stats.projected, series: { [source]: stats } };
     };
     const summary = scores(data.summary);
@@ -271,7 +271,7 @@ function SeasonReport({ report, source, metric, scoring, asOf, theme }) {
                         {source === "espn"
                             ? "ESPN projections are graded against ESPN’s official fantasy points."
                             : "Sleeper projections from RotoWire are graded on nine matching offensive stats."}
-                        {" "}Each source covers different players and scoring rules, so use these scores to track one source over time.
+                        {" "}Player coverage and scoring rules vary by source. Track each source separately over time.
                     </p>
                 )}
                 <p>{explanation} Lower is better. Positive bias means forecasts ran high.</p>
@@ -305,7 +305,7 @@ function SeasonReport({ report, source, metric, scoring, asOf, theme }) {
                 <span>Select a week for publication times and coverage by game.</span>
             </div>
             <div className="table-container">
-                <table id="season-weeks" aria-label={`Weekly ${metric.toUpperCase()} in fantasy points`}>
+                <table id="season-weeks" data-source={source} aria-label={`Weekly ${metric.toUpperCase()} in fantasy points`}>
                     <thead>
                         <tr>
                             <th>Week</th><th>Games graded</th><th>Graded / projected</th>
@@ -329,7 +329,12 @@ function SeasonReport({ report, source, metric, scoring, asOf, theme }) {
                 ) : (
                     <>
                         <p>ESPN and Sleeper cover quarterbacks, running backs, wide receivers and tight ends. The player-week count follows the position filter. Game counts cover all four positions.</p>
-                        {source === "sleeper" && <p>Two early Week 1 publications are excluded because their scoring could not be verified against the same nine stats.</p>}
+                        <p>We count forecasts with a value in all three scoring formats and exclude all-zero placeholders. A forecast needs a matching result in all three formats to receive a grade.</p>
+                        {source === "espn" ? (
+                            <p>Results use ESPN’s Full PPR total. We subtract half a point per reception for Half PPR and a full point per reception for Standard.</p>
+                        ) : (
+                            <p>Sleeper totals include passing, rushing and receiving yards and touchdowns, interceptions, receptions and fumbles lost. We exclude two early Week 1 publications because we could not verify that they used the same nine stats.</p>
+                        )}
                     </>
                 )}
                 <p>Projected counts include eligible forecasts for completed games. Missing results stay ungraded. Dashes indicate unavailable data.</p>
