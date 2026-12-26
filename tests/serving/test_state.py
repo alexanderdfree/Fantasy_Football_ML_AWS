@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -76,6 +77,8 @@ def _write_generation(directory, cache, *, snapshot=None):
             "position_details",
         )
     }
+    if "comparison_snapshot" in cache:
+        payload["comparison_snapshot"] = cache["comparison_snapshot"]
     files = {
         "predictions.parquet": parquet.getvalue(),
         "metrics.json": json.dumps(payload).encode(),
@@ -606,6 +609,50 @@ def test_snapshot_etag_hashes_once_and_conditional_requests_still_verify(tmp_pat
     assert client.get("/api/snapshot", headers=headers).status_code == 404
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/api/metrics", "/api/teams", "/api/comparison", "/api/predictions?position=ALL"],
+)
+def test_cold_request_pins_background_publication(tmp_path, monkeypatch, path):
+    generation = _write_generation(tmp_path, dict(_cache(1), comparison_snapshot={"value": 1}))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    owner = state.ServingState()
+    app = create_app(serving_state=owner, config={"ALLOW_RUNTIME_INFERENCE": False})
+
+    def prewarm():
+        with app.app_context():
+            core._ensure_metrics()
+            assert state.current_snapshot() is None
+
+    @app.before_request
+    def publish_after_capture():
+        # The initial capture was empty, but the warm-up thread wins the lock
+        # before the route reaches _ensure_metrics.
+        assert state.current_snapshot() is None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(prewarm).result()
+        assert state.current_snapshot() is None
+        assert owner.snapshots.current().generation == generation
+
+    response = app.test_client().get(path)
+    assert response.status_code == 200
+    assert response.headers["X-FFP-Snapshot-Generation"] == generation
+    assert state.current_snapshot() is None
+
+
+def test_warm_advances_after_publication_and_rechecks_revocation(tmp_path, monkeypatch):
+    first = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+    client = app.test_client()
+    assert client.get("/warm").get_json()["fingerprint"] == first[:12]
+    newer = _write_generation(tmp_path, _cache(2))
+    assert client.get("/warm").get_json()["fingerprint"] == newer[:12]
+    assert client.get("/warm").headers["X-FFP-Snapshot-Generation"] == newer
+    serving_snapshot.invalidate_generation(tmp_path, newer)
+    assert client.get("/warm").status_code == 503
+
+
 def test_default_prediction_body_is_private_to_the_captured_generation(tmp_path, monkeypatch):
     from src.serving import routes
 
@@ -628,6 +675,8 @@ def test_default_prediction_body_is_private_to_the_captured_generation(tmp_path,
     assert again.data == original.data and again.content_type == original.content_type
     assert again.headers["X-FFP-Snapshot-Generation"] == first
     assert again.headers["X-FFP-Contract-Version"] == "1.0"
+    for sort_key in ("actual", "fantasy_points"):
+        assert client.get(url + "?sort=" + sort_key).data == original.data
     assert calls == [2]
     for query in (
         "position=QB",

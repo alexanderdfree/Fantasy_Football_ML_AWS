@@ -30,6 +30,7 @@ SERVING_TASK_SIZES = {
     "0.5vCPU-2GiB": ("512", "2048"),
 }
 
+
 def _registration_fields(task):
     """Drop describe-only fields before registering either a code or data rollout."""
     return {name: copy.deepcopy(value) for name, value in task.items() if name not in READ_ONLY}

@@ -125,7 +125,7 @@ def api_predictions():
         and week == "ALL"
         and not search
         and scoring == "ppr"
-        and sort_by == "fantasy_points"
+        and sort_by in {"actual", "fantasy_points"}
         and order == "desc"
         and snapshot is not None
         and snapshot.cache.get("snapshot_generation")
