@@ -2,7 +2,10 @@
 
 The analysis package is deliberately excluded from the production Docker image,
 so serving cannot import the offline comparison scripts. This module carries the
-small projection helpers needed by the live Season Leaders surface.
+projection helpers shared by offline comparisons and the live Season Leaders
+surface. Sleeper's projections come from RotoWire, a single expert. Sleeper
+does not document whether historical projections are kickoff snapshots or
+later backfills.
 """
 
 from __future__ import annotations

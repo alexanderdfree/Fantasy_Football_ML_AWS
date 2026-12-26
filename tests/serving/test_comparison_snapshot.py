@@ -8,10 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.artifacts import serving_snapshot
-from src.serving import comparison, core, state
+from src.artifacts import serving_snapshot, snapshot_runtime
+from src.artifacts import snapshot_state as state
+from src.prediction import comparison
+from src.prediction.comparison_snapshot import build_comparison_snapshot
 from src.serving.app import create_app
-from src.serving.comparison_snapshot import build_comparison_snapshot
+from src.serving.state import core
 from src.shared.evaluation_cohorts import REFERENCE_VERSION
 from tests.test_comparison_paired import records
 
@@ -34,7 +36,6 @@ def _owner(frame, block):
             "metrics_by_format": metrics,
             "comparison_snapshot": block,
         },
-        publish_remote=False,
     )
 
 
@@ -74,7 +75,7 @@ def test_published_comparison_never_reads_raw_references_or_recomputes(monkeypat
 def test_comparison_persists_and_hydrates_without_raw_reference_files(tmp_path, monkeypatch):
     frame = records()
     block = build_comparison_snapshot(frame, reference=_reference(frame))
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("f" * 64, []))
     owner = _owner(frame, block)
     owner.cache["prediction_inputs_fingerprint"] = "f" * 64
@@ -120,7 +121,8 @@ def test_builder_persists_comparison_after_reference_and_before_publication(
 
     from src.artifacts import model_sync, serving_snapshot
     from src.data.providers import snapshot as providers
-    from src.scripts import build_evaluation_reference, build_serving_cache
+    from src.prediction import build_snapshot as build_serving_cache
+    from src.scripts import build_evaluation_reference
     from src.shared import evaluation_cohorts
 
     monkeypatch.setenv("FF_MODEL_S3_BUCKET", "fixture-bucket")
@@ -142,7 +144,7 @@ def test_builder_persists_comparison_after_reference_and_before_publication(
         "sync_models_from_s3",
         lambda: {"positions": [{"pos": pos, "key": key} for pos, _, key in generations]},
     )
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(providers, "assert_snapshot_sources_complete", lambda: None)
     frame = pd.concat(
         [records().assign(position=position) for position in positions], ignore_index=True
@@ -194,8 +196,8 @@ def test_final_cache_commit_is_required_before_remote_publication(tmp_path, monk
     from src.artifacts import model_sync
     from src.data.providers import snapshot as providers
     from src.orchestration import datasets
-    from src.scripts import build_serving_cache
-    from src.serving import comparison_snapshot
+    from src.prediction import build_snapshot as build_serving_cache
+    from src.prediction import comparison_snapshot
     from src.shared import evaluation_cohorts
     from tests.artifacts.test_serving_snapshot import MemoryS3, publish
     from tests.serving.test_state import _cache
@@ -228,7 +230,7 @@ def test_final_cache_commit_is_required_before_remote_publication(tmp_path, monk
             ]
         },
     )
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(providers, "assert_snapshot_sources_complete", lambda: None)
     monkeypatch.setattr(evaluation_cohorts, "load_reference", lambda **kwargs: None)
     monkeypatch.setattr(

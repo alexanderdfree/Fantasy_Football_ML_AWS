@@ -217,7 +217,7 @@ def test_native_forecasts_cannot_change_shared_comparison_errors(monkeypatch, po
 
 
 def test_offense_group_grades_the_same_sources_and_rows_as_the_comparison_tab(monkeypatch):
-    from src.serving.comparison import comparison_tables
+    from src.prediction.comparison import comparison_tables
 
     data = records(positions=("WR",), weeks=(1, 2), players=30)
     data.loc[0, comparison_column("espn")] = np.nan

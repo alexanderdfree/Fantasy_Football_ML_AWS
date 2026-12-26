@@ -45,10 +45,11 @@ def test_actual_history_sync_request_is_allowed_by_serving_task_policy(monkeypat
 
 
 def test_alb_probe_excludes_a_live_but_not_ready_worker(monkeypatch, tmp_path):
-    from src.serving import core, state
+    from src.artifacts import snapshot_runtime
+    from src.artifacts import snapshot_state as state
     from src.serving.app import create_app
 
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "empty-cache"))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "empty-cache"))
     application = create_app(
         serving_state=state.ServingState(), config={"ALLOW_RUNTIME_INFERENCE": False}
     )

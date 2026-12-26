@@ -294,7 +294,7 @@ def test_local_concurrent_writers_keep_complete_generations(tmp_path, monkeypatc
         assert snapshots.read_generation(root, directory.name)[1] == expected
 
 
-def test_schema9_revocation_blocks_sync_upload_and_delayed_reads(tmp_path, monkeypatch):
+def test_revocation_blocks_sync_upload_and_delayed_reads(tmp_path, monkeypatch):
     s3 = MemoryS3()
     pointer = publish(s3, tmp_path, "old")
     root = tmp_path / "local"
@@ -335,19 +335,6 @@ def test_revocation_during_verified_read_is_rejected(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="invalidated during read"):
         snapshots.read_generation(root)
     assert revoked == [True]
-
-
-def test_legacy_cache_transport_cannot_replace_schema9_pointer(tmp_path):
-    from src.shared import prediction_cache
-
-    source = cache_directory(tmp_path, "source")
-    root = tmp_path / "local"
-    payload = {name: (source / name).read_bytes() for name in snapshots.FILES}
-    current = snapshots.publish_local(root, payload)
-    legacy = prediction_cache.publish_generation(root, payload)
-    assert legacy.parent.parent == root / "legacy-v1"
-    assert snapshots.read_generation(root) == (current, payload)
-    assert prediction_cache.read_generation(root) == (legacy, payload)
 
 
 @pytest.mark.parametrize("pointer", [None, [], {"schema_version": True, "generation": "a" * 64}])

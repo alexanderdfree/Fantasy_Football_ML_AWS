@@ -78,9 +78,13 @@ deployments; installing/upgrading infrastructure is explicit.
 - [Infrastructure](../../infra/maintenance/template.yaml)
 - [Workers](../../src/maintenance/worker.py)
 - [Control and verification](../../src/maintenance/control.py)
-- [Historical producer](../../src/data/maintenance_build.py)
+- [Historical producer](../../src/data/build.py)
 
 ## Changelog
+
+- **2026-12-26** — Local builds, CI and weekly maintenance use `src.data.build`.
+  It captures providers and checks weekly roster granularity before building
+  features from the loader's cached inputs. Publication stays separate.
 
 - **2026-09-11** — Consolidate with ADR-0027: canonical staged snapshots, v3 model
   manifests, durable deployment recovery, generation-aware rollout and bounded

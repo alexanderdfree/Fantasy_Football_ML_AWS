@@ -8,15 +8,11 @@ instances; assert actual route behavior and explicit state ownership.
 from __future__ import annotations
 
 import runpy
-import sys
 import warnings
-from pathlib import Path
 
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+from src.artifacts.snapshot_state import DEFAULT_STATE
 
 pytestmark = pytest.mark.unit
 
@@ -36,7 +32,7 @@ def test_main_entrypoint_serves_complete_composed_app(monkeypatch):
 
     # This exercises a cold application entrypoint, independently of a prior
     # serving test's deliberately degraded default-owner cache.
-    monkeypatch.setattr(app_module._default_state, "cache", {})
+    monkeypatch.setattr(DEFAULT_STATE, "cache", {})
 
     captured = {}
 
@@ -69,7 +65,7 @@ def test_main_entrypoint_serves_complete_composed_app(monkeypatch):
     }
     assert rules == expected
     assert len(rules) > 10
-    assert served.extensions["ffp_state"] is app_module._default_state
+    assert served.extensions["ffp_state"] is DEFAULT_STATE
     with served.test_client() as client:
         response = client.get("/health")
     assert response.status_code == 200

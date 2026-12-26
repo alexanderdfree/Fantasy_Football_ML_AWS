@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.serving import espn_projections as mod
+from src.data import espn_projections as mod
 
 pytestmark = pytest.mark.unit
 

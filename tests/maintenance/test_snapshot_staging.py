@@ -6,7 +6,7 @@ import boto3
 import pandas as pd
 import pytest
 
-from src.artifacts import model_sync, serving_snapshot, snapshot_state
+from src.artifacts import model_sync, serving_snapshot, snapshot_runtime, snapshot_state
 from src.data.providers import snapshot as providers
 from src.orchestration import datasets
 from src.prediction import build_snapshot, comparison_snapshot, historical
@@ -37,7 +37,7 @@ def builder(monkeypatch, tmp_path):
         "sync_models_from_s3",
         lambda: {"positions": [{"pos": p, "key": v["artifact"]["key"]} for p, v in pins.items()]},
     )
-    owner = snapshot_state.ServingState(publish_remote=False)
+    owner = snapshot_state.ServingState()
     monkeypatch.setattr(snapshot_state, "ServingState", lambda **kw: owner)
     rows = pd.DataFrame(
         [
@@ -52,7 +52,7 @@ def builder(monkeypatch, tmp_path):
     monkeypatch.setattr(evaluation_cohorts, "load_reference", lambda **kw: pd.DataFrame())
     monkeypatch.setattr(comparison_snapshot, "build_comparison_snapshot", lambda *a, **kw: {})
     cache = tmp_path / "cache"
-    monkeypatch.setattr(historical, "_PREDICTIONS_CACHE_DIR", cache)
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", cache)
     monkeypatch.setattr(
         historical,
         "_persist_cache_to_disk",

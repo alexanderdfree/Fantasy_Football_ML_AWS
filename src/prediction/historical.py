@@ -1,8 +1,7 @@
 """Offline historical prediction, metadata and cache generation.
 
 The builder owns data loading and inference and uses HTTP-independent snapshot
-state. Full local installs retain src.serving.core as a compatibility import;
-production HTTP workers use the separate artifact reader instead.
+state. Production HTTP workers use the shared artifact reader directly.
 """
 
 import hashlib
@@ -13,7 +12,6 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
@@ -24,10 +22,10 @@ import src.dst.data as dst_data
 import src.dst.features as dst_features
 import src.k.data as k_data
 import src.k.features as k_features
-from src.artifacts import serving_snapshot
+from src.artifacts import serving_snapshot, snapshot_runtime
 from src.artifacts import snapshot_state as app_pkg
+from src.artifacts.model_sync import refresh_sentinel_mtime
 from src.artifacts.position_metadata import _ALL_POSITIONS, _ALL_TARGETS, _APPENDED_POSITIONS
-from src.artifacts.serving_snapshot import CACHE_SCHEMA_VERSION as _PREDICTIONS_CACHE_SCHEMA_VERSION
 from src.config import (
     CACHE_DIR,
     SCORING_HALF_PPR,
@@ -44,9 +42,9 @@ from src.contracts.serialization import (
     _VALID_SCORING,
     _actual_col,
     _pred_col,
-    _records_to_player_rows,
     _safe_num,
 )
+from src.data.cache_io import cache_signature
 from src.data.espn_projections import load_espn_with_gsis_id, project_espn_to_fantasy
 from src.data.expert_sources import (
     load_sleeper_with_gsis_id,
@@ -54,23 +52,18 @@ from src.data.expert_sources import (
     project_nflcom_to_fantasy,
     score_offensive_projections,
 )
-from src.data.external_sources import _seasons_cache_signature
 from src.data.loader import compute_fantasy_points
 from src.data.nflcom_loader import load_nflcom_with_gsis_id
 from src.data.providers.snapshot import live_provider_sources
 from src.data.release import SEAL_NAME as DATA_RELEASE_SEAL_NAME
+from src.evaluation.metrics import compute_metrics
 from src.shared.aggregate_targets import (
     DST_TARGETS,
     POSITION_TARGET_MAP,
     predictions_to_fantasy_points,
 )
 from src.shared.comparison_scoring import score_actual_components, score_forecast_components
-from src.shared.evaluation import compute_metrics
 from src.shared.evaluation_cohorts import PRIOR_IMPORTANCE_COLUMN, prior_season_importance
-from src.shared.model_sync import (
-    refresh_sentinel_mtime,
-    upload_predictions_cache_to_s3,  # noqa: F401 — legacy import compatibility; remote publication is offline
-)
 from src.shared.registry import INFERENCE_REGISTRY as POSITION_REGISTRY
 
 
@@ -348,9 +341,10 @@ def _apply_position_models(
     else:
         raise ValueError(f"Unknown model position: {pos!r}")
     pos = canonical_position
+    cache = app_pkg.current_cache()
     reg = POSITION_REGISTRY[pos]
     if kick_history is None and pos == "K":
-        kick_history = app_pkg._cache.get("k_kicks_df")
+        kick_history = cache.get("k_kicks_df")
     if (
         opponent_weekly is None
         and reg.get("opp_attn_kind") == "offense"
@@ -396,8 +390,8 @@ def _apply_position_models(
                 "reason": str(error),
             }
     index = prediction.frame.index
-    with app_pkg._results_write_lock:
-        errors = app_pkg._cache.setdefault("position_load_errors", {})
+    with app_pkg.current_state().results_write_lock:
+        errors = cache.setdefault("position_load_errors", {})
         for key in list(errors):
             if key == pos or key.startswith(f"{pos}_"):
                 errors.pop(key)
@@ -443,9 +437,9 @@ def _apply_position_models(
                 results.loc[index, f"actual_{target}"] = prediction.frame[target].to_numpy(
                     dtype=np.float32
                 )
-        app_pkg._cache.setdefault("position_details", {})[pos] = prediction.details
-        app_pkg._cache.setdefault("model_bundle_ids", {})[pos] = prediction.bundle_ids
-        app_pkg._cache.setdefault("model_metadata", {})[pos] = model_metadata
+        cache.setdefault("position_details", {})[pos] = prediction.details
+        cache.setdefault("model_bundle_ids", {})[pos] = prediction.bundle_ids
+        cache.setdefault("model_metadata", {})[pos] = model_metadata
     for key, error in prediction.errors.items():
         print(f"[prediction] {key}: {error}")
 
@@ -456,29 +450,30 @@ def _artifact_only():
 
 def _ensure_base_data():
     """Load splits + build empty results frame. Idempotent. No model loads."""
-    _discard_invalidated_generation()
+    snapshot_runtime._discard_invalidated_generation()
     if app_pkg.current_snapshot() is not None:
         return
     if _artifact_only():
         _ensure_metrics()
         return
-    if app_pkg._cache.get("base_loaded"):
+    cache = app_pkg.current_cache()
+    if cache.get("base_loaded"):
         return
-    with app_pkg._cache_lock:
+    with app_pkg.current_state().cache_lock:
         # Re-check under lock: another thread may have populated between our
         # fast-path check and lock acquisition.
-        if app_pkg._cache.get("base_loaded") or "results" in app_pkg._cache:
+        if cache.get("base_loaded") or "results" in cache:
             return
         try:
-            app_pkg._cache["prediction_inputs_fingerprint"] = _compute_models_fingerprint()[0]
+            cache["prediction_inputs_fingerprint"] = _compute_models_fingerprint()[0]
             _load_base_data_locked()
         except Exception:
             # Shared split/K/DST initialization precedes per-position error
             # bookkeeping. Preserve the failure state while the original
             # exception propagates to request/prewarm diagnostics.
-            app_pkg._cache["base_load_error"] = "Shared data initialization failed"
+            cache["base_load_error"] = "Shared data initialization failed"
             raise
-        app_pkg._cache.pop("base_load_error", None)
+        cache.pop("base_load_error", None)
 
 
 def _load_reg(path):
@@ -674,81 +669,50 @@ def _load_base_data_locked():
 
     _apply_expert_predictions(results)
 
-    app_pkg._cache["splits"] = _build_splits_dict(
+    cache = app_pkg.current_cache()
+    cache["splits"] = _build_splits_dict(
         train, val, test, (k_train, k_val, k_test), (dst_train, dst_val, dst_test)
     )
     # K's attention NN needs the raw per-kick records to build nested history
     # at inference — stash here so _apply_position_models can reach it.
-    app_pkg._cache["k_kicks_df"] = k_kicks_df
-    app_pkg._cache["results"] = results
-    app_pkg._cache["positions_loaded"] = set()
-    app_pkg._cache["base_loaded"] = True
+    cache["k_kicks_df"] = k_kicks_df
+    cache["results"] = results
+    cache["positions_loaded"] = set()
+    cache["base_loaded"] = True
 
 
-def _refresh_k_data_locked():
-    """Re-derive K's split + per-kick records from current on-disk data.
+def _refresh_special_teams_locked(pos):
+    """Rebuild live K/DST inputs after a model swap, keeping result rows aligned.
 
-    Called from ``_ensure_position_loaded``'s in-flight-refresh branch when K's
-    sentinel advances. Caller must hold ``_cache_lock``. Idempotent and
-    best-effort: a reload failure leaves the boot-cached K data in place (better
-    a slightly-stale tensor than a crashed refresh) and surfaces via the normal
-    ``_apply_position_models`` error path on the upcoming load.
-
-    The fresh ``k_test`` is reindexed onto the EXISTING K-row index in
-    ``_cache["results"]`` so ``_apply_position_models``' ``pos_index`` write still
-    lands on the right rows. If the fresh test frame's row count diverges from
-    the cached K rows (e.g. a mid-season PBP sync added kicker-weeks — rare; the
-    model-tarball poller and the splits refresh are separate paths), we refresh
-    only ``k_kicks_df`` (the nested-history source the finding is about) and keep
-    the existing split frame, because rebuilding the results row layout for one
-    position mid-flight would misalign every other position's cached rows.
+    On a row-count change, retain the aligned split. A fresh kicker model still
+    needs the new per-kick history independently of that split (#441).
     """
-    if "results" not in app_pkg._cache or "splits" not in app_pkg._cache:
+    cache = app_pkg.current_cache()
+    results = cache.get("results")
+    if results is None:
         return
     try:
-        k_train, k_val, k_test, k_kicks_df = _load_k_splits()
-    except Exception as e:  # noqa: BLE001 — refresh is best-effort
-        print(f"[K] data refresh failed: {e!r} — reusing boot-cached k_kicks_df/splits")
+        if pos == "K":
+            train, val, test, cache["k_kicks_df"] = _load_k_splits()
+        else:
+            train, val, test = _load_dst_splits()
+    except Exception as exc:
+        print(f"[{pos}] data refresh failed: {exc!r} — reusing cached inputs")
         return
-    # Refreshing the per-kick records is the core of the fix: the new model's
-    # nested-history tensor must be built from the data it was trained against.
-    app_pkg._cache["k_kicks_df"] = k_kicks_df
-    results = app_pkg._cache["results"]
-    existing_k_index = results.index[results["position"] == "K"]
-    if len(existing_k_index) == len(k_test):
-        k_test = k_test.copy()
-        k_test.index = existing_k_index
-        app_pkg._cache["splits"]["K"] = (k_train, k_val, k_test)
-    else:
-        # Row-count drift — keep the existing (correctly-indexed) split frame so
-        # the per-position write stays aligned; only the kicks_df is refreshed.
-        print(
-            f"[K] refreshed kicks_df but split row count changed "
-            f"({len(existing_k_index)} cached K rows vs {len(k_test)} fresh) — "
-            f"keeping existing split index to preserve results-row alignment"
-        )
+    existing = results.index[results["position"] == pos]
+    if len(existing) != len(test):
+        print(f"[{pos}] split row count changed ({len(existing)} cached vs {len(test)} fresh)")
+        return
+    test = test.copy()
+    test.index = existing
+    cache["splits"][pos] = (train, val, test)
 
 
 def _load_splits_locked(results):
-    """Populate ``_cache["splits"]`` + ``_cache["k_kicks_df"]`` WITHOUT rebuilding
-    ``_cache["results"]``. Caller must hold ``_cache_lock``.
+    """Restore splits for local inference without replacing hydrated results.
 
-    ``_try_hydrate_from_disk`` restores ``results`` + metrics from the on-disk
-    cache and sets ``base_loaded=True`` but deliberately skips the heavy
-    ``_load_base_data_locked`` — so a hydrated container has NO ``splits``. The
-    first in-flight refresh on such a container then needs the per-position
-    splits to re-apply a model; without them ``_ensure_position_loaded`` marked
-    every position failed (#550) and ``_ensure_all_positions_loaded`` silently
-    recomputed metrics over the stale hydrated preds and re-persisted them under
-    a fresh fingerprint (#789). Derive splits here from current on-disk data and
-    reindex the appended K/DST test frames onto the EXISTING K/DST rows of the
-    hydrated ``results`` (QB/RB/WR/TE rows keep their parquet index, which
-    already matches ``results``) — the same alignment contract as
-    ``_refresh_k_data_locked``. Best-effort: a load failure leaves ``splits``
-    unset and the caller marks the position failed.
-
-    Mirrors ``_load_base_data_locked``'s split-loading + ``_refresh_k_data_locked``'s
-    reindex; keep them in sync (training/inference-path drift, see AGENTS.md).
+    The skill positions retain their parquet index. K and DST rows were
+    appended, so their split indices must be remapped before writing forecasts.
     """
     try:
         train, val, test = _load_base_splits()
@@ -757,8 +721,9 @@ def _load_splits_locked(results):
     except Exception as e:  # noqa: BLE001 — best-effort; caller marks failed
         print(f"[app] _load_splits_locked failed: {e!r} — splits unavailable")
         return
+    cache = app_pkg.current_cache()
     reindexed = {"K": k_test, "DST": dst_test}
-    for pos_label in ("K", "DST"):
+    for pos_label in _APPENDED_POSITIONS:
         pos_test = reindexed[pos_label]
         existing_index = results.index[results["position"] == pos_label]
         if len(existing_index) == len(pos_test):
@@ -776,387 +741,145 @@ def _load_splits_locked(results):
                 f"({len(existing_index)} cached rows vs {len(pos_test)} fresh) — "
                 f"marking {pos_label} failed (cannot align pred writes)"
             )
-            app_pkg._cache.setdefault("positions_failed", set()).add(pos_label)
-            app_pkg._cache.setdefault("positions_failed_mtime", {})[pos_label] = (
-                refresh_sentinel_mtime(pos_label)
+            cache.setdefault("positions_failed", set()).add(pos_label)
+            cache.setdefault("positions_failed_mtime", {})[pos_label] = refresh_sentinel_mtime(
+                pos_label
             )
-            app_pkg._cache.setdefault("position_load_errors", {})[pos_label] = (
+            cache.setdefault("position_load_errors", {})[pos_label] = (
                 f"{pos_label} split row-count mismatch on hydrated container "
                 f"({len(existing_index)} cached vs {len(pos_test)} fresh)"
             )
-    app_pkg._cache["splits"] = _build_splits_dict(
+    cache["splits"] = _build_splits_dict(
         train,
         val,
         test,
         (k_train, k_val, reindexed["K"]),
         (dst_train, dst_val, reindexed["DST"]),
     )
-    app_pkg._cache["k_kicks_df"] = k_kicks_df
-
-
-def _refresh_dst_data_locked():
-    """Re-derive DST's split from current on-disk data. Mirror of
-    ``_refresh_k_data_locked`` (#441).
-
-    DST, like K, builds its split from LIVE raw data (``dst_data.build_data`` via
-    ``_load_dst_splits``) rather than the static ``data/splits/*.parquet`` — so
-    its boot-cached split goes stale when a refresh swaps in a DST model trained
-    on freshly-synced data. (QB/RB/WR/TE read the static parquets, so a model
-    swap alone leaves their cached splits valid.) Caller holds ``_cache_lock``.
-    Best-effort: a reload failure keeps the boot-cached split.
-
-    DST has no separate per-kick records, so only the split frame is refreshed;
-    the fresh ``dst_test`` is reindexed onto the EXISTING DST rows in
-    ``_cache["results"]`` so ``_apply_position_models``' ``pos_index`` write
-    stays aligned. A row-count change keeps the existing split index.
-    """
-    if app_pkg._cache.get("results") is None or "splits" not in app_pkg._cache:
-        return
-    try:
-        dst_train, dst_val, dst_test = _load_dst_splits()
-    except Exception as e:  # noqa: BLE001 — refresh is best-effort
-        print(f"[DST] data refresh failed: {e!r} — reusing boot-cached splits")
-        return
-    results = app_pkg._cache["results"]
-    existing_dst_index = results.index[results["position"] == "DST"]
-    if len(existing_dst_index) == len(dst_test):
-        dst_test = dst_test.copy()
-        dst_test.index = existing_dst_index
-        app_pkg._cache["splits"]["DST"] = (dst_train, dst_val, dst_test)
-    else:
-        print(
-            f"[DST] refreshed split but row count changed "
-            f"({len(existing_dst_index)} cached DST rows vs {len(dst_test)} fresh) — "
-            f"keeping existing split index to preserve results-row alignment"
-        )
+    cache["k_kicks_df"] = k_kicks_df
 
 
 def _ensure_position_loaded(pos):
-    """Apply position-specific model. Idempotent, thread-safe, degrade-aware.
-
-    ``_apply_position_models`` records per-model failures internally and
-    NaN's the affected pred columns — the position still counts as "loaded"
-    in that case (the DataFrame rows are there, just with some NaN preds).
-    An outer ``try/except`` here catches unrecoverable setup failures
-    (feature build, parquet read) and marks the position as fully failed
-    so the other five still serve.
-
-    In-flight refresh: the gunicorn refresh poller (see
-    ``src.shared.model_sync.start_refresh_poller``) touches
-    ``src/{pos.lower()}/outputs/.refreshed_at`` after atomically swapping in a
-    new model tarball. We stat that sentinel on every call and compare its
-    mtime to the value we recorded at the last successful load — when the
-    sentinel advances, we invalidate this position's cache state and re-load
-    from disk on the next request. Inert when the sentinel doesn't exist
-    (dev, CI, before the first refresh).
-    """
-    _discard_invalidated_generation()
+    """Load a position once per sentinel, including failed attempts."""
     if _artifact_only():
-        _ensure_metrics()
-        return
+        return snapshot_runtime._ensure_metrics()
+    _ensure_base_data()
     if app_pkg.current_snapshot() is not None:
         return
-    _ensure_base_data()
-    sentinel_mtime = refresh_sentinel_mtime(pos)
-    loaded_mtime = app_pkg._cache.get("positions_mtime", {}).get(pos, -1.0)
-    failed_at = app_pkg._cache.get("positions_failed_mtime", {}).get(pos, -1.0)
-    # Fast path: take the no-lock early return only when the sentinel hasn't
-    # advanced beyond what we already loaded (or beyond what failed last time —
-    # ``positions_failed_mtime`` records the sentinel value at the failure so
-    # the next sentinel touch can retry. See the failure path below for where
-    # the mtime gets stamped).
-    if sentinel_mtime <= loaded_mtime and pos in app_pkg._cache.get("positions_loaded", ()):
+    cache = app_pkg.current_cache()
+    attempted = pos in cache.get("positions_loaded", ()) or pos in cache.get("positions_failed", ())
+    if attempted and not _sentinel_advanced(cache, pos):
         return
-    if pos in app_pkg._cache.get("positions_failed", ()) and sentinel_mtime <= failed_at:
-        # Cached hard-failure at this sentinel value — don't retry every
-        # request. A subsequent sentinel advance breaks out of this branch
-        # and the slow path below invalidates the failed state.
-        return
-    with app_pkg._cache_lock:
-        if "splits" not in app_pkg._cache and app_pkg._cache.get("results") is not None:
-            # Hydrated container (#550/#789): ``_try_hydrate_from_disk`` restored
-            # ``results`` + metrics from the on-disk cache and set
-            # ``base_loaded=True`` but skipped ``_load_base_data_locked``, so
-            # there are no ``splits``. A refresh now needs them to re-apply this
-            # position — derive them on demand (reindexed onto the hydrated
-            # results) instead of marking the position failed.
-            print(
-                f"[{pos}] splits absent on hydrated container — loading splits "
-                f"for in-flight refresh",
-                flush=True,
-            )
-            _load_splits_locked(app_pkg._cache["results"])
-        if "splits" not in app_pkg._cache:
-            # Genuine load failure (results never built, or the on-demand split
-            # load above raised). Log loudly so the failure surfaces in container
-            # logs + register an error so /health and /api/predictions
-            # degraded_positions reflect the state.
-            err_msg = (
-                f"_ensure_position_loaded({pos}) called but _cache has no "
-                f"'splits' entry — base data did not populate the per-position "
-                f"split index. Marking {pos} as failed."
-            )
-            print(f"[app] {err_msg}", flush=True)
-            app_pkg._cache.setdefault("positions_failed", set()).add(pos)
-            app_pkg._cache.setdefault("positions_failed_mtime", {})[pos] = sentinel_mtime
-            app_pkg._cache.setdefault("position_load_errors", {})[pos] = err_msg
-            return
-        # Re-stat under the lock so we make the refresh decision against the
-        # current filesystem state, not a possibly-stale snapshot from the
-        # fast-path check.
-        sentinel_mtime = refresh_sentinel_mtime(pos)
-        loaded_mtime = app_pkg._cache.get("positions_mtime", {}).get(pos, -1.0)
-        failed_at = app_pkg._cache.get("positions_failed_mtime", {}).get(pos, -1.0)
-        loaded_advance = sentinel_mtime > loaded_mtime and loaded_mtime != -1.0
-        failed_advance = (
-            pos in app_pkg._cache.get("positions_failed", set()) and sentinel_mtime > failed_at
-        )
-        if loaded_advance or failed_advance:
-            # In-flight refresh detected: drop cached state for this position
-            # so the upcoming _apply_position_models writes against the new
-            # on-disk model. metrics_by_format aggregates across positions so
-            # it must be invalidated whenever ANY position re-loads — and the
-            # persisted disk cache (predictions.parquet / metrics.json /
-            # fingerprint.json) must go too, else _try_hydrate_from_disk would
-            # restore the stale aggregate on the next container boot.
-            app_pkg._cache.get("positions_loaded", set()).discard(pos)
-            app_pkg._cache.get("positions_failed", set()).discard(pos)
-            app_pkg._cache.get("positions_failed_mtime", {}).pop(pos, None)
-            app_pkg._cache.get("position_load_errors", {}).pop(pos, None)
-            # Also drop the stale per-target MAEs for this position. Without this,
-            # if the upcoming _apply_position_models fails (slow-path exception
-            # below), /api/position_details would keep serving the PREVIOUS
-            # load's MAEs while /health reports the position failed and its preds
-            # are NaN — a confusing inconsistency. _apply_position_models only
-            # overwrites position_details[pos] on success, so we must clear it on
-            # invalidation to avoid the stale-survives-failed-reload case.
-            app_pkg._cache.get("position_details", {}).pop(pos, None)
-            # K's nested attention builds its [N,G,K,kick_dim] history tensor from
-            # the per-kick records in ``_cache["k_kicks_df"]`` (and reads its split
-            # from ``_cache["splits"]["K"]``). Both were populated once at boot in
-            # _load_base_data_locked and never refreshed. If a refresh swaps in a
-            # K model trained on a freshly-synced PBP week, reusing the stale
-            # kicks_df feeds the new model an inference tensor from the OLD data —
-            # silent divergence. Re-derive both from the current on-disk data so
-            # the new model sees the data distribution it was trained against.
-            # DST is the same shape — its split comes from live
-            # ``dst_data.build_data`` (not the static parquets) — so it needs the
-            # same re-derivation (#441).
-            if pos == "K":
-                _refresh_k_data_locked()
-            elif pos == "DST":
-                _refresh_dst_data_locked()
-            _invalidate_metrics_cache(reason=f"in-flight-refresh:{pos}")
-            print(f"[{pos}] in-flight refresh detected (sentinel mtime advanced) — re-loading")
-        if pos in app_pkg._cache.get("positions_loaded", set()):
-            return
-        if pos in app_pkg._cache.get("positions_failed", set()):
-            return
-        train, val, test = app_pkg._cache["splits"][pos]
-        print(f"Applying {pos}-specific model...")
-        try:
-            _apply_position_models(train, val, test, pos, app_pkg._cache["results"])
-        except Exception as e:
-            # Anything that slips past the inner per-model try/excepts —
-            # typically data-loading or feature-building failures that affect
-            # the whole position. Record the sentinel value at failure under
-            # ``positions_failed_mtime`` so we don't spam-retry every request,
-            # but a later sentinel advance (a newly synced model) still
-            # triggers a retry.
-            traceback.print_exc()
-            app_pkg._cache.setdefault("positions_failed", set()).add(pos)
-            app_pkg._cache.setdefault("positions_failed_mtime", {})[pos] = sentinel_mtime
-            app_pkg._cache.setdefault("position_load_errors", {})[pos] = repr(e)
-            print(f"[app] {pos} fully failed: {e!r} — serving degraded")
-            return
-        # Stamp positions_mtime AFTER _apply succeeds so a transient failure
-        # doesn't leave a misleading "loaded at sentinel X" entry. Successful
-        # loads record the sentinel value they were taken against — the
-        # invalidation check above uses this to detect refresh advances.
-        app_pkg._cache.setdefault("positions_mtime", {})[pos] = sentinel_mtime
-        app_pkg._cache["positions_loaded"].add(pos)
+    with app_pkg.current_state().cache_lock:
+        _load_positions_locked((pos,))
 
 
 def _ensure_all_positions_loaded():
-    """Load every position, best-effort, in parallel. A per-position failure
-    records in ``positions_failed`` but does not re-raise — the remaining
-    positions still get loaded. If EVERY position fails, raise a top-level
-    error so gunicorn ``--preload`` aborts at boot and ECS blocks the broken
-    rollout (preserves the existing fail-loud contract for the all-broken case).
-
-    The 6 positions are loaded via a ``ThreadPoolExecutor`` because each one is
-    independent: ``_apply_position_models`` writes to disjoint row-indices in
-    ``_cache["results"]`` (filtered by ``pos_index``) and to per-position keys
-    in ``position_load_errors``/``position_details``. Most of the per-position
-    work is joblib unpickling + ``torch.load`` + numpy/BLAS, which all release
-    the GIL — so threads give real wall-clock parallelism on CPU-only serving.
-
-    Bypasses the per-position branch in ``_ensure_position_loaded`` (which
-    re-acquires ``_cache_lock``) because the caller (``_ensure_metrics``)
-    already holds the RLock — worker threads are different threads and would
-    deadlock waiting for it. The caller's lock provides the "no concurrent
-    request races on _cache" guarantee that the per-position lock provided
-    on the request path; we update ``positions_loaded``/``positions_failed``
-    here in the calling thread after each future completes.
-    """
-    _discard_invalidated_generation()
+    """Warm all pending positions in parallel, raising only if every model failed."""
     if _artifact_only():
-        _ensure_metrics()
-        return
+        return snapshot_runtime._ensure_metrics()
+    _ensure_base_data()
     if app_pkg.current_snapshot() is not None:
         return
-    _ensure_base_data()
-    if "splits" not in app_pkg._cache and app_pkg._cache.get("results") is not None:
-        # Hydrated container: derive splits on demand so the aggregate rebuild
-        # can re-apply advanced positions instead of silently recomputing
-        # metrics over the stale hydrated preds and re-persisting them under a
-        # fresh fingerprint (#789).
-        _load_splits_locked(app_pkg._cache["results"])
-    if "splits" not in app_pkg._cache:
+    with app_pkg.current_state().cache_lock:
+        _load_positions_locked(_ALL_POSITIONS)
+        cache = app_pkg.current_cache()
+        if len(cache.get("positions_failed", ())) == len(_ALL_POSITIONS):
+            raise RuntimeError(
+                "All positions failed to load — see position_load_errors: "
+                f"{list(cache.get('position_load_errors', {}))}"
+            )
+
+
+def _sentinel_advanced(cache, pos):
+    """Compare to the last attempt, successful or failed."""
+    stored = cache.get("positions_failed_mtime", {}).get(pos)
+    if stored is None:
+        stored = cache.get("positions_mtime", {}).get(pos)
+    return stored is not None and refresh_sentinel_mtime(pos) > stored
+
+
+def _load_positions_locked(positions):
+    """One refresh policy for targeted inference and aggregate pre-warm.
+
+    A verified disk generation only carries results. When a model changes,
+    rederive splits on demand, aligned to those results (#550, #789). Keep
+    cache updates in the calling thread. Workers must never take the parent's
+    cache lock, and serialize pandas writes with the separate results lock.
+    """
+    cache = app_pkg.current_cache()
+    if "splits" not in cache and cache.get("results") is not None:
+        _load_splits_locked(cache["results"])
+    if "splits" not in cache:
+        if len(positions) == 1:
+            pos = positions[0]
+            cache.setdefault("positions_failed", set()).add(pos)
+            cache.setdefault("positions_failed_mtime", {})[pos] = refresh_sentinel_mtime(pos)
+            cache.setdefault("position_load_errors", {})[pos] = f"Missing splits for {pos}"
         return
-    splits = app_pkg._cache["splits"]
-    loaded = app_pkg._cache.setdefault("positions_loaded", set())
-    failed = app_pkg._cache.setdefault("positions_failed", set())
-    errors = app_pkg._cache.setdefault("position_load_errors", {})
-    mtimes = app_pkg._cache.setdefault("positions_mtime", {})
-    failed_mtimes = app_pkg._cache.setdefault("positions_failed_mtime", {})
-    details = app_pkg._cache.setdefault("position_details", {})
-    # Re-check per-position sentinels against the recorded load mtimes. After a
-    # successful pre-warm every position sits in ``loaded``, so the bare
-    # ``p not in loaded`` filter would leave ``pending`` empty and this aggregate
-    # rebuild (driven by _ensure_metrics' sentinel-advance branch) would recompute
-    # metrics over STALE per-position preds — the per-position slow path in
-    # _ensure_position_loaded re-applies an advanced position, but this all-
-    # positions orchestrator never did. Evict any position whose on-disk sentinel
-    # advanced beyond its stored value so it gets re-applied against the new model
-    # below. Mirrors the per-position cleanup (drop loaded/failed/mtime/errors/
-    # details; refresh K's per-kick data).
-    for pos in _ALL_POSITIONS:
-        # Source the stored mtime from either map: a failed position has only
-        # ``failed_mtimes[pos]`` set (not ``mtimes[pos]``), so reading mtimes
-        # alone left ``stored == -1.0`` and this aggregate orchestrator never
-        # re-applied it after a redeploy fixed the model (the per-position path
-        # already handles it via separate loaded/failed advance checks).
-        stored = mtimes.get(pos, failed_mtimes.get(pos, -1.0))
-        if stored != -1.0 and refresh_sentinel_mtime(pos) > stored:
+    loaded = cache.setdefault("positions_loaded", set())
+    failed = cache.setdefault("positions_failed", set())
+    mtimes = cache.setdefault("positions_mtime", {})
+    failed_mtimes = cache.setdefault("positions_failed_mtime", {})
+    errors = cache.setdefault("position_load_errors", {})
+    for pos in positions:
+        # Recheck after acquiring the lock. A failed attempt stays cached until
+        # the sentinel advances, so a persistent error cannot cause a retry storm.
+        if _sentinel_advanced(cache, pos):
             loaded.discard(pos)
             failed.discard(pos)
             mtimes.pop(pos, None)
             failed_mtimes.pop(pos, None)
-            errors.pop(pos, None)
-            for stale_key in [k for k in errors if k.startswith(f"{pos}_")]:
-                errors.pop(stale_key, None)
-            details.pop(pos, None)
-            if pos == "K":
-                _refresh_k_data_locked()
-            elif pos == "DST":
-                _refresh_dst_data_locked()
-            print(f"[{pos}] sentinel advanced post-prewarm — re-applying in aggregate rebuild")
-    pending = [p for p in _ALL_POSITIONS if p not in loaded and p not in failed]
+            for key in list(errors):
+                if key == pos or key.startswith(f"{pos}_"):
+                    errors.pop(key)
+            cache.get("position_details", {}).pop(pos, None)
+            if pos in _APPENDED_POSITIONS:
+                _refresh_special_teams_locked(pos)
+            if "metrics_by_format" in cache or len(positions) == 1:
+                snapshot_runtime._invalidate_metrics_cache(reason=f"in-flight-refresh:{pos}")
+            print(f"[{pos}] in-flight refresh detected (sentinel mtime advanced) — re-loading")
 
-    def _load_one(pos):
-        # Snapshot the sentinel mtime BEFORE loading so a poller refresh that
-        # races with us produces sentinel > stored on the next request, and
-        # _ensure_position_loaded re-loads against the new on-disk model.
-        sentinel_mtime = refresh_sentinel_mtime(pos)
+    def load(pos):
+        # A refresh racing this attempt must be visible to the next request.
+        sentinel = refresh_sentinel_mtime(pos)
         try:
-            train, val, test = splits[pos]
+            train, val, test = cache["splits"][pos]
             print(f"Applying {pos}-specific model...")
-            _apply_position_models(train, val, test, pos, app_pkg._cache["results"])
-            return pos, sentinel_mtime, None
-        except Exception as e:
-            return pos, sentinel_mtime, e
+            _apply_position_models(train, val, test, pos, cache["results"])
+            return pos, sentinel, None
+        except Exception as exc:
+            return pos, sentinel, exc
 
-    if pending:
+    pending = [pos for pos in positions if pos not in loaded and pos not in failed]
+    if not pending:
+        return
+    if len(pending) == 1:
+        outcomes = [load(pending[0])]
+    else:
         with ThreadPoolExecutor(max_workers=len(pending)) as pool:
-            for future in [pool.submit(copy_context().run, _load_one, pos) for pos in pending]:
-                pos, sentinel_mtime, err = future.result()
-                if err is None:
-                    loaded.add(pos)
-                    mtimes[pos] = sentinel_mtime
-                else:
-                    traceback.print_exception(type(err), err, err.__traceback__)
-                    failed.add(pos)
-                    # Stamp failed_mtimes so a subsequent sentinel touch
-                    # (refresh poller swapping in a new model) is detected as
-                    # an advance and triggers a retry via
-                    # ``_ensure_position_loaded``'s slow path. Without this,
-                    # pre-warm failures stayed at ``loaded_mtime=-1.0`` forever
-                    # and never retried on a refresh.
-                    failed_mtimes[pos] = sentinel_mtime
-                    errors[pos] = repr(err)
-                    print(f"[app] {pos} fully failed: {err!r} — serving degraded")
-
-    if failed and len(failed) == len(_ALL_POSITIONS):
-        raise RuntimeError(
-            f"All positions failed to load — see position_load_errors: "
-            f"{list(app_pkg._cache.get('position_load_errors', {}).keys())}"
-        )
+            futures = [pool.submit(copy_context().run, load, pos) for pos in pending]
+            outcomes = [future.result() for future in futures]
+    for pos, sentinel, error in outcomes:
+        if error is None:
+            loaded.add(pos)
+            mtimes[pos] = sentinel
+        else:
+            traceback.print_exception(error)
+            failed.add(pos)
+            failed_mtimes[pos] = sentinel
+            errors[pos] = repr(error)
+            print(f"[app] {pos} fully failed: {error!r} — serving degraded")
 
 
-def _degraded_positions() -> list[str]:
-    """Positions with any recorded model-load error (fully failed OR partial
-    per-model failure). Returned sorted so the frontend banner has a stable
-    ordering across requests.
-    """
-    errs = app_pkg._cache.get("position_load_errors", {})
-    if not errs:
-        return []
-    degraded: set[str] = set()
-    # Snapshot the keys: pre-warm workers insert ``{pos}_{model}`` error keys
-    # into the live dict without a lock, so iterating it directly can raise
-    # "dictionary changed size during iteration" during the cold-start window.
-    for key in list(errs):
-        for p in _ALL_POSITIONS:
-            if key == p or key.startswith(f"{p}_"):
-                degraded.add(p)
-                break
-    return sorted(degraded)
-
-
-# ---------------------------------------------------------------------------
-# Predictions disk cache
-# ---------------------------------------------------------------------------
-#
-# Offline/local inference persists complete immutable generations. The offline
-# builder alone publishes the remote release after checking captured model heads.
-# Artifact-only workers verify downloaded bytes without reading local model/data
-# files. Explicit local inference also checks the pre/post input fingerprint.
-
-_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-_PREDICTIONS_CACHE_DIR = os.path.join(_REPO_ROOT, "data", "serving_cache")
-_PREDICTIONS_PARQUET = "predictions.parquet"
-_METRICS_JSON = "metrics.json"
-_FINGERPRINT_JSON = "fingerprint.json"
-
-
-# Bumped 5 -> 6 to force a one-time recompute on deploy: the prior cache was built
-# with the numpy.int64 season bug above, which left every nflcom_pred* value null.
-# The fix lives in serving code only, so the model fingerprint is unchanged and a
-# fresh container would otherwise re-hydrate the stale null-NFL.com cache. The
-# schema bump invalidates it so the corrected expert join repopulates the column.
-# v8 adds ESPN historical projections to every per-row scoring format. Old
-# snapshots must recompute or ESPN would remain null despite the new column.
-def _cache_read_directory():
-    from src.artifacts.serving_snapshot import active_directory
-
-    return active_directory(_PREDICTIONS_CACHE_DIR)
-
-
-# Browser-ready snapshot is a required member of each schema-11 generation, built
-# from the same captured results as the API and verified before serving.
-_SNAPSHOT_JSON = "snapshot.json"
-_EXPERT_SOURCE_CACHE_PREFIXES = (
-    "nflcom_projections_",
-    "nflcom_projections_joined_",
-    "sleeper_projections_",
-    "sleeper_projections_joined_",
-)
+# Only local inference computes input fingerprints. Both modes consume the
+# same immutable generation via snapshot_runtime.
+_REPO_ROOT = snapshot_runtime._REPO_ROOT
 _K_PBP_SEASONS = tuple(s for s in k_data.SEASONS if s <= 2024)
 _FULL_RAW_FINGERPRINT_FILES = frozenset(
     {
-        f"depth_charts_v3_{_seasons_cache_signature(SEASONS)}.parquet",
-        f"dst_scoring_pbp_v1_{_seasons_cache_signature(SEASONS)}.parquet",
+        f"depth_charts_v3_{cache_signature(SEASONS)}.parquet",
+        f"dst_scoring_pbp_v1_{cache_signature(SEASONS)}.parquet",
         *(
             f"kicker_backfill_pbp_v1_{season}.parquet"
             for season in k_data.SEASONS
@@ -1217,8 +940,6 @@ def _iter_fingerprint_paths():
     raw_dir = os.path.join(_REPO_ROOT, "data", "raw")
     if os.path.isdir(raw_dir):
         for fname in sorted(os.listdir(raw_dir)):
-            if fname.startswith(_EXPERT_SOURCE_CACHE_PREFIXES):
-                continue
             if fname in _SERVING_RAW_FINGERPRINT_FILES:
                 yield os.path.join(raw_dir, fname)
 
@@ -1282,107 +1003,19 @@ def _compute_models_fingerprint():
     return h.hexdigest(), files
 
 
-def _snapshot_bytes():
-    """Serialize browser data from the same completed results as API responses."""
-    results = app_pkg._cache.get("results")
-    if results is None:
-        return None
-    try:
-        return json.dumps(
-            {
-                "generated_at": datetime.now(UTC).isoformat(),
-                "weeks": sorted(int(w) for w in results["week"].unique()),
-                "degraded_positions": _degraded_positions(),
-                "scoring": {
-                    fmt: _records_to_player_rows(results, scoring=fmt) for fmt in _VALID_SCORING
-                },
-            }
-        ).encode()
-    except Exception as exc:
-        print(f"[snapshot] serialization failed: {exc!r}")
-        return None
-
-
-def _verified_cache_bytes(generation=None):
-    """Read one generation; only explicit runtime inference checks local inputs."""
-    directory, files = serving_snapshot.read_generation(
-        _PREDICTIONS_CACHE_DIR,
-        generation,
-        expected_dataset_id=os.environ.get("FF_DATA_RELEASE") if _artifact_only() else None,
-    )
-    fingerprint = json.loads(files[_FINGERPRINT_JSON])
-    if (
-        not isinstance(fingerprint, dict)
-        or fingerprint.get("schema_version") != _PREDICTIONS_CACHE_SCHEMA_VERSION
-    ):
-        raise ValueError("Serving prediction cache schema mismatch")
-    if not _artifact_only() and fingerprint.get("sha256") != _compute_models_fingerprint()[0]:
-        raise ValueError("Serving prediction cache fingerprint mismatch")
-    return directory, files
-
-
 def _snapshot_response_bytes():
-    """Return verified captured bytes, never a path reopened after verification."""
-    captured = app_pkg.current_snapshot()
-    generation = captured.cache.get("snapshot_generation") if captured is not None else None
-    if captured is not None and generation is None:
-        # A local in-memory publication need not have a disk representation.
-        return _snapshot_bytes(), None
-    try:
-        directory, files = _verified_cache_bytes(generation)
-        if serving_snapshot.is_invalidated(_PREDICTIONS_CACHE_DIR, directory.name):
-            return None, None
-        return files[_SNAPSHOT_JSON], directory.name
-    except (OSError, ValueError, KeyError, TypeError):
-        return None, None
+    return snapshot_runtime._snapshot_response_bytes(
+        fingerprint=None if _artifact_only() else _compute_models_fingerprint
+    )
 
 
 def _try_hydrate_from_disk():
-    """Parse verified generation bytes and publish one complete owned snapshot."""
-    try:
-        mtimes = (
-            {} if _artifact_only() else {pos: refresh_sentinel_mtime(pos) for pos in _ALL_POSITIONS}
-        )
-        directory, files = _verified_cache_bytes()
-        stored = json.loads(files[_FINGERPRINT_JSON])
-        results = pd.read_parquet(io.BytesIO(files[_PREDICTIONS_PARQUET]))
-        metrics_payload = json.loads(files[_METRICS_JSON])
-        metrics_by_format = metrics_payload["metrics_by_format"]
-        position_details = metrics_payload.get("position_details") or {}
-        position_load_errors = metrics_payload.get("position_load_errors") or {}
-        if not _artifact_only() and _compute_models_fingerprint()[0] != stored.get("sha256"):
-            return False
-        if serving_snapshot.is_invalidated(_PREDICTIONS_CACHE_DIR, directory.name):
-            return False
-    except Exception as exc:
-        print(f"[predcache] generation unavailable: {exc!r}")
-        return False
-    cache = app_pkg.current_state().cache
-    cache.update(
-        {
-            "results": results,
-            "metrics_by_format": metrics_by_format,
-            "metrics": metrics_by_format.get("ppr", {}),
-            "snapshot_generation": directory.name,
-            "model_bundle_ids": metrics_payload.get("model_bundle_ids", {}),
-            "model_metadata": metrics_payload.get("model_metadata", {}),
-            "comparison_snapshot": metrics_payload.get("comparison_snapshot"),
-            "positions_loaded": set(_ALL_POSITIONS)
-            - {key.split("_", 1)[0] for key in position_load_errors},
-            "positions_failed": set(),
-            "positions_failed_mtime": {},
-            "positions_mtime": mtimes,
-            "base_loaded": True,
-            "position_details": position_details,
-            "position_load_errors": position_load_errors,
-            "prediction_inputs_fingerprint": stored.get("sha256"),
-        }
+    if _artifact_only():
+        return snapshot_runtime._try_hydrate_from_disk()
+    return snapshot_runtime._try_hydrate_from_disk(
+        fingerprint=_compute_models_fingerprint,
+        mtimes={pos: refresh_sentinel_mtime(pos) for pos in _ALL_POSITIONS},
     )
-    cache.pop("base_load_error", None)
-    print(f"[predcache] hydrated generation {directory.name[:12]} (rows={len(results)})")
-    if _artifact_only() or not _positions_pending():
-        app_pkg.current_state().publish()
-    return True
 
 
 def _persist_cache_to_disk(*, required=False):
@@ -1400,53 +1033,54 @@ def _persist_cache_to_disk(*, required=False):
 
     if _artifact_only():
         return unavailable("artifact-only workers cannot construct snapshots")
-    if "results" not in app_pkg._cache or "metrics_by_format" not in app_pkg._cache:
+    cache = app_pkg.current_cache()
+    if "results" not in cache or "metrics_by_format" not in cache:
         return unavailable("results or metrics are missing")
     incomplete = [
         source
         for source in _EXPERT_PRED_PREFIXES
-        if app_pkg._cache["results"].attrs.get(f"{source}_complete") is False
+        if cache["results"].attrs.get(f"{source}_complete") is False
     ]
     if incomplete:
         reason = f"Expert results are incomplete: {', '.join(incomplete)}"
         print(f"[predcache] {reason} — not publishing incomplete results")
         return unavailable(reason)
     sha, input_files = _compute_models_fingerprint()
-    expected = app_pkg._cache.get("prediction_inputs_fingerprint")
+    expected = cache.get("prediction_inputs_fingerprint")
     if expected != sha or _any_position_sentinel_advanced():
         print("[predcache] inputs changed or not recorded before inference — skipping publication")
         return unavailable("inputs changed or were not recorded before inference")
     metrics_payload = {
-        "metrics_by_format": app_pkg._cache["metrics_by_format"],
-        "position_details": app_pkg._cache.get("position_details", {}),
-        "position_load_errors": app_pkg._cache.get("position_load_errors", {}),
-        "model_bundle_ids": app_pkg._cache.get("model_bundle_ids", {}),
-        "model_metadata": app_pkg._cache.get("model_metadata", {}),
-        "comparison_snapshot": app_pkg._cache.get("comparison_snapshot"),
+        "metrics_by_format": cache["metrics_by_format"],
+        "position_details": cache.get("position_details", {}),
+        "position_load_errors": cache.get("position_load_errors", {}),
+        "model_bundle_ids": cache.get("model_bundle_ids", {}),
+        "model_metadata": cache.get("model_metadata", {}),
+        "comparison_snapshot": cache.get("comparison_snapshot"),
     }
     try:
         parquet = io.BytesIO()
-        app_pkg._cache["results"].to_parquet(parquet, index=True)
-        snapshot = _snapshot_bytes()
+        cache["results"].to_parquet(parquet, index=True)
+        snapshot = snapshot_runtime._snapshot_bytes()
         if snapshot is None:
             return unavailable("browser snapshot serialization failed")
         files = {
-            _PREDICTIONS_PARQUET: parquet.getvalue(),
-            _METRICS_JSON: json.dumps(metrics_payload).encode(),
-            _FINGERPRINT_JSON: json.dumps(
+            snapshot_runtime._PREDICTIONS_PARQUET: parquet.getvalue(),
+            snapshot_runtime._METRICS_JSON: json.dumps(metrics_payload).encode(),
+            snapshot_runtime._FINGERPRINT_JSON: json.dumps(
                 {
-                    "schema_version": _PREDICTIONS_CACHE_SCHEMA_VERSION,
+                    "schema_version": snapshot_runtime._PREDICTIONS_CACHE_SCHEMA_VERSION,
                     "computation_id": uuid.uuid4().hex,
                     "sha256": sha,
                     "files": input_files,
                 }
             ).encode(),
-            _SNAPSHOT_JSON: snapshot,
+            snapshot_runtime._SNAPSHOT_JSON: snapshot,
         }
         if _compute_models_fingerprint()[0] != expected or _any_position_sentinel_advanced():
             print("[predcache] inputs changed during serialization — skipping publication")
             return unavailable("inputs changed during serialization")
-        directory = serving_snapshot.publish_local(_PREDICTIONS_CACHE_DIR, files)
+        directory = serving_snapshot.publish_local(snapshot_runtime._PREDICTIONS_CACHE_DIR, files)
         app_pkg.current_state().cache["snapshot_generation"] = directory.name
         print(f"[predcache] committed generation {directory.name[:12]}")
         return directory
@@ -1458,163 +1092,52 @@ def _persist_cache_to_disk(*, required=False):
 
 
 def _ensure_metrics():
-    _discard_invalidated_generation()
+    if _artifact_only():
+        return snapshot_runtime._ensure_metrics()
+    snapshot_runtime._discard_invalidated_generation()
     if app_pkg.current_snapshot() is not None:
         return
-    if _artifact_only():
-        from werkzeug.exceptions import ServiceUnavailable
+    cache = app_pkg.current_cache()
 
-        with app_pkg._cache_lock:
-            try:
-                read_directory = _cache_read_directory()
-                if (
-                    app_pkg._cache.get("snapshot_generation") == read_directory.name
-                    and "metrics_by_format" in app_pkg._cache
-                ):
-                    return
-                if _try_hydrate_from_disk():
-                    return
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-        raise ServiceUnavailable("Serving snapshot is warming")
-    if (
-        "metrics_by_format" in app_pkg._cache
-        and not _any_position_sentinel_advanced()
-        and not _positions_pending()
-    ):
-        return
-    with app_pkg._cache_lock:
-        if (
-            "metrics_by_format" in app_pkg._cache
+    def ready():
+        return (
+            "metrics_by_format" in cache
             and not _any_position_sentinel_advanced()
             and not _positions_pending()
-        ):
-            return
-        # A sentinel advanced under us — drop the cached aggregate so it
-        # rebuilds against the freshly-loaded per-position predictions. The
-        # per-position invalidation in ``_ensure_position_loaded`` already
-        # discards ``metrics_by_format`` when one position re-loads, but
-        # ``_ensure_metrics`` can also be hit *before* a per-position re-load
-        # (e.g. /api/metrics with all positions still marked loaded against
-        # stale mtimes), so the sentinel sweep here is the second line of
-        # defense.
-        sentinel_advanced = "metrics_by_format" in app_pkg._cache
-        if sentinel_advanced:
-            _invalidate_metrics_cache(reason="sentinel-advance")
-        # Only re-hydrate from disk on a genuine cold start (no in-memory
-        # aggregate to begin with). On a sentinel advance we MUST NOT hydrate:
-        # A sentinel touch need not change model bytes. The revoked generation
-        # remains on disk for readers that already captured it; a new complete
-        # computation must get its own identity before it can be published.
-        # A disk-hydrated cache can restore ``position_load_errors`` and drop the
-        # errored positions from ``positions_loaded`` so they retry (#834), but
-        # it never seeds ``positions_failed`` — so those positions are "pending"
-        # (see ``_positions_pending``). Returning on the hydrate hit alone would
-        # serve the degraded/NaN aggregate forever, because every aggregate entry
-        # point funnels through here and the fast path above can never see the
-        # excluded positions (``_any_position_sentinel_advanced`` iterates only
-        # ``positions_loaded``). Only short-circuit when nothing is pending;
-        # otherwise fall through to retry the pending positions once at hydrate
-        # time and recompute the aggregate. A genuine re-failure lands the
-        # position in ``positions_failed`` (stamped by
-        # ``_ensure_all_positions_loaded``), so the fast path holds thereafter —
-        # no retry storm. (#1442)
-        if not sentinel_advanced and _try_hydrate_from_disk() and not _positions_pending():
-            return
-        if _artifact_only():
-            from werkzeug.exceptions import ServiceUnavailable
+        )
 
-            raise ServiceUnavailable("Serving snapshot is warming")
-        app_pkg._cache["prediction_inputs_fingerprint"] = _compute_models_fingerprint()[0]
+    if ready():
+        return
+    with app_pkg.current_state().cache_lock:
+        if ready():
+            return
+        if "metrics_by_format" in cache:
+            # A sentinel touch need not change model bytes. Never let a stale
+            # generation with the same fingerprint satisfy a refresh.
+            snapshot_runtime._invalidate_metrics_cache(reason="sentinel-advance")
+        elif _try_hydrate_from_disk() and not _positions_pending():
+            return
+        # A degraded disk generation omits errored positions from both sets.
+        # Retry them once before publishing a complete aggregate (#834, #1442).
+        cache["prediction_inputs_fingerprint"] = _compute_models_fingerprint()[0]
         _ensure_all_positions_loaded()
         _compute_metrics_locked()
 
 
 def _any_position_sentinel_advanced() -> bool:
-    """True iff any loaded position's on-disk sentinel mtime is greater than
-    the value recorded when we last loaded that position. Used as the second
-    line of defense for ``_ensure_metrics`` — see comment there.
-    """
-    stored = app_pkg._cache.get("positions_mtime", {})
-    # Snapshot to a tuple: another thread can add/discard positions_loaded under
-    # _cache_lock while this lock-free fast path iterates it, which would raise
-    # "Set changed size during iteration". (#1014)
-    loaded = tuple(app_pkg._cache.get("positions_loaded", ()))
-    return any(refresh_sentinel_mtime(pos) > stored.get(pos, -1.0) for pos in loaded)
+    cache = app_pkg.current_cache()
+    # Snapshot the sets to tolerate concurrent position loads on this fast path.
+    attempted = set(cache.get("positions_loaded", ())) | set(cache.get("positions_failed", ()))
+    return any(_sentinel_advanced(cache, pos) for pos in attempted)
 
 
 def _positions_pending() -> bool:
-    """True iff some position is in neither ``positions_loaded`` nor
-    ``positions_failed`` — i.e. it still needs a (re)load attempt.
-
-    This is the second miss the ``_ensure_metrics`` fast path had to close for
-    disk-hydrated degraded caches (#1442). ``_try_hydrate_from_disk`` restores
-    ``position_load_errors`` and removes the errored positions from
-    ``positions_loaded`` so they can retry (#834), but it does NOT seed
-    ``positions_failed`` — so a hydrated errored position reads as *pending*
-    here, which lets ``_ensure_metrics`` fall through to
-    ``_ensure_all_positions_loaded`` and retry it once at hydrate time instead
-    of serving the degraded aggregate indefinitely. After a genuine re-failure
-    the position lands in ``positions_failed`` (stamped in
-    ``_ensure_all_positions_loaded``), so it stops being pending and the fast
-    path holds — bounded retry, no storm.
-
-    A fully-loaded healthy container has every position in ``positions_loaded``
-    and nothing pending, so this stays cheap and never forces a needless
-    rebuild. When ``positions_loaded`` is absent entirely (a true cold start
-    before any load), return False: the fast path can't fire anyway because
-    ``metrics_by_format`` is absent, and treating that as pending would only add
-    noise.
-    """
-    loaded = app_pkg._cache.get("positions_loaded")
+    """A hydrated position with errors needs a retry until an attempt is recorded."""
+    cache = app_pkg.current_cache()
+    loaded = cache.get("positions_loaded")
     if loaded is None:
         return False
-    # Snapshot to frozensets: a concurrent load under _cache_lock can mutate
-    # these while this lock-free fast path reads them (mirrors the
-    # "Set changed size during iteration" guard in _any_position_sentinel_advanced).
-    loaded = frozenset(loaded)
-    failed = frozenset(app_pkg._cache.get("positions_failed", ()))
-    return any(pos not in loaded and pos not in failed for pos in _ALL_POSITIONS)
-
-
-def _discard_invalidated_generation():
-    """Stop using a generation another worker revoked, regardless of local mtimes."""
-    owner = app_pkg.current_state()
-    generation = owner.cache.get("snapshot_generation")
-    if generation is None or not serving_snapshot.is_invalidated(
-        _PREDICTIONS_CACHE_DIR, generation
-    ):
-        return
-    with owner.cache_lock:
-        generation = owner.cache.get("snapshot_generation")
-        if generation is None or not serving_snapshot.is_invalidated(
-            _PREDICTIONS_CACHE_DIR, generation
-        ):
-            return
-        _invalidate_metrics_cache(reason="shared-generation-invalidation")
-        owner.cache.pop("snapshot_generation", None)
-        owner.cache.pop("prediction_inputs_fingerprint", None)
-        for key in ("positions_loaded", "positions_failed"):
-            owner.cache[key] = set()
-        for key in (
-            "positions_mtime",
-            "positions_failed_mtime",
-            "position_load_errors",
-            "position_details",
-        ):
-            owner.cache[key] = {}
-
-
-def _invalidate_metrics_cache(*, reason: str) -> None:
-    """Revoke this exact consumed generation without deleting another reader's files."""
-    owner = app_pkg.current_state()
-    owner.cache.pop("metrics_by_format", None)
-    owner.cache.pop("metrics", None)
-    generation = owner.cache.get("snapshot_generation")
-    if generation is not None:
-        serving_snapshot.invalidate_generation(_PREDICTIONS_CACHE_DIR, generation)
-    owner.snapshots.discard(generation)
-    print(f"[predcache] invalidated generation ({reason})")
+    return not set(_ALL_POSITIONS).issubset(set(loaded) | set(cache.get("positions_failed", ())))
 
 
 def _compute_metrics_locked():
@@ -1623,7 +1146,8 @@ def _compute_metrics_locked():
     ``_cache["metrics_by_format"][fmt]``. Keeps ``_cache["metrics"]`` as a PPR
     alias for callers that haven't migrated.
     """
-    results = app_pkg._cache["results"]
+    cache = app_pkg.current_cache()
+    results = cache["results"]
     metrics_by_format = {}
     for fmt in _VALID_SCORING:
         actual_col = _actual_col(fmt)
@@ -1670,8 +1194,8 @@ def _compute_metrics_locked():
                 "by_position": by_position,
             }
         metrics_by_format[fmt] = per_format
-    app_pkg._cache["metrics_by_format"] = metrics_by_format
-    app_pkg._cache["metrics"] = metrics_by_format.get("ppr", {})
+    cache["metrics_by_format"] = metrics_by_format
+    cache["metrics"] = metrics_by_format.get("ppr", {})
     _persist_cache_to_disk()
     app_pkg.current_state().publish()
     print("Ready!")
@@ -1680,11 +1204,4 @@ def _compute_metrics_locked():
 def _get_data(scoring="ppr"):
     """Full load: all positions + metrics for the requested scoring format."""
     _ensure_metrics()
-    metrics_by_format = app_pkg._cache["metrics_by_format"]
-    metrics = metrics_by_format.get(scoring) or metrics_by_format.get("ppr", {})
-    return app_pkg._cache["results"], metrics
-
-
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
+    return snapshot_runtime._cached_data(scoring)

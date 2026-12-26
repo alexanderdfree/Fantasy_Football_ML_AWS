@@ -19,12 +19,10 @@ from __future__ import annotations
 import os
 
 import pandas as pd
-import pyarrow.parquet as pq
 
 from src.config import CACHE_DIR
 from src.data import nfl_source
-from src.data.cache_io import atomic_write_parquet
-from src.data.external_sources import _seasons_cache_signature
+from src.data.cache_io import atomic_write_parquet, cache_signature, cached_parquet_has_columns
 from src.data.release import assert_source_fetch_allowed
 
 # Feature columns the current implementation produces (excluding the four
@@ -50,21 +48,6 @@ RZ_PBP_FEATURE_COLUMNS: tuple[str, ...] = (
 _REQUIRED_RZ_PBP_COLUMNS = frozenset(
     ("player_id", "season", "week", "recent_team") + RZ_PBP_FEATURE_COLUMNS
 )
-
-
-def _cached_rz_pbp_is_current(cache_path: str) -> bool:
-    """Return True only if the cached parquet has every column the current
-    aggregation produces.
-
-    Reads just the parquet schema (no row data) so the check is cheap. A
-    False return signals the caller to ignore the cache and regenerate.
-    """
-    schema_names = set(pq.read_schema(cache_path).names)
-    missing = _REQUIRED_RZ_PBP_COLUMNS - schema_names
-    if missing:
-        print(f"  Stale cache at {cache_path} missing {sorted(missing)}; regenerating")
-        return False
-    return True
 
 
 def _aggregate_one_season(pbp: pd.DataFrame) -> pd.DataFrame:
@@ -209,8 +192,10 @@ def reconstruct_redzone_from_pbp(
         cache_dir = CACHE_DIR
     # v2 invalidates schema-compatible caches built before the no-play,
     # kneel-down and two-point-attempt exclusions.
-    cache_path = f"{cache_dir}/redzone_pbp_v2_{_seasons_cache_signature(seasons)}.parquet"
-    if os.path.exists(cache_path) and _cached_rz_pbp_is_current(cache_path):
+    cache_path = f"{cache_dir}/redzone_pbp_v2_{cache_signature(seasons)}.parquet"
+    if os.path.exists(cache_path) and cached_parquet_has_columns(
+        cache_path, _REQUIRED_RZ_PBP_COLUMNS
+    ):
         return pd.read_parquet(cache_path)
     assert_source_fetch_allowed(cache_path)
 

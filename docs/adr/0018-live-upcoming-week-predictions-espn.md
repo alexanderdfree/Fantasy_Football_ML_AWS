@@ -60,11 +60,11 @@ is historical. [D4](0004-attention-over-game-history.md),
 
 ## K/DST source contract
 
-The six-position CI refresh passes one verified `live_schedule` calendar and its per-game weather coverage into the K/DST builder, so venue, surface, odds, and forecast values agree across all positions. The standalone K/DST builder retains the gazetteer fallback described below when no enriched calendar is supplied.
+Every K/DST build requires the same verified calendar as the skill positions. The six-position refresh passes `live_schedule` and its per-game weather coverage into the builder so venue, surface, odds and forecasts agree across positions.
 
 The CI builder combines historical caches with freshly fetched current-season records. It admits only completed games before the forecast week, appends outcome-free target rows, and never changes `TRAIN_SEASONS`, `VAL_SEASONS`, or `TEST_SEASONS`. DST gets a placeholder QB row per target team so its existing shifted opponent aggregates are materialized for that week; these placeholders never enter the opposing-offense history input. Current kick and opponent histories are function arguments rather than mutations of the serving cache.
 
-Weather uses the event's venue and UTC kickoff. A stadium gazetteer linked from [nflverse-data issue #57](https://github.com/nflverse/nflverse-data/issues/57), plus explicit newer international venues, resolves coordinates. Unknown venue mappings produce unavailable weather instead of a home-city guess. ESPN's outdoor flag overrides inherited venue defaults (the 2026 Melbourne game was labeled a dome in the schedule); an indoor flag alone does not establish a retractable roof's game-day state. [Open-Meteo](https://open-meteo.com/en/docs) forecasts use Fahrenheit and mph, enforce a bounded kickoff-hour match, and expose retrieval time and per-game availability. Historical replay supplies historical context explicitly; it does not fetch today's forecast for a past game.
+Weather uses the event's venue and UTC kickoff. [Live schedule enrichment](../../src/data/live_schedule.py) geocodes the event city and country and checks the state for US venues. Unknown locations can retain ESPN's temperature with explicit partial coverage. ESPN's outdoor flag overrides inherited venue defaults, as in the 2026 Melbourne game. An indoor flag alone does not establish a retractable roof's game-day state. [Open-Meteo](https://open-meteo.com/en/docs) forecasts use Fahrenheit and mph, enforce a bounded kickoff-hour match, and expose retrieval time and per-game availability. Historical replay supplies historical context explicitly.
 
 Availability is separate from model improvement. This extension does not retune weights, change feature whitelists, or claim an accuracy gain. A new opponent-starter or opportunity feature remains a separate measured A/B decision.
 
@@ -175,6 +175,9 @@ undocumented and carries no assumed publication or availability guarantee. See
 ## Changelog
 
 - **2026-12-25** — Scope `build_upcoming_week_frame` history checks strictly to `week < target_week` so early-window same-week games do not block mid-week refreshes before nightly box scores publish; add official NFL.com 90-minute gameday inactives (`src/data/official_inactives.py`) with `INA` role-inheritance parity and `:47` gameday refresh ticks; repair Atlanta (`event-detail-info--container`) and Indianapolis (`nfl-c-custom-promo__body`) roof HTML parsers; add `espn_id`-bound crosswalk name aliases, explicit `rosters_weekly` `espn_id` corroboration for ESPN DOB typos, and `verify_report_identity` for unprojected practice-report identities; auto-close stale `[refresh-splits]` alert issues on green recovery. (PR pending.)
+- **2026-12-26** — Retire the unused standalone K/DST weather lookup. All six
+  positions share the verified schedule. A single validated ESPN injury report
+  supplies both vacancies and game status.
 
 - **2026-10-19** — Add verified Sleeper actual-snap recovery for missing live-season history cells, preserving native observations, cohorts, archived inputs and residual source warnings. (PR #1655.)
 

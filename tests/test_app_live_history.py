@@ -7,8 +7,7 @@ import polars as pl
 import pytest
 
 from src.data.providers import snapshot
-from src.serving import core
-from src.serving import upcoming_week as live
+from src.prediction import upcoming as live
 
 pytestmark = pytest.mark.unit
 

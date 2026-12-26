@@ -9,8 +9,8 @@ Usage:
     python -m src.scripts.promote --position WR --to models/WR/history/...sha7/model.tar.gz
     python -m src.scripts.promote --position WR --to ... --dry-run
 
-All state lives in ``src.shared.model_sync``'s manifest helpers — producer
-(``src/batch/train.py``), consumer (``src/shared/model_sync.py``), and this operator
+All state lives in ``src.artifacts.model_sync``'s manifest helpers — producer
+(``src/batch/train.py``), consumer (``src/artifacts/model_sync.py``), and this operator
 tool all share one schema. If you're editing the manifest shape, search for
 call sites before landing.
 """
@@ -30,7 +30,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.shared.model_sync import (  # noqa: E402
+from src.artifacts.model_sync import (  # noqa: E402
     MANIFEST_SCHEMA_VERSION,
     ManifestLockedError,
     _extract_tarball,
@@ -75,7 +75,7 @@ def list_history(manifest: dict) -> str:
 def _parse_version_from_key(target_key: str) -> tuple[str, str]:
     """Pull ``uploaded_at`` + ``sha7`` out of a history key path.
 
-    Keys are produced by ``src.shared.model_sync.new_history_key`` and have the
+    Keys are produced by ``src.artifacts.model_sync.new_history_key`` and have the
     shape ``{prefix}/{POS}/history/{ts}-{sha7}/model.tar.gz`` — the dir name
     before the filename is the only sha7 source we have post-facto (we can't
     recompute it without re-downloading the tarball).

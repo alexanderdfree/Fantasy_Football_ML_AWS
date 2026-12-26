@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import src.serving.upcoming_week as uw
-from src.serving.serialization import _pred_col
+from src.contracts.serialization import _pred_col
+from src.prediction import upcoming as uw
 
 pytestmark = pytest.mark.unit
 

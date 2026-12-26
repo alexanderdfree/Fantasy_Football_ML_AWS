@@ -2,7 +2,7 @@
 
 Current source/intent/CAS and coordinated retention interleavings are covered by
 artifacts/test_publication.py and test_gc.py. These cases exercise the actual
-old namespace, its source high-water mark, and the intentionally read-only facade.
+old namespace, its source high-water mark and source registration.
 """
 
 import hashlib
@@ -18,7 +18,6 @@ from botocore.exceptions import ClientError
 from src.artifacts import model_sync, source
 from src.artifacts import publication as current
 from src.scripts import promote
-from src.shared import artifact_publication as publication
 from src.shared.registry import ALL_POSITIONS
 from tests.artifacts.test_publication import Store
 
@@ -217,19 +216,6 @@ def test_manual_migration_dry_run_is_read_only_and_adopts_epoch_semantics(bounda
     assert committed["source_frontier"]["source_sha"] == NEW
 
 
-def test_legacy_writer_facade_cannot_bypass_intents_or_make_writes(boundary):
-    s3, _ = boundary
-    before = dict(s3.objects)
-    with pytest.raises(RuntimeError, match="no pre-training intent or canonical receipt"):
-        publication.publish_artifact(
-            s3, "b", "models", "QB", source=record(LATEST), initialize_only=True
-        )
-    assert s3.objects == before
-    assert publication.register_source is source.register_source
-    assert publication.load_source is source.load_source
-    assert publication.snapshot(s3, "b", "models", "QB") == (None, None)
-
-
 def test_source_registration_uses_requested_revision_not_checkout_head(tmp_path):
     repo = tmp_path / "git"
     repo.mkdir()
@@ -248,11 +234,11 @@ def test_source_registration_uses_requested_revision_not_checkout_head(tmp_path)
         commits.append(git("rev-parse", "HEAD"))
     git("update-ref", "refs/remotes/origin/main", commits[-1])
     s3 = S3()
-    old = publication.register_source(s3, "b", "models", commits[0], str(repo))
-    new = publication.register_source(s3, "b", "models", commits[-1], str(repo))
+    old = source.register_source(s3, "b", "models", commits[0], str(repo))
+    new = source.register_source(s3, "b", "models", commits[-1], str(repo))
     assert old["source_order"] == 1
     assert new["source_order"] == 3
-    assert publication.register_source(s3, "b", "models", commits[0], str(repo)) == old
+    assert source.register_source(s3, "b", "models", commits[0], str(repo)) == old
 
 
 def test_main_rollback_during_copy_is_rechecked_before_cutover(boundary, monkeypatch):

@@ -6,7 +6,6 @@ import os
 from datetime import UTC, datetime
 
 import pandas as pd
-from werkzeug.exceptions import ServiceUnavailable
 
 from src.artifacts import serving_snapshot
 from src.artifacts import snapshot_state as app_pkg
@@ -35,25 +34,27 @@ def _any_position_sentinel_advanced():
 
 
 def _compute_models_fingerprint():
-    return app_pkg._cache.get("prediction_inputs_fingerprint"), {}
+    return app_pkg.current_cache().get("prediction_inputs_fingerprint"), {}
 
 
 def _ensure_metrics():
     _discard_invalidated_generation()
     if app_pkg.current_snapshot() is not None:
         return
-    with app_pkg._cache_lock:
+    with app_pkg.current_state().cache_lock:
         try:
             directory = _cache_read_directory()
             if (
-                app_pkg._cache.get("snapshot_generation") == directory.name
-                and "metrics_by_format" in app_pkg._cache
+                app_pkg.current_cache().get("snapshot_generation") == directory.name
+                and "metrics_by_format" in app_pkg.current_cache()
             ):
                 return
             if _try_hydrate_from_disk():
                 return
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    from werkzeug.exceptions import ServiceUnavailable
+
     raise ServiceUnavailable("Serving snapshot is warming")
 
 
@@ -74,30 +75,18 @@ def _degraded_positions() -> list[str]:
     per-model failure). Returned sorted so the frontend banner has a stable
     ordering across requests.
     """
-    errs = app_pkg._cache.get("position_load_errors", {})
-    if not errs:
-        return []
-    degraded: set[str] = set()
-    # Snapshot the keys: pre-warm workers insert ``{pos}_{model}`` error keys
-    # into the live dict without a lock, so iterating it directly can raise
-    # "dictionary changed size during iteration" during the cold-start window.
-    for key in list(errs):
-        for p in _ALL_POSITIONS:
-            if key == p or key.startswith(f"{p}_"):
-                degraded.add(p)
-                break
-    return sorted(degraded)
+    errors = app_pkg.current_cache().get("position_load_errors", {})
+    # Snapshot the keys while parallel model loads may be recording failures.
+    return sorted({key.partition("_")[0] for key in list(errors)}.intersection(_ALL_POSITIONS))
 
 
 def _cache_read_directory():
-    from src.artifacts.serving_snapshot import active_directory
-
-    return active_directory(_PREDICTIONS_CACHE_DIR)
+    return serving_snapshot.active_directory(_PREDICTIONS_CACHE_DIR)
 
 
 def _snapshot_bytes():
     """Serialize browser data from the same completed results as API responses."""
-    results = app_pkg._cache.get("results")
+    results = app_pkg.current_cache().get("results")
     if results is None:
         return None
     try:
@@ -116,25 +105,25 @@ def _snapshot_bytes():
         return None
 
 
-def _verified_cache_bytes(generation=None):
+def _verified_cache_bytes(generation=None, *, fingerprint=None):
     """Read one generation; only explicit runtime inference checks local inputs."""
     directory, files = serving_snapshot.read_generation(
         _PREDICTIONS_CACHE_DIR,
         generation,
-        expected_dataset_id=os.environ.get("FF_DATA_RELEASE") if _artifact_only() else None,
+        expected_dataset_id=os.environ.get("FF_DATA_RELEASE") if fingerprint is None else None,
     )
-    fingerprint = json.loads(files[_FINGERPRINT_JSON])
+    stored = json.loads(files[_FINGERPRINT_JSON])
     if (
-        not isinstance(fingerprint, dict)
-        or fingerprint.get("schema_version") != _PREDICTIONS_CACHE_SCHEMA_VERSION
+        not isinstance(stored, dict)
+        or stored.get("schema_version") != _PREDICTIONS_CACHE_SCHEMA_VERSION
     ):
         raise ValueError("Serving prediction cache schema mismatch")
-    if not _artifact_only() and fingerprint.get("sha256") != _compute_models_fingerprint()[0]:
+    if fingerprint is not None and stored.get("sha256") != fingerprint()[0]:
         raise ValueError("Serving prediction cache fingerprint mismatch")
-    return directory, files
+    return directory, files, stored.get("sha256")
 
 
-def _snapshot_response_bytes():
+def _snapshot_response_bytes(*, fingerprint=None):
     """Return verified captured bytes, never a path reopened after verification."""
     captured = app_pkg.current_snapshot()
     generation = captured.cache.get("snapshot_generation") if captured is not None else None
@@ -142,7 +131,7 @@ def _snapshot_response_bytes():
         # A local in-memory publication need not have a disk representation.
         return _snapshot_bytes(), None
     try:
-        directory, files = _verified_cache_bytes(generation)
+        directory, files, _ = _verified_cache_bytes(generation, fingerprint=fingerprint)
         if serving_snapshot.is_invalidated(_PREDICTIONS_CACHE_DIR, directory.name):
             return None, None
         return files[_SNAPSHOT_JSON], directory.name
@@ -150,18 +139,17 @@ def _snapshot_response_bytes():
         return None, None
 
 
-def _try_hydrate_from_disk():
+def _try_hydrate_from_disk(*, fingerprint=None, mtimes=None):
     """Parse verified generation bytes and publish one complete owned snapshot."""
     try:
-        mtimes = {}
-        directory, files = _verified_cache_bytes()
-        stored = json.loads(files[_FINGERPRINT_JSON])
+        directory, files, input_hash = _verified_cache_bytes(fingerprint=fingerprint)
         results = pd.read_parquet(io.BytesIO(files[_PREDICTIONS_PARQUET]))
         metrics_payload = json.loads(files[_METRICS_JSON])
         metrics_by_format = metrics_payload["metrics_by_format"]
         position_details = metrics_payload.get("position_details") or {}
         position_load_errors = metrics_payload.get("position_load_errors") or {}
-        if not _artifact_only() and _compute_models_fingerprint()[0] != stored.get("sha256"):
+        # Check again after deserialization in case local model inputs changed.
+        if fingerprint is not None and fingerprint()[0] != input_hash:
             return False
         if serving_snapshot.is_invalidated(_PREDICTIONS_CACHE_DIR, directory.name):
             return False
@@ -182,16 +170,17 @@ def _try_hydrate_from_disk():
             - {key.split("_", 1)[0] for key in position_load_errors},
             "positions_failed": set(),
             "positions_failed_mtime": {},
-            "positions_mtime": mtimes,
+            "positions_mtime": mtimes or {},
             "base_loaded": True,
             "position_details": position_details,
             "position_load_errors": position_load_errors,
-            "prediction_inputs_fingerprint": stored.get("sha256"),
+            "prediction_inputs_fingerprint": input_hash,
         }
     )
     cache.pop("base_load_error", None)
     print(f"[predcache] hydrated generation {directory.name[:12]} (rows={len(results)})")
-    if _artifact_only() or not _positions_pending():
+    # Local inference must retry positions omitted from a degraded generation.
+    if fingerprint is None or len(cache["positions_loaded"]) == len(_ALL_POSITIONS):
         app_pkg.current_state().publish()
     return True
 
@@ -239,6 +228,11 @@ def _invalidate_metrics_cache(*, reason: str) -> None:
 def _get_data(scoring="ppr"):
     """Full load: all positions + metrics for the requested scoring format."""
     _ensure_metrics()
-    metrics_by_format = app_pkg._cache["metrics_by_format"]
+    return _cached_data(scoring)
+
+
+def _cached_data(scoring):
+    cache = app_pkg.current_cache()
+    metrics_by_format = cache["metrics_by_format"]
     metrics = metrics_by_format.get(scoring) or metrics_by_format.get("ppr", {})
-    return app_pkg._cache["results"], metrics
+    return cache["results"], metrics

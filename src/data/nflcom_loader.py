@@ -11,7 +11,7 @@ Provides two public entry points:
         to our internal target names (passing_yards, rushing_tds, etc.). Cached
         to ``data/raw/nflcom_projections_v2_{seasons_sig}_{weeks_sig}.parquet``
         (a contiguous season range renders as ``{min}_{max}``; a sparse list
-        adds a disambiguating hash — see ``_seasons_cache_signature``).
+        adds a disambiguating hash — see ``cache_signature``).
 
     load_nflcom_with_gsis_id(seasons, ...) -> pd.DataFrame
         Same frame, joined to ``player_id`` (gsis_id) via roster lookup. Cached
@@ -25,7 +25,6 @@ invalidate old caches without surgery.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -36,20 +35,8 @@ import pandas as pd
 
 from src.config import CACHE_DIR
 from src.data import nfl_source
-from src.data.cache_io import atomic_write_parquet
-from src.data.external_sources import _seasons_cache_signature
-from src.data.identity import (
-    TEAM_CODE_MAP as TEAM_CODE_MAP,
-)
-from src.data.identity import (
-    normalize_player_name as normalize_player_name,
-)
-from src.data.identity import (
-    normalize_team_code as normalize_team_code,
-)
-from src.data.identity import (
-    schedule_team_code_normalization as schedule_team_code_normalization,
-)
+from src.data.cache_io import atomic_write_parquet, cache_signature
+from src.data.identity import normalize_player_name, normalize_team_code
 
 NFLCOM_BASE = "https://raw.githubusercontent.com/hvpkod/NFL-Data/main/NFL-data-Players"
 NFLCOM_POSITIONS: tuple[str, ...] = ("QB", "RB", "WR", "TE", "K")
@@ -107,36 +94,6 @@ _ALL_TARGET_COLUMNS = {
     "receptions",
     "fumbles_lost",
 }
-
-
-def _team_abbr_normalize(team: str | None) -> str:
-    """Back-compat alias for :func:`normalize_team_code`.
-
-    Kept so callers within this module keep working without churn; new
-    callers (including cross-bundle imports) should use
-    :func:`normalize_team_code` directly — it's the canonical project-wide
-    helper.
-    """
-    return normalize_team_code(team)
-
-
-def _weeks_cache_signature(weeks: tuple[int, ...] | list[int]) -> str:
-    """Stable, filename-safe signature of a week selection for cache keys.
-
-    A contiguous range renders as the readable ``w{min}-{max}`` (e.g. the
-    default 1-18 weeks -> ``w1-18``); any non-contiguous / sparse selection
-    renders as ``w{min}-{max}-{len}-{8-hex hash}`` so the filename stays bounded
-    while remaining unique per distinct selection. Order- and duplicate-
-    insensitive: ``(3, 1, 2)`` and ``(1, 2, 3)`` produce the same signature.
-    """
-    uniq = sorted(set(int(w) for w in weeks))
-    if not uniq:
-        return "wnone"
-    lo, hi = uniq[0], uniq[-1]
-    if uniq == list(range(lo, hi + 1)):
-        return f"w{lo}-{hi}"
-    digest = hashlib.sha1(",".join(map(str, uniq)).encode()).hexdigest()[:8]
-    return f"w{lo}-{hi}-{len(uniq)}-{digest}"
 
 
 def _projection_url(year: int, week: int, position: str) -> str:
@@ -253,10 +210,10 @@ def _normalize_one_position(df: pd.DataFrame, position: str) -> pd.DataFrame:
             "player_name": df["PlayerName"].astype(str),
             # Don't .astype(str) before normalizing — that would coerce NaN to
             # the literal string "nan" (which then survives team-canonicalization
-            # as "NAN"). Pass the original series and let _team_abbr_normalize
+            # as "NAN"). Pass the original series and let normalize_team_code
             # detect float NaN via pd.isna and emit "" instead.
-            "team": df["Team"].map(_team_abbr_normalize),
-            "opponent": df["PlayerOpponent"].map(_team_abbr_normalize),
+            "team": df["Team"].map(normalize_team_code),
+            "opponent": df["PlayerOpponent"].map(normalize_team_code),
             "nflcom_projected_pts": _numeric_col(df, "PlayerWeekProjectedPts").fillna(0.0),
             "nflcom_projected_rank": _numeric_col(df, "ProjectedRank"),
         }
@@ -303,12 +260,12 @@ def load_nflcom_projections(
     # week range collide on the same file, so the later call silently returns
     # the earlier frame's week coverage. The full week range is canonicalized
     # (de-duped + ordered) so equivalent-but-unsorted inputs hash to one key.
-    weeks_sig = _weeks_cache_signature(weeks_to_try)
+    weeks_sig = "w" + cache_signature(weeks_to_try, separator="-")
     # Signature the seasons dimension too (contiguous -> byte-identical {min}_{max},
     # sparse -> disambiguated hash) so a sparse list like [2015, 2025] can't collide
     # on the contiguous superset's cache file and silently return partial coverage
     # (the #488 defect class, fixed here to mirror loader.py/external_sources.py).
-    seasons_sig = _seasons_cache_signature(seasons)
+    seasons_sig = cache_signature(seasons)
     cache_path = (
         f"{cache_dir}/nflcom_projections_{_CACHE_VERSION}_{seasons_sig}_{weeks_sig}.parquet"
     )
@@ -395,7 +352,7 @@ def _build_roster_lookup(rosters: pd.DataFrame) -> pd.DataFrame:
         {
             "norm_name": rosters[name_col].map(normalize_player_name),
             "season": rosters["season"].astype(int),
-            "team": rosters[team_col].map(_team_abbr_normalize),
+            "team": rosters[team_col].map(normalize_team_code),
             "position": rosters[pos_col].astype(str),
             "player_id": rosters["player_id"].astype(str),
         }
@@ -445,7 +402,7 @@ def load_nflcom_with_gsis_id(
 
     Cache: ``{cache_dir}/nflcom_projections_joined_{_CACHE_VERSION}_{seasons_sig}_{rate_sig}.parquet``
     (a contiguous season range renders as ``{min}_{max}``; a sparse list adds a
-    disambiguating hash — see ``_seasons_cache_signature``).
+    disambiguating hash — see ``cache_signature``).
     """
     if not seasons:
         raise ValueError("seasons must be a non-empty list of ints")
@@ -461,12 +418,12 @@ def load_nflcom_with_gsis_id(
     # Signature the seasons dimension (contiguous -> byte-identical {min}_{max},
     # sparse -> disambiguated hash) so a sparse season list can't collide on the
     # contiguous superset's cache file (the #488 defect class).
-    seasons_sig = _seasons_cache_signature(seasons)
+    seasons_sig = cache_signature(seasons)
     # `weeks` joined the cache key later (upcoming-week fetches ask for a
     # single week): default-None keeps the historical filename so warm
     # full-range caches stay valid; an explicit week range gets its own file
     # (same collision rationale as load_nflcom_projections' weeks_sig).
-    weeks_part = f"_w{_weeks_cache_signature(tuple(weeks))}" if weeks is not None else ""
+    weeks_part = "_ww" + cache_signature(weeks, separator="-") if weeks is not None else ""
     cache_path = (
         f"{cache_dir}/nflcom_projections_joined_{_CACHE_VERSION}"
         f"_{seasons_sig}_{rate_sig}{weeks_part}.parquet"

@@ -83,7 +83,6 @@ class ServingState:
     wiki_cache_lock: object = field(default_factory=threading.Lock)
     wiki_cache: dict = field(default_factory=dict)
     snapshots: SnapshotRepository = field(default_factory=SnapshotRepository)
-    publish_remote: bool = True
     allow_runtime_inference: bool = True
 
     def publish(self):
@@ -119,16 +118,7 @@ def use_state(state: ServingState):
         _scoped_state.reset(token)
 
 
-def __getattr__(name):
-    attributes = {
-        "_cache": "cache",
-        "_cache_lock": "cache_lock",
-        "_results_write_lock": "results_write_lock",
-        "_wiki_cache_lock": "wiki_cache_lock",
-        "_wiki_cache": "wiki_cache",
-    }
-    if name not in attributes:
-        raise AttributeError(name)
-    if name == "_cache" and current_snapshot() is not None:
-        return current_snapshot().cache
-    return getattr(current_state(), attributes[name])
+def current_cache():
+    """Read the captured request generation, or the mutable build cache outside it."""
+    snapshot = current_snapshot()
+    return snapshot.cache if snapshot is not None else current_state().cache

@@ -7,8 +7,9 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from src.serving import espn_live, upcoming_status
-from src.serving.roster_identity import current_rosters, resolve_player
+from src.contracts import upcoming_status
+from src.data import espn_live
+from src.data.roster_identity import current_rosters, resolve_player
 
 pytestmark = pytest.mark.unit
 
@@ -62,11 +63,9 @@ def test_recovers_active_player_and_shares_identity_with_injury_depth_consumers(
     assert frame.attrs["recovered_ids"] == {"4431346": "00-0040598"}
     records = [{"espn_id": "4431346", "status": "Out", "position": "TE", "team": "GB"}]
     ids = frame.attrs["recovered_ids"]
-    injuries = espn_live.fetch_injuries_df(2026, 1, records=records, id_map=ids)
+    injuries, statuses = espn_live._injury_features(records, 2026, 1, ids)
     assert injuries.gsis_id.tolist() == ["00-0040598"]
-    assert espn_live.fetch_injury_status_map(2026, 1, records=records, id_map=ids) == {
-        "00-0040598": 0.0
-    }
+    assert statuses == {"00-0040598": 0.0}
     metadata = frame.attrs["source_metadata"]
     assert metadata["status"] == "available"
     assert metadata["parsed_players"] == metadata["mapped_players"] == 1

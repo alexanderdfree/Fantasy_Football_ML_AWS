@@ -100,7 +100,7 @@ def test_lambda_zip_imports_in_an_isolated_process_without_ml_dependencies(tmp_p
     with zipfile.ZipFile(output) as archive:
         archive.extractall(tmp_path / "runtime")
         metadata = json.loads(archive.read("maintenance-image.json"))
-    assert "src/data/maintenance_build.py" in metadata["producer"]
+    assert "src/data/build.py" in metadata["producer"]
     assert ".github/workflows/refresh-splits.yml" in metadata["producer"]
     script = """
 import sys
@@ -128,31 +128,24 @@ def test_legacy_forecast_cron_does_not_duplicate_aws_schedule():
 
 
 @pytest.mark.parametrize(
-    "name,jobs",
-    [
-        ("deploy", ["deploy"]),
-        ("refresh-splits", ["refresh", "rollout"]),
-        ("train-batch", ["ecs_rollout"]),
-        ("train-ec2", ["ecs_rollout"]),
-    ],
+    "name,job",
+    [("deploy", "deploy"), ("refresh-splits", "refresh"), ("_rollout", "rollout")],
 )
-def test_existing_rollouts_participate_in_the_shared_publication_lease(name, jobs):
+def test_existing_rollouts_participate_in_the_shared_publication_lease(name, job):
     doc = yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
     assert "FF_MAINTENANCE_LOCK_TABLE" in doc["env"]
-    for job in jobs:
-        steps = doc["jobs"][job]["steps"]
-        acquired = next(
-            i
-            for i, s in enumerate(steps)
-            if s.get("name") == "Acquire maintenance publication lease"
-        )
-        released = next(
-            i
-            for i, s in enumerate(steps)
-            if s.get("name") == "Release maintenance publication lease"
-        )
-        assert acquired < released
-        assert "always()" in steps[released]["if"]
+    steps = doc["jobs"][job]["steps"]
+    acquired = next(
+        i for i, s in enumerate(steps) if "src.maintenance.coordination acquire" in s.get("run", "")
+    )
+    released = next(
+        i for i, s in enumerate(steps) if "src.maintenance.coordination release" in s.get("run", "")
+    )
+    assert acquired < released
+    assert "always()" in steps[released]["if"]
+    if name == "_rollout":
+        for command in ("src.scripts.advance_data_release", "src.artifacts.deployment restore"):
+            assert any(command in s.get("run", "") for s in steps[acquired + 1 : released])
 
 
 def test_runtime_update_preserves_mode_schedules_and_network_and_rejects_old_deploy():

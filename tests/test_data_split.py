@@ -11,7 +11,17 @@ import pandas as pd
 import pytest
 
 from src.config import TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
-from src.data.split import expanding_window_folds, rolling_origin_folds, temporal_split
+from src.data.split import expanding_window_folds, read_splits, rolling_origin_folds, temporal_split
+
+
+@pytest.mark.unit
+def test_read_splits_keeps_order_and_excludes_playoffs(tmp_path):
+    pd.DataFrame({"week": [1, 2]}).to_parquet(tmp_path / "train.parquet")
+    pd.DataFrame({"week": [3, 4], "season_type": ["REG", "POST"]}).to_parquet(
+        tmp_path / "val.parquet"
+    )
+    pd.DataFrame({"week": [5]}).to_parquet(tmp_path / "test.parquet")
+    assert [frame.week.tolist() for frame in read_splits(tmp_path)] == [[1, 2], [3], [5]]
 
 
 @pytest.fixture()

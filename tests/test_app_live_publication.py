@@ -8,9 +8,10 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from src.serving import espn_live
-from src.serving import upcoming_week as live
-from src.serving.serialization import _pred_col
+from src.artifacts import snapshot_runtime, upcoming
+from src.contracts.serialization import _pred_col
+from src.data import espn_live
+from src.prediction import upcoming as live
 
 pytestmark = pytest.mark.unit
 TEAMS = {"12": "KC", "24": "LAC"}
@@ -47,7 +48,7 @@ def injury_item(espn_id="10", status="Out", position="RB"):
 def builder_boundary(monkeypatch, tmp_path):
     """Stop only heavy inference/source boundaries; retain publication logic."""
     real_week_detector = espn_live.next_unplayed_week
-    monkeypatch.setattr(live.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("FF_MODEL_S3_BUCKET", "unit-test-no-network")
     monkeypatch.setattr(live, "_last_signature", "last-good-signature")
     good = {"available": True, "generated_at": "2026-09-09T12:00:00Z", "scoring": {"ppr": []}}
@@ -117,7 +118,7 @@ def test_verified_offseason_is_published_and_failed_upload_does_not_commit_signa
             live.refresh_upcoming_week_cache(force=True)
         assert live._last_signature == "last-good-signature"
     builder_boundary.uploads.assert_called_once_with()
-    assert live.read_cached_artifact()["reason"] == "offseason"
+    assert upcoming.read_cached_artifact()["reason"] == "offseason"
     builder_boundary.build.assert_not_called()
 
 
@@ -172,7 +173,7 @@ def test_unverified_injury_report_aborts_before_replacing_or_publishing(
     )
     with pytest.raises((ConnectionError, ValueError)):
         live.refresh_upcoming_week_cache(force=True)
-    assert live.read_cached_artifact() == builder_boundary.good
+    assert upcoming.read_cached_artifact() == builder_boundary.good
     assert live._last_signature == "last-good-signature"
     builder_boundary.uploads.assert_not_called()
     builder_boundary.build.assert_not_called()
@@ -189,7 +190,7 @@ def test_malformed_scoreboard_never_publishes_false_offseason(
     monkeypatch.setattr(espn_live, "_get_json", lambda *args: payload)
     with pytest.raises(espn_live.EspnUnreachableError):
         live.refresh_upcoming_week_cache(force=True)
-    assert live.read_cached_artifact() == builder_boundary.good
+    assert upcoming.read_cached_artifact() == builder_boundary.good
     builder_boundary.uploads.assert_not_called()
 
 
@@ -263,7 +264,7 @@ def test_partial_scheduled_team_roster_preserves_last_good_publication(
     monkeypatch.setattr(espn_live, "fetch_active_rosters", lambda *args, **kwargs: partial)
     with pytest.raises(RuntimeError, match="missing scheduled teams.*LAC"):
         live.refresh_upcoming_week_cache(force=True)
-    assert live.read_cached_artifact() == builder_boundary.good
+    assert upcoming.read_cached_artifact() == builder_boundary.good
     builder_boundary.uploads.assert_not_called()
     builder_boundary.build.assert_not_called()
 
@@ -293,15 +294,20 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     )
     monkeypatch.setattr(
         live.live_sources,
-        "fetch_contract_features",
-        lambda *args: pd.DataFrame(columns=live.live_sources.CONTRACT_FEATURE_COLUMNS),
+        "fetch_contract_result",
+        lambda *args: live.live_sources.SourceResult.capture(
+            pd.DataFrame(columns=live.live_sources.CONTRACT_FEATURE_COLUMNS),
+            provider="nflverse OTC contracts",
+            effective_period={"season": 2026},
+            value_kind="derived",
+        ),
     )
     monkeypatch.setattr(
         live, "_fetch_upcoming_expert_frames", lambda *args, **kwargs: (None, None, None)
     )
     monkeypatch.setattr(live.core, "_ensure_base_data", lambda: None)
     monkeypatch.setattr(live.core, "_compute_models_fingerprint", lambda: "test-models")
-    monkeypatch.setattr(live.core, "_degraded_positions", lambda: [])
+    monkeypatch.setattr(snapshot_runtime, "_degraded_positions", lambda: [])
     monkeypatch.setattr(live.app_pkg.current_state(), "cache", {"k_kicks_df": pd.DataFrame()})
     special = SimpleNamespace(digest="special", source_status={})
     monkeypatch.setattr(
@@ -381,7 +387,7 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     assert result["sources"]["roster"]["injury_excluded_players"] == 1
     assert result["sources"]["roster"]["unresolved_players"][0]["espn_name"] == "Exempt Player"
     assert any(issue["source"] == "roster" for issue in result["data_quality"]["issues"])
-    assert live.read_cached_artifact() == result
+    assert upcoming.read_cached_artifact() == result
     assert live._last_signature == result["input_signature"]
     builder_boundary.uploads.assert_called_once_with()
     request.assert_called_once()

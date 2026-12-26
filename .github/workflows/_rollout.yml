@@ -1,0 +1,63 @@
+name: Roll out a verified serving release
+
+on:
+  workflow_call:
+    inputs:
+      release_id:
+        required: true
+        type: string
+      timeout_minutes:
+        type: number
+        default: 30
+    secrets:
+      AWS_ACCESS_KEY_ID:
+        required: true
+      AWS_SECRET_ACCESS_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  FF_MAINTENANCE_LOCK_TABLE: ${{ vars.FF_MAINTENANCE_LOCK_TABLE }}
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  S3_BUCKET: ff-predictor-training
+  ECS_CLUSTER: fantasy-cluster
+  ECS_SERVICE: fantasy-service
+
+jobs:
+  rollout:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    # Lock only the ECS mutation. The deploy holding this lock may itself
+    # be waiting for a caller to finish publishing a compatible snapshot.
+    concurrency:
+      group: deploy-fantasy-service
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Acquire maintenance publication lease
+        if: vars.FF_MAINTENANCE_LOCK_TABLE != ''
+        run: python3 -m src.maintenance.coordination acquire --owner "${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
+
+      - name: Advance only a compatible deployed data pin
+        env:
+          DATA_RELEASE: ${{ inputs.release_id }}
+        run: |
+          python3 -m src.scripts.advance_data_release --bucket "$S3_BUCKET" \
+            --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --release-id "$DATA_RELEASE" \
+            --state data-release-rollout.json --timeout 1200
+      - name: Restore prior data rollout after failure or cancellation
+        if: failure() || cancelled()
+        run: |
+          python3 -m src.artifacts.deployment restore \
+            --state data-release-rollout.json --region "$AWS_REGION"
+      - name: Release maintenance publication lease
+        if: always() && vars.FF_MAINTENANCE_LOCK_TABLE != ''
+        run: python3 -m src.maintenance.coordination release --owner "${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"

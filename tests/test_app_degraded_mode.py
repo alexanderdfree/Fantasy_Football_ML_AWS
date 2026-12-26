@@ -4,7 +4,7 @@ Covers ``_degraded_positions``, ``_ensure_position_loaded``'s failure caching,
 ``_ensure_all_positions_loaded``'s best-effort fan-out + all-broken fail-loud
 contract, and the ``degraded_positions`` field on ``/api/predictions``.
 
-The fixture pre-populates ``app._cache`` with a minimal results DataFrame and
+The fixture pre-populates ``current_cache()`` with a minimal results DataFrame and
 stubs ``_load_base_data_locked`` so tests don't need on-disk parquets or
 trained models. ``_apply_position_models`` is monkeypatched per-test to
 simulate per-position and per-model failure shapes.
@@ -12,19 +12,15 @@ simulate per-position and per-model failure shapes.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-import src.serving.core as core
+from src.artifacts import snapshot_runtime
+from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
+from src.serving.state import core
 
 pytestmark = pytest.mark.integration
 
@@ -73,14 +69,14 @@ def degraded_mode_app(monkeypatch, tmp_path):
         "positions_loaded": set(),
         "k_kicks_df": None,
     }
-    monkeypatch.setattr(app_mod._default_state, "cache", fake_cache)
+    monkeypatch.setattr(DEFAULT_STATE, "cache", fake_cache)
     # Prevent the real base-data loader from running if the early-return
     # check on base_loaded ever flips.
     monkeypatch.setattr(core, "_load_base_data_locked", lambda: None)
     # Redirect the serving disk cache to a per-test tmp dir so that
     # _compute_metrics_locked's write doesn't leak into the repo's
     # data/serving_cache/ and accidentally hydrate later tests.
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "serving_cache"))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "serving_cache"))
     return app_mod
 
 
@@ -88,7 +84,7 @@ def degraded_mode_app(monkeypatch, tmp_path):
 def degraded_client(degraded_mode_app):
     degraded_mode_app.app.config["TESTING"] = True
     with degraded_mode_app.app.test_client() as c:
-        yield c, degraded_mode_app
+        yield c
 
 
 # ---------------------------------------------------------------------------
@@ -98,37 +94,37 @@ def degraded_client(degraded_mode_app):
 
 class TestDegradedPositionsHelper:
     def test_empty_when_no_errors(self, degraded_mode_app):
-        assert core._degraded_positions() == []
+        assert snapshot_runtime._degraded_positions() == []
 
     def test_parses_per_model_keys(self, degraded_mode_app):
-        degraded_mode_app._cache["position_load_errors"] = {
+        current_cache()["position_load_errors"] = {
             "QB_ridge": "bad",
             "WR_nn": "bad",
         }
-        assert core._degraded_positions() == ["QB", "WR"]
+        assert snapshot_runtime._degraded_positions() == ["QB", "WR"]
 
     def test_parses_bare_position_key_from_outer_catch(self, degraded_mode_app):
         """_ensure_position_loaded's outer except writes a plain ``pos`` key
         (no suffix) when feature-building or data-loading blows up."""
-        degraded_mode_app._cache["position_load_errors"] = {"DST": "setup boom"}
-        assert core._degraded_positions() == ["DST"]
+        current_cache()["position_load_errors"] = {"DST": "setup boom"}
+        assert snapshot_runtime._degraded_positions() == ["DST"]
 
     def test_mixed_outer_and_inner_keys_dedup(self, degraded_mode_app):
-        degraded_mode_app._cache["position_load_errors"] = {
+        current_cache()["position_load_errors"] = {
             "WR": "outer",
             "WR_nn": "inner",
             "QB_attn_nn": "inner",
         }
-        assert core._degraded_positions() == ["QB", "WR"]
+        assert snapshot_runtime._degraded_positions() == ["QB", "WR"]
 
     def test_prefix_does_not_absorb_other_positions(self, degraded_mode_app):
         """ "DST" doesn't contain an underscore; the parser must not false-match
         it against keys like "QB_nn"."""
-        degraded_mode_app._cache["position_load_errors"] = {
+        current_cache()["position_load_errors"] = {
             "DST_lgbm": "bad",
             "QB_nn": "bad",
         }
-        assert core._degraded_positions() == ["DST", "QB"]
+        assert snapshot_runtime._degraded_positions() == ["DST", "QB"]
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +137,7 @@ class TestOnePositionFailsOthersServe:
         """Raising from _apply_position_models for QB lands QB in
         positions_failed + degraded_positions. The other five positions'
         rows still appear in /api/predictions."""
-        client, app_mod = degraded_client
+        client = degraded_client
 
         def fake_apply(train, val, test, pos, results):
             if pos == "QB":
@@ -161,11 +157,11 @@ class TestOnePositionFailsOthersServe:
         """A per-model failure inside _apply_position_models records the error
         and continues — the position still "loads" (no raise). It must still
         surface in degraded_positions so the banner flags it."""
-        client, app_mod = degraded_client
+        client = degraded_client
 
         def fake_apply(train, val, test, pos, results):
             if pos == "WR":
-                app_mod._cache.setdefault("position_load_errors", {})["WR_nn"] = "nn load failed"
+                current_cache().setdefault("position_load_errors", {})["WR_nn"] = "nn load failed"
             # Not raising → _ensure_position_loaded adds WR to positions_loaded.
 
         with mock.patch.object(core, "_apply_position_models", side_effect=fake_apply):
@@ -173,14 +169,14 @@ class TestOnePositionFailsOthersServe:
 
         assert r.status_code == 200
         assert r.get_json()["degraded_positions"] == ["WR"]
-        assert "WR" in app_mod._cache["positions_loaded"]
-        assert "WR" not in app_mod._cache.get("positions_failed", set())
+        assert "WR" in current_cache()["positions_loaded"]
+        assert "WR" not in current_cache().get("positions_failed", set())
 
     def test_failure_is_cached_and_not_retried(self, degraded_client):
         """Hitting /api/predictions twice must not re-invoke
         _apply_position_models — a broken model would re-spam logs + slow
         every request otherwise."""
-        client, app_mod = degraded_client
+        client = degraded_client
         calls: list[str] = []
 
         def fake_apply(train, val, test, pos, results):
@@ -206,7 +202,7 @@ class TestAllPositionsFailPreservesFailLoud:
     def test_all_six_fail_raises_so_gunicorn_aborts(self, degraded_mode_app):
         """Every position broken → raise so ``gunicorn --preload`` aborts and
         ECS blocks the rollout. Preserves the existing fail-loud contract for
-        the all-broken case documented in ``src/shared/model_sync.py``."""
+        the all-broken case documented in ``src/artifacts/model_sync.py``."""
         with mock.patch.object(
             core,
             "_apply_position_models",
@@ -226,9 +222,9 @@ class TestAllPositionsFailPreservesFailLoud:
         with mock.patch.object(core, "_apply_position_models", side_effect=fake_apply):
             core._ensure_all_positions_loaded()  # MUST NOT raise
 
-        assert degraded_mode_app._cache["positions_loaded"] == {"QB"}
-        assert degraded_mode_app._cache["positions_failed"] == {"RB", "WR", "TE", "K", "DST"}
-        assert set(core._degraded_positions()) == {"RB", "WR", "TE", "K", "DST"}
+        assert current_cache()["positions_loaded"] == {"QB"}
+        assert current_cache()["positions_failed"] == {"RB", "WR", "TE", "K", "DST"}
+        assert set(snapshot_runtime._degraded_positions()) == {"RB", "WR", "TE", "K", "DST"}
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +234,7 @@ class TestAllPositionsFailPreservesFailLoud:
 
 class TestResponseShape:
     def test_degraded_positions_field_present_when_all_load(self, degraded_client):
-        client, app_mod = degraded_client
+        client = degraded_client
         with mock.patch.object(core, "_apply_position_models", return_value=None):
             r = client.get("/api/predictions?position=QB")
         body = r.get_json()
@@ -264,26 +260,26 @@ class TestPositionsPending:
     def test_absent_positions_loaded_is_not_pending(self, degraded_mode_app):
         # True cold start (no positions_loaded key): the metrics fast path can't
         # fire anyway, so pending must be False (no needless rebuild noise).
-        core.app_pkg._cache.pop("positions_loaded", None)
+        current_cache().pop("positions_loaded", None)
         assert core._positions_pending() is False
 
     def test_all_loaded_none_pending(self, degraded_mode_app):
-        core.app_pkg._cache["positions_loaded"] = set(_ALL_POS)
-        core.app_pkg._cache.pop("positions_failed", None)
+        current_cache()["positions_loaded"] = set(_ALL_POS)
+        current_cache().pop("positions_failed", None)
         assert core._positions_pending() is False
 
     def test_hydrated_errored_position_is_pending(self, degraded_mode_app):
         # Mimic a disk-hydrated degraded cache: QB errored, so it was dropped
         # from positions_loaded and is NOT in positions_failed.
-        core.app_pkg._cache["positions_loaded"] = {p for p in _ALL_POS if p != "QB"}
-        core.app_pkg._cache.pop("positions_failed", None)
+        current_cache()["positions_loaded"] = {p for p in _ALL_POS if p != "QB"}
+        current_cache().pop("positions_failed", None)
         assert core._positions_pending() is True
 
     def test_failed_position_is_not_pending(self, degraded_mode_app):
         # A position that genuinely re-failed lands in positions_failed and is
         # "resolved" — the fast path must hold thereafter (bounded retry).
-        core.app_pkg._cache["positions_loaded"] = {p for p in _ALL_POS if p != "QB"}
-        core.app_pkg._cache["positions_failed"] = {"QB"}
+        current_cache()["positions_loaded"] = {p for p in _ALL_POS if p != "QB"}
+        current_cache()["positions_failed"] = {"QB"}
         assert core._positions_pending() is False
 
 
@@ -296,7 +292,7 @@ class TestHydratedDegradedCacheRetries:
         recompute the aggregate, instead of serving the degraded aggregate
         forever.
         """
-        cache = core.app_pkg._cache
+        cache = current_cache()
         cache["metrics_by_format"] = {"ppr": {}}  # a (degraded) aggregate is present
         cache["positions_loaded"] = {p for p in _ALL_POS if p != "QB"}  # QB pending
         cache.pop("positions_failed", None)
@@ -323,7 +319,7 @@ class TestHydratedDegradedCacheRetries:
         must still short-circuit — the #1442 fix must not force a rebuild on
         every call for a healthy container.
         """
-        cache = core.app_pkg._cache
+        cache = current_cache()
         cache["metrics_by_format"] = {"ppr": {}}
         cache["positions_loaded"] = set(_ALL_POS)  # nothing pending
         cache.pop("positions_failed", None)

@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import pandas as pd
 
@@ -12,6 +13,24 @@ from src.config import (
 )
 from src.data.cache_io import atomic_write_parquet
 from src.data.preprocessing import impute_snap_pct
+
+
+def read_split(path: str | Path) -> pd.DataFrame:
+    """Read one prepared split on the regular-season schedule used for features."""
+    frame = pd.read_parquet(path)
+    if "season_type" in frame.columns:
+        return frame[frame["season_type"] == "REG"].copy()
+    return frame
+
+
+def read_splits(splits_dir: str | Path = SPLITS_DIR) -> list[pd.DataFrame]:
+    """Load train, validation and test frames in pipeline order."""
+    return [read_split(Path(splits_dir) / f"{name}.parquet") for name in ("train", "val", "test")]
+
+
+def read_featured_frame() -> pd.DataFrame:
+    """Reassemble the split-independent featured rows for rolling-origin folds."""
+    return pd.concat(read_splits(), ignore_index=True)
 
 
 def temporal_split(

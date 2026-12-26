@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.serving import live_qbr
+from src.data import live_qbr
 
 pytestmark = pytest.mark.unit
 

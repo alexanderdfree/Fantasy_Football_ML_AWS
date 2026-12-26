@@ -7,8 +7,7 @@ the smoke-test-validated ``stable`` artifact, falling back only to the
 previous approved ``previous_stable`` artifact if available. The
 legacy ``models/{POS}/model.tar.gz`` mirror is gone (removed in the
 parallel-train-batch race fix); manifest absence in production now raises.
-Automatic destructive retention is suspended until collection is coordinated
-with publication; see ``src/shared/artifact_gc.py``.
+Only the coordinated collector in ``src.artifacts.gc`` may prune releases.
 
 ``sync_data_from_s3`` pulls the splits + raw weekly parquets that inference
 needs (K reconstructs kicker stats from data/raw/, all positions read
@@ -38,7 +37,9 @@ import time
 import uuid
 from pathlib import Path
 
-POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
+from src.shared.position import Position
+
+POSITIONS = tuple(Position.values())
 _ENV_BUCKET = "FF_MODEL_S3_BUCKET"
 _ENV_PREFIX = "FF_MODEL_S3_PREFIX"
 
@@ -68,12 +69,6 @@ class ManifestLockedError(RuntimeError):
 
 
 def _repo_root() -> Path:
-    # __file__ is at <repo>/src/shared/model_sync.py. Walk THREE ``.parent``
-    # hops (model_sync.py → shared/ → src/ → <repo>/) to reach the repo root,
-    # which is where the Flask app expects data/ and benchmark_history/ to
-    # live (CWD = /app in the container). An earlier version walked only two
-    # hops and silently wrote splits/raw under src/data/ instead of
-    # <repo>/data/, breaking inference at boot.
     return Path(__file__).resolve().parent.parent.parent
 
 
@@ -1025,14 +1020,14 @@ def sync_data_from_s3() -> dict | None:
 # Predictions cache (serving pre-warm)
 # ---------------------------------------------------------------------------
 #
-# Offline builders publish complete schema-9 releases. Workers only download
+# Offline builders publish complete releases. Workers only download
 # and verify immutable generation bytes; a missing release stays unavailable.
 
 _PREDICTIONS_CACHE_DIR_REL = "data/serving_cache"
 
 
 def sync_predictions_cache_from_s3() -> dict | None:
-    """Install only a verified schema-9 serving release, retaining the last valid one.
+    """Install only a verified serving release, retaining the last valid one.
 
     Legacy loose files and cache.tar.gz use incompatible protocols. A deployment
     must publish a new offline-built generation before cutting over its workers.
@@ -1059,12 +1054,3 @@ def sync_predictions_cache_from_s3() -> dict | None:
     except Exception as exc:
         print(f"[predcache_sync] generation unavailable; retaining local snapshot: {exc!r}")
         return {"generation_error": repr(exc)}
-
-
-def upload_predictions_cache_to_s3() -> dict | None:
-    """Compatibility no-op: only the offline builder may publish a serving release.
-
-    A runtime worker has no pre-inference model-head CAS token. Uploading loose
-    files or a legacy bundle here would bypass the complete-generation contract.
-    """
-    return None

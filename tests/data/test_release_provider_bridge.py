@@ -16,13 +16,6 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture(autouse=True)
 def clean_source_mode(monkeypatch):
-    for name in (
-        "FF_DATA_RELEASE",
-        "FF_DATASET_ID",
-        "FF_DATA_FORMAT",
-        "FF_CAPTURE_PROVIDER_SOURCES",
-    ):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(snapshot, "_missing", set())
 
 

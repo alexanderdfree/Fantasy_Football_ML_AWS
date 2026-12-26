@@ -136,7 +136,7 @@ this is not an incremental feature store. Training and evaluation partitions are
 not advanced, and neither scheduled workflow retrains weights.
 
 The historical producer is shared with `refresh-splits.yml` through
-`src.data.maintenance_build`. Preparation runs in a clean task directory, seals
+`src.data.build`. Preparation runs in a clean task directory, seals
 all raw/split dependencies (including captured providers), verifies uploads, and
 stages the canonical builder's four cache files and build token before any
 current pointer moves. Stable models come from `models/releases/v3/<POS>/manifest.json`.
