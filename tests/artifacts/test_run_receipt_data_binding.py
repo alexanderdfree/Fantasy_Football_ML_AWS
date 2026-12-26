@@ -7,7 +7,7 @@ import pytest
 
 from src.artifacts import intent, model_sync, receipts
 from src.orchestration.datasets import DatasetError
-from tests.orchestration.test_datasets import MemoryS3
+from tests.artifacts.storage import MemoryS3
 from tests.shared._helpers import make_tarball
 
 pytestmark = pytest.mark.unit

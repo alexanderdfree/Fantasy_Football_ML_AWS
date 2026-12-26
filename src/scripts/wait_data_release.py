@@ -8,49 +8,22 @@ checked. A matching failure marker or timeout fails before service mutations.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
-import io
 import os
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
+from src.artifacts.storage import AwsS3
 from src.data.release import (
     DATA_PRODUCER_PATHS,
     DataReleaseError,
+    _object_missing,
     data_producer_hashes,
     producer_fingerprint,
     resolve_compatible_release,
 )
-
-
-class AwsS3:
-    """Small read-only adapter for the release manifest reader."""
-
-    def get_object(self, *, Bucket, Key):
-        with tempfile.NamedTemporaryFile() as output:
-            result = subprocess.run(
-                [
-                    "aws",
-                    "s3api",
-                    "get-object",
-                    "--bucket",
-                    Bucket,
-                    "--key",
-                    Key,
-                    output.name,
-                    "--no-cli-pager",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if result.returncode:
-                if any(code in result.stderr for code in ("(NoSuchKey)", "(404)", "(NotFound)")):
-                    raise FileNotFoundError(Key)
-                raise RuntimeError(f"Unable to read s3://{Bucket}/{Key}: {result.stderr.strip()}")
-            return {"Body": io.BytesIO(Path(output.name).read_bytes())}
 
 
 def producer_hashes_at_revision(revision: str, *, repo_root=".") -> dict[str, str]:
@@ -63,9 +36,27 @@ def producer_hashes_at_revision(revision: str, *, repo_root=".") -> dict[str, st
     names = subprocess.check_output(
         ["git", "ls-tree", "-r", "--name-only", commit], cwd=repo_root, text=True
     ).splitlines()
-    # Older pinned images included the Sleeper shim in their publication key.
-    # Intersect with that image's tree so current releases never gain a phantom input.
-    paths = (*DATA_PRODUCER_PATHS, "src/analysis/sleeper_loader.py")
+    # Use the pinned declaration without importing or executing historical code.
+    # In particular, older recipes depended on analysis modules now retired.
+    paths = DATA_PRODUCER_PATHS
+    if "src/data/release.py" in names:
+        source = subprocess.check_output(
+            ["git", "show", f"{commit}:src/data/release.py"], cwd=repo_root
+        )
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "DATA_PRODUCER_PATHS" for t in node.targets
+            ):
+                paths = ast.literal_eval(node.value)
+                if (
+                    not isinstance(paths, tuple)
+                    or not paths
+                    or not all(isinstance(p, str) for p in paths)
+                ):
+                    raise ValueError("Invalid image data producer paths")
+                break
+        else:
+            raise ValueError("Missing image data producer paths")
     selected = [
         name
         for name in names
@@ -91,8 +82,10 @@ def _marker(s3, bucket, kind, revision):
             .decode()
             .strip()
         )
-    except FileNotFoundError:
-        return None
+    except Exception as error:
+        if _object_missing(error):
+            return None
+        raise
 
 
 def wait_for_release(
@@ -120,7 +113,9 @@ def wait_for_release(
             return release_id
         except DataReleaseError as error:
             reason = str(error)
-        except FileNotFoundError as error:
+        except Exception as error:
+            if not _object_missing(error):
+                raise
             reason = f"published snapshot unavailable: {error}"
         pending = _marker(s3, bucket, "pending", revision)
         failed = _marker(s3, bucket, "failed", revision)

@@ -155,14 +155,21 @@ def test_image_revision_hashes_are_independent_of_advanced_checkout(producers, m
     retired = Path("src/analysis/sleeper_loader.py")
     retired.parent.mkdir()
     retired.write_text("# data producer in an older image")
-    git("add", "src/config.py", str(retired))
+    contract = Path("src/data/release.py")
+    contract.parent.mkdir()
+    contract.write_text(
+        f"DATA_PRODUCER_PATHS = {(*DATA_PRODUCER_PATHS, str(retired))!r}\n"
+        "raise AssertionError('must not execute')\n"
+    )
+    git("add", "src")
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "image")
     image = git("rev-parse", "HEAD")
     expected = {
         **data_producer_hashes(producers),
         str(retired): hashlib.sha256(retired.read_bytes()).hexdigest(),
     }
-    retired.unlink()
+    # A module can survive as a diagnostic even after the data path drops it.
+    contract.write_text(f"DATA_PRODUCER_PATHS = {DATA_PRODUCER_PATHS!r}\n")
     git(
         "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "retire shim"
     )

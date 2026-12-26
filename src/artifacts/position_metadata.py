@@ -7,7 +7,7 @@ architecture summary. It drives ``/api/position_details``,
 """
 
 from src.shared.registry import ALL_POSITIONS as _ALL_POSITIONS
-from src.shared.registry import _position_config
+from src.shared.registry import position_config
 
 POSITION_INFO = {
     "QB": {
@@ -147,7 +147,7 @@ _ALL_TARGETS = sorted({t["key"] for info in POSITION_INFO.values() for t in info
 
 
 for _pos in _ALL_POSITIONS:
-    _config = _position_config(_pos)
+    _config = position_config(_pos)
     POSITION_INFO[_pos].update(
         specific_features=list(_config.specific_features),
         architecture={

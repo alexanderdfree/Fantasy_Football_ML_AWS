@@ -14,6 +14,7 @@ from botocore.exceptions import ClientError
 
 from src.artifacts import model_sync
 from src.artifacts import serving_snapshot as snapshots
+from tests.artifacts.storage import MemoryS3 as ObjectStore
 
 pytestmark = pytest.mark.unit
 
@@ -24,8 +25,9 @@ def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-class MemoryS3:
+class MemoryS3(ObjectStore):
     def __init__(self):
+        super().__init__()
         self.objects = {
             model_sync.manifest_key("models", position): encoded(
                 {
@@ -38,26 +40,6 @@ class MemoryS3:
             )
             for position in snapshots.POSITIONS
         }
-        self.before_put = lambda key, body: None
-        self.calls = []
-
-    def get_object(self, Bucket, Key):
-        self.calls.append(("get", Key))
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        content = self.objects[Key]
-        return {"Body": io.BytesIO(content), "ETag": hashlib.sha256(content).hexdigest()}
-
-    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **_):
-        self.before_put(Key, Body)
-        existing = self.objects.get(Key)
-        etag = hashlib.sha256(existing).hexdigest() if existing is not None else None
-        if (IfMatch is not None and IfMatch != etag) or (
-            IfNoneMatch == "*" and existing is not None
-        ):
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.calls.append(("put", Key))
-        self.objects[Key] = Body
 
     def advance_model(self, position="QB"):
         self.objects[model_sync.manifest_key("models", position)] = encoded(
@@ -70,16 +52,30 @@ class MemoryS3:
         )
 
 
+def cache_files(label):
+    return {
+        "predictions.parquet": f"predictions:{label}".encode(),
+        "metrics.json": encoded({"generation_label": label}),
+        "fingerprint.json": encoded(
+            {"schema_version": snapshots.CACHE_SCHEMA_VERSION, "label": label}
+        ),
+        "snapshot.json": encoded({"label": label}),
+    }
+
+
 def cache_directory(tmp_path, label):
     directory = tmp_path / label
-    directory.mkdir()
-    (directory / "predictions.parquet").write_bytes(f"predictions:{label}".encode())
-    (directory / "metrics.json").write_bytes(encoded({"generation_label": label}))
-    (directory / "fingerprint.json").write_bytes(
-        encoded({"schema_version": snapshots.CACHE_SCHEMA_VERSION, "label": label})
-    )
-    (directory / "snapshot.json").write_bytes(encoded({"label": label}))
+    snapshots.publish_local(directory, cache_files(label))
     return directory
+
+
+def test_no_publication_from_loose_files(tmp_path):
+    s3 = MemoryS3()
+    for name, payload in cache_files("candidate").items():
+        (tmp_path / name).write_bytes(payload)
+    with pytest.raises(ValueError, match="No committed"):
+        snapshots.publish(s3, "bucket", tmp_path, snapshots.begin_build(s3, "bucket"))
+    assert POINTER not in s3.objects
 
 
 def publish(s3, tmp_path, label):
@@ -179,20 +175,13 @@ def test_unchanged_sync_revalidates_local_bytes_without_payload_downloads(tmp_pa
     pointer = publish(s3, tmp_path, "current")
     local = tmp_path / "local"
     snapshots.sync(s3, "bucket", local)
-    reads = []
-    get_object = s3.get_object
-
-    def tracked(**kwargs):
-        reads.append(kwargs["Key"])
-        return get_object(**kwargs)
-
-    monkeypatch.setattr(s3, "get_object", tracked)
+    s3.reads.clear()
     monkeypatch.setattr(
         snapshots.tempfile, "mkdtemp", lambda **_: pytest.fail("Unchanged generation staged again")
     )
     result = snapshots.sync(s3, "bucket", local)
     assert result == {"generation": pointer["generation"], "files": len(snapshots.FILES)}
-    assert reads == [POINTER, pointer["manifest"]]
+    assert s3.reads == [POINTER, pointer["manifest"]]
     directory, files = snapshots.read_generation(local)
     assert files["predictions.parquet"] == b"predictions:current"
 
@@ -200,27 +189,20 @@ def test_unchanged_sync_revalidates_local_bytes_without_payload_downloads(tmp_pa
     (directory / "predictions.parquet").write_bytes(b"damaged local bytes")
     with pytest.raises(ValueError, match="checksum"):
         snapshots.sync(s3, "bucket", local)
-    assert reads == [POINTER, pointer["manifest"]] * 2
+    assert s3.reads == [POINTER, pointer["manifest"]] * 2
 
 
-def test_new_generation_fetches_payloads_after_unchanged_sync(tmp_path, monkeypatch):
+def test_new_generation_fetches_payloads_after_unchanged_sync(tmp_path):
     s3 = MemoryS3()
     publish(s3, tmp_path, "old")
     local = tmp_path / "local"
     snapshots.sync(s3, "bucket", local)
     snapshots.sync(s3, "bucket", local)
     newer = publish(s3, tmp_path, "new")
-    reads = []
-    get_object = s3.get_object
-
-    def tracked(**kwargs):
-        reads.append(kwargs["Key"])
-        return get_object(**kwargs)
-
-    monkeypatch.setattr(s3, "get_object", tracked)
+    s3.reads.clear()
     assert snapshots.sync(s3, "bucket", local)["generation"] == newer["generation"]
     base = newer["manifest"].rsplit("/", 1)[0]
-    assert set(reads) == {
+    assert set(s3.reads) == {
         POINTER,
         newer["manifest"],
         *(f"{base}/{name}" for name in snapshots.FILES),
@@ -247,12 +229,8 @@ def test_local_reader_captures_complete_old_or_new_generation(tmp_path):
 def test_publisher_uses_confirmed_generation_even_after_local_pointer_advances(tmp_path):
     s3 = MemoryS3()
     root = tmp_path / "local"
-    old = cache_directory(tmp_path, "confirmed")
-    confirmed = snapshots.publish_local(
-        root, {name: (old / name).read_bytes() for name in snapshots.FILES}
-    )
-    newer = cache_directory(tmp_path, "unrelated")
-    snapshots.publish_local(root, {name: (newer / name).read_bytes() for name in snapshots.FILES})
+    confirmed = snapshots.publish_local(root, cache_files("confirmed"))
+    snapshots.publish_local(root, cache_files("unrelated"))
     pointer = snapshots.publish(
         s3, "bucket", root, snapshots.begin_build(s3, "bucket"), generation=confirmed.name
     )
@@ -270,10 +248,7 @@ def test_missing_pointer_is_the_only_legacy_fallback(tmp_path):
 
 
 def test_local_concurrent_writers_keep_complete_generations(tmp_path, monkeypatch):
-    files = []
-    for label in ("one", "two"):
-        source = cache_directory(tmp_path, label)
-        files.append({name: (source / name).read_bytes() for name in snapshots.FILES})
+    files = [cache_files("one"), cache_files("two")]
     root = tmp_path / "local"
     barrier = threading.Barrier(2)
     replace = snapshots.os.replace
@@ -316,11 +291,8 @@ def test_revocation_blocks_sync_upload_and_delayed_reads(tmp_path, monkeypatch):
 
 
 def test_revocation_during_verified_read_is_rejected(tmp_path, monkeypatch):
-    source = cache_directory(tmp_path, "source")
     root = tmp_path / "local"
-    directory = snapshots.publish_local(
-        root, {name: (source / name).read_bytes() for name in snapshots.FILES}
-    )
+    directory = snapshots.publish_local(root, cache_files("source"))
     read = Path.read_bytes
     revoked = []
 

@@ -11,24 +11,23 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.artifacts.model_sync import POSITIONS, load_manifest_snapshot
+from src.artifacts.storage import (
+    MISSING_KEYS,
+    AwsS3,
+    canonical_bytes,
+    content_id,
+    optional_object,
+    put_json,
+)
 
 FILES = ("predictions.parquet", "metrics.json", "fingerprint.json", "snapshot.json")
 CACHE_SCHEMA_VERSION = 12
 
 
-def _bytes(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-
-
-def _read(s3, bucket, key):
-    from botocore.exceptions import ClientError
-
-    try:
-        response = s3.get_object(Bucket=bucket, Key=key)
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
-            return None, None
-        raise
+def _current_pointer(s3, bucket, prefix):
+    response = optional_object(s3, bucket, f"{prefix}/predictions_cache/current.json")
+    if response is None:
+        return None, None
     return json.loads(response["Body"].read()), response["ETag"]
 
 
@@ -38,8 +37,15 @@ def _is_digest(value):
     )
 
 
-def validate_pointer(pointer, prefix="models"):
-    """Resolve only a supported pointer inside the configured generation prefix."""
+def _pointer(generation, prefix):
+    return {
+        "schema_version": 1,
+        "generation": generation,
+        "manifest": f"{prefix}/predictions_cache/generations/{generation}/manifest.json",
+    }
+
+
+def _generation(pointer):
     if (
         not isinstance(pointer, dict)
         or type(pointer.get("schema_version")) is not int
@@ -47,16 +53,11 @@ def validate_pointer(pointer, prefix="models"):
         or not _is_digest(pointer.get("generation"))
     ):
         raise ValueError("Invalid serving snapshot pointer")
-    generation = pointer["generation"]
-    base = f"{prefix}/predictions_cache/generations/{generation}"
-    if pointer.get("manifest") != f"{base}/manifest.json":
-        raise ValueError("Serving snapshot manifest key mismatch")
-    return generation, base
+    return pointer["generation"]
 
 
-def validate_generation(pointer, manifest, prefix="models"):
-    """Shared compatibility and identity contract for sync and deployment gates."""
-    generation, base = validate_pointer(pointer, prefix)
+def _validate_manifest(manifest, generation):
+    """Apply the same identity and compatibility rules locally and remotely."""
     if (
         not isinstance(manifest, dict)
         or type(manifest.get("schema_version")) is not int
@@ -76,9 +77,22 @@ def validate_generation(pointer, manifest, prefix="models"):
             or not _is_digest(metadata.get("sha256"))
         ):
             raise ValueError(f"Invalid serving snapshot file metadata: {name}")
-    if hashlib.sha256(_bytes(manifest)).hexdigest() != generation:
+    if content_id(manifest) != generation:
         raise ValueError("Serving snapshot identity mismatch")
-    return generation, base
+
+
+def _remote_manifest(s3, bucket, prefix, pointer):
+    generation = _generation(pointer)
+    if pointer.get("manifest") != _pointer(generation, prefix)["manifest"]:
+        raise ValueError("Serving snapshot manifest key mismatch")
+    manifest = json.loads(s3.get_object(Bucket=bucket, Key=pointer["manifest"])["Body"].read())
+    _validate_manifest(manifest, generation)
+    return manifest
+
+
+def _check_dataset(manifest, expected_dataset_id):
+    if expected_dataset_id is not None and manifest.get("dataset_id") != expected_dataset_id:
+        raise ValueError("Serving snapshot belongs to a different data release")
 
 
 def validate_payload(name, payload, metadata):
@@ -93,34 +107,23 @@ def validate_payload(name, payload, metadata):
 def verify_remote(s3, bucket, prefix="models", *, expected_dataset_id=None, generation=None):
     """Verify one captured release and every byte before any deployment mutation."""
 
-    def read(key):
-        try:
-            return s3.get_object(Bucket=bucket, Key=key)["Body"].read()
-        except Exception as error:
-            if getattr(error, "response", {}).get("Error", {}).get("Code") in {
-                "NoSuchKey",
-                "404",
-                "NotFound",
-            }:
-                raise FileNotFoundError(key) from error
-            raise
-
-    if generation is None:
-        pointer = json.loads(read(f"{prefix}/predictions_cache/current.json"))
-    else:
-        pointer = {
-            "schema_version": 1,
-            "generation": generation,
-            "manifest": f"{prefix}/predictions_cache/generations/{generation}/manifest.json",
-        }
-    validate_pointer(pointer, prefix)
-    manifest = json.loads(read(pointer["manifest"]))
-    _, base = validate_generation(pointer, manifest, prefix)
-    if expected_dataset_id is not None and manifest.get("dataset_id") != expected_dataset_id:
-        raise ValueError("Serving snapshot belongs to a different data release")
-    for name, metadata in manifest["files"].items():
-        validate_payload(name, read(f"{base}/{name}"), metadata)
-    return pointer, manifest
+    try:
+        if generation is None:
+            key = f"{prefix}/predictions_cache/current.json"
+            pointer = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+        else:
+            pointer = _pointer(generation, prefix)
+        manifest = _remote_manifest(s3, bucket, prefix, pointer)
+        _check_dataset(manifest, expected_dataset_id)
+        base = pointer["manifest"].rsplit("/", 1)[0]
+        for name, metadata in manifest["files"].items():
+            payload = s3.get_object(Bucket=bucket, Key=f"{base}/{name}")["Body"].read()
+            validate_payload(name, payload, metadata)
+        return pointer, manifest
+    except Exception as error:
+        if getattr(error, "response", {}).get("Error", {}).get("Code") in MISSING_KEYS:
+            raise FileNotFoundError("Serving snapshot is incomplete") from error
+        raise
 
 
 def verify_data_release(s3, bucket, manifest, *, expected_producer=None):
@@ -149,7 +152,7 @@ def begin_build(s3, bucket, prefix="models", *, expected_model_keys=None):
     dataset_id = os.environ.get("FF_DATASET_ID") or os.environ.get("FF_DATA_RELEASE")
     if os.environ.get("FF_DATA_RELEASE") and dataset_id != os.environ["FF_DATA_RELEASE"]:
         raise ValueError("Serving dataset and data release identities disagree")
-    _, pointer = _read(s3, bucket, f"{prefix}/predictions_cache/current.json")
+    _, pointer = _current_pointer(s3, bucket, prefix)
     models = []
     for position in POSITIONS:
         manifest, etag = load_manifest_snapshot(s3, bucket, prefix, position)
@@ -165,68 +168,52 @@ def begin_build(s3, bucket, prefix="models", *, expected_model_keys=None):
     return SnapshotBuild(pointer, tuple(models), os.environ.get("FF_BUILD_PLAN_ID"), dataset_id)
 
 
-def publish(
-    s3,
-    bucket,
-    directory,
-    build: SnapshotBuild,
-    prefix="models",
-    *,
-    generation=None,
-    before_publish=None,
-):
-    root = Path(directory)
-    captured = None
-    if generation is not None or (root / "current.json").exists():
-        captured, content = read_generation(root, generation)
-    else:
-        # Offline producers may supply an isolated staging directory. Runtime
-        # consumers never accept this uncommitted shape.
-        content = {name: (root / name).read_bytes() for name in FILES}
-    files = {}
-    for name in FILES:
-        payload = content[name]
-        files[name] = {"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
-    cache_schema = json.loads(content["fingerprint.json"])["schema_version"]
-    if cache_schema != CACHE_SCHEMA_VERSION:
+def _manifest(files, build: SnapshotBuild):
+    if set(files) != set(FILES):
+        raise ValueError("Serving snapshot file inventory mismatch")
+    if json.loads(files["fingerprint.json"]).get("schema_version") != CACHE_SCHEMA_VERSION:
         raise ValueError("Serving cache producer schema is incompatible")
-    manifest = {
+    return {
         "schema_version": 1,
-        "cache_schema_version": cache_schema,
-        "files": files,
+        "cache_schema_version": CACHE_SCHEMA_VERSION,
+        "files": {
+            name: {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+            for name, payload in files.items()
+        },
         "models": {pos: key for pos, _, key in build.model_generations},
         "build_plan_id": build.plan_id,
         "dataset_id": build.dataset_id,
     }
-    generation = hashlib.sha256(_bytes(manifest)).hexdigest()
-    base = f"{prefix}/predictions_cache/generations/{generation}"
+
+
+def publish(s3, bucket, directory, build: SnapshotBuild, prefix="models", *, generation=None):
+    """Upload one verified disk generation, checking revocation again before promotion."""
+    captured, content = read_generation(directory, generation)
+
+    def check_revocation(_pointer):
+        if is_invalidated(directory, captured.name):
+            raise ValueError("Serving snapshot generation was invalidated before upload")
+
+    return publish_staged(s3, bucket, content, build, prefix, before_publish=check_revocation)
+
+
+def publish_staged(s3, bucket, content, build: SnapshotBuild, prefix="models", *, before_publish):
+    """Promote verified builder or maintenance bytes under the captured model and pointer pins."""
+    manifest = _manifest(content, build)
+    pointer = _pointer(content_id(manifest), prefix)
+    base = pointer["manifest"].rsplit("/", 1)[0]
     for name, payload in content.items():
         s3.put_object(Bucket=bucket, Key=f"{base}/{name}", Body=payload)
-    s3.put_object(
-        Bucket=bucket,
-        Key=f"{base}/manifest.json",
-        Body=_bytes(manifest),
-        ContentType="application/json",
-    )
+    put_json(s3, bucket, pointer["manifest"], manifest)
     # Avoid superseded build work. The snapshot pointer is the serving release
     # boundary; a later model-head advance alone does not mutate this release.
     for position, expected, _ in build.model_generations:
         _, actual = load_manifest_snapshot(s3, bucket, prefix, position)
         if actual != expected:
             raise RuntimeError(f"{position} model advanced during serving cache construction")
-    pointer = {"schema_version": 1, "generation": generation, "manifest": f"{base}/manifest.json"}
-    if captured is not None and is_invalidated(root, captured.name):
-        raise ValueError("Serving snapshot generation was invalidated before upload")
     condition = {"IfMatch": build.pointer_etag} if build.pointer_etag else {"IfNoneMatch": "*"}
-    if before_publish is not None:
-        before_publish(pointer)
-    s3.put_object(
-        Bucket=bucket,
-        Key=f"{prefix}/predictions_cache/current.json",
-        Body=_bytes(pointer),
-        ContentType="application/json",
-        **condition,
-    )
+    before_publish(pointer)
+    put_json(s3, bucket, f"{prefix}/predictions_cache/current.json", pointer, **condition)
     return pointer
 
 
@@ -245,47 +232,31 @@ def invalidate_generation(directory, generation):
     (target / generation).touch()
 
 
-def _local_manifest(root, generation):
+def _local_manifest(root, generation=None):
+    if generation is None:
+        pointer = root / "current.json"
+        if not pointer.exists():
+            return root, None
+        generation = _generation(json.loads(pointer.read_bytes()))
     if is_invalidated(root, generation):
         raise ValueError("Serving snapshot generation was invalidated")
-    directory = Path(root) / "generations" / generation
+    directory = root / "generations" / generation
     manifest = json.loads((directory / "manifest.json").read_bytes())
-    # Remote key validation happens during sync. Local readers validate the
-    # content-addressed manifest independently of the remote bucket prefix.
-    pointer = {
-        "schema_version": 1,
-        "generation": generation,
-        "manifest": f"models/predictions_cache/generations/{generation}/manifest.json",
-    }
-    validate_generation(pointer, manifest)
+    _validate_manifest(manifest, generation)
     return directory, manifest
 
 
 def active_directory(directory) -> Path:
-    root = Path(directory)
-    pointer = root / "current.json"
-    if not pointer.exists():
-        return root
-    value = json.loads(pointer.read_text())
-    if not isinstance(value, dict) or type(value.get("schema_version")) is not int:
-        raise ValueError("Invalid serving snapshot pointer")
-    generation = value.get("generation")
-    if value.get("schema_version") != 1 or not _is_digest(generation):
-        raise ValueError("Invalid serving snapshot generation")
-    return _local_manifest(root, generation)[0]
+    return _local_manifest(Path(directory))[0]
 
 
 def read_generation(directory, generation=None, *, expected_dataset_id=None):
-    """Capture and verify bytes once; callers must deserialize these exact bytes."""
+    """Capture and verify bytes once. Callers must deserialize these exact bytes."""
     root = Path(directory)
-    if generation is not None and not _is_digest(generation):
-        raise ValueError("Invalid serving snapshot generation")
-    selected = active_directory(root) if generation is None else root / "generations" / generation
-    if selected == root:
+    selected, manifest = _local_manifest(root, generation)
+    if manifest is None:
         raise ValueError("No committed serving snapshot generation")
-    selected, manifest = _local_manifest(root, selected.name)
-    if expected_dataset_id is not None and manifest.get("dataset_id") != expected_dataset_id:
-        raise ValueError("Serving snapshot belongs to a different data release")
+    _check_dataset(manifest, expected_dataset_id)
     files = {}
     for name in FILES:
         payload = (selected / name).read_bytes()
@@ -310,7 +281,7 @@ def _install_generation(root, pointer, manifest, files):
         for name in FILES:
             validate_payload(name, files[name], manifest["files"][name])
             (stage / name).write_bytes(files[name])
-        (stage / "manifest.json").write_bytes(_bytes(manifest))
+        (stage / "manifest.json").write_bytes(canonical_bytes(manifest))
         try:
             os.rename(stage, final)
         except OSError:
@@ -321,7 +292,7 @@ def _install_generation(root, pointer, manifest, files):
         read_generation(root, generation)
         fd, temporary = tempfile.mkstemp(prefix=".current-", dir=root)
         with os.fdopen(fd, "wb") as stream:
-            stream.write(_bytes(pointer))
+            stream.write(canonical_bytes(pointer))
         if is_invalidated(root, generation):
             raise ValueError("Serving snapshot generation was invalidated before publication")
         os.replace(temporary, root / "current.json")
@@ -334,57 +305,30 @@ def _install_generation(root, pointer, manifest, files):
 
 def publish_local(directory, files):
     """Commit one complete local computation without granting remote publication."""
-    if set(files) != set(FILES):
-        raise ValueError("Serving snapshot file inventory mismatch")
-    fingerprint = json.loads(files["fingerprint.json"])
-    if fingerprint.get("schema_version") != CACHE_SCHEMA_VERSION:
-        raise ValueError("Serving cache producer schema is incompatible")
-    manifest = {
-        "schema_version": 1,
-        "cache_schema_version": CACHE_SCHEMA_VERSION,
-        "files": {
-            name: {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
-            for name, payload in files.items()
-        },
-        "models": {},
-        "build_plan_id": os.environ.get("FF_BUILD_PLAN_ID"),
-        "dataset_id": os.environ.get("FF_DATASET_ID"),
-    }
-    generation = hashlib.sha256(_bytes(manifest)).hexdigest()
-    pointer = {
-        "schema_version": 1,
-        "generation": generation,
-        "manifest": f"models/predictions_cache/generations/{generation}/manifest.json",
-    }
-    return _install_generation(directory, pointer, manifest, files)
+    build = SnapshotBuild(
+        None, (), os.environ.get("FF_BUILD_PLAN_ID"), os.environ.get("FF_DATASET_ID")
+    )
+    manifest = _manifest(files, build)
+    return _install_generation(directory, _pointer(content_id(manifest), "models"), manifest, files)
 
 
 def sync(
     s3, bucket, directory, prefix="models", *, expected_dataset_id=None, pinned_generation=None
 ):
     """Return None only for pre-generation buckets; other failures retain old data."""
-    pointer, etag = _read(s3, bucket, f"{prefix}/predictions_cache/current.json")
+    pointer, etag = _current_pointer(s3, bucket, prefix)
     if pointer is None and etag is None and pinned_generation is None:
         return None
-    manifest = None
-    if pointer is not None:
-        validate_pointer(pointer, prefix)
-        manifest, _ = _read(s3, bucket, pointer["manifest"])
-        validate_generation(pointer, manifest, prefix)
+    manifest = _remote_manifest(s3, bucket, prefix, pointer) if etag is not None else None
     if pinned_generation is not None and (
         manifest is None or manifest.get("dataset_id") != expected_dataset_id
     ):
         if expected_dataset_id is None or not _is_digest(pinned_generation):
             raise ValueError("Serving snapshot fallback requires valid data and generation pins")
-        pointer = {
-            "schema_version": 1,
-            "generation": pinned_generation,
-            "manifest": f"{prefix}/predictions_cache/generations/{pinned_generation}/manifest.json",
-        }
-        manifest, _ = _read(s3, bucket, pointer["manifest"])
-    generation, base = validate_generation(pointer, manifest, prefix)
-    if expected_dataset_id is not None and manifest.get("dataset_id") != expected_dataset_id:
-        raise ValueError("Serving snapshot belongs to a different data release")
+        pointer = _pointer(pinned_generation, prefix)
+        manifest = _remote_manifest(s3, bucket, prefix, pointer)
+    _check_dataset(manifest, expected_dataset_id)
+    generation = pointer["generation"]
     current = Path(directory) / "current.json"
     try:
         installed = json.loads(current.read_bytes())
@@ -395,18 +339,19 @@ def sync(
         # local bytes and revocations before reusing them; a directory name
         # alone is not evidence of a complete or unmodified installation.
         read_generation(directory, generation, expected_dataset_id=expected_dataset_id)
-        return {"generation": generation, "files": len(FILES)}
-    files = {
-        name: s3.get_object(Bucket=bucket, Key=f"{base}/{name}")["Body"].read() for name in FILES
-    }
-    _install_generation(directory, pointer, manifest, files)
+    else:
+        base = pointer["manifest"].rsplit("/", 1)[0]
+        files = {
+            name: s3.get_object(Bucket=bucket, Key=f"{base}/{name}")["Body"].read()
+            for name in FILES
+        }
+        _install_generation(directory, pointer, manifest, files)
     return {"generation": generation, "files": len(FILES)}
 
 
 def main():
     """Deployment readiness gate using the already configured AWS CLI."""
     import argparse
-    import subprocess
     import time
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -429,73 +374,41 @@ def main():
     elif args.prefix is None:
         args.prefix = "models"
     deadline = time.monotonic() + args.timeout
-    with tempfile.TemporaryDirectory(prefix="snapshot-readiness-") as temporary:
-        destination = Path(temporary) / "response.json"
+    s3 = AwsS3()
+    while True:
+        try:
+            pointer, manifest = verify_remote(s3, args.bucket, args.prefix)
+            generation = pointer["generation"]
+            if args.bind_data:
+                from src.artifacts.deployment import bind_data_release
+                from src.data.release import data_producer_hashes, producer_fingerprint
 
-        def get_bytes(key):
-            result = subprocess.run(
-                [
-                    "aws",
-                    "s3api",
-                    "get-object",
-                    "--bucket",
+                release_id, producer = verify_data_release(
+                    s3,
                     args.bucket,
-                    "--key",
-                    key,
-                    str(destination),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode:
-                if "NoSuchKey" in result.stderr or "404" in result.stderr:
-                    return None
-                raise RuntimeError(f"Cannot verify serving snapshot: {result.stderr.strip()}")
-            return destination.read_bytes()
-
-        class Reader:
-            def get_object(self, *, Bucket, Key):
-                import io
-
-                payload = get_bytes(Key)
-                if payload is None:
-                    raise FileNotFoundError(Key)
-                return {"Body": io.BytesIO(payload)}
-
-        while True:
-            try:
-                pointer, manifest = verify_remote(Reader(), args.bucket, args.prefix)
-                generation = pointer["generation"]
-                if args.bind_data:
-                    from src.artifacts.deployment import bind_data_release
-                    from src.data.release import data_producer_hashes, producer_fingerprint
-
-                    release_id, producer = verify_data_release(
-                        Reader(),
-                        args.bucket,
-                        manifest,
-                        expected_producer=producer_fingerprint(data_producer_hashes(Path.cwd())),
-                    )
-            except (ValueError, FileNotFoundError):
-                # A missing/incompatible generation may be replaced while this
-                # deployment waits. AWS authorization/transport errors propagate.
-                pass
-            else:
-                if args.bind_data:
-                    task = bind_data_release(
-                        json.loads(args.task_definition.read_text()),
-                        release_id,
-                        producer,
-                        snapshot_generation=generation,
-                    )
-                    args.task_definition.write_text(json.dumps(task, indent=2) + "\n")
-                print(f"Serving snapshot ready: {generation}")
-                return
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    "No compatible published serving snapshot; keeping current deployment"
+                    manifest,
+                    expected_producer=producer_fingerprint(data_producer_hashes(Path.cwd())),
                 )
-            time.sleep(min(15, max(0, deadline - time.monotonic())))
+        except (ValueError, FileNotFoundError):
+            # A missing/incompatible generation may be replaced while this
+            # deployment waits. AWS authorization/transport errors propagate.
+            pass
+        else:
+            if args.bind_data:
+                task = bind_data_release(
+                    json.loads(args.task_definition.read_text()),
+                    release_id,
+                    producer,
+                    snapshot_generation=generation,
+                )
+                args.task_definition.write_text(json.dumps(task, indent=2) + "\n")
+            print(f"Serving snapshot ready: {generation}")
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "No compatible published serving snapshot; keeping current deployment"
+            )
+        time.sleep(min(15, max(0, deadline - time.monotonic())))
 
 
 if __name__ == "__main__":

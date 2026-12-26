@@ -24,8 +24,8 @@ from src.artifacts.model_sync import (
     write_manifest,
 )
 from src.artifacts.source import image_source_sha, load_source, source_key
+from src.artifacts.storage import WRITE_CONFLICTS
 
-_CONFLICT = {"PreconditionFailed", "ConditionalRequestConflict", "412", "409"}
 _LABELS = ("stable", "previous_stable", "current", "previous")
 
 
@@ -88,7 +88,7 @@ def initialize_seed(s3, bucket, prefix, position, data, source_sha):
     try:
         s3.put_object(Bucket=bucket, Key=key, Body=data, IfNoneMatch="*")
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") not in _CONFLICT:
+        if error.response.get("Error", {}).get("Code") not in WRITE_CONFLICTS:
             raise
         if s3.get_object(Bucket=bucket, Key=key)["Body"].read() != data:
             raise RuntimeError("Immutable seed artifact has conflicting content") from error
@@ -102,7 +102,7 @@ def initialize_seed(s3, bucket, prefix, position, data, source_sha):
     try:
         write_manifest(s3, bucket, prefix, position, manifest, expected_etag=None)
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") not in _CONFLICT:
+        if error.response.get("Error", {}).get("Code") not in WRITE_CONFLICTS:
             raise
         return None
     return manifest
@@ -201,9 +201,9 @@ def artifact_context(s3, bucket, prefix, position, metrics):
     }
 
 
-def references(manifest):
+def references(manifest, *, keep_n=None):
     manifest = manifest or {}
-    return set(manifest.get("history") or []) | {
+    return set((manifest.get("history") or [])[:keep_n]) | {
         entry["key"] for label in _LABELS if (entry := manifest.get(label)) and entry.get("key")
     }
 
@@ -256,7 +256,7 @@ def protect_legacy(s3, bucket, prefix, position, source, *, require_lineage=True
             try:
                 s3.put_object(Bucket=bucket, Key=protected, Body=data, IfNoneMatch="*")
             except ClientError as error:
-                if error.response.get("Error", {}).get("Code") not in _CONFLICT:
+                if error.response.get("Error", {}).get("Code") not in WRITE_CONFLICTS:
                     raise
                 existing = s3.get_object(Bucket=bucket, Key=protected)["Body"].read()
                 if hashlib.sha256(existing).hexdigest() != digest:
@@ -367,7 +367,7 @@ def publish_candidate(s3, bucket, prefix, position, *, entry, context, initial_r
             write_manifest(s3, bucket, prefix, position, new, expected_etag=etag)
             return new
         except ClientError as error:
-            if error.response.get("Error", {}).get("Code") not in _CONFLICT:
+            if error.response.get("Error", {}).get("Code") not in WRITE_CONFLICTS:
                 raise
     raise RuntimeError(
         "Artifact publication repeatedly conflicted; retained candidate without promotion"

@@ -19,16 +19,10 @@ from src.artifacts import model_sync, source
 from src.artifacts import publication as current
 from src.scripts import promote
 from src.shared.registry import ALL_POSITIONS
-from tests.artifacts.test_publication import Store
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 OLD, NEW, LATEST = "a" * 40, "b" * 40, "c" * 40
-
-
-class S3(Store):
-    def head_object(self, Bucket, Key):
-        obj = self.get_object(Bucket, Key)
-        return {"ContentLength": len(obj["Body"].read()), "ETag": obj["ETag"]}
 
 
 def record(sha):
@@ -39,7 +33,7 @@ def record(sha):
 
 @pytest.fixture
 def boundary(monkeypatch):
-    s3 = S3()
+    s3 = MemoryS3()
     for sha in (OLD, NEW, LATEST):
         s3.objects[source.source_key("models", sha)] = json.dumps(record(sha)).encode()
     actual = [LATEST]
@@ -233,7 +227,7 @@ def test_source_registration_uses_requested_revision_not_checkout_head(tmp_path)
         git("commit", "-qm", str(n))
         commits.append(git("rev-parse", "HEAD"))
     git("update-ref", "refs/remotes/origin/main", commits[-1])
-    s3 = S3()
+    s3 = MemoryS3()
     old = source.register_source(s3, "b", "models", commits[0], str(repo))
     new = source.register_source(s3, "b", "models", commits[-1], str(repo))
     assert old["source_order"] == 1

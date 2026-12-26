@@ -5,9 +5,11 @@ import json
 import pandas as pd
 import pytest
 
+from src.artifacts.storage import put_json
 from src.data import build
 from src.maintenance import storage, worker
-from tests.maintenance.test_contracts import S3, Dynamo, models
+from tests.artifacts.storage import MemoryS3 as S3
+from tests.maintenance.test_contracts import Dynamo, models
 
 pytestmark = pytest.mark.unit
 
@@ -156,7 +158,7 @@ def test_worker_bootstrap_uses_the_configured_aws_region(monkeypatch):
     s3 = S3()
     run_id = "a" * 64
     key = storage.run_key(run_id, "request.json")
-    storage.put_json(s3, "bucket", key, {"run_id": run_id})
+    put_json(s3, "bucket", key, {"run_id": run_id})
     calls = []
 
     def client(service, **options):

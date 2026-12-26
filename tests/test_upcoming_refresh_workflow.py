@@ -57,7 +57,8 @@ def test_builder_materializes_every_pinned_release_file_before_models(
 
     from src.artifacts import model_sync
     from src.orchestration.datasets import DatasetError
-    from tests.orchestration.test_datasets import MemoryS3, write_release
+    from tests.artifacts.storage import MemoryS3
+    from tests.orchestration.test_datasets import write_release
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-upcoming-week.yml").read_text())
     step = next(

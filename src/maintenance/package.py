@@ -17,6 +17,7 @@ CONTROL_FILES = (
     "src/data/release.py",
     "src/artifacts/__init__.py",
     "src/artifacts/model_sync.py",
+    "src/artifacts/storage.py",
     "src/artifacts/serving_snapshot.py",
     "src/artifacts/deployment.py",
     "src/scripts/__init__.py",

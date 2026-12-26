@@ -18,6 +18,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, ConnectionError, HTTPClientError, IncompleteReadError
 
 from src.contracts import upcoming_status
+from src.contracts.api import POSITIONS
 from src.contracts.serialization import _MODEL_PRED_PREFIXES, _ROW_PRED_PREFIXES, _VALID_SCORING
 
 _MAX_BYTES = 10 * 1024 * 1024
@@ -128,7 +129,7 @@ def decode_artifact(body: bytes) -> dict:
                 for key in ("player_id", "name", "position", "team")
             ):
                 raise ValueError("Invalid projection player identity")
-            if row["position"] not in ("QB", "RB", "WR", "TE", "K", "DST"):
+            if row["position"] not in POSITIONS:
                 raise ValueError("Invalid projection position")
             for prefix in _ROW_PRED_PREFIXES:
                 value = row.get(f"{prefix}_pred")

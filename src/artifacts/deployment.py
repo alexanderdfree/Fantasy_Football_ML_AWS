@@ -18,20 +18,21 @@ READ_ONLY = (
     "compatibilities",
     "registeredAt",
     "registeredBy",
+    "deregisteredAt",
 )
 
 
+def _registration_fields(task):
+    """Drop describe-only fields before registering either a code or data rollout."""
+    return {name: copy.deepcopy(value) for name, value in task.items() if name not in READ_ONLY}
+
+
 def render_task_definition(live: dict, desired: dict) -> dict:
-    result = copy.deepcopy(live)
-    for key in READ_ONLY:
-        result.pop(key, None)
+    result = _registration_fields(live)
     for key in ("cpu", "memory", "runtimePlatform", "networkMode", "requiresCompatibilities"):
         result[key] = copy.deepcopy(desired[key])
-    wanted = next(c for c in desired["containerDefinitions"] if c["name"] == "fantasy-predictor")
-    targets = [c for c in result["containerDefinitions"] if c["name"] == wanted["name"]]
-    if len(targets) != 1:
-        raise ValueError("Expected exactly one fantasy-predictor container")
-    target = targets[0]
+    wanted = application_container(desired)
+    target = application_container(result)
     target["healthCheck"] = copy.deepcopy(wanted["healthCheck"])
     # Only this owned switch is copied from the template. Real bucket/region,
     # application environment, secrets and role identifiers remain live values.
@@ -49,7 +50,7 @@ def render_task_definition(live: dict, desired: dict) -> dict:
 
 def serving_coordinates(task_definition: dict) -> tuple[str, str]:
     """Read the same bucket/prefix that the rendered container will consume."""
-    container = _application_container(task_definition)
+    container = application_container(task_definition)
     environment = {item["name"]: item["value"] for item in container.get("environment", [])}
     bucket = environment.get("FF_MODEL_S3_BUCKET", "").strip()
     if not bucket or bucket.startswith("__"):
@@ -59,8 +60,8 @@ def serving_coordinates(task_definition: dict) -> tuple[str, str]:
 
 def bind_data_release(task_definition, release_id, producer, *, snapshot_generation=None):
     """Bind task authority to the data underlying its verified prediction snapshot."""
-    result = copy.deepcopy(task_definition)
-    container = _application_container(result)
+    result = _registration_fields(task_definition)
+    container = application_container(result)
     fields = {
         "FF_DATA_RELEASE": release_id,
         "FF_DATASET_ID": release_id,
@@ -74,7 +75,7 @@ def bind_data_release(task_definition, release_id, producer, *, snapshot_generat
     return result
 
 
-def _application_container(task_definition):
+def application_container(task_definition):
     containers = [
         c for c in task_definition["containerDefinitions"] if c["name"] == "fantasy-predictor"
     ]
@@ -133,7 +134,7 @@ _COMPATIBILITY_HEALTH = {
 _DRAIN_ATTRIBUTE = "deregistration_delay.timeout_seconds"
 
 
-def _service(aws, cluster, service):
+def describe_service(aws, cluster, service):
     response = aws.call("ecs", "describe-services", cluster=cluster, services=[service])
     if response.get("failures") or len(response.get("services", [])) != 1:
         raise RuntimeError(f"Cannot resolve serving service {service}")
@@ -170,7 +171,7 @@ def _running_tasks(aws, cluster, service):
 
 
 def _expected_release_ready(aws, state):
-    service = _service(aws, state["cluster"], state["service"])
+    service = describe_service(aws, state["cluster"], state["service"])
     expected = state["expected_task_definition"]
     if service.get("taskDefinition") != expected:
         raise RuntimeError("Serving rollout was rolled back or superseded by a different revision")
@@ -210,7 +211,7 @@ def restore_rollout(aws, state, *, state_path, on_state=None):
     """Restore only this deployment's settings; never overwrite another revision."""
     if state.get("phase") in {"complete", "restored"}:
         return
-    current = _service(aws, state["cluster"], state["service"])["taskDefinition"]
+    current = describe_service(aws, state["cluster"], state["service"])["taskDefinition"]
     superseded = current not in {state["prior_task_definition"], state["expected_task_definition"]}
     failures = []
     if current == state["expected_task_definition"]:
@@ -280,10 +281,10 @@ def deploy(
     on_state=None,
 ):
     """Migrate readiness without making the still-running legacy image unhealthy."""
-    container = _application_container(task_definition)
+    container = application_container(task_definition)
     if "/ready" not in " ".join(container.get("healthCheck", {}).get("command", [])):
         raise ValueError("Serving deployment requires the container /ready health check")
-    before = _service(aws, cluster, service)
+    before = describe_service(aws, cluster, service)
     if expected_current_task is not None and before["taskDefinition"] != expected_current_task:
         raise RuntimeError("Running ECS task changed during preparation; refusing stale rollout")
     if before.get("desiredCount", 0) < 1:
@@ -316,7 +317,7 @@ def deploy(
         )
     registered = aws.call("ecs", "register-task-definition", **task_definition)
     expected = registered["taskDefinition"]["taskDefinitionArn"]
-    if _service(aws, cluster, service)["taskDefinition"] != before["taskDefinition"]:
+    if describe_service(aws, cluster, service)["taskDefinition"] != before["taskDefinition"]:
         raise RuntimeError("Running ECS task changed during preparation; refusing stale rollout")
     state = {
         "schema_version": 1,
@@ -347,7 +348,7 @@ def deploy(
         _save_state(state_path, state, on_state)
         # UpdateService has no revision CAS. Recheck after the intervening ALB
         # calls; a final read/update window still requires operator coordination.
-        if _service(aws, cluster, service)["taskDefinition"] != before["taskDefinition"]:
+        if describe_service(aws, cluster, service)["taskDefinition"] != before["taskDefinition"]:
             raise RuntimeError(
                 "Running ECS task changed during preparation; refusing stale rollout"
             )

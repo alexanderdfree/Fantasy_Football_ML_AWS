@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from datetime import UTC, datetime
 
-POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
-FORMATS = ("ppr", "half_ppr", "standard")
-MODELS = ("ridge_pred", "nn_pred", "attn_nn_pred", "lgbm_pred")
-
-
-def json_bytes(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+from src.artifacts.model_sync import POSITIONS, history_prefix, load_manifest_snapshot, manifest_key
+from src.artifacts.storage import MISSING_KEYS
 
 
 def timestamp(value: str) -> datetime:
@@ -27,10 +21,6 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def digest(value) -> str:
-    return hashlib.sha256(json_bytes(value)).hexdigest()
-
-
 def run_key(run_id: str, filename: str) -> str:
     if not re.fullmatch(r"[a-f0-9]{64}", run_id):
         raise ValueError("Invalid maintenance run ID")
@@ -39,19 +29,11 @@ def run_key(run_id: str, filename: str) -> str:
     return f"maintenance/runs/{run_id}/{filename}"
 
 
-def missing(error: Exception) -> bool:
-    return getattr(error, "response", {}).get("Error", {}).get("Code") in {
-        "404",
-        "NoSuchKey",
-        "NotFound",
-    }
-
-
 def get_json(s3, bucket: str, key: str, *, optional=False):
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
     except Exception as error:
-        if optional and missing(error):
+        if optional and getattr(error, "response", {}).get("Error", {}).get("Code") in MISSING_KEYS:
             return None, None
         raise
     body = response["Body"]
@@ -64,16 +46,8 @@ def get_json(s3, bucket: str, key: str, *, optional=False):
     return json.loads(payload), response.get("ETag")
 
 
-def put_json(s3, bucket: str, key: str, value, **conditions):
-    return s3.put_object(
-        Bucket=bucket, Key=key, Body=json_bytes(value), ContentType="application/json", **conditions
-    )
-
-
 def model_pins(s3, bucket: str) -> dict:
     """Resolve every stable artifact once, including its consumed manifest ETag."""
-    from src.artifacts.model_sync import history_prefix, load_manifest_snapshot, manifest_key
-
     pins = {}
     for pos in POSITIONS:
         key = manifest_key("models", pos)
@@ -86,8 +60,6 @@ def model_pins(s3, bucket: str) -> dict:
 
 
 def assert_models_current(s3, bucket: str, pins: dict) -> None:
-    from src.artifacts.model_sync import load_manifest_snapshot, manifest_key
-
     for pos, pin in pins.items():
         manifest, etag = load_manifest_snapshot(s3, bucket, "models", pos)
         if (

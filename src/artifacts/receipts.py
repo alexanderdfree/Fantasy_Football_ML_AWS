@@ -13,11 +13,10 @@ from pathlib import Path
 from src.artifacts.intent import validate_intent
 from src.artifacts.model_sync import POSITIONS, history_prefix
 from src.artifacts.source import source_key
-from src.orchestration.build_plan import load_plan
+from src.artifacts.storage import WRITE_CONFLICTS, file_digest, put_json
+from src.orchestration.build_plan import load_plan, plan_data_format
 from src.orchestration.datasets import (
     DatasetError,
-    canonical_bytes,
-    file_digest,
     read_json,
     require_id,
 )
@@ -85,7 +84,6 @@ def _validate_plan_receipt(s3, bucket, plan_id, position, receipt, *, expected_p
         raise DatasetError("Output claim namespace differs from its immutable plan")
     if receipt.get("build_plan_id") != plan_id or position not in plan["positions"]:
         raise DatasetError("Artifact receipt belongs to another plan or position")
-    from src.orchestration.build_plan import plan_data_format
 
     if plan_data_format(plan) == "data-release-v1":
         if (
@@ -162,20 +160,9 @@ def claim_successful_output(s3, bucket, prefix, position, entry):
             intent,
         )
     try:
-        s3.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=canonical_bytes(document),
-            ContentType="application/json",
-            IfNoneMatch="*",
-        )
+        put_json(s3, bucket, key, document, IfNoneMatch="*")
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") not in {
-            "PreconditionFailed",
-            "ConditionalRequestConflict",
-            "412",
-            "409",
-        }:
+        if error.response.get("Error", {}).get("Code") not in WRITE_CONFLICTS:
             raise
     return (
         load_receipt(s3, bucket, plan_id, position)

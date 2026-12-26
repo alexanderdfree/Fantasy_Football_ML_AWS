@@ -7,8 +7,9 @@ import re
 import subprocess
 from pathlib import Path
 
+from src.artifacts.storage import MISSING_KEYS, WRITE_CONFLICTS, put_json
+
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
-_CONFLICT = {"PreconditionFailed", "ConditionalRequestConflict", "412", "409"}
 
 
 def source_key(prefix: str, source_sha: str) -> str:
@@ -46,13 +47,10 @@ def register_source(s3, bucket: str, prefix: str, source_sha: str, repo: str = "
         )
     lineage = history[history.index(source_sha) :]
     record = {"source_sha": source_sha, "source_order": len(lineage), "lineage": lineage}
-    body = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
     try:
-        s3.put_object(
-            Bucket=bucket, Key=key, Body=body, ContentType="application/json", IfNoneMatch="*"
-        )
+        put_json(s3, bucket, key, record, IfNoneMatch="*")
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") not in _CONFLICT:
+        if error.response.get("Error", {}).get("Code") not in WRITE_CONFLICTS:
             raise
         if json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read()) != record:
             raise RuntimeError(
@@ -90,7 +88,7 @@ def read_source(s3, bucket: str, prefix: str, source_sha: str) -> dict:
     try:
         record = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") not in {"NoSuchKey", "404", "NotFound"}:
+        if error.response.get("Error", {}).get("Code") not in MISSING_KEYS:
             raise
         raise RuntimeError(
             f"Missing publication source {key}; register the built image SHA with "

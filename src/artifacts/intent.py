@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 import re
 
+from src.artifacts.model_sync import POSITIONS
 from src.artifacts.source import source_key
-
-_POSITIONS = {"QB", "RB", "WR", "TE", "K", "DST"}
-_CONFLICT = {"PreconditionFailed", "ConditionalRequestConflict", "412", "409"}
+from src.artifacts.storage import MISSING_KEYS, WRITE_CONFLICTS, put_json
 
 
 def _binding(position, source_sha, dataset_id, run_id, publication_revision=None):
     source_key("models", source_sha)
-    if position not in _POSITIONS:
+    if position not in POSITIONS:
         raise RuntimeError("Publication intent requires a supported position")
     if dataset_id is not None and (
         not isinstance(dataset_id, str) or re.fullmatch(r"[0-9a-f]{64}", dataset_id) is None
@@ -47,7 +46,7 @@ def _read(s3, bucket, key, position, source_sha):
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") not in {"NoSuchKey", "404", "NotFound"}:
+        if error.response.get("Error", {}).get("Code") not in MISSING_KEYS:
             raise
         return None, None
     ledger = json.loads(response["Body"].read())
@@ -128,16 +127,16 @@ def reserve_intent(
         ledger["latest_sequence"] = sequence
         ledger["reservations"][run_id] = descriptor
         try:
-            s3.put_object(
-                Bucket=bucket,
-                Key=key,
-                Body=json.dumps(ledger, sort_keys=True, separators=(",", ":")).encode(),
-                ContentType="application/json",
+            put_json(
+                s3,
+                bucket,
+                key,
+                ledger,
                 **({"IfMatch": etag} if etag is not None else {"IfNoneMatch": "*"}),
             )
             return descriptor
         except ClientError as error:
-            if error.response.get("Error", {}).get("Code") not in _CONFLICT:
+            if error.response.get("Error", {}).get("Code") not in WRITE_CONFLICTS:
                 raise
     raise RuntimeError(
         "Publication-intent reservation repeatedly conflicted; retry before training"

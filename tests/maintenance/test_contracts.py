@@ -11,42 +11,13 @@ import pytest
 from botocore.exceptions import ClientError
 
 from src.artifacts import model_sync
+from src.artifacts.model_sync import POSITIONS
+from src.artifacts.storage import canonical_bytes, put_json
+from src.contracts.api import PREDICTION_FIELDS, SCORING_FORMATS
 from src.maintenance import control, coordination, sources, storage, worker
+from tests.artifacts.storage import MemoryS3 as S3
 
 pytestmark = pytest.mark.unit
-
-
-class S3:
-    def __init__(self):
-        self.objects = {}
-        self.writes = []
-
-    def get_object(self, *, Bucket, Key):
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        body = self.objects[Key]
-        return {"Body": io.BytesIO(body), "ETag": '"' + hashlib.sha256(body).hexdigest() + '"'}
-
-    def put_object(self, *, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **kwargs):
-        existing = self.objects.get(Key)
-        if (IfNoneMatch and existing is not None) or (
-            IfMatch
-            and (existing is None or self.get_object(Bucket=Bucket, Key=Key)["ETag"] != IfMatch)
-        ):
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.objects[Key] = bytes(Body)
-        self.writes.append(Key)
-        return {"ETag": self.get_object(Bucket=Bucket, Key=Key)["ETag"]}
-
-    def upload_file(self, filename, bucket, key):
-        from pathlib import Path
-
-        self.put_object(Bucket=bucket, Key=key, Body=Path(filename).read_bytes())
-
-    def delete_object(self, *, Bucket, Key, IfMatch=None):
-        if IfMatch != self.get_object(Bucket=Bucket, Key=Key)["ETag"]:
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "DeleteObject")
-        del self.objects[Key]
 
 
 class Dynamo:
@@ -71,7 +42,7 @@ class Dynamo:
 
 
 def models(s3):
-    for pos in storage.POSITIONS:
+    for pos in POSITIONS:
         key = model_sync.new_history_key("models", pos, "2026-09-11T00-00-00Z", "a" * 64)
         manifest = model_sync.build_manifest(
             key, "a" * 7, 3, "2026-09-11T00:00:00Z", smoke_passed=True
@@ -90,7 +61,7 @@ def models(s3):
 def test_model_pins_reject_predecessor_and_wrong_position_keys(key):
     s3 = S3()
     models(s3)
-    storage.put_json(
+    put_json(
         s3,
         "bucket",
         model_sync.manifest_key("models", "QB"),
@@ -103,8 +74,8 @@ def test_model_pins_reject_predecessor_and_wrong_position_keys(key):
 def forecast():
     now = storage.now_iso()
     rows = [
-        dict(player_id=p, name=p, position=p, team="NYJ", **dict.fromkeys(storage.MODELS, 1.0))
-        for p in storage.POSITIONS
+        dict(player_id=p, name=p, position=p, team="NYJ", **dict.fromkeys(PREDICTION_FIELDS, 1.0))
+        for p in POSITIONS
     ]
     return {
         "available": True,
@@ -113,7 +84,7 @@ def forecast():
         "generated_at": now,
         "inputs_fetched_at": now,
         "degraded_positions": [],
-        "scoring": {f: copy.deepcopy(rows) for f in storage.FORMATS},
+        "scoring": {f: copy.deepcopy(rows) for f in SCORING_FORMATS},
         "sources": {"roster": {"covered_teams": ["NYJ"], "failed_teams": []}},
     }
 
@@ -137,7 +108,7 @@ def test_model_change_is_not_hidden_by_an_identical_artifact_size():
     key = pins["QB"]["manifest_key"]
     body, _ = storage.get_json(s3, "bucket", key)
     body["stable"]["key"] = "models/QB/releases/history/two/model.tar.gz"
-    storage.put_json(s3, "bucket", key, body)
+    put_json(s3, "bucket", key, body)
     with pytest.raises(RuntimeError, match="QB changed"):
         storage.assert_models_current(s3, "bucket", pins)
 
@@ -218,14 +189,14 @@ def test_forecast_publication_retains_a_newer_result():
     old = forecast()
     old["inputs_fetched_at"] = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
     key = "models/predictions_cache/upcoming_week.json"
-    storage.put_json(s3, "bucket", key, old)
+    put_json(s3, "bucket", key, old)
     result = {"run_id": "a" * 64, "request": {"data_release": "release"}}
     result["forecast"] = worker._record(
         s3,
         "bucket",
         result["run_id"],
         "upcoming_week.json",
-        storage.json_bytes(forecast()),
+        canonical_bytes(forecast()),
         "application/json",
     )
     before = s3.objects[key]
@@ -254,7 +225,7 @@ def test_expired_staging_cannot_be_published_on_resume():
         "bucket",
         result["run_id"],
         "upcoming_week.json",
-        storage.json_bytes(payload),
+        canonical_bytes(payload),
         "application/json",
     )
     with pytest.raises(ValueError, match="expired"):
@@ -266,7 +237,7 @@ def test_public_verification_waits_for_the_expected_run():
     s3 = S3()
     settings = {"bucket": "bucket", "url": "https://example.test"}
     run_id = "a" * 64
-    storage.put_json(
+    put_json(
         s3,
         "bucket",
         storage.run_key(run_id, "published.json"),
@@ -286,15 +257,13 @@ def test_public_verification_waits_for_the_expected_run():
 def test_watchdog_uses_input_age_even_when_the_http_response_claims_fresh():
     s3 = S3()
     now = datetime.now(UTC)
-    storage.put_json(
+    put_json(
         s3,
         "bucket",
         "maintenance/status/source-check.json",
         {"checked_at": now.isoformat(), "status": "complete"},
     )
-    storage.put_json(
-        s3, "bucket", "maintenance/status/weekly.json", {"verified_at": now.isoformat()}
-    )
+    put_json(s3, "bucket", "maintenance/status/weekly.json", {"verified_at": now.isoformat()})
     payload = forecast()
     payload["freshness"] = {"status": "fresh"}
     settings = {"bucket": "bucket", "url": "https://example.test"}

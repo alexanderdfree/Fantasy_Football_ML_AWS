@@ -12,16 +12,14 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from src.artifacts.model_sync import POSITIONS
+from src.artifacts.storage import canonical_bytes, put_json
+from src.contracts.api import PREDICTION_FIELDS, SCORING_FORMATS
 from src.maintenance.coordination import lease
 from src.maintenance.storage import (
-    FORMATS,
-    MODELS,
-    POSITIONS,
     assert_models_current,
     get_json,
-    json_bytes,
     now_iso,
-    put_json,
     run_key,
     timestamp,
 )
@@ -32,10 +30,8 @@ def validate_forecast(payload: dict) -> None:
     from src.contracts.upcoming_status import freshness
 
     # Keep the producer at least as strict as the current serving reader.
-    decode_artifact(json_bytes(payload))
-    if payload.get("available") is False:
-        if payload.get("reason") != "offseason":
-            raise ValueError("Only verified offseason may publish an unavailable forecast")
+    decode_artifact(canonical_bytes(payload))
+    if not payload["available"]:
         age = (datetime.now(UTC) - timestamp(payload["generated_at"])).total_seconds()
         if not -300 <= age <= 4 * 3600:
             raise ValueError("Verified offseason result is not fresh")
@@ -44,29 +40,25 @@ def validate_forecast(payload: dict) -> None:
         raise ValueError("Forecast inputs are not fresh")
     if payload.get("degraded_positions"):
         raise ValueError("A required model position is unavailable")
-    if not isinstance(payload.get("season"), int) or not 1 <= payload.get("week", 0) <= 22:
-        raise ValueError("Forecast has no valid NFL slate")
-    expected = None
     roster = payload.get("sources", {}).get("roster", {})
     if roster.get("failed_teams"):
         raise ValueError("A scheduled team is missing its roster")
     teams = set(roster.get("covered_teams", []))
-    for scoring in FORMATS:
-        rows = payload.get("scoring", {}).get(scoring, [])
-        if set(row["position"] for row in rows) != set(POSITIONS):
-            raise ValueError(f"Missing forecast positions for {scoring}")
-        keys = [(r["player_id"], r["position"], r["team"]) for r in rows]
-        if len(set(keys)) != len(keys) or (expected is not None and set(keys) != expected):
-            raise ValueError("Forecast scoring formats disagree or have duplicate players")
-        expected = set(keys)
-        if teams and any(
-            {r["team"] for r in rows if r["position"] == pos} != teams for pos in POSITIONS
-        ):
-            raise ValueError("Forecast does not cover every scheduled team and position")
+    # decode_artifact enforces unique, identical player/position/team identities
+    # in every format. Only publication requires every position, team and model.
+    rows = payload["scoring"]["ppr"]
+    if {row["position"] for row in rows} != set(POSITIONS):
+        raise ValueError("Missing forecast positions")
+    if teams and any(
+        {row["team"] for row in rows if row["position"] == pos} != teams for pos in POSITIONS
+    ):
+        raise ValueError("Forecast does not cover every scheduled team and position")
+    for scoring in SCORING_FORMATS:
+        rows = payload["scoring"][scoring]
         for row in rows:
             if any(
                 not isinstance(row.get(model), (int, float)) or not math.isfinite(row[model])
-                for model in MODELS
+                for model in PREDICTION_FIELDS
             ):
                 raise ValueError(f"Non-finite model output: {row['position']}")
 
@@ -127,7 +119,12 @@ def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run)
     if any(c["readiness"] == "blocked" for c in checked.values()):
         raise ValueError("Required live source readiness/coverage checks failed")
     artifact = _record(
-        s3, bucket, request["run_id"], "upcoming_week.json", json_bytes(payload), "application/json"
+        s3,
+        bucket,
+        request["run_id"],
+        "upcoming_week.json",
+        canonical_bytes(payload),
+        "application/json",
     )
     return {
         "forecast": artifact,
@@ -138,7 +135,7 @@ def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run)
 
 
 def prepare_release(s3, bucket, request, *, root=Path("."), run=subprocess.run):
-    from src.data.release import download_release, publish_release
+    from src.data.release import publish_release
 
     if any((root / "data" / name).exists() for name in ("raw", "splits")):
         raise ValueError("Historical rebuild requires a clean task filesystem")
@@ -148,9 +145,7 @@ def prepare_release(s3, bucket, request, *, root=Path("."), run=subprocess.run):
     run([sys.executable, "-m", "src.data.build"], env=env, check=True)
     # No current/index pointer moves until cache validation and compatible activation.
     selected = publish_release(s3, bucket, promote=False)
-    # Install the sealed release markers before cache construction. Historical
-    # dependencies must be replayed from this candidate, never fetched again.
-    download_release(s3, bucket, release_id=selected)
+    # build_snapshot materializes the sealed release before calling any loader.
     hydrate_models(s3, bucket, request["models"], root)
     staging = root / "maintenance-cache"
     env.update(FF_MODEL_S3_BUCKET=bucket, FF_DATA_RELEASE=selected, FF_DEVICE="cpu")
