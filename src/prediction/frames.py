@@ -178,6 +178,15 @@ def predict_position(
                     "Model families have incompatible fitted preprocessing"
                 )
                 loaded.pop(family)
+    elif inventory is None and position == "QB":
+        # Pre-bundle QB weights were trained with the position-specific
+        # columns alone in the imputer. Missing prior QBR then fell through
+        # to zero. Never refit a different rating policy for those weights.
+        from src.qb.features import fill_nans as qb_fill_nans
+        from src.shared.feature_build import fill_nans_with_train_means
+
+        if preparation.get("fill_nans_fn") is qb_fill_nans:
+            preparation["fill_nans_fn"] = fill_nans_with_train_means
     _, _, prepared, features = prepare_position_frame(
         position, train, val, test, preparation, fitted_state=fitted_state
     )

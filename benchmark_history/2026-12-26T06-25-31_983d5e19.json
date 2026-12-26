@@ -1,0 +1,1016 @@
+{
+  "run_id": "2026-12-26T06:25:31_983d5e19",
+  "timestamp": "2026-12-26T06:25:31",
+  "git_hash": "983d5e19",
+  "note": "CPU validation after #1672 on regenerated snap-history splits",
+  "positions": [
+    "QB"
+  ],
+  "config": {
+    "global": {
+      "train_seasons": [
+        2013,
+        2014,
+        2015,
+        2016,
+        2017,
+        2018,
+        2019,
+        2020,
+        2021,
+        2022,
+        2023
+      ],
+      "val_seasons": [
+        2024
+      ],
+      "test_seasons": [
+        2025
+      ],
+      "nn_epochs": 200,
+      "nn_batch_size": 256,
+      "nn_patience": 15,
+      "nn_dropout": 0.3,
+      "nn_lr": 0.001
+    },
+    "qb": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "passing_yards": "mse",
+        "rushing_yards": "mse",
+        "passing_tds": "poisson_nll",
+        "rushing_tds": "poisson_nll",
+        "interceptions": "poisson_nll",
+        "fumbles_lost": "poisson_nll"
+      },
+      "loss_weights": {
+        "passing_yards": 0.04,
+        "rushing_yards": 0.0667,
+        "passing_tds": 1.0,
+        "rushing_tds": 1.0,
+        "interceptions": 1.0,
+        "fumbles_lost": 1.0
+      }
+    }
+  },
+  "results": [
+    {
+      "position": "QB",
+      "nn_wins_mae": true,
+      "ridge_mae": 5.73,
+      "ridge_r2": 0.402,
+      "ridge_rmse": 7.227,
+      "ridge_per_target": {
+        "passing_yards": {
+          "mae": 56.871,
+          "r2": 0.527,
+          "rmse": 72.94
+        },
+        "rushing_yards": {
+          "mae": 11.293,
+          "r2": 0.245,
+          "rmse": 15.256
+        },
+        "passing_tds": {
+          "mae": 0.793,
+          "r2": 0.257,
+          "rmse": 1.015
+        },
+        "rushing_tds": {
+          "mae": 0.257,
+          "r2": 0.053,
+          "rmse": 0.428
+        },
+        "interceptions": {
+          "mae": 0.593,
+          "r2": 0.058,
+          "rmse": 0.755
+        },
+        "fumbles_lost": {
+          "mae": 0.282,
+          "r2": 0.01,
+          "rmse": 0.4
+        }
+      },
+      "ridge_top12": 0.528,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 68,
+        "score": 1.2445166110992432,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 7.3062832523681,
+          "val_fantasy_mae_ppr": 5.740380931715112,
+          "val_fantasy_rmse_half_ppr": 7.3062832523681,
+          "val_fantasy_mae_half_ppr": 5.740380931715112,
+          "val_fantasy_rmse_standard": 7.3062832523681,
+          "val_fantasy_mae_standard": 5.740380931715112
+        },
+        "validation_curve": [
+          2.5922069549560547,
+          2.5162858963012695,
+          2.471647262573242,
+          2.428025722503662,
+          2.3685290813446045,
+          2.292894124984741,
+          2.2048487663269043,
+          2.0986125469207764,
+          1.9630348682403564,
+          1.8502472639083862,
+          1.715108871459961,
+          1.576298475265503,
+          1.4609733819961548,
+          1.374289631843567,
+          1.3150179386138916,
+          1.28642737865448,
+          1.2694295644760132,
+          1.2748836278915405,
+          1.2763385772705078,
+          1.270141839981079,
+          1.2662773132324219,
+          1.2729352712631226,
+          1.265336036682129,
+          1.2644591331481934,
+          1.2672905921936035,
+          1.2640055418014526,
+          1.265561580657959,
+          1.2635642290115356,
+          1.2669917345046997,
+          1.264478325843811,
+          1.2632800340652466,
+          1.2634830474853516,
+          1.2656447887420654,
+          1.2633142471313477,
+          1.2631778717041016,
+          1.2621651887893677,
+          1.2641593217849731,
+          1.2623720169067383,
+          1.2632542848587036,
+          1.264467477798462,
+          1.260966181755066,
+          1.2644438743591309,
+          1.2586811780929565,
+          1.2738956212997437,
+          1.261904001235962,
+          1.2571723461151123,
+          1.2540438175201416,
+          1.2645426988601685,
+          1.2647430896759033,
+          1.2532676458358765,
+          1.2559263706207275,
+          1.2578803300857544,
+          1.252804160118103,
+          1.2604596614837646,
+          1.255529522895813,
+          1.2494014501571655,
+          1.2512385845184326,
+          1.2609156370162964,
+          1.2510689496994019,
+          1.2591581344604492,
+          1.2505285739898682,
+          1.254264235496521,
+          1.2545409202575684,
+          1.2601615190505981,
+          1.256221890449524,
+          1.258419156074524,
+          1.2554210424423218,
+          1.2445166110992432,
+          1.2490642070770264,
+          1.252906322479248,
+          1.2458956241607666,
+          1.2556800842285156,
+          1.250550389289856,
+          1.2484408617019653,
+          1.2562029361724854,
+          1.2583038806915283,
+          1.2486213445663452,
+          1.2489455938339233,
+          1.2516294717788696,
+          1.2497445344924927,
+          1.2478092908859253,
+          1.2476129531860352,
+          1.2486048936843872,
+          1.250146508216858,
+          1.2546523809432983,
+          1.245867133140564,
+          1.248878836631775,
+          1.2520474195480347,
+          1.2474255561828613,
+          1.247381329536438,
+          1.2525241374969482,
+          1.245644450187683,
+          1.2472542524337769
+        ]
+      },
+      "nn_mae": 5.686,
+      "nn_r2": 0.41,
+      "nn_rmse": 7.181,
+      "nn_per_target": {
+        "passing_yards": {
+          "mae": 56.685,
+          "r2": 0.532,
+          "rmse": 72.49
+        },
+        "rushing_yards": {
+          "mae": 11.076,
+          "r2": 0.248,
+          "rmse": 15.224
+        },
+        "passing_tds": {
+          "mae": 0.796,
+          "r2": 0.262,
+          "rmse": 1.011
+        },
+        "rushing_tds": {
+          "mae": 0.252,
+          "r2": 0.058,
+          "rmse": 0.427
+        },
+        "interceptions": {
+          "mae": 0.606,
+          "r2": 0.061,
+          "rmse": 0.754
+        },
+        "fumbles_lost": {
+          "mae": 0.293,
+          "r2": -0.009,
+          "rmse": 0.404
+        }
+      },
+      "nn_top12": 0.519,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 136,
+        "score": 1.2092528343200684,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 7.241456338674748,
+          "val_fantasy_mae_ppr": 5.645152742104535,
+          "val_fantasy_rmse_half_ppr": 7.241456338674748,
+          "val_fantasy_mae_half_ppr": 5.645152742104535,
+          "val_fantasy_rmse_standard": 7.241456338674748,
+          "val_fantasy_mae_standard": 5.645152742104535
+        },
+        "validation_curve": [
+          2.6273343563079834,
+          2.6098554134368896,
+          2.5851893424987793,
+          2.468994617462158,
+          2.3344016075134277,
+          2.2395942211151123,
+          2.117119550704956,
+          1.98396635055542,
+          1.8694459199905396,
+          1.7395060062408447,
+          1.6251176595687866,
+          1.5097285509109497,
+          1.4412579536437988,
+          1.3332518339157104,
+          1.2862967252731323,
+          1.261238694190979,
+          1.2757980823516846,
+          1.2841567993164062,
+          1.2716232538223267,
+          1.278888463973999,
+          1.2716879844665527,
+          1.262069821357727,
+          1.2662081718444824,
+          1.258407473564148,
+          1.2643097639083862,
+          1.2543206214904785,
+          1.2550432682037354,
+          1.2570996284484863,
+          1.2557967901229858,
+          1.2493138313293457,
+          1.2540855407714844,
+          1.2518020868301392,
+          1.2508552074432373,
+          1.2490180730819702,
+          1.2508939504623413,
+          1.2516859769821167,
+          1.2511065006256104,
+          1.2505476474761963,
+          1.2499456405639648,
+          1.2503490447998047,
+          1.2483419179916382,
+          1.2477551698684692,
+          1.2426080703735352,
+          1.2373796701431274,
+          1.2641143798828125,
+          1.2649710178375244,
+          1.262600064277649,
+          1.261839509010315,
+          1.2659798860549927,
+          1.2639986276626587,
+          1.2480770349502563,
+          1.2417134046554565,
+          1.25773286819458,
+          1.2464001178741455,
+          1.2457796335220337,
+          1.2321763038635254,
+          1.2363005876541138,
+          1.2348988056182861,
+          1.2294800281524658,
+          1.231245994567871,
+          1.2301623821258545,
+          1.219758152961731,
+          1.2379844188690186,
+          1.2235112190246582,
+          1.2227782011032104,
+          1.2246211767196655,
+          1.2296351194381714,
+          1.2240136861801147,
+          1.2226231098175049,
+          1.238066554069519,
+          1.2237730026245117,
+          1.223219394683838,
+          1.2210079431533813,
+          1.2242443561553955,
+          1.2210389375686646,
+          1.2172329425811768,
+          1.2229466438293457,
+          1.2240445613861084,
+          1.2237180471420288,
+          1.2270851135253906,
+          1.2182204723358154,
+          1.2276076078414917,
+          1.2233471870422363,
+          1.2210103273391724,
+          1.226301670074463,
+          1.2183791399002075,
+          1.2185685634613037,
+          1.2193365097045898,
+          1.2193254232406616,
+          1.2168540954589844,
+          1.2202363014221191,
+          1.2250322103500366,
+          1.2264349460601807,
+          1.2254947423934937,
+          1.218895435333252,
+          1.2178921699523926,
+          1.2178276777267456,
+          1.2211822271347046,
+          1.219759225845337,
+          1.2181812524795532,
+          1.2175798416137695,
+          1.2187747955322266,
+          1.2186615467071533,
+          1.2181898355484009,
+          1.2187515497207642,
+          1.2183247804641724,
+          1.2171682119369507,
+          1.216583251953125,
+          1.2170753479003906,
+          1.2183204889297485,
+          1.2181941270828247,
+          1.217727541923523,
+          1.2172787189483643,
+          1.2171165943145752,
+          1.2172073125839233,
+          1.2175685167312622,
+          1.217482089996338,
+          1.2174991369247437,
+          1.217751383781433,
+          1.2174580097198486,
+          1.219274640083313,
+          1.2118037939071655,
+          1.2441688776016235,
+          1.2253994941711426,
+          1.222374677658081,
+          1.2193500995635986,
+          1.2326288223266602,
+          1.2214971780776978,
+          1.2267786264419556,
+          1.2254891395568848,
+          1.2239036560058594,
+          1.2154514789581299,
+          1.2211682796478271,
+          1.2242649793624878,
+          1.2220568656921387,
+          1.2092528343200684,
+          1.2313332557678223,
+          1.2104614973068237,
+          1.216901183128357,
+          1.2221816778182983,
+          1.2205193042755127,
+          1.2131991386413574,
+          1.2224501371383667,
+          1.2145357131958008,
+          1.2267473936080933,
+          1.2152419090270996,
+          1.2475017309188843,
+          1.2190029621124268,
+          1.244253158569336,
+          1.2516579627990723,
+          1.2479177713394165,
+          1.232185959815979,
+          1.2219038009643555,
+          1.2273502349853516,
+          1.2277222871780396,
+          1.218925952911377
+        ]
+      },
+      "attn_nn_mae": 5.691,
+      "attn_nn_r2": 0.404,
+      "attn_nn_rmse": 7.218,
+      "attn_nn_per_target": {
+        "passing_yards": {
+          "mae": 57.354,
+          "r2": 0.516,
+          "rmse": 73.74
+        },
+        "rushing_yards": {
+          "mae": 10.718,
+          "r2": 0.261,
+          "rmse": 15.089
+        },
+        "passing_tds": {
+          "mae": 0.789,
+          "r2": 0.259,
+          "rmse": 1.014
+        },
+        "rushing_tds": {
+          "mae": 0.248,
+          "r2": 0.056,
+          "rmse": 0.427
+        },
+        "interceptions": {
+          "mae": 0.591,
+          "r2": 0.06,
+          "rmse": 0.755
+        },
+        "fumbles_lost": {
+          "mae": 0.269,
+          "r2": -0.049,
+          "rmse": 0.412
+        }
+      },
+      "attn_nn_top12": 0.514,
+      "lgbm_mae": 5.721,
+      "lgbm_r2": 0.413,
+      "lgbm_rmse": 7.159,
+      "lgbm_per_target": {
+        "passing_yards": {
+          "mae": 57.546,
+          "r2": 0.529,
+          "rmse": 72.776
+        },
+        "rushing_yards": {
+          "mae": 11.339,
+          "r2": 0.248,
+          "rmse": 15.221
+        },
+        "passing_tds": {
+          "mae": 0.793,
+          "r2": 0.269,
+          "rmse": 1.007
+        },
+        "rushing_tds": {
+          "mae": 0.251,
+          "r2": 0.079,
+          "rmse": 0.422
+        },
+        "interceptions": {
+          "mae": 0.622,
+          "r2": 0.052,
+          "rmse": 0.758
+        },
+        "fumbles_lost": {
+          "mae": 0.282,
+          "r2": -0.012,
+          "rmse": 0.404
+        }
+      },
+      "lgbm_top12": 0.519,
+      "phase_seconds": {
+        "prepare_data": 7.4,
+        "ridge_tune": 2.1,
+        "ridge_fit": 0.1,
+        "lgbm_train": 6.3,
+        "nn_train": 22.5,
+        "attn_nn_train": 34.0,
+        "train_models_total": 56.6,
+        "backtest": 0.4,
+        "save_artifacts": 0.1,
+        "figures": 3.7
+      },
+      "cohorts": {
+        "week1": {
+          "n": 34,
+          "models": {
+            "Ridge": {
+              "n": 34,
+              "mae": 6.8508,
+              "rmse": 8.2484,
+              "bias": -0.7926
+            },
+            "NN": {
+              "n": 34,
+              "mae": 7.0843,
+              "rmse": 8.7429,
+              "bias": -1.9291
+            },
+            "Attention NN": {
+              "n": 34,
+              "mae": 6.6481,
+              "rmse": 7.9,
+              "bias": 0.097
+            },
+            "LightGBM": {
+              "n": 34,
+              "mae": 6.6112,
+              "rmse": 8.0371,
+              "bias": -0.4946
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "seasonal_actual_top24": {
+          "n": 372,
+          "models": {
+            "Ridge": {
+              "n": 372,
+              "mae": 6.0654,
+              "rmse": 7.575,
+              "bias": -0.2547
+            },
+            "NN": {
+              "n": 372,
+              "mae": 6.0332,
+              "rmse": 7.5521,
+              "bias": -0.6495
+            },
+            "Attention NN": {
+              "n": 372,
+              "mae": 6.087,
+              "rmse": 7.5706,
+              "bias": 0.2141
+            },
+            "LightGBM": {
+              "n": 372,
+              "mae": 6.0289,
+              "rmse": 7.5181,
+              "bias": -0.3083
+            }
+          },
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "cohort_hash": "cd2533c98e09d4625423c09cb96cf1b3af979d0be76e8556de6b285dcabdb261",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "returning": {
+          "n": 123,
+          "models": {
+            "Ridge": {
+              "n": 123,
+              "mae": 4.877,
+              "rmse": 6.2252,
+              "bias": 0.291
+            },
+            "NN": {
+              "n": 123,
+              "mae": 4.6077,
+              "rmse": 5.9982,
+              "bias": 0.22
+            },
+            "Attention NN": {
+              "n": 123,
+              "mae": 4.3942,
+              "rmse": 5.8948,
+              "bias": 0.1786
+            },
+            "LightGBM": {
+              "n": 123,
+              "mae": 4.9481,
+              "rmse": 6.1774,
+              "bias": 1.1844
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "questionable": {
+          "n": 9,
+          "models": {
+            "Ridge": {
+              "n": 9,
+              "mae": 5.5386,
+              "rmse": 8.7288,
+              "bias": -2.563
+            },
+            "NN": {
+              "n": 9,
+              "mae": 5.2428,
+              "rmse": 7.6864,
+              "bias": -2.0799
+            },
+            "Attention NN": {
+              "n": 9,
+              "mae": 6.5488,
+              "rmse": 9.0805,
+              "bias": -1.8946
+            },
+            "LightGBM": {
+              "n": 9,
+              "mae": 5.6021,
+              "rmse": 8.2472,
+              "bias": -1.9622
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "inheritor": {
+          "n": 98,
+          "models": {
+            "Ridge": {
+              "n": 98,
+              "mae": 5.9186,
+              "rmse": 7.5031,
+              "bias": -0.9022
+            },
+            "NN": {
+              "n": 98,
+              "mae": 6.243,
+              "rmse": 7.6412,
+              "bias": -0.3863
+            },
+            "Attention NN": {
+              "n": 98,
+              "mae": 6.2387,
+              "rmse": 7.6824,
+              "bias": -0.102
+            },
+            "LightGBM": {
+              "n": 98,
+              "mae": 6.0497,
+              "rmse": 7.4685,
+              "bias": -0.076
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "elite_top24": {
+          "n": 280,
+          "models": {
+            "Ridge": {
+              "n": 280,
+              "mae": 6.1908,
+              "rmse": 7.6653,
+              "bias": 1.2026
+            },
+            "NN": {
+              "n": 280,
+              "mae": 6.1595,
+              "rmse": 7.6085,
+              "bias": 0.6057
+            },
+            "Attention NN": {
+              "n": 280,
+              "mae": 6.2069,
+              "rmse": 7.718,
+              "bias": 1.5798
+            },
+            "LightGBM": {
+              "n": 280,
+              "mae": 6.0983,
+              "rmse": 7.591,
+              "bias": 1.1952
+            }
+          },
+          "status": "available",
+          "definition": "prior_season_mean_shared_component_points",
+          "cohort_hash": "a029388da5cc04f923ee63896597d02e3e9770a0ddc7b00931ad5833759513aa",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_reference_top24": {
+          "n": 432,
+          "models": {
+            "Ridge": {
+              "n": 432,
+              "mae": 6.3396,
+              "rmse": 7.871,
+              "bias": -0.106
+            },
+            "NN": {
+              "n": 432,
+              "mae": 6.3478,
+              "rmse": 7.851,
+              "bias": -0.4943
+            },
+            "Attention NN": {
+              "n": 432,
+              "mae": 6.4355,
+              "rmse": 7.9264,
+              "bias": 0.4308
+            },
+            "LightGBM": {
+              "n": 432,
+              "mae": 6.28,
+              "rmse": 7.7945,
+              "bias": -0.0846
+            }
+          },
+          "status": "available",
+          "reference_version": "shared_components_v4",
+          "reference_hash": "f329dc33df91468729865266bb285bdc9f9dc7372edf9a3282ff75df8c62b057",
+          "reference_n": 432,
+          "missing_reference_weeks": 0,
+          "definition": "pregame_archived_expert_reference",
+          "cohort_hash": "ef37c397089e21173963d076b5b9ecc2bb545aef4d647707e99ac7af019c2191",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "definition": "actual_weekly_leaders_ranking",
+          "n": 687,
+          "cohort_hash": "f2564c6a6b902c6f5ba7c8d1c935d9ee7774a835b8b31cab098afaf1cb6e368c",
+          "models": {
+            "Ridge": {
+              "n_weeks": 18,
+              "hit_rate": 0.8194,
+              "points_captured": 397.4078,
+              "lineup_regret": 47.4589
+            },
+            "NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.8102,
+              "points_captured": 397.0567,
+              "lineup_regret": 47.81
+            },
+            "Attention NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.8171,
+              "points_captured": 400.3922,
+              "lineup_regret": 44.4744
+            },
+            "LightGBM": {
+              "n_weeks": 18,
+              "hit_rate": 0.8194,
+              "points_captured": 397.8689,
+              "lineup_regret": 46.9978
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        }
+      },
+      "evaluation_record": {
+        "position": "QB",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "a029388da5cc04f923ee63896597d02e3e9770a0ddc7b00931ad5833759513aa",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 280
+          },
+          "inheritor": {
+            "name": "inheritor",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 98
+          },
+          "questionable": {
+            "name": "questionable",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 9
+          },
+          "returning": {
+            "name": "returning",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 123
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "cd2533c98e09d4625423c09cb96cf1b3af979d0be76e8556de6b285dcabdb261",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 372
+          },
+          "week1": {
+            "name": "week1",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 34
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "f2564c6a6b902c6f5ba7c8d1c935d9ee7774a835b8b31cab098afaf1cb6e368c",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 687
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "available",
+            "cohort_hash": "ef37c397089e21173963d076b5b9ecc2bb545aef4d647707e99ac7af019c2191",
+            "reference_hash": "f329dc33df91468729865266bb285bdc9f9dc7372edf9a3282ff75df8c62b057",
+            "reference_version": "shared_components_v4",
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 432
+          }
+        },
+        "evaluation_data_id": "a19c7c71ed09dd8e2d2172bbf8127bdd5dbef39fe2ab33f68aa1ff1c05d0ec85",
+        "training_data_id": "642517b5904207607aa1b374a5db73dbbe391e141273c04b2e84e353c3bfc1b5",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "16a2a26adeb12b33dfd44878e5ceaca1a41991a6a1d28c04ebc23e63eb4dcf8d",
+          "lgbm": "b62c41fe8b865aaa9b76695e6fefcef6e8cd5de0546b133bd4e8273a4f6a324b",
+          "nn": "4accfb45d4a5fb56e8a94258ead680863a39499b0963ac16cb5bd7dd66a5b2f5",
+          "ridge": "4bb62f3ee80515677f83c8eef5dd426c8d7db0aceca11a34ec39022569584b00"
+        },
+        "execution_regime": "eager",
+        "run_id": "829bc8e3d0304fe6a73a0c1c2feefba7",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 73.6
+    }
+  ],
+  "code_fingerprints": {
+    "QB": "9d2a47745e619bba5064bf72e2dee6d098e8e99159936ba1d2d0e922e35d066f"
+  }
+}

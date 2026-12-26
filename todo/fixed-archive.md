@@ -24,6 +24,9 @@
 ### [FIXED] Snap history conflated players and lacked the available 2012 season
 [Read the incident record](fixed-archive/snap-history-2026-12.md).
 
+### [FIXED] Missing prior QB ratings were treated as measured zeros
+[Read the incident record](fixed-archive/qb-prior-rating-2026-12.md).
+
 ### [FIXED] Source gaps displaced forecasts and serving mixed generations
 [Read the incident record](fixed-archive/forecast-publication-2026-12.md).
 
