@@ -23,6 +23,20 @@ final class DecodingTests: XCTestCase {
         try JSONDecoder().decode(T.self, from: data(name))
     }
 
+    func testRosterMembershipIsIndependentOfProjections() throws {
+        let directory = try decode(RosterDirectory.self, "rosters")
+        XCTAssertTrue(directory.stale)
+        XCTAssertFalse(directory.refreshFailed)
+        XCTAssertEqual(directory.teams, ["BUF", "LA"])
+        XCTAssertEqual(directory.unmapped, 1)
+        let linebacker = try XCTUnwrap(directory.matching(search: " lee ", team: "LA", position: "LB").first)
+        XCTAssertEqual(linebacker.id, "LA-223")
+        XCTAssertNil(linebacker.inactive)
+        XCTAssertEqual(linebacker.details, "Practice Squad")
+        XCTAssertEqual(directory.matching(search: "buf", team: "", position: "").first?.inactive, true)
+        XCTAssertTrue(directory.matching(search: "West", team: "LA", position: "").isEmpty)
+    }
+
     func testPredictions() throws {
         let response = try decode(PredictionsResponse.self, "predictions_qb_w1")
         XCTAssertFalse(response.players.isEmpty)

@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef } from "react";
 /* Inline icons inherit the navigation and theme colors. */
 const ICONS = {
     homepage: "M4 5h16v16H4z M8 3v4m8-4v4M4 10h16M9 15h6m-3-3 3 3-3 3",
+    rosters: "M15 21v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2M12 7a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0M16 4a3.5 3.5 0 0 1 0 7m1 3a6 6 0 0 1 5 6",
     predictions: "M4 4h16v16H4z M4 9h16M10 9v11M4 14h16",
     "season-accuracy": "M3 5h18v16H3z M8 3v4m8-4v4M3 10h18M8 15l3 3 5-5",
     "model-performance": "M4 20V10h3v10z M11 20V4h3v16z M18 20v-7h3v7z",

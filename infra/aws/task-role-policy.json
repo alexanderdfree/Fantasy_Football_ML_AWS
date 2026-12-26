@@ -2,6 +2,15 @@
   "Version": "2012-10-17",
   "Statement": [
     {
+      "Sid": "ReadPublishedRosterDirectory",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": [
+        "arn:aws:s3:::__S3_BUCKET__/football/current.json",
+        "arn:aws:s3:::__S3_BUCKET__/football/releases/*/directory.json"
+      ]
+    },
+    {
       "Sid": "ReadModelsFromS3",
       "Effect": "Allow",
       "Action": [

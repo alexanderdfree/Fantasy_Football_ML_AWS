@@ -8,7 +8,7 @@ for the boundaries between maintenance, training and serving.
 
 | Workflow | Stages |
 |---|---|
-| Inference | Pin data/models → source check and inference → validate/publish → verify the public artifact |
+| Inference | Optionally collect, publish and pin a roster → pin data/models → source check and inference → validate/publish → verify the public artifact |
 | Weekly correction | Pin models → build/stage data and serving cache → activate compatible data → verify rollout → inference/public verification |
 
 The source check and ML work run inside one worker process per job. The workflow
@@ -19,7 +19,7 @@ revision invalidate a prepared run instead of relabeling older inputs.
 
 ## Deployment defaults
 
-**The template defaults to `Mode=shadow` and `EnableSchedules=false`.** Creating
+**The template defaults to `Mode=shadow`, `RosterMode=off` and `EnableSchedules=false`.** Creating
 the stack does not enable production maintenance. Shadow jobs write immutable
 data candidates and `maintenance/runs/` outputs, and do not change the current
 data pointers, serving cache, live forecasts, or ECS service. Their source and
@@ -51,6 +51,49 @@ report that includes the actual live/expert inputs updates daily-check health.
 The [readiness registry](../../src/maintenance/readiness.py) defines the
 checks. Source availability alone does not establish eligibility for
 [expert grading](../../docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
+
+## Roster releases
+
+Use the existing inference workflow to run the
+[league-wide collector](../../src/prediction/publish_rosters.py). A
+`{"roster_only":true}` execution stops after the roster receipt. Verify the
+candidate directory, source ages, all 32 teams and disagreements between
+provider IDs before enabling production reads.
+
+| Stack mode | Roster mode | Effect |
+|---|---|---|
+| Either | `off` | Existing provider path. Roster-only requests are rejected. |
+| `shadow` | `shadow` or `active` | Collect under `maintenance/shadow/football/`. No production pointer advances. |
+| `active` | `shadow` | Only roster-only requests stage candidates. Forecasts proceed independently. |
+| `active` | `active` | Publish and verify the roster before resolving models for inference, including after a weekly correction. |
+
+When enabled, the state machines run the worker, publication and verification
+states once per job. A roster job uses its own request and receipt. Upon
+re-entry, the controller pins the exact verified roster ID for inference.
+The inference role can create immutable files under `football/releases/`
+and `football/raw/` in active mode. The control role alone advances
+`football/current.json` under the publication lease. A model failure leaves
+the new roster available. A verified offseason preserves the previous
+directory. A failed collection leaves the last good roster and forecast intact.
+
+The worker passes `FF_ROSTER_MODE`, `FF_ROSTER_BUCKET` and `FF_ROSTER_RELEASE`
+to the isolated inference process. The public serving task needs its own
+`FF_ROSTER_MODE=active` and read access for the directory. Keep the AWS and
+GitHub schedules mutually exclusive during cutover. To roll back, disable the
+additional schedule, drain jobs, set `RosterMode=off` and disable the serving
+flag. Keep historical releases for replay.
+
+After measuring collection duration, optionally set
+`EnableGameDayRosters=true` with schedules enabled. The default
+`GameDayRosterExpression` adds roster-only checks at minutes 00, 15 and 30
+from 08:00 through 20:30 Eastern Thursday through Monday in September through
+January. The ordinary intraday job covers minute 45. The controller checks
+the latest verified schedule before starting extra Fargate tasks. They run
+only within 105 minutes before a kickoff or when the previous roster or
+schedule is missing or stale. This filter applies only to the additional
+`game_day` trigger. Adjust the expression for unusual kickoff windows and
+custom intraday schedules. Roster-only updates do not run model inference
+or rewrite prior forecasts.
 
 ## Install and rehearse
 
@@ -154,7 +197,7 @@ update; the image workflow intentionally preserves the installed template.
 
 ## Publication and recovery
 
-Each execution pins one historical release and six immutable stable model keys.
+Each inference job pins one historical release and six immutable stable model keys.
 The existing live-overlay CLI fetches current-season inputs in its separate
 mutable cache. Feature construction is recomputed through the existing pipeline;
 this is not an incremental feature store. Training and evaluation partitions are
@@ -218,8 +261,9 @@ can already be visible. Resume through the normal guarded path. Never
 backdate a retry or copy staged evidence directly into a published prefix.
 
 The watchdog monitors public input age/availability plus daily source-check and
-weekly correction receipts. Initial thresholds are four hours for in-season
-forecast inputs, 26 hours for source checks/verified offseason updates, and eight
+weekly correction receipts. In active roster mode it independently checks the
+current roster's age and the forecast's roster ID. Initial thresholds are four hours for in-season
+forecast and roster inputs, 26 hours for source checks/verified offseason updates, and eight
 days for the correction pass. CloudWatch alarms notify on state changes. A
 scheduler delivery DLQ and separate alarm cover invocations that never reached
 their target; workflow failures report separately.

@@ -519,3 +519,38 @@ def test_unknown_practice_uses_filtered_training_mean(monkeypatch):
     monkeypatch.setattr(frames, "build_position_features", capture)
     with pytest.raises(StopAfterPreparation):
         frames.prepare_position_frame("QB", train, train.iloc[:0], test, reg)
+
+
+def test_pinned_history_primes_disposable_inputs_and_recovery_lookups(monkeypatch, history_inputs):
+    _, schedule = history_inputs()
+    tables = {
+        "crosswalk": pd.DataFrame({"pfr_id": ["p"], "espn_id": ["e"], "gsis_id": ["g"]}),
+        "weekly_rosters": pd.DataFrame({"player_id": ["week"]}),
+        "seasonal_rosters": pd.DataFrame({"player_id": ["season"]}),
+    }
+    load = live.load_raw_data
+    checks = []
+
+    def checked_load(seasons, cache_dir):
+        if seasons == [2026]:
+            for key, filename in (
+                ("weekly_rosters", "rosters_weekly_2026_2026.parquet"),
+                ("seasonal_rosters", "rosters_2026_2026.parquet"),
+                ("crosswalk", "player_id_bridge_v2.parquet"),
+            ):
+                pd.testing.assert_frame_equal(
+                    pd.read_parquet(f"{cache_dir}/{filename}"), tables[key]
+                )
+                checks.append(key)
+        return load(seasons, cache_dir=cache_dir)
+
+    def recover(frame, *args, player_ids):
+        assert player_ids is tables["crosswalk"]
+        checks.append("recovery")
+        return frame, {}
+
+    monkeypatch.setattr(live, "load_raw_data", checked_load)
+    monkeypatch.setattr(live.live_snap_counts, "recover_snap_counts", recover)
+    monkeypatch.setattr(live.live_qbr, "recover_qbr", recover)
+    live._load_history(2026, 6, schedule, tables)
+    assert checks == ["weekly_rosters", "seasonal_rosters", "crosswalk", "recovery", "recovery"]

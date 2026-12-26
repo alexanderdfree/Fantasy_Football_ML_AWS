@@ -203,11 +203,19 @@ def build_report(schedule, actuals, publications, as_of):
             positions=sorted({row["position"] for row in rows}),
         )
         forecasts.extend(
-            dict(row, game_id=game.game_id, version_id=publication.version_id) for row in rows
+            dict(
+                row,
+                game_id=game.game_id,
+                version_id=publication.version_id,
+                forecast_roster_release=publication.data.get("roster_release_id"),
+            )
+            for row in rows
         )
 
     columns = [f"{fmt}_{key}" for fmt in SCORING_FORMATS for key in PREDICTION_FIELDS]
-    rows = pd.DataFrame(forecasts, columns=[*_KEYS, "game_id", "version_id", *columns])
+    rows = pd.DataFrame(
+        forecasts, columns=[*_KEYS, "game_id", "version_id", "forecast_roster_release", *columns]
+    )
     rows = rows.merge(actuals, how="left", on=_KEYS, validate="one_to_one")
     # All model columns use the same sample. A zero on either side is real.
     rows["matched"] = np.isfinite(rows[[*columns, *SCORING_FORMATS]].astype(float)).all(axis=1)
@@ -301,6 +309,22 @@ def publish(s3, bucket, key, body):
     s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", **condition)
 
 
+def _roster_inputs(s3, bucket):
+    from src.artifacts.roster_release import load_frames
+
+    if os.getenv("FF_ROSTER_MODE") != "active":
+        return None, None
+    frames, metadata = load_frames(
+        s3,
+        bucket,
+        os.getenv("FF_ROSTER_RELEASE") or None,
+        names={"weekly_rosters", "seasonal_rosters", "crosswalk"},
+    )
+    if metadata["season"] != SEASON:
+        raise ValueError("Select a roster release matching the evaluation season")
+    return frames, metadata["release_id"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bucket", default=os.getenv("FF_MODEL_S3_BUCKET"))
@@ -320,7 +344,8 @@ def main():
         )
     s3 = boto3.client("s3")
     schedule = load_schedule(SEASON)
-    actuals = load_actuals(SEASON, schedule)
+    roster_frames, roster_release = _roster_inputs(s3, args.bucket)
+    actuals = load_actuals(SEASON, schedule, roster_frames=roster_frames)
     as_of = datetime.now(UTC)
     played = schedule.loc[schedule.completed & schedule.kickoff.lt(as_of)]
     publications = load_publications(
@@ -330,6 +355,7 @@ def main():
     body = json.dumps(reports, allow_nan=False, separators=(",", ":")).encode()
     decode_report(body)
     if args.audit:
+        rows["actuals_roster_release"] = roster_release
         rows.to_parquet(args.audit, index=False)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=args.output.parent, delete=False) as handle:

@@ -56,6 +56,48 @@ def service_state(ecs, cluster, service):
     return live, deployment.application_container(definition)
 
 
+def _roster_mode(settings):
+    mode = settings.get("roster_mode", "off")
+    if mode not in {"off", "shadow", "active"}:
+        raise ValueError("Invalid roster mode")
+    return "shadow" if mode == "active" and settings["mode"] != "active" else mode
+
+
+def _request_mode(settings, *, roster_only=False):
+    # A shadow experiment on a live stack must never gate its production forecast.
+    mode = _roster_mode(settings)
+    if settings["mode"] == "active" and mode == "shadow" and not roster_only:
+        return "off"
+    return mode
+
+
+def _save_request(s3, bucket, request):
+    key = run_key(request["run_id"], "request.json")
+    try:
+        put_json(s3, bucket, key, request, IfNoneMatch="*")
+    except Exception as error:
+        if getattr(error, "response", {}).get("Error", {}).get("Code") != "PreconditionFailed":
+            raise
+    return {"run_id": request["run_id"], "request_key": key}
+
+
+def _game_day_refresh_due(s3, bucket):
+    """Reserve extra workers for the inactive-list window or a stale/missing slate."""
+    from src.artifacts.roster_release import load_metadata
+
+    try:
+        metadata = load_metadata(s3, bucket)
+    except FileNotFoundError:
+        return True
+    now = datetime.now(UTC)
+    if not -300 <= (now - timestamp(metadata["as_of"])).total_seconds() <= 4 * 3600:
+        return True
+    games = metadata.get("games")
+    return not games or any(
+        0 < (timestamp(game["kickoff"]) - now).total_seconds() <= 105 * 60 for game in games
+    )
+
+
 def begin(s3, ecs, settings, event, metadata):
     from src.data.release import resolve_release
 
@@ -68,20 +110,72 @@ def begin(s3, ecs, settings, event, metadata):
     # A delayed invocation or a retry can cross a stack mode change.
     if "expected_mode" in arguments and arguments["expected_mode"] != settings["mode"]:
         raise ValueError("Maintenance mode changed before the run was pinned")
+    if not isinstance(arguments.get("check_sources", True), bool):
+        raise ValueError("check_sources must be a boolean")
+    roster_only = arguments.get("roster_only", False)
+    roster_mode = _request_mode(settings, roster_only=roster_only)
+    if not isinstance(roster_only, bool) or (
+        roster_only and (kind != "inference" or roster_mode == "off")
+    ):
+        raise ValueError("A roster-only refresh requires an enabled roster workflow")
     if arguments.get("resume_run_id"):
         run_id = arguments["resume_run_id"]
         key = run_key(run_id, "request.json")
         existing, _ = get_json(s3, settings["bucket"], key)
-        _validate_resumption(existing, kind, settings, metadata)
-        return {"run_id": run_id, "request_key": key}
-    # Scheduler retries of one occurrence resolve the same request and outputs.
-    identity = arguments.get("scheduled_at") or event["execution_id"]
-    run_id = content_id([kind, identity, metadata["source_sha"], settings["mode"]])
+        if kind == "inference" and existing["kind"] == "roster":
+            _validate_resumption(existing, "roster", settings, metadata)
+            run_id = existing["inference_id"]
+            arguments = existing["arguments"]
+            roster_only = existing["roster_only"]
+            roster_mode = existing["roster_mode"]
+        else:
+            _validate_resumption(existing, kind, settings, metadata)
+            return {"run_id": run_id, "request_key": key}
+    else:
+        if (
+            roster_only
+            and arguments.get("game_day") is True
+            and not _game_day_refresh_due(s3, settings["bucket"])
+        ):
+            return {"skipped": "Outside the inactive-list window"}
+        # Scheduler retries of one occurrence resolve the same request and outputs.
+        identity = arguments.get("scheduled_at") or event["execution_id"]
+        keys = [kind, identity, metadata["source_sha"], settings["mode"]]
+        if kind == "inference" and roster_mode != "off":
+            keys.extend([roster_mode, roster_only])
+        run_id = content_id(keys)
     key = run_key(run_id, "request.json")
     existing, _ = get_json(s3, settings["bucket"], key, optional=True)
     if existing:
         _validate_resumption(existing, kind, settings, metadata)
         return {"run_id": run_id, "request_key": key}
+    # Collect and publish once, independently of the model/data gates below.
+    # Both state machines re-enter Begin after the roster receipt is verified.
+    roster_receipt = None
+    if kind == "inference" and roster_mode != "off":
+        roster_id = content_id(["roster", run_id])
+        roster_receipt, _ = get_json(
+            s3, settings["bucket"], run_key(roster_id, "published.json"), optional=True
+        )
+        if roster_only or not roster_receipt:
+            return _save_request(
+                s3,
+                settings["bucket"],
+                {
+                    "run_id": roster_id,
+                    "kind": "roster",
+                    "inference_id": run_id,
+                    "arguments": arguments,
+                    "roster_only": roster_only,
+                    "roster_mode": roster_mode,
+                    "mode": settings["mode"],
+                    "source_sha": metadata["source_sha"],
+                    "producer_sha": metadata["data_producer_sha256"],
+                    "created_at": now_iso(),
+                },
+            )
+        if roster_receipt["run_id"] != roster_id or roster_receipt["mode"] != roster_mode:
+            raise ValueError("Roster receipt does not match the inference request")
     live, container = service_state(ecs, settings["cluster"], settings["service"])
     env = {x["name"]: x["value"] for x in container.get("environment", [])}
     selected = env.get("FF_DATA_RELEASE")
@@ -111,6 +205,10 @@ def begin(s3, ecs, settings, event, metadata):
         "service_revision": live["taskDefinition"],
         "created_at": now_iso(),
     }
+    if roster_receipt:
+        request["roster_mode"] = roster_mode
+        if roster_mode == "active":
+            request["roster_release_id"] = roster_receipt["roster_release_id"]
     if kind == "weekly":
         pointer, etag = get_json(
             s3, settings["bucket"], "models/predictions_cache/current.json", optional=True
@@ -125,26 +223,24 @@ def begin(s3, ecs, settings, event, metadata):
             for key in keys
             for value, etag in [get_json(s3, settings["bucket"], key, optional=True)]
         }
-    if not isinstance(request["check_sources"], bool):
-        raise ValueError("check_sources must be a boolean")
-    try:
-        put_json(s3, settings["bucket"], key, request, IfNoneMatch="*")
-    except Exception as error:
-        if getattr(error, "response", {}).get("Error", {}).get("Code") != "PreconditionFailed":
-            raise
-    return {"run_id": run_id, "request_key": key}
+    return _save_request(s3, settings["bucket"], request)
 
 
 def _validate_resumption(request, kind, settings, metadata):
     if (
         request["kind"] != kind
         or request["mode"] != settings["mode"]
+        or (
+            kind != "weekly"
+            and request.get("roster_mode", "off")
+            != _request_mode(settings, roster_only=request.get("roster_only", False))
+        )
         or request["source_sha"] != metadata["source_sha"]
         or request["producer_sha"] != metadata["data_producer_sha256"]
     ):
         raise ValueError("Saved run does not match this workflow/runtime; start a fresh execution")
     age = (datetime.now(UTC) - timestamp(request["created_at"])).total_seconds()
-    if not -300 <= age <= (4 * 3600 if kind == "inference" else 24 * 3600):
+    if not -300 <= age <= (24 * 3600 if kind == "weekly" else 4 * 3600):
         raise ValueError("Saved preparation expired; start a fresh execution")
 
 
@@ -234,6 +330,37 @@ def _weekly_receipt(result, task_definition, generation):
     }
 
 
+def _publish_roster(s3, dynamo, ecs, settings, run_id, result):
+    from src.artifacts.roster_release import promote
+
+    bucket = settings["bucket"]
+    request, _ = get_json(s3, bucket, run_key(run_id, "request.json"))
+    mode = _roster_mode(settings)
+    if (
+        mode == "off"
+        or request != result["request"]
+        or request["run_id"] != run_id
+        or request["roster_mode"] != mode
+    ):
+        raise ValueError("Roster job or mode changed during collection")
+    release_id = result["roster_release_id"]
+    if mode == "active" and release_id is not None:
+        with lease(dynamo, settings["table"], "serving-publication", seconds=900) as owned:
+            _, container = service_state(ecs, settings["cluster"], settings["service"])
+            if container["image"].rsplit(":", 1)[-1] != request["source_sha"]:
+                raise RuntimeError("Serving source changed during roster collection")
+            owned()
+            promote(s3, bucket, release_id)
+    return {
+        "run_id": run_id,
+        "kind": "roster",
+        "mode": mode,
+        "roster_only": request["roster_only"],
+        "roster_release_id": release_id,
+        "published_at": now_iso(),
+    }
+
+
 def finish(s3, dynamo, ecs, settings, run_id):
     bucket = settings["bucket"]
     done, _ = get_json(s3, bucket, run_key(run_id, "published.json"), optional=True)
@@ -243,7 +370,13 @@ def finish(s3, dynamo, ecs, settings, run_id):
     request = result["request"]
     if request["mode"] != settings["mode"]:
         raise ValueError("Deployment mode changed during a run")
-    if settings["mode"] == "shadow":
+    if request["kind"] != "weekly" and request.get("roster_mode", "off") != _request_mode(
+        settings, roster_only=request.get("roster_only", False)
+    ):
+        raise ValueError("Roster mode changed during a run")
+    if request["kind"] == "roster":
+        receipt = _publish_roster(s3, dynamo, ecs, settings, run_id, result)
+    elif settings["mode"] == "shadow":
         if request["kind"] == "weekly":
             staged_cache(s3, bucket, result)
         else:
@@ -328,6 +461,7 @@ def publish_forecast(s3, bucket, result):
         "kind": "inference",
         "published_at": now_iso(),
         "data_release": result["request"]["data_release"],
+        "roster_release_id": payload.get("roster_release_id"),
     }
     if evidence is not None:
         receipt["forecast_archive"] = forecast_archive.archive_publication(
@@ -487,7 +621,14 @@ def fetch_public(url):
 def verify(s3, ecs, settings, run_id, *, fetcher=fetch_public):
     receipt, _ = get_json(s3, settings["bucket"], run_key(run_id, "published.json"))
     if receipt["mode"] == "active":
-        if receipt["kind"] == "weekly":
+        if receipt["kind"] == "roster":
+            from src.artifacts.roster_release import current_manifest
+
+            if receipt["roster_release_id"] is not None:
+                manifest = current_manifest(s3, settings["bucket"])
+                if not manifest or manifest["release_id"] != receipt["roster_release_id"]:
+                    raise RuntimeError("Roster publication was superseded or is missing")
+        elif receipt["kind"] == "weekly":
             live, container = service_state(ecs, settings["cluster"], settings["service"])
             env = {x["name"]: x["value"] for x in container.get("environment", [])}
             primary = next((d for d in live.get("deployments", []) if d["status"] == "PRIMARY"), {})
@@ -504,6 +645,8 @@ def verify(s3, ecs, settings, run_id, *, fetcher=fetch_public):
             payload = fetcher(settings["url"])
             if payload.get("maintenance", {}).get("run_id") != run_id:
                 raise NotVisibleYet("Waiting for public forecast propagation")
+            if payload.get("roster_release_id") != receipt.get("roster_release_id"):
+                raise ValueError("Public forecast roster differs from the published release")
             if (
                 payload.get("available") is not False
                 and payload.get("freshness", {}).get("status") != "fresh"
@@ -550,6 +693,17 @@ def watchdog(s3, settings, *, fetcher=fetch_public, now=None):
             or payload.get("freshness", {}).get("status") != "fresh"
         ):
             problems.append("Forecast unavailable, degraded, or stale")
+        if not offseason and _roster_mode(settings) == "active":
+            from src.artifacts.roster_release import current_manifest
+
+            manifest = current_manifest(s3, settings["bucket"])
+            if (
+                not manifest
+                or not -300 <= (now - timestamp(manifest["as_of"])).total_seconds() <= 4 * 3600
+            ):
+                problems.append("Roster release missing or overdue")
+            if not payload.get("roster_release_id"):
+                problems.append("Forecast does not identify its roster release")
     except Exception as error:
         problems.append(f"Public forecast check failed: {str(error)[:150]}")
     return {"ok": not problems, "problems": problems, "checked_at": now.isoformat()}
@@ -565,6 +719,7 @@ def handler(event, context):
         "service": os.environ["ECS_SERVICE"],
         "url": os.environ["SERVICE_URL"],
         "mode": os.environ["MAINTENANCE_MODE"],
+        "roster_mode": os.environ.get("FF_ROSTER_MODE", "off"),
         "rollout_timeout": lambda: min(
             600,
             (context.get_remaining_time_in_millis() / 1000 if context is not None else 900) - 180,

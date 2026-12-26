@@ -2,9 +2,16 @@ import SwiftUI
 
 /// "More" hub — the lower-frequency, desktop-dense sections plus an about/legend.
 struct MoreView: View {
+    @State private var features = EndpointStore<RosterFeature>()
+
     var body: some View {
         List {
             Section("Explore") {
+                if features.state.value?.enabled == true {
+                    NavigationLink { RostersView() } label: {
+                        Label("NFL Rosters", systemImage: "person.3")
+                    }
+                }
                 NavigationLink { ArchitectureView() } label: {
                     Label("Model Architecture", systemImage: "cpu")
                 }
@@ -55,6 +62,7 @@ struct MoreView: View {
             }
             .listRowBackground(FFColor.bgSecondary)
         }
+        .task { await features.load(.contract) }
         .navigationTitle("More")
         .ffScreenBackground()
     }

@@ -175,6 +175,23 @@ def test_regular_schedule_preserves_local_kickoff_and_partial_week(schedule):
     assert tracker.load_actuals(2026, schedule[~schedule.completed]).empty
 
 
+def test_pinned_season_identities_replace_provider_calls(schedule, sources, monkeypatch):
+    expected = tracker.load_actuals(2026, schedule)
+    pinned = {}
+    for key, method in (
+        ("seasonal_rosters", "rosters"),
+        ("weekly_rosters", "rosters_weekly"),
+        ("crosswalk", "player_ids"),
+    ):
+        pinned[key] = sources[method]
+        monkeypatch.setattr(
+            nfl_source, method, lambda *args: pytest.fail("unexpected roster fetch")
+        )
+    pd.testing.assert_frame_equal(
+        tracker.load_actuals(2026, schedule, roster_frames=pinned), expected
+    )
+
+
 def test_scores_all_positions_without_counting_absences_as_zero(schedule, sources):
     result = tracker.load_actuals(2026, schedule)
     assert result.columns.tolist() == [

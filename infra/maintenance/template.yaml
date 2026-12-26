@@ -37,6 +37,24 @@ Parameters:
     AllowedValues:
     - shadow
     - active
+  RosterMode:
+    Type: String
+    Default: 'off'
+    AllowedValues:
+    - 'off'
+    - shadow
+    - active
+    Description: Active promotion requires Mode=active. Shadow writes stay under maintenance/shadow.
+  EnableGameDayRosters:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+    - 'true'
+    - 'false'
+  GameDayRosterExpression:
+    Type: String
+    Description: Extra roster-only refreshes in Eastern time, complementing the hourly minute 45 job
+    Default: cron(0,15,30 8-20 ? JAN,SEP-DEC THU,FRI,SAT,SUN,MON *)
   EnableSchedules:
     Type: String
     Default: 'false'
@@ -59,6 +77,22 @@ Conditions:
     Fn::And:
     - Condition: Enabled
     - Condition: Active
+  RosterPublishing:
+    Fn::And:
+    - Condition: Active
+    - Fn::Equals:
+      - Ref: RosterMode
+      - active
+  ExtraRosterRuns:
+    Fn::And:
+    - Condition: Enabled
+    - Fn::Equals:
+      - Ref: EnableGameDayRosters
+      - 'true'
+    - Fn::Not:
+      - Fn::Equals:
+        - Ref: RosterMode
+        - 'off'
 Resources:
   Coordination:
     Type: AWS::DynamoDB::Table
@@ -120,6 +154,19 @@ Resources:
             - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/data/*
             - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/models/*
             - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/maintenance/*
+            - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/football/*
+          - Fn::If:
+            - RosterPublishing
+            - Effect: Allow
+              Action:
+              - s3:PutObject
+              Resource:
+              - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/football/releases/*
+              - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/football/raw/*
+              Condition:
+                StringEquals:
+                  s3:if-none-match: '*'
+            - Ref: AWS::NoValue
           - Effect: Allow
             Action:
             - s3:ListBucket
@@ -313,6 +360,15 @@ Resources:
             - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/data/*
             - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/models/*
             - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/maintenance/*
+            - Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/football/*
+          - Fn::If:
+            - RosterPublishing
+            - Effect: Allow
+              Action:
+              - s3:PutObject
+              Resource:
+                Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/football/current.json
+            - Ref: AWS::NoValue
           - Effect: Allow
             Action:
             - s3:ListBucket
@@ -438,6 +494,8 @@ Resources:
             Ref: ServiceUrl
           MAINTENANCE_MODE:
             Ref: Mode
+          FF_ROSTER_MODE:
+            Ref: RosterMode
   WorkflowRole:
     Type: AWS::IAM::Role
     Properties:
@@ -508,7 +566,7 @@ Resources:
         - WorkflowRole
         - Arn
       Definition:
-        Comment: One pinned Fargate inference job, validated publication, and public verification.
+        Comment: Optional roster collection followed by pinned inference and verified publication.
         StartAt: Begin
         States:
           Begin:
@@ -523,7 +581,7 @@ Resources:
                 action: begin
                 kind: inference
                 execution_id.$: $$.Execution.Id
-                request.$: $
+                request.$: $$.Execution.Input
             ResultSelector:
               value.$: $.Payload
             ResultPath: $.run
@@ -547,7 +605,14 @@ Resources:
               - States.ALL
               ResultPath: $.failure
               Next: Alert
-            Next: Infer
+            Next: CheckWindow
+          CheckWindow:
+            Type: Choice
+            Choices:
+            - Variable: $.run.value.skipped
+              IsPresent: true
+              Next: Done
+            Default: Infer
           Infer:
             Type: Task
             Resource: arn:aws:states:::ecs:runTask.sync
@@ -646,7 +711,17 @@ Resources:
               - States.ALL
               ResultPath: $.failure
               Next: Alert
-            Next: Done
+            Next: Continue
+          Continue:
+            Type: Choice
+            Choices:
+            - And:
+              - Variable: $.control.value.kind
+                StringEquals: roster
+              - Variable: $.control.value.roster_only
+                BooleanEquals: false
+              Next: Begin
+            Default: Done
           Done:
             Type: Succeed
           Alert:
@@ -980,7 +1055,14 @@ Resources:
               - States.ALL
               ResultPath: $.failure
               Next: Alert
-            Next: Done
+            Next: Continue
+          Continue:
+            Type: Choice
+            Choices:
+            - Variable: $.control.value.kind
+              StringEquals: roster
+              Next: BeginInference
+            Default: Done
           Done:
             Type: Succeed
           Alert:
@@ -1093,6 +1175,37 @@ Resources:
             Fn::GetAtt:
             - DeliveryDLQ
             - Arn
+  GameDayRosterSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name:
+        Fn::Sub: ${AWS::StackName}-gameday-rosters
+      ScheduleExpression:
+        Ref: GameDayRosterExpression
+      ScheduleExpressionTimezone: America/New_York
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State:
+        Fn::If:
+        - ExtraRosterRuns
+        - ENABLED
+        - DISABLED
+      Target:
+        Arn:
+          Ref: InferenceWorkflow
+        RoleArn:
+          Fn::GetAtt:
+          - SchedulerRole
+          - Arn
+        Input: '{"roster_only":true,"game_day":true,"scheduled_at":"<aws.scheduler.scheduled-time>"}'
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 600
+          MaximumRetryAttempts: 2
+        DeadLetterConfig:
+          Arn:
+            Fn::GetAtt:
+            - DeliveryDLQ
+            - Arn
   WeeklySchedule:
     Type: AWS::Scheduler::Schedule
     Properties:
@@ -1159,7 +1272,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Condition: ActiveEnabled
     Properties:
-      AlarmDescription: Public forecasts or source/correction receipts are unhealthy or overdue
+      AlarmDescription: Forecasts, active roster releases or source/correction receipts are unhealthy or overdue
       Namespace: Fantasy/Maintenance
       MetricName: FreshnessFailure
       Statistic: Maximum

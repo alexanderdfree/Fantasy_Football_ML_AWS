@@ -74,7 +74,7 @@ from src.data.release import live_source_cache
 from src.data.source_result import content_identity
 from src.features.engineer import _OUT_SET_TEAM_NORMALIZATION, build_features
 from src.features.roster_availability import weekly_roster_status
-from src.prediction import forecast_evidence, upcoming_special_teams
+from src.prediction import forecast_evidence, roster_sources, upcoming_special_teams
 from src.prediction import historical as core
 from src.prediction.forward import forward_identity, pin_forward_manifest
 from src.shared import weather_features
@@ -115,7 +115,9 @@ def _schedules_path() -> str:
     return os.path.join(CACHE_DIR, f"schedules_{SEASONS[0]}_{SEASONS[-1]}.parquet")
 
 
-def _load_history(season: int, week: int, schedules: pd.DataFrame) -> pd.DataFrame:
+def _load_history(
+    season: int, week: int, schedules: pd.DataFrame, roster_tables: dict | None = None
+) -> pd.DataFrame:
     """Load archived history plus fresh, completed games in the live season.
 
     Evaluation seasons stay fixed. The CI builder is a fresh process each
@@ -191,6 +193,17 @@ def _load_history(season: int, week: int, schedules: pd.DataFrame) -> pd.DataFra
             snap_counts_recovery = {}
         else:
             with live_source_cache(fresh_cache):
+                if roster_tables is not None:
+                    # The loader and recovery paths must share the same live
+                    # identities, without touching the sealed historical root.
+                    for key, filename in (
+                        ("weekly_rosters", f"rosters_weekly_{season}_{season}.parquet"),
+                        ("seasonal_rosters", f"rosters_{season}_{season}.parquet"),
+                        ("crosswalk", "player_id_bridge_v2.parquet"),
+                    ):
+                        atomic_write_parquet(
+                            roster_tables[key], os.path.join(fresh_cache, filename)
+                        )
                 try:
                     snaps = nfl_source.snap_counts([season])
                 except Exception as exc:  # observed upstream 404 at the season opener
@@ -206,12 +219,14 @@ def _load_history(season: int, week: int, schedules: pd.DataFrame) -> pd.DataFra
             )
         current = current.merge(keys, on=["season", "week", "recent_team"], how="inner")
         if season not in SEASONS:
-            # Resolve the live identity bridge independently of pinned providers.
+            recovery = (
+                {"player_ids": roster_tables["crosswalk"]} if roster_tables is not None else {}
+            )
             with live_source_cache(fresh_cache):
                 current, snap_counts_recovery = live_snap_counts.recover_snap_counts(
-                    current, schedules, season
+                    current, schedules, season, **recovery
                 )
-            current, qbr_recovery = live_qbr.recover_qbr(current, schedules, season)
+            current, qbr_recovery = live_qbr.recover_qbr(current, schedules, season, **recovery)
         opportunity_rows = 0
         opportunity = pd.DataFrame()
         if os.path.isfile(opportunity_path):
@@ -350,6 +365,7 @@ def build_upcoming_week_frame(
     contract_features: pd.DataFrame | None = None,
     schedules: pd.DataFrame | None = None,
     inactive_rows: pd.DataFrame | None = None,
+    roster_tables: dict | None = None,
 ):
     """Featurize the upcoming (season, week) via the real offline pipeline.
 
@@ -382,7 +398,11 @@ def build_upcoming_week_frame(
     # target week (matching upcoming_special_teams.before_week): schedules
     # publish scores within minutes of early-window TNF/Friday/Saturday games,
     # while nflverse player_stats and team_stats publish nightly.
-    history = _load_history(season, week - 1, schedules)
+    history = (
+        _load_history(season, week - 1, schedules)
+        if roster_tables is None
+        else _load_history(season, week - 1, schedules, roster_tables)
+    )
     # A cold history load creates the base schedule cache. Augment afterwards
     # so the first uncached build receives the live calendar too.
     _augment_schedules_cache(schedules)
@@ -803,27 +823,38 @@ def refresh_upcoming_week_cache() -> dict | None:
     source_times["weather"] = datetime.now(UTC).isoformat()
     team_id_to_code = dict(zip(slate["team_id"], slate["recent_team"], strict=False))
     official_roster_verifier = OfficialRosterVerifier(season, week)
-    # One weekly reference supplies identity aliases and reserve/inactive
-    # statuses to every live consumer. Failure remains explicit in coverage.
-    try:
+    pinned = roster_sources.for_forecast(season, week, slate, sched_rows, datetime.now(UTC))
+    if pinned:
+        rosters_df = pinned.weekly
+        roster = pinned.active
+        player_ids = pinned.ids
+        roster_source = pinned.roster_source
+    else:
+        # One weekly reference supplies identity aliases and reserve/inactive
+        # statuses to every live consumer. Failure remains explicit in coverage.
+        try:
+            with live_source_cache(CACHE_DIR):
+                rosters_df = nfl_source.rosters_weekly([season])
+        except Exception as e:  # noqa: BLE001 - network/data boundary
+            print(
+                f"[upcoming_week] rosters_weekly({season}) failed: {e!r}; out-set -> injuries-only"
+            )
+            rosters_df = None
         with live_source_cache(CACHE_DIR):
-            rosters_df = nfl_source.rosters_weekly([season])
-    except Exception as e:  # noqa: BLE001 - network/data boundary
-        print(f"[upcoming_week] rosters_weekly({season}) failed: {e!r}; out-set -> injuries-only")
-        rosters_df = None
-    with live_source_cache(CACHE_DIR):
-        roster = espn_live.fetch_active_rosters(
-            team_id_to_code,
-            include_kickers=True,
-            season=season,
-            week=week,
-            rosters_df=rosters_df,
-            official_roster_verifier=official_roster_verifier,
+            roster = espn_live.fetch_active_rosters(
+                team_id_to_code,
+                include_kickers=True,
+                season=season,
+                week=week,
+                rosters_df=rosters_df,
+                official_roster_verifier=official_roster_verifier,
+            )
+            roster_source = dict(roster.attrs.get("source_metadata", {}))
+            player_ids = {**espn_live.espn_to_gsis_map(), **roster.attrs.get("recovered_ids", {})}
+        roster_source["weekly_reference_available"] = bool(
+            roster_source.get("identity_reference_rows")
         )
-        roster_source = dict(roster.attrs.get("source_metadata", {}))
-        source_times["roster"] = datetime.now(UTC).isoformat()
-        player_ids = {**espn_live.espn_to_gsis_map(), **roster.attrs.get("recovered_ids", {})}
-    roster_source["weekly_reference_available"] = bool(roster_source.get("identity_reference_rows"))
+    source_times["roster"] = pinned.as_of if pinned else datetime.now(UTC).isoformat()
     if roster.empty:
         return {"generated_at": now.isoformat(), "available": False, "reason": "no_roster"}
     missing_roster_teams = set(slate["recent_team"]) - set(roster["recent_team"])
@@ -834,8 +865,12 @@ def refresh_upcoming_week_cache() -> dict | None:
 
     # Both Out exclusion and status values must use the SAME recent, complete
     # snapshot. An outage leaves the last published artifact untouched.
-    injury_report = espn_live.fetch_injury_report(season, week, team_id_to_code, id_map=player_ids)
-    source_times["injuries"] = datetime.now(UTC).isoformat()
+    injury_report = (
+        pinned.injuries
+        if pinned
+        else espn_live.fetch_injury_report(season, week, team_id_to_code, id_map=player_ids)
+    )
+    source_times["injuries"] = pinned.as_of if pinned else datetime.now(UTC).isoformat()
     injuries_df = injury_report.injuries
 
     # Don't surface projections for players ruled OUT or gameday-inactive (they
@@ -847,18 +882,21 @@ def refresh_upcoming_week_cache() -> dict | None:
     if out_ids:
         roster = roster[~roster["player_id"].isin(out_ids)].copy()
 
-    with live_source_cache(CACHE_DIR):
-        # A slow roster refresh can cross the 90-minute reporting deadline.
-        # Let the source observe its own clock. The build start still records
-        # the age of the earliest inputs in inputs_fetched_at.
-        inactives_report = official_inactives.fetch_official_inactives(
-            season,
-            week,
-            practice_identity_roster,
-            scheduled_teams=set(slate["recent_team"]),
-            rosters_df=rosters_df,
-            schedule_rows=sched_rows,
-        )
+    if pinned:
+        inactives_report = pinned.inactives
+    else:
+        with live_source_cache(CACHE_DIR):
+            # A slow roster refresh can cross the 90-minute reporting deadline.
+            # Let the source observe its own clock. The build start still records
+            # the age of the earliest inputs in inputs_fetched_at.
+            inactives_report = official_inactives.fetch_official_inactives(
+                season,
+                week,
+                practice_identity_roster,
+                scheduled_teams=set(slate["recent_team"]),
+                rosters_df=rosters_df,
+                schedule_rows=sched_rows,
+            )
     inactive_ids = inactives_report.inactive_ids
     source_times["inactives"] = datetime.now(UTC).isoformat()
     roster_source["gameday_inactive_excluded_players"] = int(
@@ -871,8 +909,12 @@ def refresh_upcoming_week_cache() -> dict | None:
     # ESPN sets depth_chart_rank + game_status; official NFL reports set
     # practice_status; nflverse OTC sets the current-season contract_* values.
     observed_depth = {}
-    depth_chart_ranks = espn_live.fetch_depth_chart_ranks(
-        season, team_id_to_code, id_map=player_ids, observed=observed_depth
+    depth_chart_ranks = (
+        pinned.ranks
+        if pinned
+        else espn_live.fetch_depth_chart_ranks(
+            season, team_id_to_code, id_map=player_ids, observed=observed_depth
+        )
     )
     source_times["depth"] = datetime.now(UTC).isoformat()
     game_status_map = injury_report.statuses
@@ -903,9 +945,22 @@ def refresh_upcoming_week_cache() -> dict | None:
         )
     }
 
-    # Include the expert projections in this build’s input identity.
+    # Expert joins and forecast inputs must agree on the identity version.
+    expert_loaders = {}
+    if pinned:
+        source_references["roster_release_id"] = pinned.release_id
+        expert_loaders["rotowire_loader"] = partial(
+            load_sleeper_with_gsis_id, player_ids_loader=lambda: pinned.tables["crosswalk"]
+        )
+        if _nflcom_enabled(season):
+            expert_loaders["nflcom_loader"] = partial(
+                load_nflcom_with_gsis_id, rosters=pinned.tables["seasonal_rosters"]
+            )
     raw_nflcom, raw_rotowire, raw_espn = _fetch_upcoming_expert_frames(
-        season, week, espn_loader=partial(espn_live.fetch_fantasy_projections, id_map=player_ids)
+        season,
+        week,
+        espn_loader=partial(espn_live.fetch_fantasy_projections, id_map=player_ids),
+        **expert_loaders,
     )
     source_times["experts"] = datetime.now(UTC).isoformat()
 
@@ -953,6 +1008,7 @@ def refresh_upcoming_week_cache() -> dict | None:
         contract_features=contract_features,
         schedules=schedule_context,
         inactive_rows=inactives_report.rows,
+        **({"roster_tables": pinned.tables} if pinned else {}),
     )
     source_times["history"] = datetime.now(UTC).isoformat()
     results = run_upcoming_inference(
@@ -1008,7 +1064,9 @@ def refresh_upcoming_week_cache() -> dict | None:
             "espn": {"status": "available" if raw_espn is not None else "unavailable"},
         },
     }
-    payload["inputs_fetched_at"] = now.isoformat()
+    if pinned:
+        payload["roster_release_id"] = pinned.release_id
+    payload["inputs_fetched_at"] = pinned.as_of if pinned else now.isoformat()
     payload["code_revision"] = os.environ.get("GITHUB_SHA")
     payload["input_signature"] = sig
     payload["data_quality"] = upcoming_status.data_quality(payload["sources"])

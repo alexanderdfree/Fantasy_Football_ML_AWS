@@ -47,7 +47,9 @@ _SORTABLE_PRED_KEYS = {"actual", "week", *(f"{prefix}_pred" for prefix in _ROW_P
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template(
+        "index.html", rosters_enabled=current_app.extensions["ffp_rosters"].enabled
+    )
 
 
 def _public_service_host() -> str:
@@ -147,6 +149,20 @@ def api_snapshot():
     response.headers["Cache-Control"] = "no-cache"
     if generation is not None:
         response.headers["X-FFP-Snapshot-Generation"] = generation
+    return response.make_conditional(request)
+
+
+@app.route("/api/rosters")
+def api_rosters():
+    """Return the cached, unfiltered roster with freshness independent of predictions."""
+    payload = current_app.extensions["ffp_rosters"].snapshot()
+    if payload is None:
+        response = jsonify(error="NFL rosters are unavailable")
+        response.headers["Cache-Control"] = "no-store"
+        return response, 503
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-cache"
+    response.add_etag()
     return response.make_conditional(request)
 
 

@@ -506,3 +506,75 @@ def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritanc
     assert avail.loc["00-rb", "status"] == "ACT"
     assert result["sources"]["roster"]["gameday_inactive_excluded_players"] == 1
     assert result["sources"]["inactives"] == inactives_meta
+
+
+def test_pinned_roster_supplies_statuses_and_changes_forecast_identity(
+    builder_boundary, monkeypatch
+):
+    """All active paths must share one release, including injury and inactive exclusions."""
+    from src.data.official_inactives import InactivesReport
+    from src.prediction import roster_sources
+
+    roster = builder_boundary.roster
+    roster = pd.concat([roster, roster.iloc[[1]].assign(player_id="00-inactive")])
+    ids = {"10": "00-out", "11": "00-rb"}
+    report = espn_live.fetch_injury_report(
+        2026,
+        1,
+        TEAMS,
+        id_map=ids,
+        payload=injury_payload(items=[injury_item(), injury_item("11", "Questionable")]),
+    )
+    inactive = InactivesReport(
+        {"00-inactive"}, pd.DataFrame({"player_id": ["00-inactive"]}), {"status": "available"}
+    )
+    release = roster_sources.ForecastRoster(
+        active=roster,
+        weekly=pd.DataFrame(),
+        ids=ids,
+        roster_source={},
+        injuries=report,
+        inactives=inactive,
+        ranks={"00-rb": 2.0},
+        release_id="a" * 64,
+        as_of=(datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
+        tables={"crosswalk": pd.DataFrame(), "seasonal_rosters": pd.DataFrame()},
+    )
+    monkeypatch.setattr(roster_sources, "for_forecast", lambda *a: release)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected live provider request")
+
+    for name in (
+        "fetch_active_rosters",
+        "fetch_injury_report",
+        "fetch_depth_chart_ranks",
+        "espn_to_gsis_map",
+    ):
+        monkeypatch.setattr(espn_live, name, unexpected)
+    monkeypatch.setattr(live.official_inactives, "fetch_official_inactives", unexpected)
+    monkeypatch.setattr(live.nfl_source, "rosters_weekly", unexpected)
+    practice = Mock(return_value=SimpleNamespace(values={}, metadata={"unknown_players": 0}))
+    monkeypatch.setattr(live.practice_reports, "fetch_practice_report", practice)
+    seen = {}
+    _stub_forecast_dependencies(monkeypatch, seen)
+
+    def build(season, week, slate, active, **kwargs):
+        assert kwargs["rosters_df"] is release.weekly
+        assert kwargs["roster_tables"] is release.tables
+        assert kwargs["depth_chart_ranks"] == {"00-rb": 2.0}
+        assert kwargs["game_status_map"] == {"00-rb": 0.5, "00-out": 0.0}
+        assert kwargs["inactive_rows"] is inactive.rows
+        return active.copy()
+
+    monkeypatch.setattr(live, "build_upcoming_week_frame", build)
+    first = live.refresh_upcoming_week_cache()
+    assert first["roster_release_id"] == "a" * 64
+    assert first["inputs_fetched_at"] == release.as_of
+    assert first["sources"]["roster"]["injury_excluded_players"] == 1
+    assert first["sources"]["roster"]["gameday_inactive_excluded_players"] == 1
+    assert practice.call_args.kwargs["identity_roster"] is roster
+    assert not {"00-out", "00-inactive"}.intersection(seen["inference_roster"]["player_id"])
+    release.release_id = "b" * 64
+    second = live.refresh_upcoming_week_cache()
+    assert second["input_signature"] != first["input_signature"]

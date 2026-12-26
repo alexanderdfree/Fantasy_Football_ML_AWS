@@ -103,6 +103,9 @@ def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run)
         FF_DEVICE="cpu",
         FF_MODEL_S3_BUCKET="",
         FF_STAGE_FORECAST_EVIDENCE="1",
+        FF_ROSTER_BUCKET=bucket,
+        FF_ROSTER_MODE=request.get("roster_mode", "off"),
+        FF_ROSTER_RELEASE=request.get("roster_release_id") or "",
         GITHUB_SHA=request["source_sha"],
         NFLREADPY_CACHE="off",
     )
@@ -110,6 +113,15 @@ def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run)
     # job's validated publication stage has permission to advance production.
     run([sys.executable, "-m", "src.prediction.upcoming"], env=env, check=True)
     payload = json.loads((root / "data/serving_cache/upcoming_week.json").read_text())
+    if (
+        request.get("roster_mode") == "active"
+        and payload.get("available")
+        and (
+            not request.get("roster_release_id")
+            or payload.get("roster_release_id") != request["roster_release_id"]
+        )
+    ):
+        raise ValueError("Forecast does not use the pinned roster release")
     evidence = None
     if payload.get("available"):
         evidence = json.loads(
@@ -221,7 +233,16 @@ def execute(s3, dynamo, *, bucket, table, request, root=Path(".")):
             previous, _ = get_json(s3, bucket, status_key, optional=True)
             check = check_sources(previous)
             put_json(s3, bucket, run_key(run_id, "sources.json"), check)
-        if request["kind"] == "inference":
+        if request["kind"] == "roster":
+            from src.prediction.publish_rosters import stage_current
+
+            mode = request["roster_mode"]
+            if mode not in {"active", "shadow"} or (
+                mode == "active" and request["mode"] != "active"
+            ):
+                raise ValueError("Invalid roster collection mode")
+            result = {"roster_release_id": stage_current(s3, bucket, shadow=mode == "shadow")}
+        elif request["kind"] == "inference":
             result = produce_forecast(s3, bucket, request, root=root)
         elif request["kind"] == "weekly":
             result = prepare_release(s3, bucket, request, root=root)
@@ -243,7 +264,8 @@ def execute(s3, dynamo, *, bucket, table, request, root=Path(".")):
             if check["readiness"] == "blocked":
                 raise ValueError("Required historical source schema/coverage checks failed")
         assert_lease()
-        assert_models_current(s3, bucket, request["models"])
+        if request["kind"] != "roster":
+            assert_models_current(s3, bucket, request["models"])
         result.update(run_id=run_id, kind=request["kind"], completed_at=now_iso(), request=request)
         put_json(s3, bucket, result_key, result)
         return result
@@ -261,6 +283,8 @@ def main():
     request, _ = get_json(s3, bucket, args.request_key)
     if args.request_key != run_key(request["run_id"], "request.json"):
         raise ValueError("Request key and run identity disagree")
+    if request.get("kind") == "roster":
+        os.environ["GITHUB_SHA"] = request["source_sha"]
     result = execute(
         s3,
         boto3.client("dynamodb", region_name=region),

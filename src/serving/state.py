@@ -32,6 +32,11 @@ def install_snapshot_context(app):
 
     @app.before_request
     def capture_snapshot():
+        # Rosters have their own release ID. They must survive historical
+        # snapshot revocation and must not carry a prediction generation header.
+        if request.endpoint == "main.api_rosters":
+            g.ffp_snapshot_token = _state._request_snapshot.set(None)
+            return
         snapshot_runtime._discard_invalidated_generation()
         snapshot = None if request.path == "/warm" else _state.current_state().snapshots.current()
         # Local inference refreshes must reach the invalidation/reload path;
