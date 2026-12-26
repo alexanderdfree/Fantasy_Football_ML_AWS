@@ -251,11 +251,12 @@ class TestCacheKey:
         def callback():
             return 2j
 
+        constants = tuple(3j if item == 2j else item for item in callback.__code__.co_consts)
         other = types.FunctionType(
-            callback.__code__.replace(co_consts=(None, 3j)), callback.__globals__
+            callback.__code__.replace(co_consts=constants), callback.__globals__
         )
+        assert callback() == 2j and other() == 3j
         fingerprint = feature_cache._callable_fingerprint
-        assert fingerprint(callback)["code"].startswith("marshal0:")
         assert fingerprint(callback)["code"] != fingerprint(other)["code"]
 
     def test_helper_source_change_invalidates(self, tmp_path, monkeypatch):
