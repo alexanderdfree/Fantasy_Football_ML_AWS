@@ -87,22 +87,9 @@ def _stub_app(monkeypatch, stub_prediction_models):
     )
 
 
-@pytest.mark.integration
-def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch):
-    """K's ``attn_history_structure == "nested"`` branch must
-    fire end-to-end, producing attn_nn_pred_ppr values on the results frame."""
-    from src.k import features as k_features
-
-    history_batches = []
-    build_history = k_features.build_nested_kick_history
-
-    def capture_history(*args, **kwargs):
-        batch = build_history(*args, **kwargs)
-        history_batches.append(batch)
-        return batch
-
-    monkeypatch.setattr(k_features, "build_nested_kick_history", capture_history)
-    reg = {
+def _k_inference_spec():
+    """Keep all four scoring heads in the kick-history availability tests."""
+    return {
         "targets": ["fg_yard_points", "pat_points", "fg_misses", "xp_misses"],
         "specific_features": [],
         "filter_fn": lambda df: df[df["position"] == "K"].copy(),
@@ -131,6 +118,23 @@ def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch)
         "train_lightgbm": False,
     }
 
+
+@pytest.mark.integration
+def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch):
+    """K's ``attn_history_structure == "nested"`` branch must
+    fire end-to-end, producing attn_nn_pred_ppr values on the results frame."""
+    from src.k import features as k_features
+
+    history_batches = []
+    build_history = k_features.build_nested_kick_history
+
+    def capture_history(*args, **kwargs):
+        batch = build_history(*args, **kwargs)
+        history_batches.append(batch)
+        return batch
+
+    monkeypatch.setattr(k_features, "build_nested_kick_history", capture_history)
+    reg = _k_inference_spec()
     monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
     current_cache().clear()
 
@@ -153,30 +157,7 @@ def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch)
 @pytest.mark.integration
 def test_apply_position_models_k_nested_attention_missing_kicks_df_raises(_stub_app, monkeypatch):
     """Missing kick context degrades attention while other families still run."""
-    reg = {
-        "targets": ["fg_yard_points"],
-        "specific_features": [],
-        "filter_fn": lambda df: df[df["position"] == "K"].copy(),
-        "compute_targets_fn": lambda df: df,
-        "add_features_fn": lambda tr, va, te, full_train=None: (tr, va, te),
-        "fill_nans_fn": lambda tr, va, te, specs: (tr, va, te),
-        "get_feature_columns_fn": lambda: ["static_feat"],
-        "target_signs": {"fg_yard_points": 1.0},
-        "model_dir": "src/k/outputs/models",
-        "nn_file": "k_multihead_nn.pt",
-        "nn_kwargs": {},
-        "train_attention_nn": True,
-        "attn_nn_file": "k_attention_nn.pt",
-        "attn_nn_kwargs_static": {},
-        "attn_history_structure": "nested",
-        "attn_static_from_df": True,
-        "attn_static_features": ["static_feat"],
-        "attn_kick_stats": ["kick_distance"],
-        "attn_max_games": 2,
-        "attn_max_kicks_per_game": 3,
-        "train_lightgbm": False,
-    }
-
+    reg = _k_inference_spec()
     monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
     current_cache().clear()
     # Intentionally NOT setting k_kicks_df.
@@ -189,6 +170,22 @@ def test_apply_position_models_k_nested_attention_missing_kicks_df_raises(_stub_
     assert results["attn_nn_pred_ppr"].isna().all()
     assert results["ridge_pred_ppr"].notna().all() and results["nn_pred_ppr"].notna().all()
     assert "kick history" in current_cache()["position_load_errors"]["K_attn_nn"]
+
+
+@pytest.mark.integration
+def test_reduced_kicker_exposes_raw_heads_without_a_full_fantasy_forecast(_stub_app, monkeypatch):
+    reg = _k_inference_spec()
+    reg.update(
+        targets=["fg_yard_points"], target_signs={"fg_yard_points": 1.0}, train_attention_nn=False
+    )
+    monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
+    current_cache().clear()
+    results = _make_results_frame(n=4)
+    df = _make_k_df(n=4)
+    core._apply_position_models(df, df, df, "K", results)
+    for family in ("ridge", "nn"):
+        assert results[f"pred_{family}_fg_yard_points"].notna().all()
+        assert results[f"{family}_pred_ppr"].isna().all()
 
 
 @pytest.mark.integration
