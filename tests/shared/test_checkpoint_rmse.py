@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from src.rb.config import POSITION_CONFIG as RB_CONFIG
+from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.training import MultiHeadTrainer, MultiTargetLoss, _GPUResidentBatcher
 
 pytestmark = pytest.mark.unit
@@ -150,7 +151,7 @@ def test_perfect_validation_has_zero_rmse():
 
 
 @pytest.mark.parametrize("patience", [1, 20], ids=["early-stop", "epoch-limit"])
-def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patience):
+def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patience, tmp_path):
     # The per-stat score favors one TD error over two reception errors;
     # PPR correctly prefers the two-point miss over the six-point miss.
     predictions = {t: [[0.0] * 3 for _ in range(3)] for t in RB_CONFIG.targets}
@@ -174,6 +175,17 @@ def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patien
     assert selection["scoring_format"] == "ppr"
     assert selection["epoch"] == 2
     assert selection["score"] == 2.0
+    assert selection["stop_reason"] == ("patience" if patience == 1 else "epoch_limit")
+    # Rescore after serializing and loading a fresh instance, independently
+    # of the trainer's in-memory history and cached validation predictions.
+    path = tmp_path / "checkpoint.pt"
+    torch.save(trainer.model.state_dict(), path)
+    restored = ScriptedPredictions(predictions)
+    restored.load_state_dict(torch.load(path, weights_only=True))
+    restored.eval()
+    values = restored(torch.arange(3).reshape(-1, 1))
+    totals = predictions_to_fantasy_points("RB", values, "ppr")
+    assert totals.square().mean().sqrt().item() == selection["score"]
     assert selection["validation_metrics"]["val_fantasy_rmse_standard"] == 0.0
     assert selection["validation_metrics"]["val_fantasy_rmse_half_ppr"] == 1.0
     # The pruning callback receives the selection score (a tuner prunes on
@@ -182,6 +194,12 @@ def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patien
     assert reports == list(enumerate(history["val_selection_metric"]))
     assert trainer.scheduler.seen == history["val_loss"]
     assert history["val_loss"] != history["val_selection_metric"]
+
+
+def test_no_finite_ppr_checkpoint_cannot_silently_return_last_weights():
+    predictions = {t: [[0.0] * 3] for t in RB_CONFIG.targets}
+    with pytest.raises(RuntimeError, match="No finite PPR validation RMSE checkpoint"):
+        run_trajectory(predictions, selection_metric="fantasy_rmse_ppr", empty_val=True)
 
 
 def test_fantasy_rmse_aggregates_errors_before_reduction():

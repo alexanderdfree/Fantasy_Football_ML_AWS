@@ -437,7 +437,10 @@ def train_stacked(
     ``epoch_callback(epoch, mean_val_rmse)`` — when set, a stacked val pass
     runs after every epoch and the callback receives the across-member MEAN
     PPR fantasy-point RMSE (the stacked tune objective's per-epoch report; an
-    ``optuna.TrialPruned`` raised inside it propagates out).
+    ``optuna.TrialPruned`` raised inside it propagates out). In that case
+    return the first epoch minimizing the ensemble mean, with every member
+    at the same epoch. Fixed-budget A/B runs without a callback still return
+    the last epoch.
     """
     if device.type == "mps":
         raise RuntimeError(
@@ -477,6 +480,8 @@ def train_stacked(
     if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
         raise SystemExit("plateau scheduler is unsupported in ensemble mode")
 
+    best_score = float("inf")
+    best_state = None
     for epoch in range(n_epochs):
         # Shared batch order: one permutation feeds every member (CRN design).
         torch.manual_seed(base_order_seed + _EPOCH_SEED_STRIDE * epoch)
@@ -499,7 +504,25 @@ def train_stacked(
             member_vals = stacked_val_rmse(
                 template, params, buffers, trainer0.selection_position, val_loader, device
             )
-            epoch_callback(epoch, sum(member_vals) / len(member_vals))
+            score = sum(member_vals) / len(member_vals)
+            epoch_callback(epoch, score)
+            if score < best_score:
+                best_score = score
+                # Both parameters and running buffers can mutate on the next
+                # forward/step. Keep a single snapshot for the whole stack.
+                best_state = (
+                    {k: v.detach().clone() for k, v in params.items()},
+                    {k: v.detach().clone() for k, v in buffers.items()},
+                )
+    if epoch_callback is not None:
+        if best_state is None:
+            raise RuntimeError("No finite stacked validation RMSE checkpoint")
+        params, buffers = best_state
+        replay = stacked_val_rmse(
+            template, params, buffers, trainer0.selection_position, val_loader, device
+        )
+        if not np.isclose(sum(replay) / len(replay), best_score, rtol=1e-6, atol=1e-8):
+            raise RuntimeError("Restored stacked checkpoint disagrees with validation RMSE")
     return params, buffers, template
 
 

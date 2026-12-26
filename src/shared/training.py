@@ -1513,6 +1513,7 @@ class MultiHeadTrainer:
         _fixed_raw = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()
         _fixed_n = int(_fixed_raw) if _fixed_raw.isdigit() and int(_fixed_raw) > 0 else 0
         _fixed_epochs = _fixed_n > 0
+        stop_reason = "fixed_epochs" if _fixed_epochs else "epoch_limit"
         if _fixed_epochs:
             n_epochs = _fixed_n
         history = {
@@ -1848,6 +1849,7 @@ class MultiHeadTrainer:
             else:
                 self.epochs_without_improvement += 1
                 if not _fixed_epochs and self.epochs_without_improvement >= self.patience:
+                    stop_reason = "patience"
                     print(f"Early stopping at epoch {epoch + 1}")
                     if self.best_model_state is not None:
                         self.model.load_state_dict(self.best_model_state)
@@ -1876,6 +1878,8 @@ class MultiHeadTrainer:
                 self.model.load_state_dict(self.best_model_state)
 
         selected_epoch = len(history["val_selection_metric"]) if _fixed_epochs else self.best_epoch
+        if self.selection_metric == "fantasy_rmse_ppr" and selected_epoch is None:
+            raise RuntimeError("No finite PPR validation RMSE checkpoint to restore")
         history["checkpoint_selection"] = {
             "metric": self.selection_metric,
             "scoring_format": "ppr" if self.selection_metric == "fantasy_rmse_ppr" else None,
@@ -1886,6 +1890,7 @@ class MultiHeadTrainer:
                 else None
             ),
             "fixed_epochs": _fixed_epochs,
+            "stop_reason": stop_reason,
             "validation_metrics": {
                 key: values[selected_epoch - 1]
                 for key, values in history.items()

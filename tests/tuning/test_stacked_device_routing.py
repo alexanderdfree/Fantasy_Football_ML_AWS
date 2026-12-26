@@ -80,7 +80,12 @@ def test_stacked_dispatch_uses_device_resolved_by_real_constructor(
                 "_sample_overrides",
                 lambda *args: {"attn_max_seq_len": 8, "attn_history_stats": ["passing_yards"]},
             )
-            trial = SimpleNamespace(number=0, report=lambda *args: None, should_prune=lambda: False)
+            trial = SimpleNamespace(
+                number=0,
+                report=lambda *args: None,
+                should_prune=lambda: False,
+                set_user_attr=lambda *args: None,
+            )
             objective = tune_nn._make_stacked_objective("QB", {}, 42, 2, 1, scope="history")
             assert objective(trial) == 0.25
         elif entrypoint == "ensemble":

@@ -147,8 +147,8 @@ class PositionConfig:
     # ``weighted_mae`` (loss-weighted validation MAE) and ``weighted_rmse``
     # selectors stay available for matched A/Bs
     # (``src/tuning/ab_checkpoint_metric.py``). Raw-stat head losses are
-    # unchanged by any choice. This flip is gated on the dual-metric +
-    # protected-cohort rule (ADR-0002 changelog, 2026-09-18).
+    # unchanged by any choice. Keep MAE and protected-cohort results visible
+    # alongside the primary RMSE objective (ADR-0002).
     nn_selection_metric: str = "fantasy_rmse_ppr"
     nn_head_hidden_overrides: dict[str, int] = field(default_factory=dict)
     # Replace StandardScaler's fitted stats for the bounded ordinal

@@ -194,6 +194,53 @@ def test_stacked_epoch_callback_reports_mean_of_member_rmses():
     assert callbacks == [(0, pytest.approx((1.0 + 2.0) * np.sqrt(25.75) * unit / 2))]
 
 
+@pytest.mark.parametrize("tuning", [True, False])
+def test_stacked_tuning_returns_selected_parameters_and_buffers(monkeypatch, tuning):
+    """Replay a known trajectory with no fitting, then rescore the returned state."""
+
+    class ScriptedProbe(_ProbeModel):
+        def __init__(self):
+            super().__init__(_RB_TARGETS)
+            self.register_buffer("steps", torch.tensor(0))
+
+        def forward(self, x):
+            if self.training:
+                self.steps.add_(1)
+            return super().forward(x)
+
+    captures = _stacked_captures()
+    for capture in captures:
+        capture["trainer"].model = ScriptedProbe()
+
+    # Two training batches per epoch. The first member prefers epoch 1,
+    # the second prefers epoch 3, and their mean is lowest at epoch 2.
+    trajectory = iter([(1, 6)] * 2 + [(2, 2)] * 2 + [(5, 1)] * 2)
+
+    @torch.no_grad()
+    def replay(optimizer):
+        (gain,) = optimizer.param_groups[0]["params"]
+        gain.copy_(torch.tensor(next(trajectory))[:, None])
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", replay)
+    device = torch.device("cpu")
+    reports = []
+
+    def callback(epoch, score):
+        reports.append(score)
+
+    params, buffers, template = train_stacked(
+        captures, _stacked_cfg(), device, 3, epoch_callback=callback if tuning else None
+    )
+    scores = stacked_val_rmse(template, params, buffers, "RB", captures[0]["val_loader"], device)
+    assert buffers["steps"].tolist() == ([4, 4] if tuning else [6, 6])
+    if tuning:
+        assert np.argmin(reports) == 1
+        assert np.mean(scores) == min(reports)
+    else:
+        assert reports == []
+        assert scores[0] == pytest.approx(5 * scores[1])
+
+
 def test_stacked_epoch_callback_requires_fantasy_rmse_selection():
     """The stacked report is PPR RMSE, so the captured trainers must select on it."""
     with pytest.raises(ValueError, match="nn_selection_metric"):

@@ -2006,7 +2006,7 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
         phase_seconds=phase_seconds,
     )
     if attn_nn_metrics is not None:
-        # Optuna reads per-epoch validation losses from the attention history.
+        # Optuna compares validation PPR RMSE with the restored checkpoint.
         result["attn_history"] = attn_history
     result["cohorts"] = _reporting_cohorts(
         pos, report_test, prior_frames=(prepared.train, prepared.val)
@@ -2307,7 +2307,7 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             attn_nn_scaler,
             attn_test_preds,
             attn_nn_metrics,
-            _attn_history,
+            attn_history,
             attn_feature_cols,
         ) = _train_attention_holdout(
             position,
@@ -2399,4 +2399,6 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
     )
     if lgbm_metrics is not None:
         result["lgbm_selection"] = lgbm_model.selection_info
+    if attn_nn_metrics is not None:
+        result["attn_history"] = attn_history
     return training_result(result, cfg, prepared, models, context, bundle_ids)
