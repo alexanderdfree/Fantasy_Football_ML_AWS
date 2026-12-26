@@ -70,8 +70,10 @@ GROUP BY team ORDER BY team
 
 1. Verify [bucket versioning](../../infra/aws/enable_bucket_versioning.sh).
    Give the GitHub publisher bucket list access for missing-object detection,
-   read access to the current manifest and directory, and read/write access
-   to `maintenance/shadow/football/*` for rehearsal. Active publication needs
+   read access to `football/current.json`, `football/releases/*/manifest.json`
+   and `football/releases/*/directory.json` for comparison with the last
+   published roster, and read/write access to `maintenance/shadow/football/*`
+   for rehearsal. Active publication needs
    read/write access under `football/*`. Use the [serving policy](../../infra/aws/task-role-policy.json)
    for the directory and grant the tracker read access to its pinned inputs.
 2. Set the GitHub variable `FF_ROSTER_MODE=shadow` to stage candidates in the

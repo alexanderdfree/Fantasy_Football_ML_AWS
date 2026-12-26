@@ -85,11 +85,22 @@ def _game_day_refresh_due(s3, bucket):
     """Reserve extra workers for the inactive-list window or a stale/missing slate."""
     from src.artifacts.roster_release import load_metadata
 
+    now = datetime.now(UTC)
+    # A verified offseason deliberately keeps the last in-season directory.
+    # Leave the next probe to the regular schedule while that receipt is fresh.
+    receipt, _ = get_json(s3, bucket, "maintenance/status/roster.json", optional=True)
+    if (
+        receipt
+        and receipt.get("mode") == "active"
+        and receipt.get("verified_at")
+        and receipt["roster_release_id"] is None
+        and -300 <= (now - timestamp(receipt["published_at"])).total_seconds() <= 4 * 3600
+    ):
+        return False
     try:
         metadata = load_metadata(s3, bucket)
     except FileNotFoundError:
         return True
-    now = datetime.now(UTC)
     if not -300 <= (now - timestamp(metadata["as_of"])).total_seconds() <= 4 * 3600:
         return True
     games = metadata.get("games")

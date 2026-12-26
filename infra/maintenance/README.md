@@ -71,7 +71,8 @@ When enabled, the state machines run the worker, publication and verification
 states once per job. A roster job records its own `verified.json` only after
 verification succeeds. Before starting inference, the controller checks
 that the verified release is still current. A retry replays the roster phase
-if verification never completed. Start a fresh run if a newer release won.
+if verification never completed. Each workflow resumes the saved roster
+request. Start a fresh run if a newer release won or the mode changed.
 The inference role can create immutable files under `football/releases/`
 and `football/raw/` in active mode. The control role alone advances
 `football/current.json` under the publication lease. A model failure leaves
@@ -86,13 +87,17 @@ additional schedule, drain jobs, set `RosterMode=off` and disable the serving
 flag. Keep historical releases for replay.
 
 After measuring collection duration, optionally set
-`EnableGameDayRosters=true` with schedules enabled. The default
+`EnableGameDayRosters=true` with schedules enabled. This extra schedule
+requires both `Mode=active` and `RosterMode=active` because it reads the
+published slate to decide when to launch a task. Use a manual roster-only
+execution for shadow rehearsals. The default
 `GameDayRosterExpression` adds roster-only checks at minutes 00, 15 and 30
 from 08:00 through 20:30 Eastern Thursday through Monday in September through
 January. The ordinary intraday job covers minute 45. The controller checks
 the latest verified schedule before starting extra Fargate tasks. They run
 only within 105 minutes before a kickoff or when the previous roster or
-schedule is missing or stale. This filter applies only to the additional
+schedule is missing or stale. A verified offseason suppresses extra probes
+for four hours while regular checks continue. This filter applies only to the additional
 `game_day` trigger. Adjust the expression for unusual kickoff windows and
 custom intraday schedules. Roster-only updates do not run model inference
 or rewrite prior forecasts.

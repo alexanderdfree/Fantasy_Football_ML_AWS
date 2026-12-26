@@ -86,13 +86,10 @@ Conditions:
   ExtraRosterRuns:
     Fn::And:
     - Condition: Enabled
+    - Condition: RosterPublishing
     - Fn::Equals:
       - Ref: EnableGameDayRosters
       - 'true'
-    - Fn::Not:
-      - Fn::Equals:
-        - Ref: RosterMode
-        - 'off'
 Resources:
   Coordination:
     Type: AWS::DynamoDB::Table
@@ -567,8 +564,13 @@ Resources:
         - Arn
       Definition:
         Comment: Optional roster collection followed by pinned inference and verified publication.
-        StartAt: Begin
+        StartAt: PrepareInference
         States:
+          PrepareInference:
+            Type: Pass
+            Parameters:
+              inference_request.$: $$.Execution.Input
+            Next: Begin
           Begin:
             Type: Task
             Resource: arn:aws:states:::lambda:invoke
@@ -581,7 +583,7 @@ Resources:
                 action: begin
                 kind: inference
                 execution_id.$: $$.Execution.Id
-                request.$: $$.Execution.Input
+                request.$: $.inference_request
             ResultSelector:
               value.$: $.Payload
             ResultPath: $.run
@@ -720,8 +722,14 @@ Resources:
                 StringEquals: roster
               - Variable: $.control.value.roster_only
                 BooleanEquals: false
-              Next: Begin
+              Next: ResumeRoster
             Default: Done
+          ResumeRoster:
+            Type: Pass
+            Parameters:
+              resume_run_id.$: $.run.value.run_id
+            ResultPath: $.inference_request
+            Next: Begin
           Done:
             Type: Succeed
           Alert:
@@ -885,7 +893,7 @@ Resources:
               - States.ALL
               ResultPath: $.failure
               Next: Rollback
-            Next: BeginInference
+            Next: PrepareInference
           Rollback:
             Type: Task
             Resource: arn:aws:states:::lambda:invoke
@@ -921,6 +929,15 @@ Resources:
               ResultPath: $.failure
               Next: Alert
             Next: Alert
+          PrepareInference:
+            Type: Pass
+            Parameters:
+              check_sources: false
+              expected_mode.$: $.activation.value.mode
+              data_release.$: $.activation.value.data_release
+              expected_data_release.$: $.activation.value.data_release
+            ResultPath: $.inference_request
+            Next: BeginInference
           BeginInference:
             Type: Task
             Resource: arn:aws:states:::lambda:invoke
@@ -933,11 +950,7 @@ Resources:
                 action: begin
                 kind: inference
                 execution_id.$: $$.Execution.Id
-                request:
-                  check_sources: false
-                  expected_mode.$: $.activation.value.mode
-                  data_release.$: $.activation.value.data_release
-                  expected_data_release.$: $.activation.value.data_release
+                request.$: $.inference_request
             ResultSelector:
               value.$: $.Payload
             ResultPath: $.run
@@ -1061,8 +1074,14 @@ Resources:
             Choices:
             - Variable: $.control.value.kind
               StringEquals: roster
-              Next: BeginInference
+              Next: ResumeRoster
             Default: Done
+          ResumeRoster:
+            Type: Pass
+            Parameters:
+              resume_run_id.$: $.run.value.run_id
+            ResultPath: $.inference_request
+            Next: BeginInference
           Done:
             Type: Succeed
           Alert:

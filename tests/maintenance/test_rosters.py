@@ -167,6 +167,20 @@ def test_rehearsal_mode_is_rechecked_before_and_after_roster_verification(run):
     assert begin(request=arguments)["kind"] == "inference"
 
 
+@pytest.mark.parametrize("change", [{"mode": "active"}, {"roster_mode": "off"}])
+def test_ordinary_handoff_cannot_cross_a_cutover(run, change):
+    s3, ecs, settings, begin, stage = run
+    settings["mode"] = "shadow"
+    request = begin()
+    stage(request)
+    control.finish(s3, Dynamo(), ecs, settings, request["run_id"])
+    control.verify(s3, ecs, settings, request["run_id"])
+    settings.update(change)
+    with pytest.raises(ValueError, match="Saved run"):
+        begin(request={"resume_run_id": request["run_id"]})
+    assert storage.run_key(request["inference_id"], "request.json") not in s3.objects
+
+
 def test_disabled_or_changed_mode_cannot_publish_candidates(run):
     s3, ecs, settings, begin, stage = run
     request = begin()
@@ -208,6 +222,13 @@ def test_verified_offseason_does_not_replace_roster(run, monkeypatch):
     control.verify(s3, ecs, settings, request["run_id"])
     assert begin()["roster_release_id"] is None
     assert roster_release.CURRENT not in s3.writes
+    trigger = {"game_day": True, "roster_only": True}
+    assert "skipped" in begin(execution_id="extra", request=trigger)
+    key = "maintenance/status/roster.json"
+    receipt, _ = storage.get_json(s3, "bucket", key)
+    receipt["published_at"] = (datetime.now(UTC) - timedelta(hours=5)).isoformat()
+    put_json(s3, "bucket", key, receipt)
+    assert begin(execution_id="expired", request=trigger)["kind"] == "roster"
 
 
 def test_watchdog_checks_roster_age_independently_from_forecast(run):
