@@ -10,8 +10,10 @@ name: Refresh upcoming-week projections
 # where network + memory are ample.
 #
 # Fires on:
-#   - schedule: hourly, off the busy top of the hour. GitHub's scheduler is
-#     best effort; additional opportunities reduce missed-refresh downtime.
+#   - schedule: hourly at :17 all week, plus :47 on Thu/Fri/Sat/Sun/Mon so
+#     90-minute pre-kickoff official inactives land before kickoff. GitHub's
+#     scheduler is best effort; additional opportunities reduce missed-refresh
+#     downtime.
 #   - workflow_run: after "Train on Batch (Spot)" completes — new models change
 #     the projections, so rebuild immediately (the other half of "fresh": models
 #     change rarely, lines/injuries change continuously, so we need both).
@@ -20,6 +22,7 @@ name: Refresh upcoming-week projections
 on:
   schedule:
     - cron: "17 * * * *"
+    - cron: "47 * * * 0,1,4,5,6"
   workflow_run:
     workflows: ["Train on Batch (Spot)"]
     types: [completed]

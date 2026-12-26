@@ -53,6 +53,7 @@ from src.data import (
     live_snap_counts,
     live_sources,
     nfl_source,
+    official_inactives,
     practice_reports,
 )
 from src.data.cache_io import atomic_write_parquet
@@ -404,6 +405,7 @@ def build_upcoming_week_frame(
     practice_status_map: dict[str, float] | None = None,
     contract_features: pd.DataFrame | None = None,
     schedules: pd.DataFrame | None = None,
+    inactive_rows: pd.DataFrame | None = None,
 ):
     """Featurize the upcoming (season, week) via the real offline pipeline.
 
@@ -416,11 +418,12 @@ def build_upcoming_week_frame(
     frame holding only week W served every mid-season week as a Week-1
     cold start (#1411). The artifact still serializes only the week-W rows
     (``run_upcoming_inference`` slices predictions, not inputs).
-    ``injuries_df`` (ESPN Out/Doubtful) and ``rosters_df``
-    (``nfl_source.rosters_weekly``) together size the role-inheritance vacancy
-    out-set as training does. The supplied live active ``roster`` defines this
-    week's available population, including nonparticipants. Without weekly
-    rosters the live population remains usable, but RES/INA vacancies are unknown.
+    ``injuries_df`` (ESPN Out/Doubtful), ``rosters_df``
+    (``nfl_source.rosters_weekly``), and official gameday ``inactive_rows``
+    (``status='INA'``) together size the role-inheritance vacancy out-set as
+    training does. The supplied live active ``roster`` defines this week's
+    available population, including nonparticipants. Without weekly rosters
+    the live population remains usable, but RES/INA vacancies are unknown.
     QB role selection receives the live depth ranks before inheritance is computed;
     missing ranks retain the prior-role fallback. Historical QB context uses the
     participation-based role proxy, while the marked upcoming rows never do.
@@ -431,12 +434,16 @@ def build_upcoming_week_frame(
     """
     if schedules is None:
         schedules = nfl_source.schedules([season])
-    history = _load_history(season, week, schedules).copy()
+    # Require completed player/team box scores strictly for weeks before the
+    # target week (matching upcoming_special_teams.before_week): schedules
+    # publish scores within minutes of early-window TNF/Friday/Saturday games,
+    # while nflverse player_stats and team_stats publish nightly.
+    history = _load_history(season, week - 1, schedules).copy()
     # A cold history load creates the base schedule cache. Augment afterwards
     # so the first uncached build receives the live calendar too.
     _augment_schedules_cache(schedules)
     history = history[
-        history["season"].lt(season) | (history["season"].eq(season) & history["week"].le(week))
+        history["season"].lt(season) | (history["season"].eq(season) & history["week"].lt(week))
     ]
     history["_is_upcoming"] = False
     skel = _build_skeleton(season, week, slate, roster, history.columns)
@@ -445,7 +452,9 @@ def build_upcoming_week_frame(
     if pd.MultiIndex.from_frame(history[keys]).isin(pd.MultiIndex.from_frame(skel[keys])).any():
         raise RuntimeError("The upcoming slate overlaps completed player games")
     combined = pd.concat([history, skel], ignore_index=True)
-    availability_rosters = _availability_rosters(season, week, roster, rosters_df)
+    availability_rosters = _availability_rosters(
+        season, week, roster, rosters_df, inactive_rows=inactive_rows
+    )
     featurized = build_features(
         combined,
         injuries_df=injuries_df,
@@ -1001,14 +1010,31 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     injury_report = espn_live.fetch_injury_report(season, week, team_id_to_code, id_map=player_ids)
     injuries_df = injury_report.injuries
 
-    # Don't surface projections for players ruled OUT (they won't play); keep
-    # them in injuries_df so the role-inheritance feature still sizes vacancies.
-    # Practice report joins also need those identities to distinguish teammates.
+    # Don't surface projections for players ruled OUT or gameday-inactive (they
+    # won't play); keep them in injuries_df / inactive_rows so role-inheritance
+    # still sizes vacancies. Practice report joins also need those identities.
     practice_identity_roster = roster
     out_ids = set(injuries_df.loc[injuries_df["report_status"] == "Out", "gsis_id"])
     roster_source["injury_excluded_players"] = int(roster["player_id"].isin(out_ids).sum())
     if out_ids:
         roster = roster[~roster["player_id"].isin(out_ids)].copy()
+
+    with live_source_cache(CACHE_DIR):
+        inactives_report = official_inactives.fetch_official_inactives(
+            season,
+            week,
+            practice_identity_roster,
+            scheduled_teams=set(slate["recent_team"]),
+            rosters_df=rosters_df,
+            schedule_rows=sched_rows,
+            now=now,
+        )
+    inactive_ids = inactives_report.inactive_ids
+    roster_source["gameday_inactive_excluded_players"] = int(
+        roster["player_id"].isin(inactive_ids).sum()
+    )
+    if inactive_ids:
+        roster = roster[~roster["player_id"].isin(inactive_ids)].copy()
 
     # Live role + health + contract signals the synthetic rows otherwise lack:
     # ESPN sets depth_chart_rank + game_status; official NFL reports set
@@ -1044,6 +1070,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         name: {key: metadata.get(key) for key in ("status", "content_id", "coverage")}
         for name, metadata in (
             ("contracts", contract_metadata),
+            ("inactives", inactives_report.metadata.get("source_result", {})),
             ("practice", practice_report.metadata.get("source_result", {})),
             ("weather", weather_metadata.get("source_result", {})),
         )
@@ -1099,6 +1126,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         practice_status_map=practice_status_map,
         contract_features=contract_features,
         schedules=schedule_context,
+        inactive_rows=inactives_report.rows,
     )
     results = run_upcoming_inference(featurized, roster, slate, season, week, special_teams=special)
     # Require a usable prediction for every listed row in every position.
@@ -1125,6 +1153,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
             "player_rows": len(roster),
         },
         "injuries": injury_report.metadata,
+        "inactives": inactives_report.metadata,
         "practice": practice_report.metadata,
         "weather": weather_metadata,
         "contracts": contract_metadata,
@@ -1282,13 +1311,15 @@ def _availability_rosters(
     week: int,
     roster: pd.DataFrame,
     rosters_df: pd.DataFrame | None,
+    inactive_rows: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Use the live active population for the slate and weekly statuses for absences.
 
     ESPN's verified active roster includes players who may never take a snap. Its
     current-week ACT population replaces the archived feed's possibly stale ACT rows;
-    known RES/INA statuses still exclude players in the shared feature builder.
-    These context rows never enter the statistics/history frame.
+    known RES/INA statuses (including official 90-minute gameday inactives) exclude
+    players in the shared feature builder. These context rows never enter the
+    statistics/history frame.
     """
     columns = ["player_id", "position", "team", "season", "week", "status"]
     live = roster.rename(columns={"recent_team": "team"})[["player_id", "position", "team"]].copy()
@@ -1296,20 +1327,38 @@ def _availability_rosters(
     live["status_description_abbr"] = "A01"
     live["game_type"] = "REG"
     if rosters_df is None or rosters_df.empty:
-        return live
-    if not set(columns) <= set(rosters_df):
+        combined = live
+    elif not set(columns) <= set(rosters_df):
         print("[upcoming_week] weekly roster schema unavailable; using live active population")
-        return live
-    weekly = rosters_df.copy()
-    weekly["status"] = weekly_roster_status(weekly)
-    weekly["team"] = weekly["team"].replace(_OUT_SET_TEAM_NORMALIZATION)
-    replaced = (
-        weekly["season"].eq(season)
-        & weekly["week"].eq(week)
-        & weekly["team"].isin(live["team"])
-        & weekly["status"].eq("ACT")
-    )
-    return pd.concat([weekly.loc[~replaced], live], ignore_index=True)
+        combined = live
+    else:
+        weekly = rosters_df.copy()
+        weekly["status"] = weekly_roster_status(weekly)
+        weekly["team"] = weekly["team"].replace(_OUT_SET_TEAM_NORMALIZATION)
+        replaced = (
+            weekly["season"].eq(season)
+            & weekly["week"].eq(week)
+            & weekly["team"].isin(live["team"])
+            & weekly["status"].eq("ACT")
+        )
+        combined = pd.concat([weekly.loc[~replaced], live], ignore_index=True)
+    if inactive_rows is not None and not inactive_rows.empty:
+        inact = (
+            inactive_rows[["player_id", "position", "team", "season", "week"]]
+            .drop_duplicates(["player_id", "season", "week"])
+            .copy()
+        )
+        inact["team"] = inact["team"].replace(_OUT_SET_TEAM_NORMALIZATION)
+        inact["status"] = "INA"
+        inact["status_description_abbr"] = "I01"
+        inact["game_type"] = "REG"
+        overridden = (
+            combined["season"].eq(season)
+            & combined["week"].eq(week)
+            & combined["player_id"].isin(inact["player_id"])
+        )
+        combined = pd.concat([combined.loc[~overridden], inact], ignore_index=True)
+    return combined
 
 
 def cli() -> None:

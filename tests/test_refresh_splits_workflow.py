@@ -374,6 +374,24 @@ def test_failure_alert_step_exists_and_fires_late():
     )
 
 
+def test_recovery_step_closes_stale_splits_issue_on_success():
+    steps = _refresh_job_steps()
+    names = _step_names()
+    upload_idx = names.index("Upload to S3 with force")
+    close_idx = None
+    close_step = None
+    for idx, step in enumerate(steps):
+        run_body = step.get("run", "") or ""
+        if "gh issue close" in run_body:
+            close_idx = idx
+            close_step = step
+            break
+    assert close_idx is not None, "refresh job must auto-close stale-splits alert on green recovery"
+    assert str(close_step.get("if", "")).strip() == "success()"
+    assert close_idx > upload_idx
+    assert "gh issue create" not in (close_step.get("run", "") or "")
+
+
 def test_build_position_features_raises_on_missing_whitelist_cols():
     """``build_position_features`` must raise ``KeyError`` when feature_cols
     references a column that the upstream pipeline didn't produce. Pre-fix

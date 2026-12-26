@@ -452,3 +452,61 @@ def test_input_reference_is_not_mutated(sources):
     before = sources.reference.copy(deep=True)
     verify(sources)
     pd.testing.assert_frame_equal(sources.reference, before)
+
+
+def test_explicit_weekly_espn_id_allows_espn_dob_typo_when_nfl_sources_agree(sources):
+    sources.reference.loc[
+        0, ["team", "position", "full_name", "birth_date", "player_id", "espn_id"]
+    ] = [
+        "SF",
+        "WR",
+        "KhaDarel Hodge",
+        "1994-01-03",
+        "00-0034854",
+        "3047876",
+    ]
+    sources.espn = {
+        "espn_id": "3047876",
+        "espn_name": "KhaDarel Hodge",
+        "position": "WR",
+        "recent_team": "SF",
+        "roster_birth_date": "1995-01-03T08:00Z",
+    }
+    roster_url = "https://www.nfl.com/teams/san-francisco-49ers/roster"
+    profile_url = "https://www.nfl.com/players/khadarel-hodge/"
+    sources.pages[roster_url] = roster_html(
+        name="KhaDarel Hodge", position="WR", status="DEV", link="/players/khadarel-hodge/"
+    ).replace("Chicago Bears", "San Francisco 49ers")
+    sources.document["name"] = "San Francisco 49ers"
+    sources.document["member"]["roleName"] = "WR"
+    sources.document["member"]["member"] = {
+        "@type": "Person",
+        "name": "KhaDarel Hodge",
+        "birthDate": "1994-01-03",
+    }
+    sources.pages[profile_url] = profile_html(sources.document)
+    result = official.OfficialRosterVerifier(2026, 6).verify_inactive_identity(
+        "SF", "WR", "KhaDarel Hodge", sources.reference, espn_player=sources.espn
+    )
+    assert result["player_id"] == "00-0034854"
+    assert result["status"] == "DEV"
+    # Profile JSON-LD birthday must still agree with weekly reference.
+    sources.document["member"]["member"]["birthDate"] = "1995-01-03"
+    sources.pages[profile_url] = profile_html(sources.document)
+    assert (
+        official.OfficialRosterVerifier(2026, 6).verify_inactive_identity(
+            "SF", "WR", "KhaDarel Hodge", sources.reference, espn_player=sources.espn
+        )
+        is None
+    )
+
+
+def test_verify_report_identity_accepts_official_active_status(sources):
+    sources.reference.loc[0, "status"] = "ACT"
+    sources.pages[ROSTER_URL] = roster_html(status="ACT")
+    verifier = official.OfficialRosterVerifier(2026, 6)
+    assert verifier.verify_inactive_identity("CHI", "QB", "Miller Moss", sources.reference) is None
+    result = verifier.verify_report_identity("CHI", "QB", "Miller Moss", sources.reference)
+    assert result["player_id"] == "00-0041172"
+    assert result["status"] == "ACT"
+    assert result["value_kind"] == "official_roster_report_identity"

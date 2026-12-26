@@ -44,14 +44,33 @@ Age/rookie metadata uses the fetched current-season weekly roster and actual gam
 The offline builder may resolve a roster identity's inactive eligibility
 from the official NFL season roster and player-profile JSON-LD. The roster year,
 team, name and position, profile date of birth, and unique requested-week GSIS
-reference must agree; available ESPN identity fields must agree too. Only the
-verified persistent `DEV` and `CUT` statuses currently establish an attributed
-exclusion. A primary ID mapping cannot bypass a conflicting current-week `DEV`
-or `CUT` reference, and an exclusion cannot retarget that primary identity.
-An unknown status, active listing, conflicting identity or failed
-source remains unresolved. Exclusion receipts never populate active recovered
-IDs or projection rows. The same corroborated inactive identity can resolve a
-practice-report entry after a release without adding that player to projections.
+reference must agree; available ESPN identity fields must agree too, except that
+an explicit bidirectional `espn_id` match in `rosters_weekly` can corroborate an
+ESPN record whose `roster_birth_date` disagrees while both official NFL sources
+still agree on date of birth. When `ff_playerids` links an `espn_id` to a
+canonical name and matching date of birth without a populated `gsis_id`, that
+`espn_id`-bound alias may join the current-week `rosters_weekly` reference. Only
+the verified persistent `DEV` and `CUT` statuses currently establish an
+attributed exclusion. A primary ID mapping cannot bypass a conflicting
+current-week `DEV` or `CUT` reference, and an exclusion cannot retarget that
+primary identity. An unknown status, active listing, conflicting identity or
+failed source remains unresolved. Exclusion receipts never populate active
+recovered IDs or projection rows. For practice-report matching only, the
+official roster verifier may also corroborate other official statuses (including
+`ACT` when a player returns from IR while ESPN still lists them in an inactive
+group) without admitting that player to active projections.
+
+During multi-day NFL weeks, `build_upcoming_week_frame` requires completed
+player and team box scores strictly for weeks before the target week
+(`week < target_week`, matching `upcoming_special_teams.before_week`), because
+upstream `schedules` publishes scores within minutes of early-window games while
+`player_stats` and `team_stats` publish nightly. On gameday (within the
+kickoff window), the offline builder also checks official NFL.com dated
+`Week {week}` inactives articles (`https://www.nfl.com/inactives/`), excluding
+uniquely matched inactive players from active projections and stamping
+`status='INA'` in `_availability_rosters` for training-parity role-inheritance
+vacancies; the CI workflow adds `:47` ticks on Thu/Fri/Sat/Sun/Mon so 90-minute
+pre-kickoff inactives publish before kickoff.
 
 An explicit club report of `(-) = Not listed` is distinct from an unavailable
 participation feed. A supported club adapter must verify the requested week and
@@ -109,6 +128,8 @@ undocumented and carries no assumed publication or availability guarantee. See
 [recovery record](../../todo/fixed-archive/live-sleeper-snap-fallback-2026-10.md).
 
 ## Changelog
+
+- **2026-12-25** — Scope `build_upcoming_week_frame` history checks strictly to `week < target_week` so early-window same-week games do not block mid-week refreshes before nightly box scores publish; add official NFL.com 90-minute gameday inactives (`src/data/official_inactives.py`) with `INA` role-inheritance parity and `:47` gameday refresh ticks; repair Atlanta (`event-detail-info--container`) and Indianapolis (`nfl-c-custom-promo__body`) roof HTML parsers; add `espn_id`-bound crosswalk name aliases, explicit `rosters_weekly` `espn_id` corroboration for ESPN DOB typos, and `verify_report_identity` for unprojected practice-report identities; auto-close stale `[refresh-splits]` alert issues on green recovery. (PR pending.)
 
 - **2026-10-19** — Add verified Sleeper actual-snap recovery for missing live-season history cells, preserving native observations, cohorts, archived inputs and residual source warnings. (PR #1655.)
 

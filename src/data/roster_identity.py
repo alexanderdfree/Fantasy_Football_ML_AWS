@@ -61,15 +61,27 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
         reference["team"].eq(player["recent_team"]) & reference["position"].eq(player["position"])
     ]
     birthday = _birth_date(player.get("roster_birth_date"))
+    query_names = {name_key(player["espn_name"])}
+    if player.get("crosswalk_name"):
+        query_names.add(name_key(player["crosswalk_name"]))
     candidates = []
     for row in group.to_dict("records"):
-        if name_key(player["espn_name"]) not in _names(row):
-            continue
-        if birthday is None or _birth_date(row.get("birth_date")) != birthday:
+        if not (query_names & _names(row)):
             continue
         espn = pd.to_numeric(row.get("espn_id"), errors="coerce")
         if pd.notna(espn) and (espn % 1 or str(int(espn)) != player["espn_id"]):
             return None, "conflicting_espn_identity"
+        row_birthday = _birth_date(row.get("birth_date"))
+        explicit_espn_match = bool(
+            player.get("espn_id")
+            and pd.notna(espn)
+            and not (espn % 1)
+            and str(int(espn)) == player["espn_id"]
+        )
+        if row_birthday is None or birthday is None or (
+            row_birthday != birthday and not explicit_espn_match
+        ):
+            continue
         candidates.append(row)
     identities = {row["player_id"] for row in candidates}
     if len(identities) != 1:
