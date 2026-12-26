@@ -58,9 +58,11 @@ separate historical worker identified above.
 The public `archive/` and `recovery.json` use stable labels for private S3
 versions. Execution records also omit live job and log identifiers. Recovery
 requires the original private version records and bucket configuration.
-File checksums in `publication.json` cover the public copies. The input archive
-and embedded manifest digests still identify the original objects, while
-`redacted_manifest_sha256` identifies the public input manifest.
+The publication index retains the previously recorded SHA-256 digests and
+sizes. For each changed file, `redacted_sha256` and `redacted_bytes` identify
+the public copy. The original recovery receipt and embedded manifest digests
+remain available alongside `redacted_recovery_sha256` in the input manifest
+and `redacted_manifest_sha256` in the execution record.
 
 Recover into a private directory using the original records.
 

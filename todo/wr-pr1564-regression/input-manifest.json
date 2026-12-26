@@ -2144,6 +2144,7 @@
     }
   },
   "recipe": "b9d24f9259c7fd261ab1a4e77d4212d821726420",
-  "recovery_sha256": "82e104d5ec3aab9c92ba2ab375c85186c1e637e45605c3304ae3887e6b661798",
+  "recovery_sha256": "6b6384b19cade23f820d5be2358d26614439c61ff6d898291aed2a40bc7ebea8",
+  "redacted_recovery_sha256": "82e104d5ec3aab9c92ba2ab375c85186c1e637e45605c3304ae3887e6b661798",
   "scope": "Reconstruction from archived production data, not original local CPU output bytes"
 }

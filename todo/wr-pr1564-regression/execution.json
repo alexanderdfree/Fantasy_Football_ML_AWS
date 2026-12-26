@@ -234,7 +234,7 @@
   "input_archive": {
     "bytes": 216571446,
     "manifest_sha256": "2fae99fea6ac4054cb7bf6323f27533cdc92b10f6c65aaf27257a7b1ae69ccdd",
-    "redacted_manifest_sha256": "5ad7f78b3ac2106b501b2dee59c9555b82b65b5faa755b9e3fc88236dec22569",
+    "redacted_manifest_sha256": "bca4cd820c9400af23945a0148735f2aad032c1648b334688dc3d9a11d89e01d",
     "sha256": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
     "uri": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
     "worker_source": "9f4dae30ca55d79985176ab7e7f767d2c592cc43"

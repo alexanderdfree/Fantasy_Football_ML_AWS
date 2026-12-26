@@ -52,26 +52,25 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Validate bucket before starting the remote shell
+      - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
-          if [[ ! "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
-            echo "::error::Configure the S3_BUCKET secret with the artifact bucket name."
-            exit 1
-          fi
+          [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
+          mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Resolve instance ID
         id: inst
+        env:
+          ID: ${{ secrets.EC2_TRAINER_INSTANCE_ID }}
         run: |
-          ID="${{ vars.EC2_TRAINER_INSTANCE_ID }}"
-          if [ -z "$ID" ]; then
-            echo "EC2_TRAINER_INSTANCE_ID repo variable is not set."
+          if [[ ! "$ID" =~ ^i-[a-f0-9]{8}([a-f0-9]{9})?$ ]]; then
+            echo "Set EC2_TRAINER_INSTANCE_ID to a valid instance ID in repository secrets."
             exit 1
           fi
           echo "id=$ID" >> "$GITHUB_OUTPUT"

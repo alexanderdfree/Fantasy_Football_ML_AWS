@@ -109,8 +109,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Require artifact bucket
-        run: ': "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"'
+      - name: Require S3_BUCKET to be a bucket name without a prefix
+        run: |
+          [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
 
       # AWS creds + the pending race-gate marker go FIRST (right after checkout)
       # so the marker lands ~30s in. Sitting behind setup-python + the uv
@@ -123,6 +124,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
+          mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}

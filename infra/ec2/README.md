@@ -23,12 +23,12 @@ the returned instance is the intended trainer before setting its ID.
 bash infra/ec2/launch-instance.sh
 ```
 
-Record the selected host in `EC2_TRAINER_INSTANCE_ID`. Keep `BATCH_ACTIVE`
+Record the selected host in the `EC2_TRAINER_INSTANCE_ID` repository secret. Keep `BATCH_ACTIVE`
 unchanged for a manual verification. Set it to `false` only when switching
 future automatic training to EC2.
 
 ```bash
-gh variable set EC2_TRAINER_INSTANCE_ID --body "${INSTANCE_ID:?set the verified trainer ID}"
+printf '%s' "${INSTANCE_ID:?set the verified trainer ID}" | gh secret set EC2_TRAINER_INSTANCE_ID
 ```
 
 ## Verification

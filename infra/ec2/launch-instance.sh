@@ -194,8 +194,8 @@ Next steps:
        aws ssm start-session --target $INSTANCE_ID
        # inside session:
        test -f /opt/ff/config/bootstrap-complete && echo OK
-  3. Set the GitHub repo variable:
-       gh variable set EC2_TRAINER_INSTANCE_ID --body "$INSTANCE_ID"
+  3. Configure the GitHub host secret and routing variable:
+       printf '%s' "$INSTANCE_ID" | gh secret set EC2_TRAINER_INSTANCE_ID
        gh variable set BATCH_ACTIVE --body "false"
   4. Smoke test: /usr/local/bin/ff-train K 42
 ────────────────────────────────────────────────────────────────

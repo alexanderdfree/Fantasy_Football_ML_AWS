@@ -176,21 +176,45 @@ def workflow(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
 
 
-def test_artifact_buckets_come_from_actions_secrets():
+def test_actions_use_private_deployment_configuration():
     for path in (ROOT / ".github/workflows").glob("*.yml"):
-        env = workflow(path.name).get("env", {})
+        doc = workflow(path.name)
+        env = doc.get("env", {})
+        for job in doc["jobs"].values():
+            for step in job.get("steps", []):
+                if "configure-aws-credentials" in step.get("uses", ""):
+                    assert step["with"]["mask-aws-account-id"] is True, path
         for key in ("S3_BUCKET", "FF_MODEL_S3_BUCKET"):
             if key in env:
                 assert env[key] == "${{ secrets.S3_BUCKET }}", (path, key)
 
 
 @pytest.mark.parametrize(
-    ("name", "job"), [("ablate-rb-gate.yml", "ablate"), ("retune-lgbm.yml", "retune")]
+    ("name", "job"),
+    [
+        ("ablate-rb-gate.yml", "ablate"),
+        ("retune-lgbm.yml", "retune"),
+        ("batch-image.yml", "build-and-push"),
+        ("train-batch.yml", "train"),
+        ("maintenance-image.yml", "build"),
+    ],
 )
-def test_remote_shell_validates_bucket_before_starting_ec2(name, job):
+def test_validate_bucket_before_aws_access(name, job):
     steps = workflow(name)["jobs"][job]["steps"]
-    validate = steps[0]["run"]
-    for value in ("", "s3://wrong-format", "two words", "unsafe;exit 0", "example-bucket"):
+    guard = next(step for step in steps if "Require S3_BUCKET" in step.get("name", ""))
+    credentials = next(
+        step for step in steps if "configure-aws-credentials" in step.get("uses", "")
+    )
+    assert steps.index(guard) < steps.index(credentials)
+    validate = guard["run"]
+    for value in (
+        "",
+        "s3://wrong-format",
+        "artifacts/data",
+        "two words",
+        "unsafe;exit 0",
+        "example-bucket",
+    ):
         result = subprocess.run(
             ["bash", "-e", "-c", validate],
             env={"S3_BUCKET": value},
@@ -198,7 +222,28 @@ def test_remote_shell_validates_bucket_before_starting_ec2(name, job):
             text=True,
         )
         assert (result.returncode == 0) == (value == "example-bucket")
-    assert any("-e S3_BUCKET=$S3_BUCKET" in step.get("run", "") for step in steps)
+    if job in ("ablate", "retune"):
+        assert any("-e S3_BUCKET=$S3_BUCKET" in step.get("run", "") for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("name", "job"),
+    [("ablate-rb-gate.yml", "ablate"), ("retune-lgbm.yml", "retune"), ("train-ec2.yml", "train")],
+)
+def test_ec2_host_comes_from_a_validated_secret(name, job, tmp_path):
+    steps = workflow(name)["jobs"][job]["steps"]
+    step = next(s for s in steps if s.get("id") == "inst")
+    assert step["env"]["ID"] == "${{ secrets.EC2_TRAINER_INSTANCE_ID }}"
+    outputs = tmp_path / "outputs"
+    for instance in ("", "not-an-instance", "i-12345678", "i-" + "a" * 17):
+        result = subprocess.run(
+            ["bash", "-e", "-c", step["run"]],
+            env={"ID": instance, "GITHUB_OUTPUT": str(outputs)},
+            capture_output=True,
+            text=True,
+        )
+        assert (result.returncode == 0) == instance.startswith("i-")
+    assert outputs.read_text().splitlines() == ["id=i-12345678", "id=i-" + "a" * 17]
 
 
 @pytest.mark.parametrize(
