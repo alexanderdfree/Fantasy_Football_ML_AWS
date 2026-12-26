@@ -240,6 +240,55 @@ def test_unparsed_roof_announcement_is_not_a_pending_decision(team, page, field)
     assert reports._roof_fields(page.replace(field, "changed"), game(team), TEAM_NAMES) is None
 
 
+def _undecided_indianapolis_page():
+    return indianapolis_page().split('<div class="nfl-c-custom-promo__description">')[0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "other",
+    [
+        indianapolis_page("Open if weather permits"),
+        indianapolis_page().replace("</p>", "</p><p>Roof: Closed</p>", 1),
+        indianapolis_page("Closed"),
+        indianapolis_page().replace("nfl-c-custom-promo__description", "changed"),
+        _undecided_indianapolis_page(),
+        None,  # Failed detail request.
+    ],
+)
+def test_pending_roof_requires_unambiguous_discovery(monkeypatch, other, reverse):
+    index = "https://www.colts.com/game-day/"
+    first, second = (index + f"regular-season-game-{n}" for n in (3, 4))
+    pending = _undecided_indianapolis_page()
+    pages = {index: f'<a href="{first}"></a><a href="{second}"></a>'}
+    pages[first], pages[second] = (other, pending) if reverse else (pending, other)
+
+    def read(url):
+        if pages[url] is None:
+            raise OSError("detail unavailable")
+        return pages[url]
+
+    monkeypatch.setattr(reports, "_read_html", read)
+    check = {}
+    assert reports.fetch_verified_roof(game("IND"), metadata=check) is None
+    assert check["status"] == "unavailable"
+    assert "url" not in check
+
+
+def test_duplicate_links_to_same_undecided_game_are_unambiguous(monkeypatch):
+    index = "https://www.colts.com/game-day/"
+    detail = index + "regular-season-game-3"
+    pages = {
+        index: f'<a href="{detail}"></a><a href="{detail}"></a>',
+        detail: _undecided_indianapolis_page(),
+    }
+    monkeypatch.setattr(reports, "_read_html", pages.__getitem__)
+    check = {}
+    assert reports.fetch_verified_roof(game("IND"), metadata=check) is None
+    assert check["status"] == "pending"
+    assert check["url"] == detail
+
+
 def test_stale_home_game_link_and_source_outage_remain_unknown(monkeypatch):
     index = "https://www.colts.com/game-day/"
     detail = "https://www.colts.com/game-day/regular-season-game-3"

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 
+import pandas as pd
+
 # Club directory links on NFL.com. Only contact known club sites using the
 # standard NFL template. An unsupported page must leave the role unresolved.
 _CLUBS = {
@@ -48,6 +50,10 @@ _CLUBS = {
 _MAX_BYTES = 2_000_000
 _POSITIONS = {"offense": {"QB", "RB", "WR", "TE"}, "special teams": {"K", "PK"}}
 _HEADERS = ["position", "first", "second", "third", "fourth", "fifth", "sixth"]
+_NON_CHART = {"a", "article", "aside", "nav", "script", "style", "template"}
+_PERIOD_HEADING = re.compile(
+    r"(?:(?:20\d\d|nfl|regular|season|week\s+\d{1,2})[\s:|,./–—-]*)+", re.I
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,7 @@ class _DepthParser(HTMLParser):
         self.heading = []
         self.canonical = []
         self.in_main = False
+        self.non_chart = 0
         self.intro_tag = None
         self.intro = []
         self.section = None
@@ -89,7 +96,14 @@ class _DepthParser(HTMLParser):
             return
         # Date the chart from introductory text, including nested formatting.
         # Discard paragraphs containing scripts or linked headlines.
-        if tag in {"p", "h1", "h2", "h3"} and not self.tables:
+        if tag in _NON_CHART:
+            self.non_chart += 1
+            self.intro_tag = None
+        elif (
+            not self.non_chart
+            and tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"}
+            and not self.tables
+        ):
             self.intro_tag = tag
             self.intro_text = []
         elif tag not in {"span", "b", "strong", "i", "em", "br"}:
@@ -120,9 +134,14 @@ class _DepthParser(HTMLParser):
             self.cell.append(data)
 
     def handle_endtag(self, tag):
+        if tag in _NON_CHART and self.non_chart:
+            self.non_chart -= 1
         if tag == self.intro_tag:
             text = " ".join(" ".join(self.intro_text).split())
-            self.intro.append(text)
+            # Clubs can put the period in its own heading next to the title.
+            # A headline about that week's news does not date the chart.
+            if "depth chart" in text.lower() or (tag != "p" and _PERIOD_HEADING.fullmatch(text)):
+                self.intro.append(text)
             if tag == "h1":
                 self.heading.append(text)
             self.intro_tag = None
@@ -163,23 +182,45 @@ class _DepthParser(HTMLParser):
         return ranks
 
 
-def _upcoming_game(html: str, club: str, season: int, week: int, now: datetime) -> bool:
+def _upcoming_game(
+    html: str, team: str, season: int, week: int, now: datetime, schedule_rows: pd.DataFrame | None
+) -> bool:
     # NFL club templates embed national and regional broadcast schedules. These
     # can confirm current page context even when the chart itself is undated.
+    if schedule_rows is None:
+        return False
+    rows = schedule_rows.loc[
+        schedule_rows["season"].eq(season)
+        & schedule_rows["week"].eq(week)
+        & schedule_rows["game_type"].eq("REG")
+        & (schedule_rows["home_team"].eq(team) | schedule_rows["away_team"].eq(team))
+    ]
+    if len(rows) != 1:
+        return False
+    game_row = rows.iloc[0]
+    away, home = game_row["away_team"], game_row["home_team"]
+    if away == home or away not in _CLUBS or home not in _CLUBS:
+        return False
+    title = f"{_CLUBS[away][1]} at {_CLUBS[home][1]}"
+    kickoff = datetime.fromisoformat(str(game_row["kickoff"]))
+    if kickoff.tzinfo is None or not now < kickoff <= now + timedelta(days=8):
+        return False
     for match in re.finditer(r"\bvar\s+(?:regional|national)Games\s*=\s*", html):
         games, _ = json.JSONDecoder().raw_decode(html, match.end())
         for game in games:
             if (
-                club in game.get("Title", "").split(" at ")
+                game.get("Title") == title
                 and str(game.get("NflSeason")) == str(season)
                 and str(game.get("Week")) == str(week)
-                and now < datetime.fromisoformat(game["StartTime"]) <= now + timedelta(days=8)
+                and datetime.fromisoformat(game["StartTime"]) == kickoff
             ):
                 return True
     return False
 
 
-def fetch_team_depth(team: str, *, season: int, week: int) -> TeamDepthChart | None:
+def fetch_team_depth(
+    team: str, *, season: int, week: int, schedule_rows: pd.DataFrame | None = None
+) -> TeamDepthChart | None:
     """Load a club chart for a live, eligible roster. Fail closed on any source drift."""
     if team not in _CLUBS:
         return None
@@ -203,7 +244,7 @@ def fetch_team_depth(team: str, *, season: int, week: int) -> TeamDepthChart | N
         ranks = parser.ranks()
         if parser.section or not ranks:
             return None
-        intro = " ".join(part for part in parser.intro if "depth chart" in part.lower())
+        intro = " ".join(parser.intro)
         years = set(re.findall(r"\b20\d\d\b", intro))
         weeks = set(re.findall(r"\bweek\s+(\d+)\b", intro, re.I))
         if weeks and weeks != {str(week)}:
@@ -212,7 +253,7 @@ def fetch_team_depth(team: str, *, season: int, week: int) -> TeamDepthChart | N
             if years != {str(season)}:
                 return None
             evidence = f"{season} depth chart"
-        elif _upcoming_game(html, club, season, week, now):
+        elif _upcoming_game(html, team, season, week, now, schedule_rows):
             evidence = f"Undated chart on a page listing {club} in {season} Week {week}"
         else:
             return None

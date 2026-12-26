@@ -1,8 +1,9 @@
 """Only current, unambiguous NFL club tables can supplement the live roster."""
 
 import io
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
+import pandas as pd
 import pytest
 
 from src.data import team_depth
@@ -25,7 +26,7 @@ _PAGE = f"""
 </table></main>"""
 
 
-def _read(monkeypatch, html, final_url=_URL):
+def _read(monkeypatch, html, final_url=_URL, *, schedule_rows=None):
     def serve(url, timeout):
         assert url == _URL and timeout > 0
         response = io.BytesIO(html.encode())
@@ -33,7 +34,7 @@ def _read(monkeypatch, html, final_url=_URL):
         return response
 
     monkeypatch.setattr(team_depth.urllib.request, "urlopen", serve)
-    return team_depth.fetch_team_depth("NE", season=2026, week=16)
+    return team_depth.fetch_team_depth("NE", season=2026, week=16, schedule_rows=schedule_rows)
 
 
 def test_club_columns_preserve_blank_slots(monkeypatch):
@@ -66,26 +67,66 @@ def test_unknown_season_team_or_columns_leave_the_gap(monkeypatch, before, after
     assert _read(monkeypatch, _PAGE.replace(before, after)) is None
 
 
+@pytest.mark.parametrize("label", ["Week 15", "2025", "2025 Season", "2026 NFL Season – Week 15"])
+def test_separate_stale_period_heading_invalidates_dated_chart(monkeypatch, label):
+    html = _PAGE.replace("</h1>", f"</h1><h2><strong>{label}</strong></h2>")
+    assert _read(monkeypatch, html) is None
+
+
+def test_period_headers_exclude_news_and_links(monkeypatch):
+    headings = """
+        <h2>Week <b>16</b></h2><h3>2026 Season</h3>
+        <a href="/news/"><h3>2025 depth chart</h3></a>
+        <h3><a href="/news/">Week 15</a></h3>
+        <article><h3>Week 14</h3></article>
+        <h3>Week 13 injury report</h3><script>Week 12</script>
+    """
+    html = _PAGE.replace("</h1>", "</h1>" + headings).replace("The 2026", "The")
+    assert _read(monkeypatch, html).chart_season == 2026
+
+
 def test_undated_chart_requires_current_club_game_but_remains_undated(monkeypatch):
     now = datetime.now(UTC)
-    kickoff = (now + timedelta(days=1)).isoformat()
+    start = now + timedelta(days=1)
+    kickoff = start.astimezone(timezone(timedelta(hours=-5))).isoformat()
+    rows = pd.DataFrame(
+        [
+            dict(
+                season=2026,
+                week=16,
+                game_type="REG",
+                away_team="NE",
+                home_team="NYJ",
+                kickoff=start.isoformat(),
+            )
+        ]
+    )
     schedule = f"""<script>var regionalGames=[{{"Title":"New England Patriots at New York Jets",
         "StartTime":"{kickoff}","Week":"16","NflSeason":"2026"}}];</script>"""
     page = _PAGE.replace("2026 depth chart", "depth chart")
-    chart = _read(monkeypatch, schedule + page)
+    assert _read(monkeypatch, schedule + page) is None
+
+    def read(html, slate=rows):
+        return _read(monkeypatch, html, schedule_rows=slate)
+
+    chart = read(schedule + page)
     assert chart.chart_season is None
     assert "2026 Week 16" in chart.evidence
-    assert _read(monkeypatch, schedule.replace('"16"', '"15"') + page) is None
-    assert (
-        _read(monkeypatch, schedule.replace("New England Patriots", "Buffalo Bills") + page) is None
-    )
-    assert _read(monkeypatch, schedule.replace(kickoff, now.isoformat()) + page) is None
-    assert _read(monkeypatch, schedule + _PAGE.replace("2026", "2025")) is None
-    assert _read(monkeypatch, schedule + _PAGE.replace("2026", "2025 Week 16")) is None
-    assert _read(monkeypatch, schedule + _PAGE.replace("2026", "2026 Week 15")) is None
+    assert read(schedule.replace('"16"', '"15"') + page) is None
+    assert read(schedule.replace("New England Patriots", "Buffalo Bills") + page) is None
+    assert read(schedule.replace("New York Jets", "Buffalo Bills") + page) is None
+    assert read(schedule + page, rows.assign(home_team="NE", away_team="NYJ")) is None
+    assert read(schedule + page, rows.assign(kickoff=start + timedelta(minutes=1))) is None
+    assert read(schedule + page, rows.assign(kickoff=start.replace(tzinfo=None))) is None
+    assert read(schedule + page, rows.assign(week=15)) is None
+    assert read(schedule + page, pd.concat([rows, rows])) is None
+    assert read(schedule.replace(kickoff, now.isoformat()) + page, rows.assign(kickoff=now)) is None
+    assert read(schedule + _PAGE.replace("2026", "2025")) is None
+    assert read(schedule + _PAGE.replace("2026", "2025 Week 16")) is None
+    assert read(schedule + _PAGE.replace("2026", "2026 Week 15")) is None
     for label in ("2025", "2026 Week 15"):
         heading = f"<h2><span>{label}</span> Unofficial <b>Depth Chart</b></h2>"
-        assert _read(monkeypatch, schedule + page.replace("<main>", "<main>" + heading)) is None
+        assert read(schedule + page.replace("<main>", "<main>" + heading)) is None
     assert _read(monkeypatch, _PAGE.replace("2026", "<span>2026</span>")).chart_season == 2026
 
 

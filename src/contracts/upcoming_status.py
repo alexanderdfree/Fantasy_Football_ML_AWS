@@ -363,6 +363,7 @@ def _kicker_note(payload: dict, team: str, now: datetime) -> dict | None:
         "source": "kicker_role",
         "team": team,
         "source_url": role["source_url"],
+        "retrieved_at": role["retrieved_at"],
         "player_id": role["player_id"],
         "message": f"{team} lists {role['name']} first at kicker. Multiple kickers remain eligible until game-day roles are confirmed.",
     }

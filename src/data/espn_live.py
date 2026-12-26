@@ -822,8 +822,11 @@ def capture_depth_charts(
     ):
         return charts, []
     weekly_ids = weekly["espn_id"].map(_norm_espn_id)
+    # Known QB ranks restrict the top-available role to ranked quarterbacks.
+    # Adding only a backup could displace an unranked starter, including
+    # after injury exclusions. Preserve the ESPN/prior-role path for all QBs.
     active = roster.loc[
-        roster["position"].isin(SKILL_POSITIONS) & roster["roster_season"].eq(season)
+        roster["position"].isin(("RB", "WR", "TE")) & roster["roster_season"].eq(season)
     ].drop_duplicates(["recent_team", "position", "espn_name"], keep=False)
     evidence = []
     for tid, (year, _, entries) in charts.items():

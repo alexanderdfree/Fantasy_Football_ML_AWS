@@ -102,15 +102,26 @@ def test_known_espn_role_never_uses_club_chart(depth_inputs, monkeypatch):
     assert kwargs["metadata"]["provider"] == "ESPN"
 
 
-def test_club_cannot_add_a_second_starting_quarterback(depth_inputs):
-    slots, chart, kwargs = depth_inputs
-    slots["qb"] = slots.pop("te")
-    for frame in ("roster", "rosters_df"):
-        kwargs[frame]["position"] = "QB"
-    chart.ranks["QB"] = [(1, "Target Player"), (2, "Another Player")]
+def test_club_cannot_add_a_second_starter(depth_inputs):
+    _, chart, kwargs = depth_inputs
+    chart.ranks["TE"] = [(1, "Target Player"), (2, "Another Player")]
     assert espn_live.fetch_depth_chart_ranks(**kwargs) == {}
-    assert kwargs["observed"] == {("NE", "QB", "00-1"): 1.0}
+    assert kwargs["observed"] == {("NE", "TE", "00-1"): 1.0}
     assert kwargs["metadata"]["missing_players"] == 1
+
+
+def test_supplement_cannot_promote_a_backup_over_an_unranked_qb(depth_inputs):
+    slots, chart, kwargs = depth_inputs
+    slots.pop("fb")
+    chart.ranks["QB"] = [(1, "Another Player"), (2, "Target Player")]
+    for frame, field in (("roster", "espn_name"), ("rosters_df", "full_name")):
+        backup = kwargs[frame].assign(position="QB")
+        first = backup.assign(player_id="00-3", espn_id="333", **{field: "Another Player"})
+        kwargs[frame] = pd.concat([first, backup], ignore_index=True)
+    kwargs["id_map"]["333"] = "00-3"
+    assert espn_live.fetch_depth_chart_ranks(**kwargs) == {}
+    assert kwargs["observed"] == {("NE", "TE", "00-1"): 1.0}
+    assert kwargs["metadata"]["missing_players"] == 2
 
 
 @pytest.mark.parametrize(

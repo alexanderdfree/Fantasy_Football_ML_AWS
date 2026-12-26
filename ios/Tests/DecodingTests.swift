@@ -307,6 +307,47 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(week.gameday?.startedTeams, ["IND", "CIN"])
     }
 
+    func testKickerNoteUsesChartTimeWhenRefreshFails() throws {
+        let json = """
+        {"available":true,"freshness":{"status":"fresh","age_seconds":0},
+         "data_quality":{"status":"complete","notes":[
+           {"source":"contracts","message":"Verified first-year signings."},
+           {"source":"kicker_role","team":"KC","message":"KC lists Tucker first.",
+            "retrieved_at":"2026-12-26T12:00:00.000000+00:00"}]}}
+        """
+        let received = try XCTUnwrap(Fmt.isoDate("2026-12-26T16:00:00Z"))
+        let week = try JSONDecoder().decode(UpcomingWeek.self, from: Data(json.utf8))
+        XCTAssertEqual(week.warnings(receivedAt: received, now: received), ["KC lists Tucker first."])
+        let uncertain = ["Multiple kickers are eligible for KC. The starting role is uncertain."]
+        XCTAssertEqual(week.warnings(receivedAt: received, now: received.addingTimeInterval(1)), uncertain)
+        for timestamp in ["2026-12-26T16:05:01Z", "2026-12-26T16:00:00", "invalid"] {
+            let changed = json.replacingOccurrences(of: "2026-12-26T12:00:00.000000+00:00", with: timestamp)
+            let invalid = try JSONDecoder().decode(UpcomingWeek.self, from: Data(changed.utf8))
+            XCTAssertEqual(invalid.warnings(receivedAt: received, now: received), uncertain)
+        }
+    }
+
+    func testUpcomingWarningsExpireByTeamAtKickoff() throws {
+        let json = """
+        {"available":true,"freshness":{"status":"fresh","age_seconds":0},
+         "games":[{"home_team":"DAL","away_team":"JAX","kickoff":"2026-12-26T17:00Z"},
+                  {"home_team":"KC","away_team":"LV","kickoff":"2026-12-26T18:00Z"}],
+         "data_quality":{"status":"degraded",
+           "issues":[{"source":"weather","kind":"pending","team":"DAL","message":"DAL roof pending."}],
+           "notes":[{"source":"kicker_role","team":"KC","message":"KC lists Tucker first.",
+                     "retrieved_at":"2026-12-26T16:00:00Z"}]}}
+        """
+        let week = try JSONDecoder().decode(UpcomingWeek.self, from: Data(json.utf8))
+        let received = try XCTUnwrap(Fmt.isoDate("2026-12-26T16:00:00Z"))
+        func warnings(after seconds: TimeInterval) -> [String] {
+            let now = received.addingTimeInterval(seconds)
+            return week.warnings(receivedAt: received, now: now, startedTeams: week.slate(.ppr, now: now).startedTeams)
+        }
+        XCTAssertEqual(warnings(after: 0), ["DAL roof pending.", "KC lists Tucker first."])
+        XCTAssertEqual(warnings(after: 3600), ["KC lists Tucker first."])
+        XCTAssertEqual(warnings(after: 7200), [])
+    }
+
     func testUpcomingSlateAdvancesAtKickoffWithoutAnotherResponse() throws {
         let json = """
         {"available":true, "gameday":{"started_teams":["IND","CIN"],"all_started":false},

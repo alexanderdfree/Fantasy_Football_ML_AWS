@@ -287,14 +287,14 @@ test("coverage distinguishes complete, degraded and unverified legacy artifacts"
 
 test("pending roof decisions stay visible once and do not mask other source gaps", () => {
     const roof = { source: "weather", kind: "pending", team: "DAL", game_id: "dal", message: "DAL roof pending." };
-    const kicker = { source: "kicker_role", team: "KC", message: "Two eligible kickers." };
+    const kicker = { source: "kicker_role", team: "KC", message: "Two eligible kickers.", retrieved_at: new Date(NOW).toISOString() };
     const data = good({
         source_status: { weather: [{ game_id: "dal", weather: "unavailable" }] },
         games: [{ game_id: "dal", away_team: "JAX", home_team: "DAL" }],
         data_quality: { status: "degraded", issues: [roof], notes: [kicker] },
     });
     assert.equal(projectionCoverageNotice(data), null);
-    assert.deepEqual(projectionNotes(data), { notes: [roof, kicker], weatherIncomplete: false });
+    assert.deepEqual(projectionNotes(data, NOW), { notes: [roof, kicker], weatherIncomplete: false, roleWarning: null });
     data.source_status.weather.push({ game_id: "other", weather: "unavailable" });
     assert.equal(projectionNotes(data).weatherIncomplete, true);
     data.data_quality.issues.push({ source: "weather", message: "Another forecast is missing." });
@@ -303,9 +303,25 @@ test("pending roof decisions stay visible once and do not mask other source gaps
     assert.equal(projectionNotes(data).weatherIncomplete, false);
     data.data_quality = { status: "degraded", issues: [{ ...roof, message: " " }], notes: [null] };
     assert.match(projectionCoverageNotice(data), /missing or incomplete/);
-    assert.deepEqual(projectionNotes(data), { notes: [], weatherIncomplete: true });
+    assert.deepEqual(projectionNotes(data), { notes: [], weatherIncomplete: true, roleWarning: null });
     delete data.data_quality;
-    assert.deepEqual(projectionNotes(data), { notes: [], weatherIncomplete: true });
+    assert.deepEqual(projectionNotes(data), { notes: [], weatherIncomplete: true, roleWarning: null });
+});
+
+test("cached kicker guidance requires a current chart observation with a timezone", () => {
+    const role = { source: "kicker_role", team: "KC", message: "KC lists Tucker first.", source_url: "https://www.chiefs.com/" };
+    const other = { source: "contracts", message: "First-year signings are deferred." };
+    const check = retrieved_at => projectionNotes(good({
+        data_quality: { notes: [{ ...role, retrieved_at }, other] },
+    }), NOW);
+    for (const value of ["2026-09-10T08:00:00+00:00", "2026-09-10T12:05Z"]) {
+        assert.equal(check(value).notes[0].message, role.message);
+        assert.equal(check(value).roleWarning, null);
+    }
+    for (const value of [undefined, "invalid", "2026-09-10T11:00", "2026-09-10T07:59:59Z", "2026-09-10T12:05:01Z"]) {
+        assert.deepEqual(check(value).notes, [other]);
+        assert.equal(check(value).roleWarning, "Multiple kickers are eligible for KC. The starting role is uncertain.");
+    }
 });
 
 test("a current verified offseason is not an unverifiable projection, but old or invalid confirmations warn", () => {

@@ -115,7 +115,9 @@ and gameday filters still apply. Official Out and inactive players remain in the
 vacancy calculations. Multiple eligible kickers generate a role warning unless
 the club chart and current-season ESPN PK1 agree on one eligible player. The
 website identifies that first listing as guidance. Both forecasts remain
-visible. An undated club chart requires the current matchup on the same page.
+visible. An undated club chart requires the scheduled home and away teams and
+UTC kickoff on the same page. Clients expire the guidance after four hours,
+even if the next refresh fails.
 Stale, ambiguous or absent evidence (including pinned rosters without role
 evidence) retains the warning. Never fetch new charts during pinned replay.
 
@@ -147,9 +149,11 @@ from the offseason. The web and iOS clients refresh while active, show live
 affiliations and label historical player statistics with their season.
 
 The live builder uses ranks from the current team and season only. For a gap
-in a current ESPN chart, the club's season-labelled table may supply a backup rank
-only for the same position with a unique current weekly and active roster
-identity. Record the original rank alongside the capped model value. Unresolved
+in a current ESPN chart, the club's season-labelled table may supply a backup
+rank for RB, WR or TE only with the same position and a unique current weekly
+and active roster identity. Keep QB on the existing ESPN and prior-role path
+so a lone backup rank cannot displace an unranked starter. Record the original
+rank alongside the capped model value. Unresolved
 ranks receive the existing unknown encoding. Malformed participation tables
 cannot establish full practice. Contract coverage separates missing players
 from verified first-year signings excluded by the pre-season cutoff. Every

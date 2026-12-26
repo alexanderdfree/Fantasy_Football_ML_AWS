@@ -384,9 +384,9 @@ class OfficialRosterVerifier:
             or not CONTEXT_SEASON <= last < self.season
         ):
             return None
-        # Scan every subsequent league year. Even a move recorded only under
-        # the NFL's ESB identifier or an unordered same-day event vetoes RET.
-        years = list(range(last + 1, self.season + 1))
+        # A January retirement can still belong to the final playing season.
+        # Include that league year and check for later moves under either ID.
+        years = list(range(last, self.season + 1))
         with TemporaryDirectory(prefix="ff-live-moves-") as cache, live_source_cache(cache):
             moves = transactions.load_transactions(years, cache_dir=cache)
         history = moves.loc[moves["gsis_id"].eq(pid) | moves["esb_id"].eq(esb)]
@@ -403,7 +403,7 @@ class OfficialRosterVerifier:
             or move["transaction_type"] != "reserve-list"
             or move["transaction_code"] != "RE02"
             or move["description"] != "Reserve/Retired"
-            or move["date"].year >= self.season
+            or move["season"] >= self.season
         ):
             return None
         evidence = {
@@ -420,6 +420,7 @@ class OfficialRosterVerifier:
             "player_sha256": content_identity(matches),
             "transactions_sha256": content_identity(history),
             "transaction_seasons": years,
+            "transaction_season": int(move["season"]),
             "transaction_date": move["date"].date().isoformat(),
             "transaction_code": move["transaction_code"],
             "source_season": self.season,

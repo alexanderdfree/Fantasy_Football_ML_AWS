@@ -454,6 +454,7 @@ def test_corroborated_kicker_role_is_an_advisory_across_scoring_formats():
     explanation, role = payload["data_quality"]["notes"]
     assert "2 rookie contracts" in explanation["message"]
     assert role["team"] == "KC" and "First Kicker" in role["message"]
+    assert role["retrieved_at"] == NOW.isoformat()
     for rows in payload["scoring"].values():
         assert [row["player_id"] for row in rows if row["team"] == "KC"] == ["KC", "backup"]
     upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(hours=5))

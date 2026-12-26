@@ -972,7 +972,11 @@ def refresh_upcoming_week_cache() -> dict | None:
         )
         source_times["depth"] = datetime.now(UTC).isoformat()
         kicker_guidance = kicker_roles.resolve_kicker_roles(
-            roster, season=season, week=week, team_id_to_code=team_id_to_code
+            roster,
+            season=season,
+            week=week,
+            team_id_to_code=team_id_to_code,
+            schedule_rows=sched_rows,
         )
         if kicker_guidance:
             source_times["kicker_roles"] = datetime.now(UTC).isoformat()

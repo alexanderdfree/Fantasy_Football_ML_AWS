@@ -7,6 +7,18 @@ from src.data.team_depth import TeamDepthChart
 from src.prediction import kicker_roles
 
 pytestmark = pytest.mark.unit
+_SCHEDULE = pd.DataFrame(
+    [
+        dict(
+            season=2026,
+            week=16,
+            game_type="REG",
+            away_team="SF",
+            home_team="KC",
+            kickoff="2026-12-27T21:25Z",
+        )
+    ]
+)
 
 
 @pytest.fixture
@@ -37,7 +49,11 @@ def _athlete(espn_id="15683", rank=1, season=2026):
 
 def _resolve(roster):
     return kicker_roles.resolve_kicker_roles(
-        roster, season=2026, week=16, team_id_to_code={"12": "KC", "25": "SF"}
+        roster,
+        season=2026,
+        week=16,
+        team_id_to_code={"12": "KC", "25": "SF"},
+        schedule_rows=_SCHEDULE,
     )
 
 
@@ -51,8 +67,9 @@ def sources(monkeypatch):
     )
     athletes = [_athlete("3055899", 2), _athlete()]
 
-    def club(team, *, season, week):
+    def club(team, *, season, week, schedule_rows):
         assert (team, season, week) == ("KC", 2026, 16)
+        assert schedule_rows is _SCHEDULE
         return chart
 
     def espn(season, teams):

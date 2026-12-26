@@ -252,6 +252,7 @@ def retirement(monkeypatch):
                 )
             ]
         ),
+        move_season=2023,
         move=dict(
             date="2023-08-10",
             transaction_type="reserve-list",
@@ -267,7 +268,7 @@ def retirement(monkeypatch):
     )
 
     def moves(season):
-        if season == 2023:
+        if season == data.move_season:
             return pd.DataFrame([data.move, *data.other_moves]).assign(season=season)
         return pd.DataFrame([data.move]).assign(
             season=season, date=f"{season}-08-10", gsis_id="other", esb_id="other"
@@ -316,10 +317,28 @@ def test_confirmed_retirement_is_audited_without_adding_a_projection(retirement)
     (evidence,) = meta["verified_exclusions"]
     assert evidence["status"] == "RET"
     assert evidence["transaction_date"] == "2023-08-10"
-    assert evidence["transaction_seasons"] == [2023, 2024, 2025, 2026]
+    assert evidence["transaction_seasons"] == [2022, 2023, 2024, 2025, 2026]
     assert evidence["roster_url"] == "https://www.nfl.com/teams/detroit-lions/roster"
     for key in ("content_id", "player_sha256", "transactions_sha256", "roster_sha256"):
         assert len(evidence[key]) == 64
+
+
+@pytest.mark.parametrize("date", ["2025-12-20", "2026-01-12"])
+def test_retirement_in_final_playing_season_uses_league_year(retirement, date):
+    retirement.players["last_season"] = retirement.move_season = 2025
+    retirement.move["date"] = date
+    (evidence,) = retirement_result(retirement)["verified_exclusions"]
+    assert evidence["transaction_seasons"] == [2025, 2026]
+    assert evidence["transaction_season"] == 2025
+    assert evidence["transaction_date"] == date
+
+
+def test_current_league_year_retirement_preserves_weekly_warning(retirement):
+    retirement.move_season = 2026
+    retirement.move["date"] = "2026-08-10"
+    meta = retirement_result(retirement)
+    assert meta["verified_exclusions"] == []
+    assert meta["unresolved_players"][0]["reason"] == "missing_weekly_identity"
 
 
 @pytest.mark.parametrize(

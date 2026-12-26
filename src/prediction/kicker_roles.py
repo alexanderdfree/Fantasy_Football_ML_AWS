@@ -51,7 +51,12 @@ def _espn_first(team: str, team_id: str, season: int) -> str | None:
 
 
 def resolve_kicker_roles(
-    roster: pd.DataFrame, *, season: int, week: int, team_id_to_code: dict[str, str]
+    roster: pd.DataFrame,
+    *,
+    season: int,
+    week: int,
+    team_id_to_code: dict[str, str],
+    schedule_rows: pd.DataFrame,
 ) -> dict[str, dict]:
     """Describe multiple-K teams after Out and game-day inactive exclusions.
 
@@ -87,7 +92,7 @@ def resolve_kicker_roles(
         ):
             result["reason"] = "ambiguous_roster"
             continue
-        chart = fetch_team_depth(team, season=season, week=week)
+        chart = fetch_team_depth(team, season=season, week=week, schedule_rows=schedule_rows)
         listed = chart.ranks.get("K", []) if chart else []
         first = [name_key(name) for rank, name in listed if rank == 1]
         if (

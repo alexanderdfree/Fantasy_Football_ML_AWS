@@ -222,14 +222,14 @@ test("game-day notes show pending conditions, eligibility and safe sources on mo
     };
     const kicker = {
         source: "kicker_role", team: "KC", message: "KC lists Tucker first. Both kickers remain eligible.",
-        source_url: "https://www.chiefs.com/team/depth-chart",
+        source_url: "https://www.chiefs.com/team/depth-chart", retrieved_at: new Date().toISOString(),
     };
     await page.route("**/api/upcoming_week", route => route.fulfill({ json: {
         available: true, week_label: "Week 16 · 2026", generated_at: new Date().toISOString(),
         scoring: fixtures.snapshot.scoring, source_status: { weather: [{ game_id: "dal", weather: "unavailable" }] },
         data_quality: { status: "degraded", issues: [weather], notes: [
             kicker, { source: "contracts", message: "First-year signings are deferred." },
-            { source: "kicker_role", team: "NYG", message: "NYG lineup pending.", source_url: "javascript:alert(1)" },
+            { source: "kicker_role", team: "NYG", message: "NYG lineup pending.", source_url: "javascript:alert(1)", retrieved_at: kicker.retrieved_at },
         ] },
     } }));
     await page.goto("/");
@@ -275,18 +275,20 @@ test("kickoff removes a selected team without hiding the remaining slate", async
     await expect(page.locator('#homepage-body [data-player-id="fixture-QB"]')).toBeVisible();
 });
 
-test("offline kickoff clears the last kicker filter and expires the slate without another fetch", async ({ page }) => {
+test("offline kickoff expires chart guidance, clears the last kicker filter and expires the slate", async ({ page }) => {
     await page.setViewportSize({ width: 1800, height: 960 });
     await localAPI(page);
     const generated = "2026-12-26T21:29:45Z";
-    await page.clock.install({ time: new Date(generated) });
+    await page.clock.install({ time: new Date("2026-12-26T21:28:45Z") });
+    await page.clock.pauseAt(new Date(generated));
     const player = (position, team) => ({ ...fixtures.snapshot.scoring.ppr.find(p => p.position === position), team });
     let offline = false;
     await page.route("**/api/upcoming_week", route => offline ? route.abort() : route.fulfill({ json: {
         available: true, week_label: "Week 16 · 2026", generated_at: generated,
         positions: ["K", "QB"], scoring: { ppr: [player("K", "CIN"), player("QB", "DAL")] },
         data_quality: { status: "complete", issues: [], notes: [
-            { source: "kicker_role", team: "CIN", message: "CIN has two eligible kickers." },
+            { source: "kicker_role", team: "CIN", message: "CIN lists Smith first at kicker.",
+                retrieved_at: "2026-12-26T17:29:55.000000+00:00", source_url: "https://www.bengals.com/team/depth-chart" },
         ] },
         games: [
             { home_team: "CIN", away_team: "IND", kickoff: "2026-12-26T21:30Z" },
@@ -299,11 +301,17 @@ test("offline kickoff clears the last kicker filter and expires the slate withou
     offline = true;
     await page.getByRole("button", { name: "Refresh" }).click();
     await expect(page.locator(".degraded-banner")).toContainText("Showing the last available projections");
-    await expect(page.locator("#homepage-banner")).toContainText("CIN has two eligible kickers.");
+    await expect(page.locator("#homepage-banner")).toContainText("CIN lists Smith first at kicker.");
+    await expect(page.getByRole("link", { name: "bengals.com" })).toBeVisible();
     await expect(page.locator('#homepage-body [data-player-id="fixture-K"]')).toBeVisible();
-    await page.clock.fastForward(15000);
+    await page.clock.fastForward(11000);
+    await expect(page.locator("#homepage-banner")).not.toContainText("Smith");
+    await expect(page.getByRole("link", { name: "bengals.com" })).toHaveCount(0);
+    await expect(page.locator(".degraded-banner")).toContainText("Multiple kickers are eligible for CIN. The starting role is uncertain.");
+    await expect(page.locator('#homepage-body [data-player-id="fixture-K"]')).toBeVisible();
+    await page.clock.fastForward(4000);
     await expect(kicker).toBeDisabled();
-    await expect(page.locator("#homepage-banner")).not.toContainText("CIN has two eligible kickers.");
+    await expect(page.locator(".degraded-banner")).not.toContainText("Multiple kickers");
     await expect(page.locator('#homepage-body [data-player-id="fixture-K"]')).toHaveCount(0);
     await expect(page.locator('#homepage-body [data-player-id="fixture-QB"]')).toBeVisible();
     await page.clock.fastForward(10000);

@@ -33,9 +33,20 @@ struct UpcomingWeek: Codable, Sendable {
     }
 
     struct Quality: Codable, Sendable {
-        struct Issue: Codable, Sendable { let message: String? }
+        struct Issue: Codable, Sendable {
+            let source: String?
+            let kind: String?
+            let team: String?
+            let message: String?
+            let retrievedAt: String?
+            enum CodingKeys: String, CodingKey {
+                case source, kind, team, message
+                case retrievedAt = "retrieved_at"
+            }
+        }
         let status: String?
         let issues: [Issue]?
+        let notes: [Issue]?
     }
 
     struct SourceStatus: Codable, Sendable {
@@ -109,13 +120,32 @@ struct UpcomingWeek: Codable, Sendable {
             messages.append("Projection freshness could not be verified.")
         }
         guard available == true else { return messages }
+        let started = startedTeams.union(gameday?.startedTeams ?? [])
         if dataQuality?.status == "degraded" {
-            let issues = dataQuality?.issues?.compactMap(\.message) ?? []
-            messages += issues.isEmpty ? ["Some source data is missing or incomplete."] : issues
+            let issues = dataQuality?.issues ?? []
+            if !issues.contains(where: { $0.message != nil }) {
+                messages.append("Some source data is missing or incomplete.")
+            }
+            for issue in issues {
+                if issue.source == "weather", issue.kind == "pending",
+                   let team = issue.team, started.contains(team) { continue }
+                if let message = issue.message { messages.append(message) }
+            }
         } else if dataQuality?.status != "complete" {
             messages.append("Source coverage has not been verified for this update.")
         }
-        let teams = (sourceStatus?.missingKickerTeams ?? []).filter { !startedTeams.contains($0) }
+        // A retained response can outlive the club chart's four-hour window.
+        for note in dataQuality?.notes ?? [] where note.source == "kicker_role" {
+            guard let team = note.team, !started.contains(team) else { continue }
+            if let observed = Fmt.kickoffDate(note.retrievedAt),
+               (-300...14_400).contains(now.timeIntervalSince(observed)),
+               let message = note.message, !message.isEmpty {
+                messages.append(message)
+            } else {
+                messages.append("Multiple kickers are eligible for \(team). The starting role is uncertain.")
+            }
+        }
+        let teams = (sourceStatus?.missingKickerTeams ?? []).filter { !started.contains($0) }
         if !teams.isEmpty {
             messages.append("No active kicker available for \(teams.joined(separator: ", ")).")
         }

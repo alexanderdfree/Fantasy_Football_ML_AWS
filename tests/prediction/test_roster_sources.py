@@ -149,6 +149,7 @@ def league(monkeypatch):
         rosters=rosters,
         report=report,
         crosswalk=crosswalk,
+        weekly=weekly,
         names=names,
     )
 
@@ -364,6 +365,9 @@ def test_inactive_starter_remains_in_evidence_only(league, monkeypatch):
 
 
 def test_team_depth_capture_replays_without_live_fetch(league, monkeypatch):
+    league.rosters["2"]["athletes"][0]["items"][0]["position"]["abbreviation"] = "TE"
+    next(row for row in league.weekly if row["espn_id"] == "20")["position"] = "TE"
+
     def fetch(url):
         if url.endswith("/2026/teams/2/depthcharts"):
             starter = {"rank": 1, "athlete": {"$ref": "/athletes/999"}}
@@ -375,7 +379,7 @@ def test_team_depth_capture_replays_without_live_fetch(league, monkeypatch):
         return_value=team_depth.TeamDepthChart(
             "https://www.atlantafalcons.com/team/depth-chart",
             league.now.isoformat(),
-            {"QB": [(4, "Name 20")]},
+            {"TE": [(4, "Name 20")]},
             "2026 depth chart",
             2026,
         )
@@ -388,7 +392,7 @@ def test_team_depth_capture_replays_without_live_fetch(league, monkeypatch):
     loaded = _read_forecast(league, monkeypatch, tables, metadata)
     club_fetch.assert_called_once_with("ATL", season=2026, week=1)
     assert loaded.ranks == {"p20": 3.0}
-    assert loaded.observed_depth["ATL", "QB", "p20"] == 3.0
+    assert loaded.observed_depth["ATL", "TE", "p20"] == 3.0
     assert loaded.depth_metadata["team_chart_ranks"][0]["rank"] == 4
     assert loaded.depth_metadata["missing_players"] == 0
 

@@ -129,7 +129,7 @@ export function NextWeekView({ scoring, search, onPlayer }) {
             return { ...previous, team: "ALL" };
         });
     }, [state, allRows]);
-    const { notes, weatherIncomplete } = projectionNotes(data);
+    const { notes, weatherIncomplete, roleWarning } = projectionNotes(data);
 
     // Publication schedules vary. Keep each expert column available only
     // when this update carries at least one forecast for it.
@@ -171,11 +171,12 @@ export function NextWeekView({ scoring, search, onPlayer }) {
                 </div>
             )}
 
-            {(problem || freshnessNotice || coverageNotice) && (
+            {(problem || freshnessNotice || coverageNotice || roleWarning) && (
                 <div className="degraded-banner" role="status" aria-live="polite">
                     {problem && <div>{problem}{state === "ready" && !allStarted && " Showing the last available projections. Kickoffs and inactive lists may have changed."}</div>}
                     {freshnessNotice && <div>{freshnessNotice}</div>}
                     {coverageNotice && <div>{coverageNotice}</div>}
+                    {roleWarning && <div>{roleWarning}</div>}
                 </div>
             )}
             {state === "ready" && !allStarted && <ExpertCoverage experts={data.sources?.experts} scoring={scoring} />}

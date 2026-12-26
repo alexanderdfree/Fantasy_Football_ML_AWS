@@ -353,16 +353,24 @@ def fetch_verified_roof(game: dict, *, metadata: dict | None = None) -> dict | N
                 if slug
                 else []
             )
+        # Finish discovery before accepting a decision or publishing a pending
+        # event link. A second matching page or a failed read invalidates it.
+        match = None
         for url in urls:
             html = _read_html(url)
             fields = _roof_fields(html, game, team_names)
             if fields is None:
                 continue
+            if match is not None:
+                raise ValueError("Multiple official pages match the projected game")
+            match = (url, html, fields, datetime.now(UTC).isoformat())
+        if match is not None:
+            url, html, fields, retrieved_at = match
             evidence = {
                 "provider": provider,
                 "url": url,
                 "source_html_sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
-                "retrieved_at": datetime.now(UTC).isoformat(),
+                "retrieved_at": retrieved_at,
                 "effective_event": {
                     "season": int(game["season"]),
                     "week": int(game["week"]),
@@ -379,7 +387,8 @@ def fetch_verified_roof(game: dict, *, metadata: dict | None = None) -> dict | N
                     "roof": roof,
                     "value_kind": "official_game_roof_announcement",
                 }
-            if not fields:
+            # An unparsed sibling could also contain a roof statement.
+            if not fields and len(urls) == 1:
                 pending = evidence
     except Exception as exc:  # real source boundary; unknown remains unknown
         print(f"[roof_reports] {game.get('home_team')} announcement unavailable: {exc!r}")
