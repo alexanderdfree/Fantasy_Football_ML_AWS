@@ -7,18 +7,20 @@ No actuals, model predictions, or training features enter this artifact.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from datetime import UTC, datetime
 
 import pandas as pd
 
-from src.config import POSITIONS, TEST_SEASONS
+from src.config import POSITIONS, ROLLING_ORIGIN_TEST_SEASONS, TEST_SEASONS
 from src.data.espn_projections import load_espn_with_gsis_id
 from src.data.expert_sources import load_sleeper_with_gsis_id, project_expert_comparison
 from src.shared.evaluation_cohorts import (
     KEYS,
     REFERENCE_FILENAME,
     REFERENCE_VERSION,
+    reference_coverage,
     reference_path,
     regular_season_rows,
 )
@@ -110,10 +112,29 @@ def write_reference(seasons, *, upload=False, rotowire_loader=None, espn_loader=
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seasons", nargs="+", type=int, default=TEST_SEASONS)
-    parser.add_argument("--upload", action="store_true")
+    parser.add_argument("--seasons", nargs="+", type=int)
+    parser.add_argument("--positions", nargs="+", choices=POSITIONS, help="Subset for preflight")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--upload", action="store_true")
+    mode.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Check local reference coverage without fetching or writing. Defaults to all rolling origins.",
+    )
     args = parser.parse_args()
-    frame = write_reference(args.seasons, upload=args.upload)
+    if args.preflight:
+        checks = [
+            reference_coverage(position, season)
+            for season in args.seasons or ROLLING_ORIGIN_TEST_SEASONS
+            for position in args.positions or POSITIONS
+        ]
+        print(json.dumps(checks, indent=2))
+        if any(check["status"] != "available" for check in checks):
+            raise SystemExit(1)
+        return
+    if args.positions:
+        parser.error("--positions requires --preflight")
+    frame = write_reference(args.seasons or TEST_SEASONS, upload=args.upload)
     print(f"Wrote {len(frame)} pregame reference rows to {reference_path()}")
 
 

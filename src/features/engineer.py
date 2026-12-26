@@ -10,9 +10,11 @@ from src.config import (
     ROLL_STATS,
     ROLLING_WINDOWS,
     SHARE_WINDOWS,
+    TRAIN_SEASONS,
     TREND_STATS,
 )
 from src.data.external_sources import EXTERNAL_PRIOR_STATS
+from src.data.identity import require_unique_games
 from src.features.roster_availability import weekly_roster_status
 from src.features.windows import GroupedHistory
 
@@ -64,7 +66,19 @@ def build_features(
     Upcoming QB rows (``_is_upcoming=True``) instead prefer the best available rank
     in ``qb_depth_chart_ranks`` and fall back to prior role when depth is unavailable.
     """
+    require_unique_games(df)
     df = df.sort_values(["player_id", "season", "week"]).reset_index(drop=True)
+
+    # Keep cross-season context outside the fit window. These are inputs to
+    # existing QB/RB features, not new columns in a model's allowlist. Preserve
+    # the legacy career baseline starting at the first trainable season.
+    career_keys = [df["player_id"], df["position"]]
+    first_season = df.groupby(career_keys)["season"].transform("min")
+    df["history_debut"] = df["season"].eq(first_season) & df["season"].gt(TRAIN_SEASONS[0])
+    carries = df["carries"].where(df["season"].ge(TRAIN_SEASONS[0]), 0).fillna(0)
+    df["history_carries"] = (
+        carries.groupby(career_keys).cumsum().groupby(career_keys).shift(1, fill_value=0)
+    )
 
     # ``stint_id`` (per-season, team-change-aware) is consumed by the
     # team-relative SHARE features (target/carry/air_yards share + the snap_pct
@@ -720,6 +734,7 @@ def build_game_history_arrays(
     if n == 0:
         return X_history, history_mask
 
+    require_unique_games(df)
     # Work with positional indices throughout. reset_index(drop=True) makes
     # sort_values(...).index yield caller row *positions* (0..n-1) rather than
     # caller-supplied labels, which fancy-indexes safely even if caller indices
@@ -1073,6 +1088,7 @@ def build_opp_defense_history_arrays(
     if n == 0 or opp_dim == 0 or len(opp_def_per_game) == 0:
         return X_opp, opp_mask
 
+    require_unique_games(opp_def_per_game, entity="opponent_team")
     # Pre-sort the lookup frame so per-(team, season) slices are already in
     # chronological order. One sort avoids an O(n·log n) cost per sample.
     lookup = opp_def_per_game.sort_values(["opponent_team", "season", "week"]).reset_index(

@@ -365,6 +365,17 @@ Resources:
             - Active
             - Effect: Allow
               Action:
+              - s3:PutObject
+              Resource:
+                Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/models/predictions_cache/forecast_archive/*
+              Condition:
+                StringEquals:
+                  s3:if-none-match: '*'
+            - Ref: AWS::NoValue
+          - Fn::If:
+            - Active
+            - Effect: Allow
+              Action:
               - ecs:RegisterTaskDefinition
               Resource: '*'
             - Ref: AWS::NoValue

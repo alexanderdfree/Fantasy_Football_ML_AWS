@@ -24,7 +24,7 @@ import copy
 import statistics
 from typing import Any
 
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import get_config
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -34,6 +34,7 @@ from src.tuning.ablation_runner import (
     fmt_mean_std,
     run_experiment,
 )
+from src.tuning.development import get_runner
 
 ABLATION_NAME = "attn_arch"
 

@@ -542,6 +542,8 @@ def fetch_slate(season: int, week: int) -> tuple[pd.DataFrame, pd.DataFrame]:
                 {
                     "recent_team": team,
                     "opponent_team": opp,
+                    "game_id": g["game_id"],
+                    "kickoff": g.get("kickoff"),
                     "is_home": 1 if side == "home" else 0,
                     # spread_line is home-perspective from ESPN; negate for the
                     # away team so each row carries its own team's spread, matching
@@ -696,7 +698,11 @@ def fetch_active_rosters(
 
 
 def fetch_depth_chart_ranks(
-    season: int, team_id_to_code: dict[str, str], *, id_map: dict[str, str] | None = None
+    season: int,
+    team_id_to_code: dict[str, str],
+    *,
+    id_map: dict[str, str] | None = None,
+    observed: dict[tuple[str, str, str], float] | None = None,
 ) -> dict[str, float]:
     """``{player_id: depth_chart_rank}`` from ESPN's live depth charts.
 
@@ -704,7 +710,9 @@ def fetch_depth_chart_ranks(
     slot by depth (1 = starter), clamp to nflverse's [1, 3] scale, and map
     espn_id -> gsis. Falls back to the prior season's chart per team when the
     requested season isn't posted yet (offseason). ``{}`` on total failure —
-    callers then keep the carry-forward / default behavior.
+    callers then keep the carry-forward / default behavior. When requested,
+    separately record only current-season team/position/GSIS observations for
+    pregame cohort selection. A model fallback cannot make a player a starter.
     """
     crosswalk = id_map if id_map is not None else espn_to_gsis_map()
     ranks: dict[str, float] = {}
@@ -718,10 +726,10 @@ def fetch_depth_chart_ranks(
                 continue
             entries = _parse_depthchart(payload)
             if entries:
-                return entries
-        return []
+                return team_id, yr, entries
+        return team_id, None, []
 
-    for entries in _fetch_teams(team_id_to_code, fetch_chart):
+    for team_id, yr, entries in _fetch_teams(team_id_to_code, fetch_chart):
         team_ranks: dict[str, float] = {}
         for e in entries:
             gsis = crosswalk.get(e["espn_id"])
@@ -729,6 +737,9 @@ def fetch_depth_chart_ranks(
                 continue
             depth = float(min(e["order"], _MAX_DEPTH_RANK))
             team_ranks[gsis] = min(team_ranks.get(gsis, depth), depth)
+            if observed is not None and yr == season:
+                key = (team_id_to_code[team_id], e["position"], gsis)
+                observed[key] = min(observed.get(key, depth), depth)
         ranks.update(team_ranks)
     return ranks
 
@@ -804,6 +815,27 @@ def _parse_fantasy_projections(payload: dict, season: int, week: int) -> list[di
     return out
 
 
+def _archive_projection_stats(
+    payload: dict, season: int, week: int, crosswalk: dict[str, str]
+) -> list[dict]:
+    """Preserve the raw components in this observation, including K and D/ST.
+
+    Reuse the historical decoder without a second fetch or cache read. The
+    decoder imports this module for ESPN ID normalization and request limits.
+    """
+    from src.data.espn_projections import _normalize_season
+
+    projections = _normalize_season(payload, season, week_filter=week)
+    athlete_ids = projections["espn_id"].map(crosswalk)
+    projections["player_id"] = athlete_ids.where(
+        projections["position"].ne("DST"), projections["espn_id"]
+    )
+    matched = projections.dropna(subset=["player_id"])
+    if matched.duplicated(["player_id", "position"]).any():
+        raise ValueError("Ambiguous ESPN projection identity after mapping")
+    return matched.drop(columns=["espn_id", "player_name"]).to_dict("records")
+
+
 def fetch_fantasy_projections(
     season: int, week: int, *, id_map: dict[str, str] | None = None
 ) -> pd.DataFrame:
@@ -815,7 +847,9 @@ def fetch_fantasy_projections(
     Columns: ``player_id, position, season, week, espn_ppr_total,
     espn_receptions``. PPR points are ESPN's own ``appliedTotal``;
     standard/half-PPR derive exactly by removing the reception weight (see
-    ``_STAT_ID_RECEPTIONS``). Empty frame on any failure — expert data is
+    ``_STAT_ID_RECEPTIONS``). The separate ``attrs["archive_stats"]`` carries
+    weekly projected components for prospective evaluation. Missing raw stats
+    do not invalidate a display total. Empty frame on fetch failure — expert data is
     optional, so the builder degrades to a null column exactly like the
     NFL.com/RotoWire boundaries.
     """
@@ -855,7 +889,13 @@ def fetch_fantasy_projections(
         )
     if unmapped:
         print(f"[espn_live] dropped {unmapped} fantasy-projection rows with no gsis mapping")
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    try:
+        frame.attrs["archive_stats"] = _archive_projection_stats(payload, season, week, crosswalk)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        print(f"[espn_live] raw weekly projections unavailable for archival: {exc!r}")
+        frame.attrs["archive_stats"] = []
+    return frame
 
 
 def _injury_features(records, season, week, id_map):

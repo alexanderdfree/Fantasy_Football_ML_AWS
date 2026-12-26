@@ -155,8 +155,21 @@ def test_public_cv_preserves_missing_context_until_each_real_fold(native_sources
 
 def test_lgbm_cv_prepares_deferred_k_context(native_sources, monkeypatch):
     from src.k.run_pipeline import CONFIG
+    from src.shared import position_data
     from src.tuning import tune_lgbm
 
+    raw, bound = position_data.native_frame_and_config("K", CONFIG)
+    start = raw[raw.season.eq(2019)]
+    short = raw[raw.season.eq(2020)].head(1).assign(player_id="short")
+    rows = pd.concat(
+        [*(start.assign(season=y) for y in range(2016, 2019)), raw, short], ignore_index=True
+    )
+
+    def provide(position, cfg, *, through):
+        assert position == "K" and through == 2021
+        return rows, bound
+
+    monkeypatch.setattr(position_data, "native_frame_and_config", provide)
     original = tune_lgbm._prepare_position_data
     seen = []
 
@@ -164,12 +177,19 @@ def test_lgbm_cv_prepares_deferred_k_context(native_sources, monkeypatch):
         missing = train.season.eq(2019) & train.week.eq(1)
         assert train.loc[missing, CONTEXT].isna().all().all()
         prepared = original(position, cfg, train, val, *args, **kwargs)
-        seen.append(prepared)
+        year = int(prepared.test.season.iloc[0])
+        assert prepared.test.player_id.eq("short").sum() == int(year == 2020)
+        assert prepared.val.player_id.eq("short").sum() == int(year == 2021)
+        assert train.season.max() == year - 2
+        assert val.season.eq(year - 1).all()
+        assert not prepared.train.player_id.eq("short").any()
+        seen.append(year)
         return prepared
 
     monkeypatch.setattr(tune_lgbm, "_prepare_position_data", inspect)
     folds, _ = tune_lgbm._prepare_cv_folds("K", CONFIG)
     assert len(folds) == len(seen) == 4
+    assert seen == [2018, 2019, 2020, 2021]
 
 
 def test_default_loader_preserves_its_existing_fill_and_optional_deferral(native_sources):

@@ -2,7 +2,51 @@
 
 **Status:** Accepted
 
-**Decision.** Split by season, not by random row. Train on 2013–2023 (2012 is loaded only for prior-season/rolling context, not trained on), validate on 2024, hold out 2025 for test.
+**Decision.** Split by complete regular seasons. The single regression benchmark fits 2013–2023, validates on 2024 and scores 2025. K starts in the post-PAT-rule era in 2015. The 2012 observations provide history only. Model decisions use the staged walk-forward procedure below. Prior experiments have already exposed 2024 and 2025 outcomes to developers.
+
+## Model selection and deployment
+
+| Scored year T | Expanding fit ends | Select checkpoints and trees | Role |
+|---|---|---|---|
+| 2022 | 2020 | 2021 | Development |
+| 2023 | 2021 | 2022 | Development |
+| 2024 | 2022 | 2023 | Retrospective confirmation |
+| 2025 | 2023 | 2024 | Retrospective confirmation and regression check |
+
+For each origin, use the earlier years through T−2 for inner search. Assign
+whole periods before applying eligibility rules and estimating transforms.
+Keep all prior games for historical features, apply minimum game counts only
+to fit rows, and score all observed games with available truth. A returning
+player may appear in multiple seasons. Record cold starts separately. An
+observed prior game can inform a later forecast without an artificial gap.
+Require unique player-weeks before using previous-row operations.
+
+Ordinary A/B screens and tuning use the development origins. A configuration
+chosen after seeing later seasons can be replayed to study robustness. Such a
+replay does not establish what an earlier search would have chosen. The
+[season campaign](../../src/tuning/season_campaign.py) freezes one procedure
+and its data, code, served models, scoring and seeds before two-year confirmation.
+Apply it unchanged at both origins. Analyze paired errors by seed and season
+and give the seasons equal weight. PPR RMSE is the primary comparison measure.
+MAE, bias, lineup regret, forecast coverage and protected cohorts remain visible.
+Existing repair and expert-verdict requirements continue to apply.
+
+Treat final refitting as an experiment. Freeze Ridge alphas, LightGBM tree
+counts and neural epoch budgets, initialize fresh models, then include T−1
+in the fit. No validation or stopping decision may read T. The bounded arm
+uses six complete fitting seasons at each step, with older history retained.
+The optional forward build has no scoring partition. It saves separate model
+bundles, with fit years and validation cutoff, outside historical model paths.
+Only the offline upcoming builder can opt into that generation.
+
+From 2026, use archived live forecasts made before each game's cutoff for
+prospective evidence. Only the periods actually archived for a previously
+fixed policy qualify. Reserve 2027 as the first full prospective season under
+this plan. No historical reconstruction can fill missing publications.
+See [the operating commands](../../SETUP.md#compare-training-policies) and
+[the comparison rules](0024-fair-comparison-and-evaluation-cohorts.md).
+
+## Original rationale
 
 **Context.** Weekly fantasy data is a time series with heavy week-over-week autocorrelation within a player (rolling features by construction). A random train/test split would leak week W+1's rolling stats into week W's label.
 
@@ -32,6 +76,8 @@ six-game filter. Validation/test retain every observed game.
 **References.** [src/data/split.py:6-37](../../src/data/split.py), season constants in [src/config.py](../../src/config.py). Knowledge cutoff to 2012 landed in commit `f400a5c`.
 
 ## Changelog
+
+- **2026-12-26** — Make 2022–23 the development origins and 2024–25 retrospective confirmation. Separate training eligibility from evaluation, isolate inner preprocessing, and add fixed-budget refits and prospective evaluation. The earlier single-split and three-origin entries below describe their original scope.
 
 - **2026-09-10** — Recover missing participation identities, exclude invalid
   identifiers before joins, expose absent source coverage, and align K's

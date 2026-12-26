@@ -112,6 +112,20 @@ def test_conflicting_pfr_crosswalk_cannot_reintroduce_wrong_id_via_espn():
     assert bridge_snap_counts(snaps, ids, roster, pd.DataFrame()).gsis_id.iloc[0] == "00-0031830"
 
 
+@pytest.mark.parametrize("fetch", ["load_ff_opportunity", "load_qbr_weekly", "load_contracts"])
+def test_duplicate_enrichment_keys_cannot_multiply_player_weeks(tmp_path, monkeypatch, fetch):
+    from src.data import loader
+    from tests.test_data_loader import _mock_all_nfl_helpers
+
+    _mock_all_nfl_helpers(monkeypatch)
+    duplicate = pd.DataFrame({"player_id": ["P00", "P00"], "season": 2023})
+    if fetch != "load_contracts":
+        duplicate["week"] = 1
+    monkeypatch.setattr(loader, fetch, lambda seasons, cache_dir: duplicate)
+    with pytest.raises(pd.errors.MergeError):
+        loader.load_raw_data([2023], cache_dir=str(tmp_path))
+
+
 def test_partial_metadata_cannot_resolve_an_ambiguous_roster_name():
     snaps = pd.DataFrame(
         {

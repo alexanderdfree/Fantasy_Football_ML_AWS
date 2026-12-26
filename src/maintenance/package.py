@@ -20,6 +20,7 @@ CONTROL_FILES = (
     "src/artifacts/storage.py",
     "src/artifacts/serving_snapshot.py",
     "src/artifacts/deployment.py",
+    "src/artifacts/forecast_archive.py",
     "src/scripts/__init__.py",
     "src/scripts/advance_data_release.py",
     "src/scripts/wait_data_release.py",

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from src.tuning import aggregate_results
+from src.tuning.tune_nn_storage import nn_protocol, resolve_batch_storage_versions
 
 pytestmark = pytest.mark.unit
 
@@ -23,6 +25,7 @@ def _write_pos_result(tmp_path, pos, val_loss, d_model, n_heads, lr):
         pos: {
             "best_trial": 0,
             "best_val_loss": val_loss,
+            "storage_version": "scheduler_v2",
             "best_params": {
                 "attn_d_model": d_model,
                 "attn_n_heads": n_heads,
@@ -45,6 +48,13 @@ def test_merge_results_combines_multiple_positions(tmp_path):
     assert set(merged) == {"QB", "RB"}
     assert merged["QB"]["best_val_loss"] == 100.5
     assert merged["RB"]["best_params"]["attn_d_model"] == 24
+
+
+def test_position_file_cannot_supply_a_missing_position(tmp_path):
+    path = tmp_path / "tune_nn_qb_results.json"
+    path.write_text(json.dumps({"QB": {}, "K": {}}))
+    with pytest.raises(ValueError, match="exactly one tuning result"):
+        aggregate_results._merge_results([str(path)])
 
 
 def test_merge_results_skips_non_dict_payloads(tmp_path, capsys):
@@ -218,6 +228,8 @@ def test_main_writes_merged_and_summary(tmp_path, monkeypatch):
             "QB",
             "RB",
             "--no-s3",
+            "--search-space-version",
+            "scheduler_v2",
             "--local-dir",
             str(tmp_path),
             "--output",
@@ -236,3 +248,97 @@ def test_main_writes_merged_and_summary(tmp_path, monkeypatch):
     text = summary.read_text()
     assert "| QB |" in text
     assert "| RB |" in text
+
+
+def _development_result(pos, origin=2023, release="a" * 64):
+    protocol = nn_protocol(origin, release, 42, 0 if pos in {"K", "DST"} else 24)
+    return {
+        pos: {
+            "search_protocol": protocol,
+            "storage_version": resolve_batch_storage_versions(
+                [pos], release=release, origin=origin
+            )[pos],
+            "objective_metric": "fantasy_rmse_ppr",
+            "scoring_format": "ppr",
+            "best_validation_rmse": 1.0,
+        }
+    }
+
+
+def test_batch_origin_needs_release_or_dispatch_before_download(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.delenv("FF_DATA_RELEASE", raising=False)
+    monkeypatch.delenv("FF_TUNE_RUN_ID", raising=False)
+    monkeypatch.setattr(
+        "sys.argv", ["aggregate_results", "--batch-cuda-graph", "true", "--origin", "2022"]
+    )
+    with (
+        patch.object(aggregate_results, "_download_from_s3") as download,
+        pytest.raises(SystemExit),
+    ):
+        aggregate_results.main()
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind", ["legacy", "wrong_year", "wrong_release", "wrong_recipe", "stale_version"]
+)
+def test_collection_rejects_uniform_but_incompatible_results(tmp_path, monkeypatch, kind):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FF_DATA_RELEASE", "a" * 64)
+    for pos in ("QB", "WR"):
+        result = _development_result(pos)
+        entry = result[pos]
+        if kind == "legacy":
+            del entry["search_protocol"]
+        elif kind == "wrong_year":
+            result = _development_result(pos, origin=2022)
+        elif kind == "wrong_release":
+            result = _development_result(pos, release="b" * 64)
+        elif kind == "wrong_recipe":
+            entry["search_protocol"]["validation_seasons"] = [2024]
+        else:
+            entry["storage_version"] = "scheduler_v2"
+        (tmp_path / f"tune_nn_{pos.lower()}_results.json").write_text(json.dumps(result))
+    monkeypatch.setattr(
+        "sys.argv", ["aggregate_results", "--no-s3", "--positions", "QB", "WR", "--origin", "2023"]
+    )
+    with pytest.raises(ValueError):
+        aggregate_results.main()
+    assert not (tmp_path / "tune_nn_results.json").exists()
+
+
+def test_workflow_retries_preserve_only_same_dispatch_successes(tmp_path, monkeypatch):
+    import yaml
+    from botocore.exceptions import ClientError
+
+    workflow = Path(__file__).resolve().parents[2] / ".github/workflows/retune-nn-batch.yml"
+    assert yaml.safe_load(workflow.read_text())["env"]["FF_TUNE_RUN_ID"] == "${{ github.run_id }}"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FF_DATA_RELEASE", raising=False)
+    monkeypatch.setenv("FF_TUNE_RUN_ID", "123")
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setattr(
+        "sys.argv", ["aggregate_results", "--batch-cuda-graph", "true", "--positions", "QB", "K"]
+    )
+    files = {
+        "tune_nn/runs/123/qb/results.json": _development_result("QB"),
+        "tune_nn/runs/122/k/results.json": _development_result("K"),
+    }
+
+    def download(bucket, key, path):
+        if key not in files:
+            raise ClientError({"Error": {"Code": "404"}}, "GetObject")
+        Path(path).write_text(json.dumps(files[key]))
+
+    with patch("boto3.client") as s3:
+        s3.return_value.download_file.side_effect = download
+        with pytest.raises(ValueError, match="Incomplete"):
+            aggregate_results.main()
+        files["tune_nn/runs/123/k/results.json"] = _development_result("K")
+        aggregate_results.main()
+        result = tmp_path / "tune_nn_results.json"
+        assert set(json.loads(result.read_text())) == {"QB", "K"}
+        result.unlink()
+        aggregate_results.main()
+        assert set(json.loads(result.read_text())) == {"QB", "K"}

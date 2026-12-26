@@ -45,7 +45,8 @@ from src.batch.launch import (  # noqa: E402
     resolve_launch_binding,
     submit_positions,
 )
-from src.tuning.launch_tune import wait_for_positions
+from src.tuning.development import SEASON_ENV, development_season  # noqa: E402
+from src.tuning.launch_tune import check_screen_protocol, wait_for_positions
 
 DEFAULT_SEEDS = "42,43,44"
 # 3 seeds x 3 schedulers = 9 full pipeline runs/position (no LightGBM). On
@@ -85,6 +86,7 @@ def submit_ablate_job(
         containerOverrides={
             "command": command,
             "environment": [
+                {"name": SEASON_ENV, "value": str(development_season())},
                 {"name": "S3_BUCKET", "value": bucket},
                 {"name": "S3_DATA_PREFIX", "value": "data"},
                 *data_release_environment(),
@@ -168,6 +170,7 @@ def main():
     batch_client = boto3.client("batch", region_name=AWS_REGION)
     s3 = boto3.client("s3", region_name=AWS_REGION)
     binding = resolve_launch_binding(batch_client, s3, positions, gpu_only=True)
+    check_screen_protocol(binding["image_sha"])
     pin_data_release(s3, source_ref=binding["image_sha"])
     print(f"Submitting {len(positions)} scheduler-type ablation jobs: {positions}")
     job_ids, submit_failures = submit_positions(

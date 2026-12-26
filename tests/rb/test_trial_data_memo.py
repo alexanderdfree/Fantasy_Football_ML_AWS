@@ -157,20 +157,22 @@ def test_prepared_memo_skips_split_reads_and_stat_guard_invalidates(
     with tempfile.TemporaryDirectory() as tmp:
         _run_in_tmp(cfg, tmp)  # train_df=None -> disk path
     assert read_calls["n"] == 3
-    assert prepare_calls["n"] == 1
+    # One outer fit plus one independent preparation per chronological fold.
+    expected = 1 + cfg["ridge_cv_folds"]
+    assert prepare_calls["n"] == expected
     assert ("prepared", "RB") in memo
 
     with tempfile.TemporaryDirectory() as tmp:
         _run_in_tmp(_tiny_attn_config(memo), tmp)
     assert read_calls["n"] == 3  # no re-read
-    assert prepare_calls["n"] == 1  # no re-prepare
+    assert prepare_calls["n"] == expected  # no re-prepare
 
     # Stat guard: rewriting a split file invalidates the memo entry.
     train_df.loc[:, ~train_df.columns.duplicated()].to_parquet(splits_dir / "train.parquet")
     with tempfile.TemporaryDirectory() as tmp:
         _run_in_tmp(_tiny_attn_config(memo), tmp)
     assert read_calls["n"] == 6
-    assert prepare_calls["n"] == 2
+    assert prepare_calls["n"] == 2 * expected
 
 
 @pytest.mark.unit
@@ -269,6 +271,8 @@ def test_prepared_memo_invalidates_recipe_and_honors_disable(monkeypatch, change
         pass
 
     class Prepared:
+        data_id = "prepared-fixture"
+
         @property
         def feature_columns(self):
             raise PreparedBoundary

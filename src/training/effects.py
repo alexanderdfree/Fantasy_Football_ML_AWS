@@ -39,6 +39,7 @@ def save_artifacts(output_dir, position, cfg, prepared, models, scalers, attenti
         models,
         prepared.train,
         attention_features=attention_features,
+        validation_frame=prepared.val,
     )
 
 

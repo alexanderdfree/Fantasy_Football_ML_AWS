@@ -238,10 +238,11 @@ def _write_tiny_splits(data_dir):
     splits = data_dir / "splits"
     splits.mkdir(parents=True)
     df = pd.DataFrame(
-        {"season": [2020, 2021, 2022], "season_type": ["REG", "REG", "REG"], "x": [1.0, 2.0, 3.0]}
+        {"season": [2020, 2021, 2022, 2023], "season_type": ["REG"] * 4, "x": [1.0, 2.0, 3.0, 4.0]}
     )
-    for name in ("train", "val", "test"):
-        df.to_parquet(splits / f"{name}.parquet")
+    # Validation and test files deliberately absent. Both request paths must
+    # construct their development origin from the training partition alone.
+    df.to_parquet(splits / "train.parquet")
 
 
 def test_run_cell_isolates_outputs_and_restores_cwd(tmp_path, monkeypatch):
@@ -304,10 +305,10 @@ def test_run_cell_threads_injected_frames(tmp_path, monkeypatch):
         run_fn=stub_run,
     )
     assert "season_recency" in seen["cols"]  # injection threaded into run()
-    assert seen["n"] == 3  # REG rows loaded via the symlinked splits
+    assert seen["n"] == 2  # Only 2020/21 train in the 2023 development origin.
 
 
-def test_run_cell_no_injector_passes_none(tmp_path, monkeypatch):
+def test_run_cell_no_injector_passes_development_seasons(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     _write_tiny_splits(data_dir)
     monkeypatch.chdir(tmp_path)
@@ -324,26 +325,26 @@ def test_run_cell_no_injector_passes_none(tmp_path, monkeypatch):
         data_dir=str(data_dir),
         run_fn=stub_run,
     )
-    assert seen["frames"] == (None, None, None)  # run() loads internally
+    assert [f.season.tolist() for f in seen["frames"]] == [[2020, 2021], [2022], [2023]]
 
 
 @pytest.mark.parametrize("position", ["K", "DST"])
 def test_run_cell_uses_native_runner_without_injecting_frames(position, tmp_path, monkeypatch):
-    frames = (object(), object(), object())
+    source = pd.DataFrame({"season": [2021, 2022, 2023], "season_type": ["REG"] * 3})
     calls = []
 
-    def provide(pos, cfg, *, cross_validation):
-        assert pos == position and not cross_validation
+    def provide(pos, cfg, *, through):
+        assert pos == position and through == 2023
         assert cfg["nn_dropout"] == 0.0
-        return frames, cfg
+        return source, cfg
 
     def train(pos, cfg, train, val, test, seed, *, context):
-        assert (train, val, test) == frames
+        assert [frame.season.tolist() for frame in (train, val, test)] == [[2021], [2022], [2023]]
         assert context.seed == seed == 9 and context.reuse_results
         calls.append(pos)
         return _fake_result()
 
-    monkeypatch.setattr("src.shared.position_data.provide_native_dataset", provide)
+    monkeypatch.setattr("src.shared.position_data.native_frame_and_config", provide)
     monkeypatch.setattr("src.shared.pipeline.run_pipeline", train)
     cell = Cell(position, "v", 9)
     variant = Variant("v", cfg_mutator=lambda c: {**c, "nn_dropout": 0.0})
@@ -710,6 +711,7 @@ def test_run_group_stacked_contract(tmp_path, monkeypatch):
     monkeypatch.delenv("FF_NN_NORM", raising=False)
 
     group = H.Group("RB", "v", (42, 123))
+    _write_tiny_splits(tmp_path)
     cwd = os.getcwd()
     results = H.run_group_stacked(
         group,
@@ -722,10 +724,13 @@ def test_run_group_stacked_contract(tmp_path, monkeypatch):
     assert os.getcwd() == cwd
     assert "FF_NN_NORM" not in os.environ  # ensemble env restored
 
-    # Phase A: exactly one real run, seed=seeds[0], attention disabled, no frames.
-    assert seen["runs"] == [(None, 42, False)]
-    # Capture got the variant cfg with attention still enabled and no frames.
-    assert seen["captures"] == [("RB", (42, 123), True, None)]
+    ((train, seed, attention),) = seen["runs"]
+    assert (seed, attention) == (42, False)
+    ((position, seeds, enabled, frames),) = seen["captures"]
+    assert (position, seeds, enabled) == ("RB", (42, 123), True)
+    assert [f.season.tolist() for f in frames] == [[2020, 2021], [2022], [2023]]
+    pd.testing.assert_frame_equal(train, frames[0])
+    assert train is not frames[0]
 
     assert [r["seed"] for r in results] == [42, 123]
     assert all(r["ok"] and r["stacked"] for r in results)
@@ -741,7 +746,9 @@ def test_run_group_stacked_contract(tmp_path, monkeypatch):
 def test_run_group_stacked_threads_frames(tmp_path, monkeypatch):
     """A frame-injector variant's frames reach BOTH Phase A and the captures."""
     injected = pd.DataFrame({"x": [1]})
-    monkeypatch.setattr(H, "_load_general_splits", lambda: (injected, injected, injected))
+    monkeypatch.setattr(
+        H, "general_frames", lambda: tuple(injected.assign(season=y) for y in (2021, 2022, 2023))
+    )
     seen = {}
 
     def stub_run(train, val, test, *, seed, config):

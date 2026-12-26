@@ -80,7 +80,13 @@ from src.tuning.ab_batch import (  # noqa: E402
     cell_result_key,
 )
 from src.tuning.ab_harness import aggregate, build_cells, print_report, resolve_spec  # noqa: E402
-from src.tuning.launch_tune import wait_for_positions
+from src.tuning.development import (  # noqa: E402
+    SEASON_ENV,
+    development_season,
+    recorded_development_split,
+    require_split,
+)
+from src.tuning.launch_tune import check_screen_protocol, wait_for_positions
 
 # Separate job-definition NAME so branch images never become a revision of the
 # production ff-training-job (bare-name submissions resolve to the latest
@@ -268,6 +274,7 @@ def submit_experiment(
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
     env = {
         "S3_BUCKET": bucket,
+        SEASON_ENV: str(development_season()),
         "S3_DATA_PREFIX": data_prefix,
         "FF_DEVICE": "cuda",
         "FF_TRAIN_GIT_SHA": image_sha,
@@ -321,10 +328,33 @@ def load_run_manifest(s3, *, bucket: str, s3_prefix: str, run_id: str) -> dict |
     return json.loads(obj["Body"].read())
 
 
+def _recorded_splits(spec, manifest: dict) -> dict:
+    """Validate every variant's role and retain historical per-arm origins."""
+    splits = manifest.get("evaluation_splits")
+    if not isinstance(splits, dict) or splits.keys() != spec.variants.keys():
+        raise ValueError("Recorded evaluation splits do not match the requested A/B variants")
+    development_years = set()
+    for name, variant in spec.variants.items():
+        if variant.retrospective_origin is None:
+            development_years.add(recorded_development_split(splits[name])["season"])
+        elif splits[name] != variant.evaluation_split():
+            raise ValueError(f"Recorded retrospective split does not match variant {name}")
+    if len(development_years) > 1:
+        raise ValueError("A/B variants cannot combine different development origins")
+    return splits
+
+
 def collect_results(
-    spec, *, bucket: str, s3_prefix: str, run_id: str, s3_client, max_workers: int = 10
+    spec,
+    *,
+    bucket: str,
+    s3_prefix: str,
+    run_id: str,
+    s3_client,
+    max_workers: int = 10,
+    expected_splits: dict | None = None,
 ) -> list[dict]:
-    return fetch_cells(
+    results = fetch_cells(
         build_cells(spec),
         bucket=bucket,
         s3_prefix=s3_prefix,
@@ -332,6 +362,16 @@ def collect_results(
         s3_client=s3_client,
         max_workers=max_workers,
     )
+    for result in results:
+        if result.get("ok"):
+            variant = result["variant"]
+            expected = (
+                expected_splits[variant]
+                if expected_splits is not None
+                else spec.variants[variant].evaluation_split()
+            )
+            require_split(result, expected=expected)
+    return results
 
 
 def fetch_cells(cells, *, bucket, s3_prefix, run_id, s3_client, max_workers=10):
@@ -391,6 +431,7 @@ def _print_plan(spec, *, args, run_id: str, image_sha: str, cells: int) -> None:
         f"  job def:       {AB_JOB_DEFINITION} (cloned from {JOB_DEFINITION}, image ff-training:{image_sha})"
     )
     print(f"  spec:          {spec.dotted}  baseline={spec.baseline}")
+    print(f"  split:         {spec.variants[spec.baseline].evaluation_split()}")
     print(f"  variants:      {list(spec.variants)}")
     print(f"  positions:     {spec.positions}")
     print(f"  seeds:         {spec.seeds}")
@@ -515,8 +556,12 @@ def _default_run_id(spec_dotted: str, image_sha: str) -> str:
     return f"{short}-{ts}-{image_sha[:7]}"
 
 
-def _aggregate_and_report(spec, results, *, s3, run_id: str, s3_prefix: str) -> int:
+def _aggregate_and_report(
+    spec, results, *, s3, run_id: str, s3_prefix: str, expected_splits=None
+) -> int:
     agg = aggregate(spec, results)
+    if expected_splits is not None:
+        agg["evaluation_splits"] = expected_splits
     print_report(spec, agg, jobs=len(spec.positions))
     bucket = launch_bucket()
     summary_key = f"{_run_prefix(s3_prefix, run_id)}/summary.json"
@@ -549,6 +594,8 @@ def _parse_env_pairs(pairs: list[str] | None) -> dict[str, str]:
 def main() -> None:
     args = _build_parser().parse_args()
     extra_env = _parse_env_pairs(args.env)
+    if SEASON_ENV in extra_env:
+        raise SystemExit(f"Set {SEASON_ENV} on the launcher process, which forwards it to Batch")
     if args.fresh:
         extra_env["FF_FRESH"] = "1"
     wait = args.wait.lower() == "true"
@@ -597,11 +644,22 @@ def main() -> None:
         return
 
     if args.collect_only:
+        expected_splits = _recorded_splits(spec, manifest) if manifest is not None else None
         results = collect_results(
-            spec, bucket=bucket, s3_prefix=args.s3_prefix, run_id=run_id, s3_client=s3
+            spec,
+            bucket=bucket,
+            s3_prefix=args.s3_prefix,
+            run_id=run_id,
+            s3_client=s3,
+            expected_splits=expected_splits,
         )
         n_failed = _aggregate_and_report(
-            spec, results, s3=s3, run_id=run_id, s3_prefix=args.s3_prefix
+            spec,
+            results,
+            s3=s3,
+            run_id=run_id,
+            s3_prefix=args.s3_prefix,
+            expected_splits=expected_splits,
         )
         sys.exit(1 if n_failed else 0)
 
@@ -632,6 +690,7 @@ def main() -> None:
     if binding["image_sha"] != image_sha:
         raise RuntimeError("Resolved A/B job image differs from the requested source SHA")
     job_definition = binding["job_definition"]
+    check_screen_protocol(binding["image_sha"])
     pin_data_release(s3, prefix=args.data_prefix, source_ref=binding["image_sha"])
 
     print(f"Submitting {len(spec.positions)} A/B jobs (run_id={run_id}): {spec.positions}")
@@ -663,6 +722,7 @@ def main() -> None:
         manifest={
             "schema_version": 1,
             "spec": spec.dotted,
+            "evaluation_splits": {name: v.evaluation_split() for name, v in spec.variants.items()},
             "positions": spec.positions,
             "seeds": args.seeds,
             "only": args.only,

@@ -66,7 +66,9 @@ def compute_team_rb_totals(df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def _native_frame(pos: str, *, impute_context: bool = True) -> pd.DataFrame:
+def _native_frame(
+    pos: str, *, impute_context: bool = True, through: int | None = None
+) -> pd.DataFrame:
     """Build full K/DST histories before any season or minimum-games filtering."""
     if pos == "K":
         from src.k.data import load_data as load
@@ -79,16 +81,19 @@ def _native_frame(pos: str, *, impute_context: bool = True) -> pd.DataFrame:
     else:
         raise ValueError(f"No native data loader for position: {pos}")
 
-    frame = compute_targets(load() if impute_context else load(impute_context=False))
+    frame = load() if impute_context else load(impute_context=False)
+    if through is not None:
+        frame = frame.loc[frame["season"].le(through)].copy()
+    frame = compute_targets(frame)
     compute_features(frame)
     return frame
 
 
-def _native_splits(pos: str, frame: pd.DataFrame):
+def _native_splits(pos: str, frame: pd.DataFrame, *, filter_training: bool):
     if pos == "K":
         from src.k.data import season_split
 
-        return season_split(frame)
+        return season_split(frame, filter_training=filter_training)
     return tuple(
         frame[frame["season"].isin(seasons)].copy()
         for seasons in (TRAIN_SEASONS, VAL_SEASONS, TEST_SEASONS)
@@ -102,33 +107,39 @@ def load_position_frames(pos: str, *, impute_context: bool = True):
             pd.read_parquet(f"{SPLITS_DIR}/{name}.parquet") for name in ("train", "val", "test")
         )
     if pos in ("K", "DST"):
-        return _native_splits(pos, _native_frame(pos, impute_context=impute_context))
+        return _native_splits(
+            pos, _native_frame(pos, impute_context=impute_context), filter_training=impute_context
+        )
     raise ValueError(f"Unknown position: {pos}")
 
 
-def _fill_fold_context(train, val, test, feature_cols, *, impute, fill_nans_fn):
-    frames = [impute(frame, fit_on=train) for frame in (train, val, test)]
-    return fill_nans_fn(*frames, feature_cols)
+def _fill_fold_context(train, val, test, feature_cols, *, context_fills, fill_nans_fn):
+    values = context_fills(train)
+    frames = [frame.fillna(values) for frame in (train, val, test)]
+    prepared = fill_nans_fn(*frames, feature_cols)
+    prepared[0].attrs["native_context_fills"] = values
+    return prepared
 
 
 def with_fold_imputation(pos, cfg):
     """Fit deferred Vegas context on each fold's own training rows, including refits."""
     if pos == "K":
-        from src.k.data import impute_context_from_train
+        from src.k.data import context_fills
+    elif pos == "DST":
+        from src.dst.data import context_fills
     else:
-        from src.dst.data import impute_context_from_train
+        raise ValueError(f"No native context for position: {pos}")
 
-    fill = partial(
-        _fill_fold_context, impute=impute_context_from_train, fill_nans_fn=cfg["fill_nans_fn"]
-    )
+    fill = cfg["fill_nans_fn"]
+    if getattr(fill, "func", None) is not _fill_fold_context:
+        fill = partial(_fill_fold_context, context_fills=context_fills, fill_nans_fn=fill)
     return {**cfg, "fill_nans_fn": fill}
 
 
-def native_frame_and_config(pos, cfg, *, cross_validation=False):
-    """Bind runtime state over the full native frame, including pre-filter kick history."""
-    frame = _native_frame(pos, impute_context=not cross_validation)
-    if cross_validation:
-        cfg = with_fold_imputation(pos, cfg)
+def native_frame_and_config(pos, cfg, *, through: int | None = None):
+    """Bind native histories through the cutoff, before fit-specific selection and fills."""
+    frame = _native_frame(pos, impute_context=False, through=through)
+    cfg = with_fold_imputation(pos, cfg)
     if pos == "K":
         from src.k.config import POSITION_CONFIG
         from src.k.data import load_kicks
@@ -150,13 +161,14 @@ def native_frame_and_config(pos, cfg, *, cross_validation=False):
 
 def provide_native_dataset(pos, cfg, *, cross_validation=False):
     """Return pipeline arguments and the bound config for K or DST."""
-    frame, cfg = native_frame_and_config(pos, cfg, cross_validation=cross_validation)
+    frame, cfg = native_frame_and_config(pos, cfg)
     if cross_validation:
         # K's holdout-only games filter must not run before expanding-window CV.
         train = frame[frame["season"].isin(TRAIN_SEASONS + VAL_SEASONS)].copy()
         test = frame[frame["season"].isin(TEST_SEASONS)].copy()
         return (train, test), cfg
-    return _native_splits(pos, frame), cfg
+    # Single-origin Ridge tuning also needs every observed validation game.
+    return _native_splits(pos, frame, filter_training=False), cfg
 
 
 def prepare_native_ablation(pos: str):

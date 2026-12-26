@@ -18,18 +18,19 @@ def get_feature_columns() -> list[str]:
 def add_specific_features(train_df, val_df, test_df, full_train=None):
     """Add QB-specific engineered features (see ``POSITION_CONFIG.specific_features``) to each split.
 
-    ``full_train`` is accepted for the shared ``add_features_fn`` contract
-    (#574/#531) but unused — QB has no team-level per-game share/HHI features
-    whose denominators the MIN_GAMES train filter would undercount.
+    A short stint still counts towards debut history when its rows do
+    not meet the training eligibility threshold.
     """
     dfs = [train_df, val_df, test_df]
     for df in dfs:
         _compute_features(df)
-    _add_rookie_phase_features(dfs)
+    _add_rookie_phase_features(dfs, full_train=full_train)
     return train_df, val_df, test_df
 
 
-def _add_rookie_phase_features(dfs: list[pd.DataFrame], early_games: int = 3) -> None:
+def _add_rookie_phase_features(
+    dfs: list[pd.DataFrame], early_games: int = 3, *, full_train: pd.DataFrame | None = None
+) -> None:
     """Add split-aware rookie phase indicators in-place.
 
     ``_compute_features`` receives one split at a time, but rookie status needs
@@ -46,6 +47,8 @@ def _add_rookie_phase_features(dfs: list[pd.DataFrame], early_games: int = 3) ->
             df["season_starts_to_date"] = 0.0
         return
 
+    # The producer has the complete history, including earlier seasons
+    # outside a bounded window. Legacy/injected frames use their full roster.
     parts = []
     for split_idx, df in enumerate(dfs):
         part = df[["player_id", "season", "week"]].copy()
@@ -54,8 +57,11 @@ def _add_rookie_phase_features(dfs: list[pd.DataFrame], early_games: int = 3) ->
         parts.append(part)
 
     all_rows = pd.concat(parts, ignore_index=True)
-    debut_season = all_rows.groupby("player_id")["season"].min()
-    first_data_season = all_rows["season"].min()
+    history = all_rows
+    if full_train is not None:
+        history = pd.concat([history, full_train[["player_id", "season"]]], ignore_index=True)
+    debut_season = history.groupby("player_id")["season"].min()
+    first_data_season = history["season"].min()
 
     ordered = all_rows.sort_values(["player_id", "season", "week"], kind="stable").copy()
     ordered["_game_idx"] = ordered.groupby(["player_id", "season"]).cumcount()
@@ -63,15 +69,17 @@ def _add_rookie_phase_features(dfs: list[pd.DataFrame], early_games: int = 3) ->
         ordered["season"].eq(ordered["player_id"].map(debut_season))
         & ordered["season"].gt(first_data_season)
     ).astype(float)
-    ordered["rookie_early"] = (
-        ordered["is_rookie"].eq(1.0) & ordered["_game_idx"].lt(early_games)
-    ).astype(float)
-
     restored = ordered.sort_values(["_split_idx", "_row_pos"], kind="stable")
     for split_idx, df in enumerate(dfs):
         values = restored[restored["_split_idx"].eq(split_idx)]
-        df["is_rookie"] = values["is_rookie"].to_numpy(dtype=float)
-        df["rookie_early"] = values["rookie_early"].to_numpy(dtype=float)
+        df["is_rookie"] = (
+            df["history_debut"].to_numpy(dtype=float)
+            if "history_debut" in df
+            else values["is_rookie"].to_numpy(dtype=float)
+        )
+        df["rookie_early"] = (
+            df["is_rookie"].eq(1.0) & values["_game_idx"].lt(early_games).to_numpy()
+        ).astype(float)
         # Current-season games-to-date (entrenchment axis). ``_game_idx`` is the
         # cumcount of the player's prior in-season games (0 in week 1 / at a
         # later-season debut), leakage-safe by the same prior-games argument

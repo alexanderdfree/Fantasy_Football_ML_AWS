@@ -90,15 +90,15 @@ def test_single_position_never_spawns_even_with_explicit_jobs(delegate):
 
 
 def test_single_position_rolling_origin_delegates_with_origin_cells(monkeypatch, delegate):
-    # A single-position --rolling-origin run is 3 cells (one per origin), so on a
-    # capable CUDA host it DELEGATES — sized at min(_default_jobs(6)=6, 3 cells)=3 —
-    # instead of staying in-process. This is the single-position-tail fix.
+    # A single-position --rolling-origin run delegates one cell per season.
+    from src.config import ROLLING_ORIGIN_TEST_SEASONS
+
     _patch_platform(monkeypatch, "cuda", 16)
     rc = benchmark.main(["RB", "--rolling-origin", "--dry-run"])
     assert rc == 0
     assert len(delegate) == 1
     assert delegate[0]["positions"] == ["RB"]
-    assert delegate[0]["jobs"] == 3  # min(6 GPU slots, 3 origin cells)
+    assert delegate[0]["jobs"] == min(6, len(ROLLING_ORIGIN_TEST_SEASONS))
     assert delegate[0]["rolling_origin"] is True
     assert delegate[0]["significance"] is False
 
@@ -113,7 +113,7 @@ def test_benchmark_options_forwarded(monkeypatch, delegate):
     call = delegate[0]
     assert call["significance"] is True
     assert call["rolling_origin"] is True
-    # Full-6 --rolling-origin = 18 cells capped at the GPU slot count: min(6, 18) = 6.
+    # A full run has more cells than GPU slots.
     assert call["jobs"] == 6
     assert call["no_sync"] is True
     assert call["note"] == "x"

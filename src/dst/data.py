@@ -383,13 +383,12 @@ def build_data(
     # the tier mapping still lands in a reasonable band.
     dst_df["yards_allowed"] = dst_df["yards_allowed"].fillna(350)
 
-    # Ordinary production keeps its configured training-season imputation.
-    # CV callers defer these fills until their actual fold has been sliced.
+    # Historical readers use the configured training seasons. Training
+    # providers defer these fills until the actual fold has been sliced.
     if impute_context:
         dst_df = impute_context_from_train(
             dst_df,
             fit_on=dst_df[dst_df["season"].isin(config.TRAIN_SEASONS)],
-            fallback_to_all=True,
         )
     # Constant fills do not depend on future observations.
     dst_df["is_home"] = dst_df["is_home"].fillna(0)
@@ -424,16 +423,12 @@ def build_data(
     return dst_df
 
 
-def impute_context_from_train(
-    df: pd.DataFrame, *, fit_on: pd.DataFrame, fallback_to_all: bool = False
-) -> pd.DataFrame:
-    """Apply native context fills fitted on the supplied training population.
+def context_fills(fit_on: pd.DataFrame) -> dict[str, float]:
+    """Estimate context fills on the supplied training population.
 
-    Missing training statistics become neutral zeros for folds. The full-frame
-    fallback preserves the ordinary loader's historical single-season behavior;
-    fold callers must never enable it.
+    Missing training statistics become neutral zeros, even if observations
+    exist in subsequent seasons.
     """
-    df = df.copy()
     median_cols = (
         "spread_line",
         "total_line",
@@ -447,15 +442,19 @@ def impute_context_from_train(
     def statistic(col, agg):
         value = getattr(fit_on[col], agg)()
         if pd.isna(value):
-            value = getattr(df[col], agg)() if fallback_to_all else 0.0
-        return value
+            value = 0.0
+        return float(value)
 
-    for col in median_cols:
-        df[col] = df[col].fillna(statistic(col, "median"))
+    fills = {col: statistic(col, "median") for col in median_cols}
     points_mean = statistic("points_allowed", "mean")
     for col in ("opp_scoring_L3", "opp_scoring_L5"):
-        df[col] = df[col].fillna(points_mean)
-    return df
+        fills[col] = points_mean
+    return fills
+
+
+def impute_context_from_train(df: pd.DataFrame, *, fit_on: pd.DataFrame) -> pd.DataFrame:
+    """Use only the supplied training seasons for contextual statistics."""
+    return df.fillna(context_fills(fit_on))
 
 
 def filter_to_position(df: pd.DataFrame) -> pd.DataFrame:

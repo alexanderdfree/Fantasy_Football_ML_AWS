@@ -49,6 +49,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from src.tuning.development import development_split, require_split  # noqa: E402
 from src.tuning.feature_groups import (  # noqa: E402
     build_confirm_variants,
     build_drop_variants,
@@ -666,6 +667,7 @@ def write_stage2_report(
     payload = {
         "position": pos,
         "stage": 2,
+        "evaluation_split": development_split(),
         "noise_floor": fs.NOISE_FLOOR,
         "families": families,
         "combined_suggested_drop_cols": combined_drop_cols(family_reports),
@@ -754,6 +756,7 @@ def write_confirm_report(
     payload = {
         "position": pos,
         "stage": 3,
+        "evaluation_split": development_split(),
         "spec": CONFIRM_SPEC,
         "run_id": run_id,
         "seeds": seeds,
@@ -801,6 +804,7 @@ def write_plan(
     of the launcher manifest)."""
     plan = {
         "stage": 2,
+        "evaluation_split": development_split(),
         "created_at": stamp or datetime.now(UTC).isoformat(),
         "image_sha": image_sha,
         "picks": [pick_to_dict(p) for p in picks],
@@ -814,7 +818,9 @@ def write_plan(
 
 
 def load_plan(path: str) -> dict:
-    return json.loads(Path(path).read_text())
+    plan = json.loads(Path(path).read_text())
+    require_split(plan)
+    return plan
 
 
 def write_confirm_plan(
@@ -841,6 +847,7 @@ def write_confirm_plan(
             data = {}
     data[pos] = {
         "position": pos,
+        "evaluation_split": development_split(),
         "spec": CONFIRM_SPEC,
         "run_id": run_id,
         "drop_cols": sorted(drop_cols),
@@ -857,4 +864,7 @@ def load_confirm_plan(position: str, *, out_dir: str = STAGE2_DIR) -> dict | Non
     path = Path(out_dir) / CONFIRM_PLAN_FILE
     if not path.is_file():
         return None
-    return json.loads(path.read_text()).get(position.upper())
+    plan = json.loads(path.read_text()).get(position.upper())
+    if plan is not None:
+        require_split(plan)
+    return plan

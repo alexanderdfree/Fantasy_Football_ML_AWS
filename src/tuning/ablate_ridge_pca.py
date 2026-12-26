@@ -1,9 +1,9 @@
 """Compare Ridge principal-component counts using production position loaders.
 
-Each job fits Ridge on the training split, with the full set of schedule and
-position features. It evaluates both validation and test seasons, including
-history features computed across split boundaries. A recommendation requires
-lower MAE on both seasons against the no-PCA baseline.
+Each job fits Ridge independently on both development origins with the
+full set of schedule and position features. The legacy keys val_mae and
+test_mae denote the first and second development score years. Rank models
+improving both by their equal-season mean change before freezing candidates.
 
 Run with bounded BLAS threads because alpha selection already parallelizes the
 solves. Check split provenance in agent-guides/environment.md before fitting.
@@ -22,11 +22,9 @@ Usage::
 from __future__ import annotations
 
 import copy
-import functools
 from typing import Any
 
-from src.shared.position_data import load_position_frames
-from src.shared.registry import get_runner
+from src.config import DEVELOPMENT_SEASONS
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -37,6 +35,7 @@ from src.tuning.ablation_runner import (
     paired_deltas,
     run_experiment,
 )
+from src.tuning.development import get_runner
 
 ABLATION_NAME = "ridge_pca"
 DEFAULT_POSITIONS = ("QB", "TE")
@@ -79,63 +78,32 @@ def _make_cfg(
 def _execute_ridge_pca_job(job: AblationJob) -> dict[str, Any]:
     """Execute one (position, seed, pca_n) job.
 
-    Evaluates Ridge on BOTH holdout frames — val-as-2024-test and the real 2025
-    test — and stores both MAEs in ``metrics`` so the decision table can apply
-    the consistent-improver rule without needing a second job.
+    The two scores come from independent development origins.
     """
     base_cfg = job.base_cfg
     pca_n = VARIANTS[job.variant]
-    if job.position in ("K", "DST"):
-        from src.shared.pipeline import run_pipeline
-        from src.shared.position_data import prepare_native_ablation
-
-        (train, val, test), native_cfg = prepare_native_ablation(job.position)
-        cfg = _make_cfg({**native_cfg, **base_cfg}, pca_n)
-        # Native public runners self-load and cannot accept evaluation frames.
-        # Their prepared frames/config feed the same shared pipeline directly.
-        run_fn = functools.partial(run_pipeline, job.position, cfg)
-    else:
-        cfg = _make_cfg(base_cfg, pca_n)
-        train, val, test = load_position_frames(job.position)
-        run_fn = functools.partial(get_runner(job.position), config=cfg)
-
-    # Val-as-test: ridge fits on train, evaluates on val frame (2024 season).
-    # Ridge fits/tunes on train only. Supplying val twice would duplicate it
-    # inside QB/RB cross-split history features while scoring this same cohort.
-    result_val = run_fn(train_df=train, val_df=val.iloc[:0].copy(), test_df=val, seed=job.seed)
-    rm_val = result_val.get("ridge_metrics")
-    if not rm_val or "total" not in rm_val:
-        raise RuntimeError(
-            f"{job.position}: run_pipeline returned no ridge_metrics['total'] "
-            f"(keys={list(rm_val) if rm_val else None}). Did train_ridge get disabled?"
-        )
-    val_mae = float(rm_val["total"]["mae"])
-
-    # Real test: ridge fits on train, evaluates on real 2025 test frame.
-    result_test = run_fn(train_df=train, val_df=val, test_df=test, seed=job.seed)
-    rm_test = result_test.get("ridge_metrics")
-    if not rm_test or "total" not in rm_test:
-        raise RuntimeError(
-            f"{job.position}: run_pipeline returned no ridge_metrics['total'] for test frame "
-            f"(keys={list(rm_test) if rm_test else None})."
-        )
-    test_mae = float(rm_test["total"]["mae"])
-
-    phase_seconds = result_test.get("phase_seconds") or {}
-
+    errors = []
+    times = []
+    for year in DEVELOPMENT_SEASONS:
+        run_fn = get_runner(job.position, origin=year)
+        result = run_fn(seed=job.seed, config=_make_cfg(base_cfg, pca_n))
+        total = (result.get("ridge_metrics") or {}).get("total")
+        if not total:
+            raise RuntimeError(f"{job.position}: missing Ridge metrics for development year {year}")
+        errors.append(float(total["mae"]))
+        seconds = (result.get("phase_seconds") or {}).get("ridge_train")
+        if seconds is not None:
+            times.append(float(seconds))
+    val_mae, test_mae = errors
     metrics = {
         "val_mae": val_mae,
         "test_mae": test_mae,
         "pca_n": pca_n,
     }
-    timings = {
-        "ridge_train_sec": (
-            float(phase_seconds["ridge_train"])
-            if phase_seconds.get("ridge_train") is not None
-            else None
-        ),
-    }
-    metadata = {"pca_n": pca_n, "variant_label": f"pca_n={pca_n}"}
+    timings = {"ridge_train_sec": sum(times) if len(times) == len(errors) else None}
+    metadata = {"variant_label": f"pca_n={pca_n}"}
+    metadata["evaluation_split"] = {"role": "development", "seasons": DEVELOPMENT_SEASONS}
+    metadata["pca_n"] = pca_n
     return {"metrics": metrics, "timings": timings, "metadata": metadata}
 
 
@@ -212,14 +180,20 @@ def summarize_results(
             if consistent:
                 pos_summary["consistent_improvers"].append(variant_key)
 
-        # Pick best consistent improver by test_mae mean.
+        # Both years have equal weight, even if their player populations differ.
         improvers = [
-            (vk, pos_summary["variants"][vk]["test_mae"]["mean"])
+            (
+                vk,
+                sum(
+                    pos_summary["variants"][vk][key]["mean"]
+                    for key in ("val_delta_vs_baseline", "test_delta_vs_baseline")
+                )
+                / 2,
+            )
             for vk in pos_summary["consistent_improvers"]
-            if pos_summary["variants"][vk]["test_mae"].get("mean") is not None
         ]
         if improvers:
-            best_key, best_test = min(improvers, key=lambda x: x[1])
+            best_key, _ = min(improvers, key=lambda x: x[1])
             best_pca_n = VARIANTS[best_key]
             best_rec = pos_summary["variants"][best_key]
             val_d = best_rec["val_delta_vs_baseline"].get("mean")
@@ -228,20 +202,18 @@ def summarize_results(
             test_d_str = f"{test_d:+.4f}" if test_d is not None else "n/a"
             pos_summary["recommendation"] = (
                 f"consistent improvers: {[VARIANTS[k] for k in pos_summary['consistent_improvers']]}; "
-                f"best by test MAE = pca_n={best_pca_n} "
-                f"(val {val_d_str}, test {test_d_str})"
+                f"best paired development MAE = pca_n={best_pca_n} "
+                f"({DEVELOPMENT_SEASONS[0]} {val_d_str}, {DEVELOPMENT_SEASONS[1]} {test_d_str})"
             )
         else:
-            pos_summary["recommendation"] = (
-                "NO pca_n beats None on BOTH val and test (PCA not worth shipping here)."
-            )
+            pos_summary["recommendation"] = "NO pca_n beats None in both development seasons."
 
         summary[position] = pos_summary
     return summary
 
 
 def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
-    print("\nRidge-PCR ablation summary")
+    print(f"\nRidge-PCR development summary (val/test columns = {DEVELOPMENT_SEASONS})")
     print("=" * 78)
     for position, pos_summary in summary.items():
         print(f"\n{'=' * 78}\n=== {position} ===\n{'=' * 78}")

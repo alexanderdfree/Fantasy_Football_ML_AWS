@@ -397,7 +397,24 @@ def test_substage_default_path_touches_no_aws(monkeypatch, tmp_path):
 
     monkeypatch.setattr(boto3, "client", _boom)
     out_plan = tmp_path / "plan.json"
-    rc = fs.main(["substage", "--positions", "RB", "K", "--out-plan", str(out_plan)])
+    # The historical reports checked into todo/ were generated on the old
+    # 2025 screen and cannot select a new development arm.
+    for position, family in [("RB", "rolling"), ("K", "fg_accuracy")]:
+        payload = _payload(position, effects=_effects([family], {}), suggested_cut=[family])
+        payload["evaluation_split"] = {"role": "development", "season": 2023}
+        (tmp_path / f"{position.lower()}.json").write_text(json.dumps(payload))
+    rc = fs.main(
+        [
+            "substage",
+            "--positions",
+            "RB",
+            "K",
+            "--in-dir",
+            str(tmp_path),
+            "--out-plan",
+            str(out_plan),
+        ]
+    )
     assert rc == 0 and out_plan.is_file()
     plan = json.loads(out_plan.read_text())
     assert plan["stage"] == 2 and plan["picks"]

@@ -67,6 +67,16 @@ def test_default_stack_is_shadow_and_schedules_are_disabled():
         assert "data/manifest.json" not in policies
 
 
+def test_only_active_control_can_conditionally_create_forecast_archive_entries():
+    role = template()["Resources"]["ControlRole"]["Properties"]
+    statements = role["Policies"][0]["PolicyDocument"]["Statement"]
+    (statement,) = [rule for rule in statements if "/forecast_archive/" in json.dumps(rule)]
+    condition, allow, fallback = statement["Fn::If"]
+    assert condition == "Active" and fallback == {"Ref": "AWS::NoValue"}
+    assert allow["Action"] == ["s3:PutObject"]
+    assert allow["Condition"]["StringEquals"] == {"s3:if-none-match": "*"}
+
+
 def test_activation_has_time_and_permissions_for_the_canonical_rollout():
     resources = template()["Resources"]
     states = resources["WeeklyWorkflow"]["Properties"]["Definition"]["States"]
@@ -106,6 +116,7 @@ def test_lambda_zip_imports_in_an_isolated_process_without_ml_dependencies(tmp_p
 import sys
 sys.path.insert(0, sys.argv[1])
 from src.maintenance.control import handler
+from src.artifacts.forecast_archive import archive_publication
 from src.scripts.advance_data_release import advance_release
 assert not any(n in sys.modules for n in ('torch','pandas','pyarrow','nflreadpy'))
 print('control import OK')

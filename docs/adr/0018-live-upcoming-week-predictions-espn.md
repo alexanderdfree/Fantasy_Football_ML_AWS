@@ -213,7 +213,43 @@ development backtest and a prospective study of one frozen model.
   The [refresh workflow](../../.github/workflows/season-accuracy.yml) processes
   late stats independently of training, deployment and the live slate.
 
+## Prospective forecast record
+
+Every successful in-season publication preserves the exact dashboard forecast
+and a separate record of the raw model and expert components available at that
+time. The [offline builder](../../src/prediction/forecast_evidence.py) captures
+game kickoffs, the pregame roster including known exclusions, live depth,
+prior-season elite membership, weekly expert reference membership, source
+observation times, input and release identities, and the bundle IDs and
+training cutoffs. The policy ID also binds the executing inference source,
+including feature construction, configuration and roster eligibility.
+Source changes require a new evaluation policy even if weights stay fixed.
+Only a current-season rank for the player's team and position can define a
+starter. The model can still carry an older depth value forward. ESPN
+component extraction reuses the response
+that supplied the display total. Missing components stay unavailable.
+
+The [archive writer](../../src/artifacts/forecast_archive.py) timestamps the
+successful publication, then conditionally creates a content-addressed record
+under `models/predictions_cache/forecast_archive/season=YYYY/week=WW/`.
+The serving container has no archive duties. On the maintenance path the
+worker stages the evidence alongside the forecast. Only active publication
+can finalize that record. A failed archive write fails the job and leaves the
+forecast usable. A later retry records its own publication time.
+
+Use the [cutoff evaluator](../../src/analysis/forecast_cutoffs.py) with a
+predeclared policy ID and verified final outcomes. Compare whole team slates
+at 48 hours, 24 hours, 90 minutes and the last publication before kickoff.
+The archive identifies availability at the origin store. End-user visibility
+may lag during client and server refreshes. Local builds, historical replays
+and bundles with unknown fitting years cannot certify prospective accuracy.
+Grading also requires the recorded code revision, data release and every
+source observation time.
+
 ## Changelog
+
+- **2026-12-26** — Preserve immutable forecast observations and pregame cohort
+  membership at successful publication for prospective evaluation. (PR pending.)
 
 - **2026-12-26** — Each [forecast job](../../src/prediction/upcoming.py)
   reads the sealed history once and shares split loading, expert scoring and

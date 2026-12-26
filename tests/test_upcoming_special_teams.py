@@ -184,7 +184,7 @@ def test_prepare_reuses_verified_schedule_for_both_special_positions(monkeypatch
         "fetch_live_inputs",
         lambda *args: pytest.fail("historical replay fetched live data"),
     )
-    monkeypatch.setattr(special.k_data, "load_data", lambda: weekly.iloc[:0])
+    monkeypatch.setattr(special.k_data, "load_data", lambda *, impute_context: weekly.iloc[:0])
     seen = []
 
     def capture(schedules):
@@ -228,7 +228,7 @@ def test_historical_replay_retains_sealed_prior_stats_kicks_and_scoring(monkeypa
     monkeypatch.setattr(special, "load_team_week_stats", lambda *a, **kw: teams)
     monkeypatch.setattr(special, "load_dst_scoring_events", lambda *a, **kw: events)
     monkeypatch.setattr(special, "fetch_live_inputs", lambda *a: pytest.fail("historical refetch"))
-    monkeypatch.setattr(special.k_data, "load_data", lambda: weekly.iloc[:0])
+    monkeypatch.setattr(special.k_data, "load_data", lambda *, impute_context: weekly.iloc[:0])
     monkeypatch.setattr(special, "build_kicker_frame", lambda *a: weekly.iloc[:0])
     captured = {}
 

@@ -117,6 +117,9 @@ def test_one_batch_preserves_real_parameter_updates(setup, routine, kind):
 
 def test_actual_stacked_tuner_objective_rejects_underfilled_capture(setup, monkeypatch):
     captures, cfg = setup(2)
+    monkeypatch.setattr(
+        tune_nn.search_protocol, "search_folds", lambda *a, **kw: ([(0, "train", "val")], cfg)
+    )
     monkeypatch.setattr(ensemble, "capture_seeds", lambda *args, **kwargs: (captures, {}))
     monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *args: {})
     monkeypatch.setattr(tune_nn, "_validate_overrides", lambda *args: None)

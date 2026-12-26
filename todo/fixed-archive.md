@@ -6,6 +6,9 @@
 ### [FIXED] Experiment launch accepted incompatible grids and rejected two attention variants
 [Read the incident record](fixed-archive/experiment-dispatch-2026-12.md).
 
+### [FIXED] Inner folds inherited later-season training rules and game histories lacked key checks
+[Read the incident record](fixed-archive/season-fold-integrity-2026-12.md).
+
 ### [FIXED] Dashboard wiki source links used the placeholder GitHub owner
 [Read the incident record](fixed-archive/wiki-github-owner-2026-12.md).
 

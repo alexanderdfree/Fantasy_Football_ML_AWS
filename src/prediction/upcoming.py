@@ -27,12 +27,13 @@ import tempfile
 import threading
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 import src.data.roster_meta as roster_meta
-from src.artifacts import snapshot_runtime
+from src.artifacts import forecast_archive, snapshot_runtime
 from src.artifacts import upcoming as artifact
 from src.artifacts import upcoming_transfer as upcoming_artifact
 from src.config import CACHE_DIR, SEASONS
@@ -73,8 +74,9 @@ from src.data.release import live_source_cache
 from src.data.source_result import content_identity
 from src.features.engineer import _OUT_SET_TEAM_NORMALIZATION, build_features
 from src.features.roster_availability import weekly_roster_status
+from src.prediction import forecast_evidence, upcoming_special_teams
 from src.prediction import historical as core
-from src.prediction import upcoming_special_teams
+from src.prediction.forward import forward_identity, pin_forward_manifest
 from src.shared import weather_features
 
 UPCOMING_POSITIONS = (*espn_live.SKILL_POSITIONS, "K", "DST")
@@ -511,6 +513,7 @@ def run_upcoming_inference(
         "headshot_url",
         "player_display_name",
         "_is_upcoming",
+        "is_returning_from_absence",
     ]
     results = pd.concat(
         [frame.reindex(columns=columns) for frame in (featurized, *frames.values())]
@@ -542,6 +545,7 @@ def run_upcoming_inference(
     for fmt in _VALID_SCORING:
         for prefix in _MODEL_PRED_PREFIXES:
             results[_pred_col(prefix, fmt)] = np.nan
+    results.attrs["archive_models"] = {}
     positions = UPCOMING_POSITIONS if special_teams is not None else espn_live.SKILL_POSITIONS
     for pos in positions:
         if pos not in splits:
@@ -602,15 +606,14 @@ def _fetch_upcoming_expert_frames(
 
 
 def _expert_digest(raw_nflcom, raw_rotowire, raw_espn) -> str:
-    """Compact summary of covered rows and numeric totals for each provider."""
+    """Bind player assignments and raw projections, including same-total revisions."""
     parts = []
     for name, df in (("nfl", raw_nflcom), ("rw", raw_rotowire), ("espn", raw_espn)):
-        if df is None or df.empty:
+        if df is None or (df.empty and not df.attrs.get("archive_stats")):
             parts.append(f"{name}:none")
             continue
-        num = df.select_dtypes("number")
-        total = round(float(num.fillna(0).to_numpy().sum()), 2) if not num.empty else 0.0
-        parts.append(f"{name}:{len(df)}:{total}")
+        content = [df.to_dict("records"), df.attrs.get("archive_stats", [])]
+        parts.append(f"{name}:{content_identity(content)}")
     return "|".join(parts)
 
 
@@ -635,7 +638,7 @@ def _apply_upcoming_experts(results: pd.DataFrame, raw_nflcom, raw_rotowire, raw
     core._apply_expert_source(results, "rotowire", raw_rotowire, compare=False)
     for fmt in _VALID_SCORING:
         results[_pred_col("espn", fmt)] = np.nan
-        if raw_espn is not None:
+        if raw_espn is not None and not raw_espn.empty:
             try:
                 esp = _espn_points_for_format(raw_espn, fmt)
                 core._assign_expert_totals(results, "espn", fmt, esp, "espn_pred_total")
@@ -663,6 +666,7 @@ def _results_to_upcoming_rows(results: pd.DataFrame, scoring: str) -> list[dict]
 
 
 def _build_artifact(season: int, week: int, results: pd.DataFrame, *, source_status=None) -> dict:
+    errors = results.attrs.get("position_load_errors")
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "available": True,
@@ -671,7 +675,9 @@ def _build_artifact(season: int, week: int, results: pd.DataFrame, *, source_sta
         "week_label": f"Week {week} · {season}",
         "no_actuals": True,
         "positions": list(UPCOMING_POSITIONS),
-        "degraded_positions": snapshot_runtime._degraded_positions(),
+        "degraded_positions": snapshot_runtime._degraded_positions(errors)
+        if errors is not None
+        else snapshot_runtime._degraded_positions(),
         "source_status": source_status or {},
         "scoring": {fmt: _results_to_upcoming_rows(results, scoring=fmt) for fmt in _VALID_SCORING},
     }
@@ -698,9 +704,20 @@ def _input_signature(
         model_fp = core._compute_models_fingerprint()
     except Exception:  # noqa: BLE001
         model_fp = ""
-    slate_part = slate.sort_values("recent_team")[
-        ["recent_team", "opponent_team", "is_home", "spread_line", "total_line"]
-    ].to_csv(index=False)
+    slate_part = (
+        slate.sort_values("recent_team")
+        .reindex(
+            columns=[
+                "recent_team",
+                "opponent_team",
+                "is_home",
+                "spread_line",
+                "total_line",
+                "kickoff",
+            ]
+        )
+        .to_csv(index=False)
+    )
     roster_part = (
         roster.reindex(columns=["player_id", "position", "recent_team"])
         .sort_values("player_id")
@@ -729,6 +746,9 @@ def _input_signature(
         f"{depth_part}|{inj_part}|{prac_part}|{contract_part}|{rosters_part}|{expert_digest}|"
         f"{special_teams_digest}|{schedule_digest}|{source_digest}|expert_scoring={EXPERT_SCORING_VERSION}"
     )
+    forward = forward_identity()
+    if forward:
+        blob += f"|forward={forward}"
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -744,6 +764,7 @@ def _write_artifact(payload: dict) -> None:
     os.replace(tmp, path)
 
 
+@pin_forward_manifest
 def refresh_upcoming_week_cache() -> dict | None:
     """Detect the next week, build + infer, and write + publish the artifact.
 
@@ -771,6 +792,7 @@ def refresh_upcoming_week_cache() -> dict | None:
     season, week = detected
 
     slate, sched_rows = espn_live.fetch_slate(season, week)
+    source_times = {"slate": datetime.now(UTC).isoformat()}
     if slate.empty or sched_rows.empty:
         # Transient source failures must not replace the last good local file.
         return {"generated_at": now.isoformat(), "available": False, "reason": "no_slate"}
@@ -778,6 +800,7 @@ def refresh_upcoming_week_cache() -> dict | None:
         schedule_context, weather_metadata = live_schedule.fetch_schedule_context(
             season, sched_rows
         )
+    source_times["weather"] = datetime.now(UTC).isoformat()
     team_id_to_code = dict(zip(slate["team_id"], slate["recent_team"], strict=False))
     official_roster_verifier = OfficialRosterVerifier(season, week)
     # One weekly reference supplies identity aliases and reserve/inactive
@@ -798,6 +821,7 @@ def refresh_upcoming_week_cache() -> dict | None:
             official_roster_verifier=official_roster_verifier,
         )
         roster_source = dict(roster.attrs.get("source_metadata", {}))
+        source_times["roster"] = datetime.now(UTC).isoformat()
         player_ids = {**espn_live.espn_to_gsis_map(), **roster.attrs.get("recovered_ids", {})}
     roster_source["weekly_reference_available"] = bool(roster_source.get("identity_reference_rows"))
     if roster.empty:
@@ -811,6 +835,7 @@ def refresh_upcoming_week_cache() -> dict | None:
     # Both Out exclusion and status values must use the SAME recent, complete
     # snapshot. An outage leaves the last published artifact untouched.
     injury_report = espn_live.fetch_injury_report(season, week, team_id_to_code, id_map=player_ids)
+    source_times["injuries"] = datetime.now(UTC).isoformat()
     injuries_df = injury_report.injuries
 
     # Don't surface projections for players ruled OUT or gameday-inactive (they
@@ -835,6 +860,7 @@ def refresh_upcoming_week_cache() -> dict | None:
             schedule_rows=sched_rows,
         )
     inactive_ids = inactives_report.inactive_ids
+    source_times["inactives"] = datetime.now(UTC).isoformat()
     roster_source["gameday_inactive_excluded_players"] = int(
         roster["player_id"].isin(inactive_ids).sum()
     )
@@ -844,9 +870,11 @@ def refresh_upcoming_week_cache() -> dict | None:
     # Live role + health + contract signals the synthetic rows otherwise lack:
     # ESPN sets depth_chart_rank + game_status; official NFL reports set
     # practice_status; nflverse OTC sets the current-season contract_* values.
+    observed_depth = {}
     depth_chart_ranks = espn_live.fetch_depth_chart_ranks(
-        season, team_id_to_code, id_map=player_ids
+        season, team_id_to_code, id_map=player_ids, observed=observed_depth
     )
+    source_times["depth"] = datetime.now(UTC).isoformat()
     game_status_map = injury_report.statuses
     with live_source_cache(CACHE_DIR):
         practice_report = practice_reports.fetch_practice_report(
@@ -859,8 +887,10 @@ def refresh_upcoming_week_cache() -> dict | None:
             schedule_rows=sched_rows,
         )
     practice_status_map = practice_report.values
+    source_times["practice"] = datetime.now(UTC).isoformat()
     with live_source_cache(CACHE_DIR):
         contracts = live_sources.fetch_contract_result(season)
+    source_times["contracts"] = datetime.now(UTC).isoformat()
     contract_features, contract_metadata = contracts.data, contracts.metadata()
     # Retrieval timestamps describe freshness, not a change to input data.
     source_references = {
@@ -877,6 +907,7 @@ def refresh_upcoming_week_cache() -> dict | None:
     raw_nflcom, raw_rotowire, raw_espn = _fetch_upcoming_expert_frames(
         season, week, espn_loader=partial(espn_live.fetch_fantasy_projections, id_map=player_ids)
     )
+    source_times["experts"] = datetime.now(UTC).isoformat()
 
     # Live builds need fitted-season inputs, never historical expert projections.
     splits, historical_kicks = core._prediction_splits()
@@ -905,7 +936,9 @@ def refresh_upcoming_week_cache() -> dict | None:
         schedule_digest=hashlib.sha256(
             pd.util.hash_pandas_object(schedule_context, index=False).values.tobytes()
         ).hexdigest(),
-        source_digest=content_identity(source_references),
+        source_digest=content_identity(
+            {"sources": source_references, "observed_depth": sorted(observed_depth.items())}
+        ),
     )
     featurized = build_upcoming_week_frame(
         season,
@@ -921,9 +954,11 @@ def refresh_upcoming_week_cache() -> dict | None:
         schedules=schedule_context,
         inactive_rows=inactives_report.rows,
     )
+    source_times["history"] = datetime.now(UTC).isoformat()
     results = run_upcoming_inference(
         featurized, roster, slate, season, week, splits=splits, special_teams=special
     )
+    archive_models = results.attrs.pop("archive_models", {})
     # Require a usable prediction for every listed row in every position.
     # Individual optional models may still degrade explicitly.
     for pos in UPCOMING_POSITIONS:
@@ -977,16 +1012,46 @@ def refresh_upcoming_week_cache() -> dict | None:
     payload["code_revision"] = os.environ.get("GITHUB_SHA")
     payload["input_signature"] = sig
     payload["data_quality"] = upcoming_status.data_quality(payload["sources"])
-    _publish_artifact(payload)
+    evidence = forecast_evidence.capture(
+        payload,
+        results,
+        slate=slate,
+        roster=practice_identity_roster,
+        live_depth=observed_depth,
+        history=featurized,
+        special=special,
+        experts={"rotowire": raw_rotowire, "espn": raw_espn, "nflcom": raw_nflcom},
+        model_metadata=archive_models,
+        source_times=source_times,
+    )
+    _publish_artifact(payload, evidence=evidence)
     print(f"[upcoming_week] refreshed {season} W{week}: {len(results)} players")
     return payload
 
 
-def _publish_artifact(payload: dict) -> None:
+def _publish_artifact(payload: dict, *, evidence=None) -> None:
     """A configured publisher must fail if the fresh local artifact never reaches S3."""
+    if evidence is not None:
+        forecast_archive.verify_pair(evidence, payload)
     _write_artifact(payload)
     if not upload_artifact_to_s3() and os.environ.get(artifact._ENV_BUCKET, "").strip():
         raise RuntimeError("[upcoming_week] artifact built but the S3 upload failed")
+    if evidence is not None:
+        bucket = os.environ.get(artifact._ENV_BUCKET, "").strip()
+        directory = Path(artifact._artifact_path()).parent
+        if not bucket and os.environ.get("FF_STAGE_FORECAST_EVIDENCE") == "1":
+            # The maintenance worker has no publisher permissions. Its control
+            # stage binds the final payload and timestamps the successful CAS.
+            (directory / forecast_archive.STAGE_FILE).write_text(
+                json.dumps(evidence, allow_nan=False)
+            )
+        else:
+            forecast_archive.archive_publication(
+                evidence,
+                bucket=bucket,
+                prefix=os.environ.get(artifact._ENV_PREFIX, "models"),
+                directory=directory,
+            )
 
 
 def upload_artifact_to_s3() -> bool:

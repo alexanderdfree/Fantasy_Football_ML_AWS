@@ -167,7 +167,7 @@ def _callable_fingerprint(fn: Callable) -> dict:
     if isinstance(fn, partial):
         return {
             "partial": _callable_fingerprint(fn.func),
-            "args": fn.args,
+            "args": [_callable_fingerprint(v) if callable(v) else v for v in fn.args],
             "kwargs": {
                 key: _callable_fingerprint(value) if callable(value) else value
                 for key, value in fn.keywords.items()
@@ -199,6 +199,7 @@ def _file_fingerprint(path: str | Path) -> str | None:
 def _recipe_fingerprint(position: str, cfg: dict) -> dict:
     paths = {_SOURCE_ROOT / path for path in _PREPARATION_SOURCES}
     paths.add(_SOURCE_ROOT / "src" / position.lower() / "config.py")
+    paths.add(_SOURCE_ROOT / "src" / position.lower() / "data.py")
     for name in _CALLBACK_KEYS:
         callback = cfg[name]
         if isinstance(callback, partial):

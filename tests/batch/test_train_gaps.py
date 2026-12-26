@@ -356,10 +356,24 @@ def test_main_ablation_dispatch_skips_upload(tmp_path, monkeypatch):
     monkeypatch.setenv("REQUIRE_GPU", "0")
 
     _stub_main_io(t, monkeypatch)
+
+    def _screen_parquet(path):
+        assert path.endswith("train.parquet")
+        return t.pd.DataFrame(
+            {
+                "player_id": ["P"] * 3,
+                "week": [1] * 3,
+                "season": [2021, 2022, 2023],
+                "season_type": ["REG"] * 3,
+            }
+        )
+
+    monkeypatch.setattr(t, "_read_parquet_cached", _screen_parquet)
     # Stub the ablation body — we're testing main's dispatch, not its interior.
     ablation_calls: list[dict] = []
 
     def _stub_ablation(train_df, val_df, test_df, seed):
+        assert [df.season.iloc[0] for df in (train_df, val_df, test_df)] == [2021, 2022, 2023]
         ablation_calls.append({"seed": seed, "n_train": len(train_df)})
 
     monkeypatch.setattr(t, "_run_rb_gate_ablation", _stub_ablation)

@@ -192,6 +192,7 @@ def test_main_verifies_digest_before_mutations_and_records_pin(monkeypatch, matc
         lambda *a: {"image_sha": sha, "job_definition": "ff-ab-job:7"},
     )
     monkeypatch.setattr(launch_ab, "pin_data_release", pin)
+    monkeypatch.setattr(launch_ab, "check_screen_protocol", MagicMock())
     monkeypatch.setattr(launch_ab, "submit_ab_job", submit)
     monkeypatch.setattr(launch_ab, "write_run_manifest", manifest)
     if not matches:
@@ -278,11 +279,32 @@ def test_submit_ab_job_auto_graph_forwards_nothing():
     assert "FF_FEATURE_CACHE_DISABLE" not in env_names
 
 
+def test_collection_keeps_retrospective_arms_distinct(monkeypatch):
+    monkeypatch.delenv("FF_DEVELOPMENT_SEASON", raising=False)
+    spec = resolve_spec("src.tuning.ab_oline_confirm", only=["origin2022_e2"])
+    splits = {name: variant.evaluation_split() for name, variant in spec.variants.items()}
+    manifest = {"evaluation_splits": splits}
+    assert launch_ab._recorded_splits(spec, manifest) == splits
+    splits["origin2022_e2"] = {"role": "development", "season": 2022}
+    with pytest.raises(ValueError, match="retrospective"):
+        launch_ab._recorded_splits(spec, manifest)
+
+
+def test_collection_rejects_mixed_development_origins(monkeypatch):
+    monkeypatch.delenv("FF_DEVELOPMENT_SEASON", raising=False)
+    spec = resolve_spec(SPEC, only=["nn_dropout=0"])
+    splits = {name: variant.evaluation_split() for name, variant in spec.variants.items()}
+    splits["baseline"] = {"role": "development", "season": 2022}
+    with pytest.raises(ValueError, match="combine"):
+        launch_ab._recorded_splits(spec, {"evaluation_splits": splits})
+
+
 def test_collect_results_synthesizes_missing_cells():
     """A cell whose JSON never landed becomes a not-ok row (so aggregate
     surfaces the gap) instead of silently shrinking the grid."""
     spec = resolve_spec(SPEC, positions=["RB"], seeds=[42], only=["nn_dropout=0"])
     ok_row = {
+        "evaluation_split": {"role": "development", "season": 2023},
         "position": "RB",
         "variant": "baseline",
         "seed": 42,
@@ -333,6 +355,7 @@ def test_collect_results_parallel_preserves_order():
                 body.read.return_value = json.dumps(
                     {
                         "position": c.position,
+                        "evaluation_split": {"role": "development", "season": 2023},
                         "variant": c.variant,
                         "seed": c.seed,
                         "ok": True,

@@ -39,6 +39,9 @@ def test_print_best_reads_actual_training_namespace(
     monkeypatch.setenv("FF_CUDA_GRAPH", graph_env)
     monkeypatch.setenv("FF_CUDA_GRAPH_FULL", graph_env)
     requested = {}
+    monkeypatch.setattr(tune_nn.search_protocol, "dataset_identity", lambda: "a" * 64)
+    protocol = tune_nn.nn_protocol(2023, "a" * 64, 42, width)
+    trained_version = tune_nn.search_protocol.study_version(trained_version, protocol)
 
     def storage(path, timeout):
         requested["db"] = path

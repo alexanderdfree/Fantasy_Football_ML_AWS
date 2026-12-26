@@ -85,6 +85,132 @@ def test_aggregate_single_origin_std_is_zero():
     assert ro["aggregate"]["ridge"]["mae_std"] == 0.0
 
 
+def test_rolling_origin_equal_season_rmse_and_coverage_survive_parallel_merge(capsys):
+    from src.benchmarking.parallel_train import _merge_cell_results
+    from src.config import ROLLING_ORIGIN_TEST_SEASONS
+
+    assert ROLLING_ORIGIN_TEST_SEASONS == [2022, 2023, 2024, 2025]
+    cells, results = [], {}
+    for i, year in enumerate(ROLLING_ORIGIN_TEST_SEASONS):
+        key = f"K:{year}"
+        cells.append((key, "K", year))
+        results[key] = {
+            **_summary("K", 3.0, 2.9),
+            "ridge_rmse": 4.0 + i,
+            "ridge_bias": -2.0 + i,
+            "ridge_n": 500 + i * 10,
+            "ridge_missing": 0,
+            "ridge_n_weeks": 18,
+            "ridge_top24_lineup_regret": 15.0 + i,
+            "seed": 42,
+            "evaluation_record": {"evaluation_data_id": str(year)},
+            "cohorts": {"weekly_reference_top24": {"status": "unavailable", "n": None}},
+        }
+    rows, ordered, failed = _merge_cell_results(["K"], cells[::-1], results, rolling_origin=True)
+    assert ordered == ["K"] and not failed
+    ro = json.loads(json.dumps(rows, allow_nan=False))[0]["rolling_origin"]
+    assert ro["served_model"] == "ridge"
+    assert ro["weighting"] == "equal_season"
+    assert ro["incomplete_served_seasons"] == []
+    assert ro["prospective"] is False
+    stats = ro["aggregate"]["ridge"]
+    assert stats["rmse_mean"] == 5.5
+    assert stats["rmse_std"] == round(statistics.stdev([4, 5, 6, 7]), 4)
+    assert stats["bias_mean"] == -0.5
+    assert stats["worst_rmse_season"] == 2025
+    assert stats["top24_lineup_regret_mean"] == 16.5
+    assert stats["n"] == 2060
+    assert ro["by_role"]["development"]["aggregate"]["ridge"]["rmse_mean"] == 4.5
+    assert ro["by_role"]["retrospective_confirmation"]["test_seasons"] == [2024, 2025]
+    origin = ro["per_origin"][0]
+    assert origin["train_seasons"] == list(range(2015, 2021))
+    assert origin["val_seasons"] == [2021]
+    assert origin["test_season"] == 2022
+    assert origin["seed"] == 42
+    assert origin["evaluation_record"] == {"evaluation_data_id": "2022"}
+    assert origin["cohorts"]["weekly_reference_top24"]["status"] == "unavailable"
+    b._print_rolling_origin_table(rows)
+    output = capsys.readouterr().out
+    assert "served model ridge" in output
+    assert "RMSE 5.5000" in output
+    assert "worst RMSE season 2025" in output
+
+
+def test_rolling_origin_missing_metrics_do_not_silently_average_partial_years(capsys):
+    one = {
+        **_summary("K", 1, 2),
+        "ridge_rmse": 3,
+        "ridge_n": 40,
+        "ridge_missing": 0,
+        "ridge_n_weeks": 18,
+    }
+    two = {**one, "ridge_rmse": float("nan"), "ridge_n": 0}
+    three = {**one, "ridge_n_weeks": 17}
+    four = {**one, "cohorts": {"all": {"actual_rows_unavailable": 1}}}
+    ro = b._aggregate_rolling_origin([(2022, one), (2023, two), (2024, three), (2025, four)])
+    json.dumps(ro, allow_nan=False)
+    assert ro["aggregate"]["ridge"]["rmse_mean"] is None
+    assert ro["aggregate"]["ridge"]["worst_rmse_season"] is None
+    assert ro["incomplete_served_seasons"] == [2023, 2024, 2025]
+    b._print_rolling_origin_table([{"position": "K", "rolling_origin": ro}])
+    assert "[incomplete coverage]" in capsys.readouterr().out
+
+
+def test_future_year_replay_cannot_claim_prospective_status():
+    ro = b._aggregate_rolling_origin([(2027, _summary("QB", 4, 3))])
+    assert ro["per_origin"][0]["role"] == "historical_replay"
+    assert not ro["prospective"]
+    assert ro["incomplete_served_seasons"] == [2027]  # no attention results
+
+
+def test_rolling_origin_separates_configured_dst_totals_from_shared_metrics():
+    from src.shared.benchmark_utils import summarize_pipeline_result
+    from src.shared.comparison_scoring import ACTUAL_BASIS
+
+    result = {
+        "ridge_metrics": {"total": {"mae": 7, "rmse": 8, "r2": 0.4}},
+        "nn_metrics": {"total": {"mae": 6, "rmse": 7, "r2": 0.5}},
+        "cohorts": {
+            "all": {
+                "actual_basis": ACTUAL_BASIS,
+                "models": {"Ridge": {"mae": 1.0, "rmse": 2.0, "r2": 0.1, "n": 500, "bias": -0.5}},
+            },
+            "weekly_reference_top24": {"status": "partial", "n": 400},
+        },
+    }
+    summary = summarize_pipeline_result("DST", result)
+    final = b.finalize_rolling_origin("DST", [(2025, summary)])
+    assert final["ridge_rmse"] == 8  # existing History contract
+    report = final["rolling_origin"]
+    assert report["aggregate"]["ridge"]["rmse_mean"] == 2.0
+    assert report["aggregate"]["ridge"]["bias_mean"] == -0.5
+    assert report["aggregate"]["nn"]["rmse_mean"] is None
+    assert report["per_origin"][0]["actual_basis"] == ACTUAL_BASIS
+    assert "weekly_reference_top24" in report["per_origin"][0]["incomplete_cohorts"]
+
+
+def test_rolling_rejects_duplicate_seasons_wrong_position_and_missing_regression():
+    qb = _summary("QB", 4, 3)
+    with pytest.raises(ValueError, match="distinct scoring"):
+        b._aggregate_rolling_origin([(2022, qb), (2022, qb)])
+    with pytest.raises(ValueError, match="different positions"):
+        b._aggregate_rolling_origin([(2022, qb), (2023, _summary("WR", 4, 3))])
+    with pytest.raises(ValueError, match="regression origin"):
+        b.finalize_rolling_origin("QB", [(2022, qb)])
+    with pytest.raises(ValueError, match="different scoring definitions"):
+        b._aggregate_rolling_origin([(2022, qb), (2023, {**qb, "shared_actual_basis": "v3"})])
+    counts = {
+        "train": {str(y): 100 for y in range(2013, 2021)},
+        "validation": {"2021": 100},
+        "score": {"2022": 100},
+    }
+    qb["split_counts"] = counts
+    assert b._aggregate_rolling_origin([(2022, qb)])["per_origin"][0]["split_counts"] == counts
+    del counts["train"]["2018"]
+    with pytest.raises(ValueError, match="missing or unexpected train seasons"):
+        b._aggregate_rolling_origin([(2022, qb)])
+
+
 def test_run_rolling_origin_assembles_block_and_keeps_flat_keys(monkeypatch):
     # te placeholder carries the season int so the mocked scorer returns per-origin data.
     origins = [(ts, None, None, ts) for ts in (2023, 2024, 2025)]
@@ -161,6 +287,7 @@ def test_sequential_rolling_origin_marks_history(tmp_path, monkeypatch, capsys):
     with open(history_files[0]) as f:
         entry = json.load(f)
     assert entry["mode"] == "rolling_origin"
+    assert entry["purpose"] == "historical_walk_forward"
     assert entry["results"][0]["rolling_origin"]["test_seasons"] == [2025]
 
 
@@ -169,14 +296,12 @@ def test_rolling_origin_uses_native_fold_preparation(monkeypatch, position):
     from src.config import ROLLING_ORIGIN_TEST_SEASONS
     from src.shared import position_data
 
-    seasons = list(
-        range(min(ROLLING_ORIGIN_TEST_SEASONS) - 3, max(ROLLING_ORIGIN_TEST_SEASONS) + 1)
-    )
+    seasons = list(range(2012, max(ROLLING_ORIGIN_TEST_SEASONS) + 1))
     weekly = pd.DataFrame({"season": seasons})
     prepared = object()
 
-    def native(pos, cfg, *, cross_validation):
-        assert pos == position and cfg and cross_validation
+    def native(pos, cfg):
+        assert pos == position and cfg
         return weekly, prepared
 
     monkeypatch.setattr(position_data, "native_frame_and_config", native)
@@ -184,6 +309,7 @@ def test_rolling_origin_uses_native_fold_preparation(monkeypatch, position):
     assert config is prepared
     assert [origin[0] for origin in origins] == list(ROLLING_ORIGIN_TEST_SEASONS)
     for season, train, val, test in origins:
+        assert train.season.min() == (2015 if position == "K" else 2013)
         assert train.season.max() == season - 2
         assert val.season.tolist() == [season - 1]
         assert test.season.tolist() == [season]

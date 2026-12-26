@@ -23,10 +23,15 @@ def parameters(task, image, region):
         timeout = 2700
     elif task == "retune-lgbm":
         docker += ["--entrypoint", "python", "-e", "LOG_EVERY=10"]
+        run_id = os.environ.get("FF_TUNE_RUN_ID", "")
+        if not re.fullmatch(r"[0-9]+-[0-9]+", run_id):
+            raise SystemExit("Invalid FF_TUNE_RUN_ID")
+        docker += ["-e", f"FF_TUNE_RUN_ID={run_id}"]
         positions = argument("positions", "RB", r"[A-Z\s]+").split()
         if not positions or set(positions) - {"QB", "RB", "WR", "TE", "K", "DST"}:
             raise SystemExit("Invalid positions")
         args = ["-m", "src.tuning.tune_lgbm", *positions, "--n-trials", argument("n_trials", "50")]
+        args += ["--origin", argument("origin", "2023", r"2022|2023")]
         args += ["--seeds", argument("seeds", "42,43,44", r"[0-9]+(,[0-9]+)*")]
         cap = argument("timeout_sec", "0")
         if cap != "0":

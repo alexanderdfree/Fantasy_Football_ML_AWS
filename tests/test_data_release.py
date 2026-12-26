@@ -461,7 +461,7 @@ def test_release_prewarms_and_requires_the_shared_reference(producer, monkeypatc
     from src.k import config as kicker_config
     from src.k import data as kicker_data
     from src.scripts import build_evaluation_reference
-    from src.shared.evaluation_cohorts import REFERENCE_FILENAME
+    from src.shared.evaluation_cohorts import REFERENCE_FILENAME, REFERENCE_VERSION
 
     monkeypatch.setattr(defense_data, "build_data", lambda **kwargs: None)
     raw = producer["raw_dir"]
@@ -504,7 +504,11 @@ def test_release_prewarms_and_requires_the_shared_reference(producer, monkeypatc
     def reference(seasons, *, upload):
         assert seasons == [2025] and upload is False
         positions = [p for p in ("QB", "RB", "WR", "TE", "K", "DST") if p != omit_position]
-        frame = pd.DataFrame({"position": positions, "season": [2025] * len(positions)})
+        frame = pd.DataFrame(
+            {"position": positions, "season": 2025, "reference_version": REFERENCE_VERSION}
+        )
+        if omit_position:
+            frame.loc[len(frame)] = [omit_position, 2025, "earlier_recipe"]
         frame.to_parquet(raw / REFERENCE_FILENAME)
         return frame
 

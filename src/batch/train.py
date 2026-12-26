@@ -1252,9 +1252,16 @@ def main():
             with _timed("download_data", store=phase_seconds):
                 download_data(s3_bucket, s3_prefix, data_dir)
         with _timed("read_parquets", store=phase_seconds):
-            frames = tuple(
-                _read_parquet_cached(os.path.join(data_dir, name)) for name in SPLIT_NAMES
-            )
+            if args.ablation:
+                from src.tuning.development import screen_frames
+
+                frames = screen_frames(
+                    _read_parquet_cached(os.path.join(data_dir, "train.parquet"))
+                )
+            else:
+                frames = tuple(
+                    _read_parquet_cached(os.path.join(data_dir, name)) for name in SPLIT_NAMES
+                )
             print(
                 f"Loaded data: train={len(frames[0])}, val={len(frames[1])}, test={len(frames[2])}"
             )

@@ -18,6 +18,7 @@ from typing import Any
 
 from src.shared.registry import ALL_POSITIONS, get_config
 from src.tuning._execution import isolated_outputs, run_tasks
+from src.tuning.development import development_split
 from src.tuning.history import append_ablation_run
 
 _THREAD_CAP_VARS = (
@@ -283,6 +284,10 @@ def _coerce_result(job: AblationJob, payload: dict[str, Any] | AblationResult) -
     if isinstance(payload, AblationResult):
         return payload
     metadata = {**job.metadata, **dict(payload.get("metadata") or {})}
+    # Campaign jobs carry their own phase and origin. Only legacy screen
+    # jobs use the single-origin development default.
+    if metadata.get("run_kind") in ("experiment", "sentinel_preflight"):
+        metadata.setdefault("evaluation_split", development_split())
     return AblationResult(
         position=job.position,
         seed=job.seed,

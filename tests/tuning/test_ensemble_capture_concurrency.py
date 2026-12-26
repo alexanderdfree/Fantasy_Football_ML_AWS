@@ -56,7 +56,7 @@ def test_concurrent_seed_captures_belong_to_their_trial(monkeypatch, ordinary_me
 
     def capture():
         owner = threading.current_thread().name
-        captures, test = capture_seeds("QB", [42, 43], {})
+        captures, test = capture_seeds("QB", [42, 43], {}, frames=({}, {}, None))
         return owner, [row["trainer"].owner for row in captures], test
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -77,6 +77,14 @@ def test_capture_does_not_intercept_unrelated_thread(ordinary_methods):
         np.testing.assert_array_equal(pred["yards"], np.ones(3))
     assert not captures and not test
     assert ordinary_methods[2] == [("train", "ordinary"), ("predict", "ordinary", 3)]
+
+
+def test_capture_rejects_refitting(ordinary_methods):
+    captures = []
+    with capture_attention_construction(captures, {}):
+        with pytest.raises(ValueError, match="refitting"):
+            MultiHeadTrainer.train(SimpleNamespace(refit=True), object(), object(), 1)
+    assert captures == []
 
 
 def test_one_failed_capture_does_not_restore_over_another(ordinary_methods):

@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+from src.data.identity import require_unique_games
 from src.features.windows import GroupedHistory
 from src.shared.team_box_score import merge_team_box_score_features
 from src.shared.weather_features import merge_schedule_features
@@ -142,6 +143,12 @@ def build_position_features(
     splits so both training and serving can route through the same block.
     """
     dfs = [pos_train, pos_val] + ([pos_test] if pos_test is not None else [])
+    # Keep selection on observed pregame ranks. A training mean of exactly one
+    # can otherwise turn an unknown depth into a starter at evaluation time.
+    # This column is outside both the flat and attention feature allowlists.
+    for df in dfs:
+        if "depth_chart_rank" in df and "depth_chart_rank_raw" not in df:
+            df["depth_chart_rank_raw"] = df["depth_chart_rank"]
     practice_mean = pos_train["practice_status"].mean() if "practice_status" in pos_train else None
     split_labels = ["train", "val", "test"][: len(dfs)]
 
@@ -197,6 +204,10 @@ def build_position_features(
     dfs = [pos_train, pos_val] + ([pos_test] if pos_test is not None else [])
     if fitted_state is not None:
         for df in dfs:
+            # Native context fills precede general column means during training.
+            # K line medians can differ from their post-imputation column means.
+            for col, value in fitted_state.get("native_context_fills", {}).items():
+                df[col] = df[col].fillna(value)
             for col, value in fitted_state["fill_values"].items():
                 df[col] = df[col].replace([np.inf, -np.inf], np.nan).fillna(value)
     missing = [c for c in feature_cols if c not in pos_train.columns]
@@ -243,6 +254,11 @@ def build_position_features(
 
     pos_train.attrs["preprocessing_state"] = fitted_state or {
         "fill_values": pos_train.attrs.get("fitted_fill_values", {}),
+        **(
+            {"native_context_fills": pos_train.attrs["native_context_fills"]}
+            if "native_context_fills" in pos_train.attrs
+            else {}
+        ),
         "depth_chart_rank_fill": depth_fill,
         "clip": list(FEATURE_CLIP),
         "missing_value": 0.0,
@@ -360,6 +376,7 @@ def fill_nans_with_train_means(
 
 def sort_player_games(df: pd.DataFrame) -> None:
     """Reorder in place, including row labels used to restore filtered training rows."""
+    require_unique_games(df)
     ordered = df.sort_values(["player_id", "season", "week"])
     for name in ordered:
         df[name] = ordered[name].values

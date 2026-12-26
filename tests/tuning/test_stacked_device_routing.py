@@ -74,6 +74,11 @@ def test_stacked_dispatch_uses_device_resolved_by_real_constructor(
 
     def invoke():
         if entrypoint == "objective":
+            monkeypatch.setattr(
+                tune_nn.search_protocol,
+                "search_folds",
+                lambda *a, **kw: ([(0, "train", "val")], {}),
+            )
             monkeypatch.setattr(tune_nn, "_lease_cores", lambda *args, **kwargs: nullcontext())
             monkeypatch.setattr(
                 tune_nn,
@@ -97,6 +102,10 @@ def test_stacked_dispatch_uses_device_resolved_by_real_constructor(
             from src.qb.run_pipeline import CONFIG
             from src.tuning.ab_harness import Group, Variant, run_group_stacked
 
+            monkeypatch.setattr(
+                "src.tuning.ab_harness.general_frames",
+                lambda: tuple(pd.DataFrame({"season": [y]}) for y in (2021, 2022, 2023)),
+            )
             prediction = {target: [0.0] for target in CONFIG["targets"]}
             monkeypatch.setattr(ensemble, "predict_stacked", lambda *args: [prediction, prediction])
             result = run_group_stacked(

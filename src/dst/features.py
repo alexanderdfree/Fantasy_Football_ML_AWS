@@ -1,5 +1,6 @@
 import pandas as pd
 
+from src.data.identity import require_unique_games
 from src.dst.config import POSITION_CONFIG
 from src.features.windows import GroupedHistory
 from src.shared.feature_build import fill_nans_with_train_means
@@ -33,6 +34,7 @@ def compute_features(df: pd.DataFrame) -> None:
             "DST compute_features requires compute_targets to have run first "
             "(missing 'fantasy_points' column)."
         )
+    require_unique_games(df, entity="team")
     df_sorted = df.sort_values(["team", "season", "week"])
     for col in df_sorted.columns:
         df[col] = df_sorted[col].values

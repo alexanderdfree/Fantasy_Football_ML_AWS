@@ -32,7 +32,6 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from src.shared.registry import get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -42,6 +41,7 @@ from src.tuning.ablation_runner import (
     mean_std,
     run_experiment,
 )
+from src.tuning.development import get_runner
 
 ABLATION_NAME = "rb_td_gate"
 DEFAULT_POSITIONS = ("RB",)

@@ -20,22 +20,21 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from numbers import Real
+from typing import NamedTuple
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import numpy as np
 import optuna
-import pandas as pd
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
 
-from src.config import SPLITS_DIR, TRAIN_SEASONS
-from src.data.split import expanding_window_folds
+from src.data.split import rolling_origin_folds
 from src.shared.evaluation import compute_ranking_metrics, compute_target_metrics
 from src.shared.models import LightGBMMultiTarget
 from src.shared.pipeline import _prepare_position_data, _reporting_frame, _reporting_scored
-from src.shared.position_data import load_position_frames
 from src.shared.registry import get_config
+from src.tuning import search_protocol
 from src.tuning._execution import ensure_data_from_s3
 from src.tuning.history import append_tuning_run
 
@@ -72,12 +71,12 @@ def _seed_key(seeds: tuple[int, ...]) -> str:
     return "s" + "-".join(str(seed) for seed in seeds)
 
 
-def _study_name(pos: str, seeds: tuple[int, ...]) -> str:
-    return f"lgbm_{_OBJECTIVE_VERSION}_{_seed_key(seeds)}_{pos.lower()}"
+def _study_name(pos: str, seeds: tuple[int, ...], version=_OBJECTIVE_VERSION) -> str:
+    return f"lgbm_{version}_{_seed_key(seeds)}_{pos.lower()}"
 
 
-def _study_db_path(pos: str, seeds: tuple[int, ...]) -> str:
-    return f"tune_lgbm_{_OBJECTIVE_VERSION}_{_seed_key(seeds)}_{pos.lower()}.db"
+def _study_db_path(pos: str, seeds: tuple[int, ...], version=_OBJECTIVE_VERSION) -> str:
+    return f"tune_{_study_name(pos, seeds, version)}.db"
 
 
 def _physical_core_ids() -> list[int]:
@@ -170,44 +169,43 @@ def _maybe_local_core_pool(
 # ---------------------------------------------------------------------------
 
 
-def _prepare_cv_folds(pos, cfg):
-    """Load data and build CV folds with prepared feature matrices.
+class _SearchFold(NamedTuple):
+    """Only matrix inputs survive across trials, never full player histories."""
 
-    Returns:
-        (folds_data, targets) where folds_data is a list of
-        (X_train, X_val, y_train_dict, y_val_dict, feature_cols) tuples.
-    """
-    print(f"\nPreparing CV folds for {pos}...")
-    if pos in ("K", "DST"):
-        from src.shared.position_data import with_fold_imputation
+    X_train: np.ndarray
+    X_val: np.ndarray
+    X_test: np.ndarray
+    y_train: dict
+    y_val: dict
+    y_test: dict
+    feature_columns: tuple[str, ...]
 
-        train_df, val_df, _ = load_position_frames(pos, impute_context=False)
-        cfg = with_fold_imputation(pos, cfg)
-        full_df = pd.concat([train_df, val_df], ignore_index=True)
-        folds = expanding_window_folds(
-            full_df, min_train_season=2015 if pos == "K" else min(TRAIN_SEASONS)
-        )
-    else:
-        train_df = pd.read_parquet(f"{SPLITS_DIR}/train.parquet")
-        val_df = pd.read_parquet(f"{SPLITS_DIR}/val.parquet")
-        full_df = pd.concat([train_df, val_df], ignore_index=True)
-        folds = expanding_window_folds(full_df)
+
+def _prepare_cv_folds(pos, cfg, origin=search_protocol.DEFAULT_ORIGIN):
+    """Materialize the four inner folds once, before searching parameters."""
+    print(f"Preparing development folds for {pos}, origin {origin}...")
+    years = search_protocol.validation_years(origin, 4)
+    frame, cfg = search_protocol.search_frame(pos, cfg, years[-1])
+    folds = rolling_origin_folds(frame, test_seasons=years)
     targets = cfg["targets"]
 
-    # Hoist outside the loop so an empty `folds` list (no expanding-window
-    # splits resolved) doesn't raise UnboundLocalError when the summary print
-    # below dereferences feature_cols. Each fold prepared inside the loop
-    # overwrites this with its own feature_cols (the per-fold value is the
-    # one actually saved in folds_data and consumed by _make_objective).
-    feature_cols: list[str] = []
     folds_data = []
-    for _fold_idx, fold_train_df, fold_val_df in folds:
-        fold = _prepare_position_data(pos, cfg, fold_train_df, fold_val_df)
-        feature_cols = list(fold.feature_columns)
-        folds_data.append((fold.X_train, fold.X_val, fold.y_train, fold.y_val, feature_cols))
+    for _, train, stop, score in folds:
+        prepared = _prepare_position_data(pos, cfg, train, stop, score)
+        folds_data.append(
+            _SearchFold(
+                prepared.X_train,
+                prepared.X_val,
+                prepared.X_test,
+                prepared.y_train,
+                prepared.y_val,
+                prepared.y_test,
+                prepared.feature_columns,
+            )
+        )
 
     print(
-        f"  {len(folds_data)} folds prepared, {len(feature_cols)} features, "
+        f"  {len(folds_data)} folds prepared, {len(folds_data[0].feature_columns)} features, "
         f"{len(targets)} targets: {targets}"
     )
     return folds_data, targets
@@ -228,9 +226,8 @@ def _make_objective(
     """Return an Optuna objective function that evaluates LightGBM on CV folds.
 
     The fitting loss comes from cfg (regression/L2 for all current positions).
-    Each fold/seed selects tree prefixes by validation PPR fantasy RMSE; the
-    trial and pruner average those RMSEs across seeds and completed folds.
-    Test data never participates in either selection step.
+    For each inner score year S, select tree prefixes by PPR RMSE on S−1.
+    Rank trials by errors on S, at latest T−2 for development origin T.
     """
 
     def objective(trial):
@@ -256,9 +253,7 @@ def _make_objective(
 
             # --- Evaluate across CV folds and seeds ---
             fold_rmses = []
-            for fold_i, (X_train, X_val, y_train_dict, y_val_dict, feature_cols) in enumerate(
-                folds_data
-            ):
+            for fold_i, fold in enumerate(folds_data):
                 seed_rmses = []
                 for seed in seeds:
                     with _lease_lgbm_cores("tune_lgbm_cv") as leased_n_jobs:
@@ -270,15 +265,15 @@ def _make_objective(
                             **params,
                         )
                         model.fit(
-                            X_train,
-                            y_train_dict,
-                            X_val,
-                            y_val_dict,
-                            feature_names=feature_cols,
+                            fold.X_train,
+                            fold.y_train,
+                            fold.X_val,
+                            fold.y_val,
+                            feature_names=list(fold.feature_columns),
                         )
 
-                    preds = model.predict(X_val)
-                    metrics = compute_target_metrics(y_val_dict, preds, targets)
+                    preds = model.predict(fold.X_test)
+                    metrics = compute_target_metrics(fold.y_test, preds, targets)
                     seed_rmses.append(metrics["total"]["rmse"])
 
                 fold_rmses.append(float(np.mean(seed_rmses)))
@@ -294,7 +289,7 @@ def _make_objective(
 
 
 # ---------------------------------------------------------------------------
-# Before/after comparison on holdout
+# Optional before/after comparison on the development season
 # ---------------------------------------------------------------------------
 
 
@@ -374,13 +369,19 @@ def _fmt_mean_std(summary: dict[str, float]) -> str:
     return f"{summary['mean']:.3f}+/-{summary['std']:.3f}"
 
 
-def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEEDS):
-    """Train with old and new params on final split, print multi-seed comparison."""
-    print(f"\n{'=' * 70}")
-    print(f"  {pos} Before/After Comparison on Holdout Test (2025), seeds={list(seeds)}")
-    print(f"{'=' * 70}")
-
-    train_df, val_df, test_df = load_position_frames(pos)
+def _run_comparison(
+    pos,
+    cfg,
+    best_params,
+    seeds: tuple[int, ...] = _DEFAULT_SEEDS,
+    *,
+    origin=search_protocol.DEFAULT_ORIGIN,
+):
+    """Optional forward comparison of the finalist on a development year."""
+    search_protocol.validate_origin(origin)
+    print(f"{pos} development comparison ({origin}), seeds={list(seeds)}")
+    frame, cfg = search_protocol.search_frame(pos, cfg, origin)
+    [(_, train_df, val_df, test_df)] = rolling_origin_folds(frame, test_seasons=[origin])
     targets = cfg["targets"]
 
     prepared = _prepare_position_data(pos, cfg, train_df, val_df, test_df)
@@ -394,8 +395,11 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
     }
     old_params["objective"] = cfg.get("lgbm_objective", "huber")
     # The loss family is fixed during tuning, so it is absent from trial.params.
-    # Preserve it when rebuilding the tuned model for the holdout comparison.
-    new_params = {**best_params, "objective": old_params["objective"]}
+    # Preserve it when rebuilding the tuned model for the development comparison.
+    # Evaluate only the sampled hyperparameter changes. Both finalists use
+    # the same configured production tree selector, even when it differs
+    # from the inner search policy.
+    new_params = {**old_params, **best_params}
 
     agg = cfg.get("aggregate_fn")
 
@@ -533,6 +537,8 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
 
     return {
         "seeds": list(seeds),
+        "tree_selection": old_params.get("selection_metric", "per_target"),
+        "development_season": origin,
         "per_seed": per_seed,
         "aggregate": aggregate,
         "old_metrics": aggregate["old_metrics"],
@@ -657,7 +663,14 @@ def main():
         action="store_true",
         help="Print best params from saved study without running new trials",
     )
+    search_protocol.add_origin_argument(parser)
+    parser.add_argument(
+        "--compare-development",
+        action="store_true",
+        help="Compare finalists on the development origin after tuning.",
+    )
     args = parser.parse_args()
+    search_protocol.validate_origin(args.origin)
     seeds = args.seeds
 
     # Pull splits + raw data from S3 when running in the container. No-op
@@ -665,6 +678,17 @@ def main():
     if not args.print_best:
         ensure_data_from_s3()
 
+    try:
+        dataset = search_protocol.dataset_identity()
+    except FileNotFoundError:
+        if not args.print_best:
+            raise
+        for pos in args.positions:
+            print(f"No saved study for {pos}: specify FF_DATA_RELEASE or supply local inputs")
+        return
+    protocol = search_protocol.study_protocol(args.origin, dataset, folds=4, seeds=seeds)
+    protocol["inner_stopping_seasons"] = [y - 1 for y in protocol["validation_seasons"]]
+    version = search_protocol.study_version(_OBJECTIVE_VERSION, protocol)
     all_results = {}
 
     core_pool_ctx = (
@@ -675,8 +699,8 @@ def main():
     with core_pool_ctx as (trial_activity, core_pool_status):
         for pos in args.positions:
             pos = pos.upper()
-            study_name = _study_name(pos, seeds)
-            db_path = _study_db_path(pos, seeds)
+            study_name = _study_name(pos, seeds, version)
+            db_path = _study_db_path(pos, seeds, version)
 
             if args.print_best:
                 # Load existing study and print
@@ -699,7 +723,7 @@ def main():
             t0 = time.time()
 
             # Prepare data once
-            folds_data, targets = _prepare_cv_folds(pos, cfg)
+            folds_data, targets = _prepare_cv_folds(pos, cfg, args.origin)
 
             # Create or resume study
             study = optuna.create_study(
@@ -745,10 +769,14 @@ def main():
             print(f"  Best trial #{study.best_trial.number}: CV PPR RMSE = {study.best_value:.4f}")
             print(f"\n{_format_config_lines(pos, best)}")
 
-            # Before/after holdout comparison
-            comparison = _run_comparison(pos, cfg, best, seeds=seeds)
-
+            comparison = (
+                _run_comparison(pos, cfg, best, seeds=seeds, origin=args.origin)
+                if args.compare_development
+                else None
+            )
             all_results[pos] = {
+                "search_protocol": protocol,
+                "storage_version": version,
                 "best_trial": study.best_trial.number,
                 "best_cv_rmse": study.best_value,
                 "scoring_format": "ppr",
@@ -783,7 +811,9 @@ def main():
             import boto3
 
             s3 = boto3.client("s3")
-            s3_key = "tune_lgbm/tune_lgbm_results.json"
+            group = os.environ.get("FF_TUNE_RUN_ID")
+            prefix = f"tune_lgbm/runs/{group}" if group else f"tune_lgbm/{version}"
+            s3_key = f"{prefix}/tune_lgbm_results.json"
             s3.upload_file(results_path, bucket, s3_key)
             print(f"Uploaded results to s3://{bucket}/{s3_key}")
 

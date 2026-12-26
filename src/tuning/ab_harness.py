@@ -1,5 +1,9 @@
 """Shared parallel A/B / ablation harness (device-autodetect, artifact-isolated).
 
+Ordinary cells score the latest development origin, with a choice of
+FF_DEVELOPMENT_SEASON=2022 or 2023. Only explicit historical replay
+variants may open the legacy validation and test parquets.
+
 The single place A/Bs and ablations run. It kills the hand-rolled
 ``for s in 42 123 7; do FF_DEVICE=cpu python … ; done`` anti-pattern (the
 2026-06-08 role-inheritance A/B) that ran sequential cells on CPU with the GPU
@@ -96,6 +100,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from src.evaluation.records import record_for_result
 from src.shared.registry import ALL_POSITIONS, accepts_dataframes, get_config, get_runner
 from src.tuning._execution import isolated_outputs, run_tasks
+from src.tuning.development import (
+    development_split,
+    general_frames,
+    require_origin_frames,
+)
+from src.tuning.development import get_runner as development_runner
 from src.tuning.tune_nn_storage import ENSEMBLE_POSITIONS, stacked_default_seed_list
 
 DEFAULT_SEEDS = (42, 123, 7)  # 3-seed default for FP-MAE A/Bs (AGENTS.md)
@@ -118,9 +128,10 @@ class Variant:
     config (it receives a deep copy, so an in-place mutator is safe and cannot
     contaminate sibling cells). ``frame_injector`` takes the *general* splits
     ``(train, val, test)`` — every position, pre-position-filter — and returns
-    injected frames; ``None`` means "load splits internally" (byte-identical to a
-    plain ``run()``). A feature A/B typically sets both: inject the column(s) and
-    whitelist them into ``get_feature_columns_fn`` / ``attn_static_features``.
+    injected frames. All arms receive the same development origin unless an
+    explicit retrospective experiment declares its scored year. A feature A/B
+    typically injects the column(s) and adds them to ``get_feature_columns_fn``
+    and ``attn_static_features``.
 
     ``expect_ridge_identical`` drives the sentinel:
       * ``True``  — assert Ridge MAE matches the baseline (a loss/arch/NN-only
@@ -135,6 +146,16 @@ class Variant:
     frame_injector: Callable[..., tuple] | None = None
     expect_ridge_identical: bool | None = None
     label: str = ""
+    retrospective_origin: int | None = None
+
+    def evaluation_split(self) -> dict:
+        if self.retrospective_origin is None:
+            return development_split()
+        from src.config import ROLLING_ORIGIN_TEST_SEASONS
+
+        if self.retrospective_origin not in ROLLING_ORIGIN_TEST_SEASONS:
+            raise ValueError(f"Unsupported retrospective origin {self.retrospective_origin}")
+        return {"role": "retrospective", "season": self.retrospective_origin}
 
     @property
     def is_baseline_shape(self) -> bool:
@@ -246,6 +267,8 @@ def resolve_spec(
             dotted = None  # not importable by workers; sequential-only
 
     variants = _coerce_variants(spec.VARIANTS)
+    if len({v.evaluation_split()["role"] for v in variants.values()}) > 1:
+        raise ValueError("An A/B spec cannot mix development and retrospective arms")
     if only:
         missing = [n for n in only if n not in variants]
         if missing:
@@ -342,18 +365,23 @@ def _apply_config(variant: Variant, base_cfg: dict) -> dict:
     return cfg
 
 
-def _load_general_splits():
-    """Read the general train/val/test splits the way ``run_pipeline`` does.
-
-    Resolve the input root from the current RunContext. Returns position-unfiltered frames — a
-    frame-injector that needs within-position grouping does that itself.
-    """
+def _retrospective_splits():
+    """Open all archived seasons only for a declared retrospective replay."""
     from src.config import SPLITS_DIR
     from src.data.split import read_splits
     from src.training.context import current_context
 
     context = current_context()
     return read_splits(context.splits_dir if context is not None else SPLITS_DIR)
+
+
+def _screen_inputs(variant):
+    split = variant.evaluation_split()
+    frames = general_frames() if split["role"] == "development" else _retrospective_splits()
+    if variant.frame_injector is not None:
+        frames = variant.frame_injector(*frames)
+    require_origin_frames(frames, split)
+    return frames
 
 
 def run_cell(
@@ -372,23 +400,22 @@ def run_cell(
     """
     pos = cell.position
     if run_fn is None:
-        run_fn = get_runner(pos)
+        run_fn = get_runner(pos) if accepts_dataframes(pos) else development_runner(pos)
     cfg = _apply_config(variant, get_config(pos))
     context_aware = "context" in inspect.signature(run_fn).parameters
     with isolated_outputs(data_dir, legacy_cwd=not context_aware, seed=cell.seed) as context:
         # The position contract determines the input shape. Optional runner
         # controls (e.g. cross_validation) do not imply support for frames.
         if accepts_dataframes(pos):
-            train = val = test = None
-            if variant.frame_injector is not None:
-                train, val, test = variant.frame_injector(*_load_general_splits())
-            frames = (train, val, test)
+            frames = _screen_inputs(variant)
         elif variant.frame_injector is not None:
             raise ValueError(
                 f"{pos} run() builds its own splits (no train/val/test args), so the "
                 f"frame_injector variant {cell.variant!r} can't inject into it. Use a "
                 f"cfg_mutator instead, or restrict the spec's POSITIONS to QB/RB/WR/TE."
             )
+        elif variant.retrospective_origin is not None:
+            raise ValueError("Native retrospective reporting uses the rolling-origin benchmark")
         else:
             frames = ()
         kwargs = {"seed": cell.seed, "config": cfg}
@@ -401,6 +428,7 @@ def run_cell(
         return {
             "fixed_epochs": int(fixed) if fixed.isdigit() and int(fixed) > 0 else None,
             "position": pos,
+            "evaluation_split": variant.evaluation_split(),
             "variant": cell.variant,
             "reuse": result.get("reuse", {}),
             "seed": cell.seed,
@@ -506,16 +534,13 @@ def run_group_stacked(
     context_aware = "context" in inspect.signature(run_fn).parameters
     with isolated_outputs(data_dir, legacy_cwd=not context_aware, seed=group.seeds[0]) as context:
         reuse_context = replace(context, reuse_results=True)
-        frames = None
-        if variant.frame_injector is not None:
-            frames = variant.frame_injector(*_load_general_splits())
+        frames = _screen_inputs(variant)
 
         cfg_a = copy.deepcopy(cfg)
         cfg_a["train_attention_nn"] = False  # Phase B supplies attention
         seed0 = group.seeds[0]
-        phase_a = tuple(frame.copy() for frame in frames) if frames is not None else (None,) * 3
         result0 = run_fn(
-            *phase_a,
+            *(frame.copy() for frame in frames),
             seed=seed0,
             config=cfg_a,
             **({"context": reuse_context} if context_aware else {}),
@@ -540,6 +565,7 @@ def run_group_stacked(
             out.append(
                 {
                     "position": pos,
+                    "evaluation_split": variant.evaluation_split(),
                     "variant": group.variant,
                     "seed": seed,
                     "label": variant.label or group.variant,
@@ -803,6 +829,7 @@ def aggregate(spec: Spec, results: list[dict]) -> dict:
 
     sentinel = _ridge_sentinel(spec, idx)
     summary = {"table": table, "sentinel": sentinel, "n_ok": len(ok), "failed": failed}
+    summary["evaluation_splits"] = {name: v.evaluation_split() for name, v in spec.variants.items()}
     if spec.summary_fn:
         summary["diagnostics"] = spec.summary_fn(spec, results, sentinel)
     return summary
@@ -852,6 +879,8 @@ def _fmt(mean: float, std: float) -> str:
 
 
 def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "mae") -> None:
+    split = agg["evaluation_splits"][spec.baseline]
+    print(f"Evaluation role = {split['role']} · baseline season = {split['season']}")
     table = agg["table"]
     for pos in spec.positions:
         print(f"\n{'=' * 84}")
@@ -881,7 +910,7 @@ def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "mae") -> N
         print("  Ridge-invariance sentinel (ΔRidge MAE vs baseline; data-identity tell)")
         print(f"{'-' * 84}")
         for s in sentinel:
-            tell = "data-identical" if s["identical"] else "data changed"
+            tell = "same Ridge MAE" if s["identical"] else "Ridge MAE changed"
             exp = {True: "expect=identical", False: "expect=differ", None: "report-only"}[
                 s["expect"]
             ]
@@ -1085,6 +1114,7 @@ def main(argv: list[str] | None = None, *, default_spec: str | None = None) -> i
                 spec_ref, positions=args.positions, seeds=args.seeds, only=args.only
             )
         print(f"spec={spec.dotted or spec.name} baseline={spec.baseline}")
+        print(f"baseline split={spec.variants[spec.baseline].evaluation_split()}")
         print(f"variants={list(spec.variants)}")
         print(f"positions={spec.positions} seeds={spec.seeds}")
         if stacked:

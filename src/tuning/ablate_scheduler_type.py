@@ -83,6 +83,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from src.tuning.development import development_split, require_origin_frames
 from src.tuning.history import append_ablation_run
 
 ABLATION_NAME = "scheduler_type"
@@ -392,10 +393,14 @@ def run_position(
     and ``None`` for the self-contained K/DST loaders).
     """
     scheds = list(scheds) if scheds else list(SCHEDULERS)
+    if frames is not None:
+        require_origin_frames(frames, development_split())
     if run_fn is None or base_cfg is None:
         from src.shared.registry import get_config, get_runner
+        from src.tuning.development import get_runner as development_runner
 
-        run_fn, base_cfg = get_runner(position.upper()), get_config(position.upper())
+        run_fn = (get_runner if frames is not None else development_runner)(position.upper())
+        base_cfg = get_config(position.upper())
     targets = base_cfg["targets"]
     prod_type = base_cfg.get("scheduler_type")
     rows = [
@@ -404,7 +409,7 @@ def run_position(
         for sched_type in scheds
     ]
     summary = print_position_summary(position, rows, prod_type, targets)
-    return {"summary": summary, "rows": rows}
+    return {"summary": summary, "rows": rows, "evaluation_split": development_split()}
 
 
 def print_cross_position(summaries: list[dict]) -> None:
@@ -474,6 +479,7 @@ def _print_position_done(sm: dict, idx: int, total: int) -> None:
 
 def _write_history(summaries: list[dict], rows: list[dict], positions, seeds) -> str:
     entry = {
+        "evaluation_split": development_split(),
         "positions": [p.upper() for p in positions],
         "seeds": seeds,
         "schedulers": list(SCHEDULERS),

@@ -115,7 +115,7 @@ def test_collect_results_reconstructs_and_flags_missing():
         "variant": "selfattn",
         "metrics": {"attn_fp_mae": 4.1},
         "timings": {},
-        "metadata": {},
+        "metadata": {"evaluation_split": {"role": "development", "season": 2023}},
         "error": None,
     }
 

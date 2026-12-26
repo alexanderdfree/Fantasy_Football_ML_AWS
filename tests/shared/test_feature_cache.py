@@ -106,6 +106,19 @@ class TestCacheKey:
         assert select({column: "abcdef"}) == "bd"
         assert feature_cache._callable_fingerprint(select) == before
 
+    @pytest.mark.parametrize("position", ["K", "DST"])
+    def test_deferred_native_fill_tracks_the_bound_function(self, position):
+        from src.shared.position_data import with_fold_imputation
+
+        cfg = with_fold_imputation(position, _toy_cfg())
+        same = with_fold_imputation(position, _toy_cfg())
+        other = with_fold_imputation(position, _toy_cfg("changed"))
+        before = feature_cache.preparation_identity(position, cfg)
+        assert "0x" not in str(feature_cache._callable_fingerprint(cfg["fill_nans_fn"]))
+        assert feature_cache.preparation_identity(position, same) == before
+        same["fill_nans_fn"] = other["fill_nans_fn"]
+        assert feature_cache.preparation_identity(position, same) != before
+
     @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
     def test_production_recipes_have_stable_complete_identity(self, position):
         from src.shared.registry import get_config

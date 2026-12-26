@@ -61,8 +61,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.config import SPLITS_DIR
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import get_config
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -71,6 +70,7 @@ from src.tuning.ablation_runner import (
     finish_experiment,
     run_experiment,
 )
+from src.tuning.development import general_frames, get_runner
 
 ABLATION_NAME = "min_games_filter"
 DEFAULT_POSITIONS = ("RB", "WR")
@@ -162,9 +162,7 @@ def _train_rows_by_threshold(
     per-bucket *test* deltas (which come from the real pipeline run), not this count.
     QB/RB/WR/TE counts are the true post-filter train sizes.
     """
-    train_df = pd.read_parquet(f"{SPLITS_DIR}/train.parquet")
-    if "season_type" in train_df.columns:
-        train_df = train_df[train_df["season_type"] == "REG"]
+    train_df, _, _ = general_frames()
     pos_train = cfg["filter_fn"](train_df)
     reliable = len(pos_train) < len(train_df)  # filter_fn actually subset to a position
     g = pos_train.groupby(["player_id", "season"])["week"].transform("count")

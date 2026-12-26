@@ -181,6 +181,17 @@ existing one-minute poll; the workflow then checks the exact public run identity
 and freshness. Missing/partial staged files and unavailable required models do
 not replace the last good forecast. Optional source gaps remain disclosed.
 
+Before upgrading the control package, apply the template's active-mode
+permission for conditional object creation under
+`models/predictions_cache/forecast_archive/*`. The legacy CI publisher also
+needs conditional writes and read access for retry verification. The worker
+stages `forecast_evidence.json` in the run directory. The control stage checks
+the staged checksum and exact forecast match before publishing. After a
+successful in-season publication its receipt records the `forecast_archive`
+key. No shadow run advances this archive. If archiving fails, the forecast
+can already be visible. Resume through the normal guarded path. Never
+backdate a retry or copy staged evidence directly into a published prefix.
+
 The watchdog monitors public input age/availability plus daily source-check and
 weekly correction receipts. Initial thresholds are four hours for in-season
 forecast inputs, 26 hours for source checks/verified offseason updates, and eight

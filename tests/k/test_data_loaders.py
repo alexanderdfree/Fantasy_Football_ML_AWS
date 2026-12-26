@@ -1096,6 +1096,40 @@ def test_backfill_2025_pbp_early_returns_when_no_matching_seasons():
 
 
 @pytest.mark.unit
+def test_conflicting_pfr_ids_fall_back_to_unique_kicker_name(tmp_path, monkeypatch):
+    import src.k.data as k_data
+
+    monkeypatch.setattr(k_data, "CACHE_DIR", str(tmp_path))
+    sig = f"{k_data.GLOBAL_SEASONS[0]}_{k_data.GLOBAL_SEASONS[-1]}"
+    pd.DataFrame(
+        {
+            "season": [2023],
+            "week": 2,
+            "game_type": "REG",
+            "position": "K",
+            "st_snaps": 1,
+            "pfr_player_id": "shared",
+            "player": "Second Kicker",
+            "team": "KC",
+        }
+    ).to_parquet(tmp_path / f"snap_counts_{sig}.parquet")
+    pd.DataFrame(
+        {
+            "pfr_id": ["shared", "shared"],
+            "player_id": ["K1", "K2"],
+            "season": 2023,
+            "position": "K",
+            "first_name": ["First", "Second"],
+            "last_name": "Kicker",
+            "full_name": ["First Kicker", "Second Kicker"],
+        }
+    ).to_parquet(tmp_path / f"rosters_{sig}.parquet")
+    observed = pd.DataFrame({"player_id": ["K1"], "season": 2023, "week": 1})
+    restored = k_data._restore_no_attempt_games(observed)
+    assert restored.player_id.tolist() == ["K1", "K2"]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("season", [2023, 2025])
 def test_load_data_keeps_observed_empty_games(tmp_path, monkeypatch, season):
     """Participation restores historical zeros; existing weekly zeros survive too."""

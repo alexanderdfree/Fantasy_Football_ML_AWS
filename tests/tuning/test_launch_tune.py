@@ -25,12 +25,14 @@ def test_workflow_collects_the_same_namespaces_as_submitted_jobs(monkeypatch, tm
     submit job wrote (flat positions stack, K/DST stay eager) for either
     ``cuda_graph`` input. A hard-coded namespace aggregated stale or missing
     studies once stacking and full-graph capture became the submit defaults."""
+    import json
     import os
     import shlex
 
     import yaml
 
     from src.tuning import aggregate_results
+    from src.tuning.tune_nn_storage import nn_protocol
 
     workflow_path = Path(__file__).resolve().parents[2] / ".github/workflows/retune-nn-batch.yml"
     workflow = yaml.safe_load(workflow_path.read_text())
@@ -42,23 +44,44 @@ def test_workflow_collects_the_same_namespaces_as_submitted_jobs(monkeypatch, tm
     script = step["run"].replace("\\\n", " ")
     command = next(line for line in script.splitlines() if "src.tuning.aggregate_results" in line)
     monkeypatch.setenv("POSITIONS", "RB K DST")
+    monkeypatch.setenv("FF_DATA_RELEASE", "a" * 64)
+    monkeypatch.delenv("FF_TUNE_RUN_ID", raising=False)
+    monkeypatch.delenv("FF_DATASET_ID", raising=False)
     monkeypatch.setenv("CUDA_GRAPH", graph)
     monkeypatch.setenv("S3_BUCKET", "test-bucket")
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
-    argv = shlex.split(os.path.expandvars(command))
+    assert 'read -r -a positions <<< "$POSITIONS"' in script
+    argv = shlex.split(os.path.expandvars(command.replace('"${positions[@]}"', "$POSITIONS")))
     assert argv[:3] == ["python", "-m", "src.tuning.aggregate_results"]
 
     collected = {}
 
     def fake_download(bucket, positions, dest_dir, search_space_version):
         assert bucket == "test-bucket"
+        paths = []
         for pos in positions:
             collected[pos] = (
                 search_space_version[pos]
                 if isinstance(search_space_version, dict)
                 else search_space_version
             )
-        return []
+            protocol = nn_protocol(2023, "a" * 64, 42, 24 if pos == "RB" else 0)
+            path = tmp_path / f"tune_nn_{pos.lower()}_results.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        pos: {
+                            "search_protocol": protocol,
+                            "storage_version": collected[pos],
+                            "objective_metric": "fantasy_rmse_ppr",
+                            "scoring_format": "ppr",
+                            "best_validation_rmse": 1.0,
+                        }
+                    }
+                )
+            )
+            paths.append(str(path))
+        return paths
 
     monkeypatch.setattr(aggregate_results, "_download_from_s3", fake_download)
     monkeypatch.setattr(sys, "argv", ["aggregate_results", *argv[3:]])

@@ -248,8 +248,7 @@ def orchestrate(positions, jobs, significance, note, no_sync, dry_run, rolling_o
     # Concurrency caps at the cell count: an active cell is one concurrent training run
     # (the core pool's fair-share is over cells, since each is its own GPU+CPU workload).
     jobs = max(1, min(jobs, len(cells)))
-    # "6 positions" for a single-split run (one cell per position); "6 positions, 18
-    # cells" for a rolling-origin run (each position × origin is its own cell).
+    # Rolling runs have one cell per (position, scoring season).
     cells_desc = (
         f"{len(positions)} positions, {len(cells)} cells"
         if rolling_origin

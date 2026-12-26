@@ -48,6 +48,12 @@ def _kick(player_id: str, season: int, week: int, **overrides) -> dict:
 
 @pytest.mark.unit
 class TestBuildNestedKickHistory:
+    def test_repeated_week_is_invalid_even_when_multiple_kicks_are_valid(self):
+        weekly = _weekly("K1", 2023, [1, 1, 2])
+        kicks = pd.DataFrame([_kick("K1", 2023, 1), _kick("K1", 2023, 1)])
+        with pytest.raises(ValueError, match="Duplicate game keys"):
+            build_nested_kick_history(weekly, kicks, ATTN_KICK_STATS)
+
     def test_output_shapes(self):
         weekly = _weekly("K1", 2023, [1, 2, 3])
         kicks = pd.DataFrame([_kick("K1", 2023, 1), _kick("K1", 2023, 2)])

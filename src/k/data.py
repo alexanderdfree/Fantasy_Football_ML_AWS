@@ -2,7 +2,7 @@ import os
 
 import pandas as pd
 
-from src.config import CACHE_DIR
+from src.config import CACHE_DIR, K_FIRST_SEASON, TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
 from src.config import SEASONS as GLOBAL_SEASONS
 from src.data import nfl_source
 from src.data.cache_io import atomic_write_parquet, cache_signature, cached_parquet_has_columns
@@ -13,12 +13,6 @@ from src.training.context import raw_data_dir
 
 SEASONS = POSITION_CONFIG.seasons
 MIN_GAMES = POSITION_CONFIG.min_games
-
-# Last season that belongs to the training split (val=2024, test=2025). Used
-# both by ``season_split`` to carve the train rows and by ``load_data``'s
-# Vegas-line imputation to fit the fill statistic on train rows only — keep
-# the two in lockstep so the imputation never leaks val/test into the median.
-_TRAIN_MAX_SEASON = 2023
 
 # ---------------------------------------------------------------------------
 # PBP-based kicker reconstruction (≤ 2024; lower bound comes from ``SEASONS``)
@@ -335,7 +329,8 @@ def _restore_no_attempt_games(k_df: pd.DataFrame) -> pd.DataFrame:
     # snap counts occasionally label a punter K, and we must identify/exclude it.
     ids = rosters[["pfr_id", "player_id"]]
     ids = ids.replace({"None": None, "nan": None, "": None}).dropna()
-    ids = ids.sort_values(["pfr_id", "player_id"]).drop_duplicates("pfr_id")
+    ids = ids.drop_duplicates()
+    ids = ids.loc[~ids.duplicated("pfr_id", keep=False)]
     snaps = snaps.merge(
         ids, left_on="pfr_player_id", right_on="pfr_id", how="left", validate="many_to_one"
     )
@@ -519,12 +514,8 @@ def load_data(
     no_attempts = k_df["fg_att"].fillna(0).add(k_df["pat_att"].fillna(0)).eq(0)
     k_df.loc[no_attempts, ["avg_fg_distance", "avg_fg_prob"]] = float("nan")
 
-    # NOTE: the per-(player_id, season) ``MIN_GAMES`` filter is applied
-    # **train-only** inside ``season_split`` (mirroring the shared pipeline's
-    # train-only filter for other positions at
-    # ``src/shared/pipeline.py``::``MIN_GAMES_PER_SEASON``). Applying it here
-    # would drop val/test rows that the other positions keep — asymmetric and
-    # underestimates real-world generalization.
+    # Keep short seasons in history and evaluation. The shared preparer
+    # applies MIN_GAMES after each fit partition is known.
 
     # --- Merge schedule info (is_home, Vegas lines, venue fallback) ---
     # roof/surface from the schedules parquet are folded into the same
@@ -579,24 +570,10 @@ def load_data(
             )
     k_df = k_df.drop(columns=weather_cols)
 
-    # Fill missing Vegas lines with the TRAIN-only median, applied to every
-    # split. Fitting the median on the full concatenated frame (train+val+test)
-    # leaked the holdout Vegas-line distribution into the fill value the model
-    # sees at train time — the same cross-fold leak the shared pipeline avoids
-    # by imputing snap_pct on train rows only (``src/data/split.py``). The
-    # per-(player_id, season) MIN_GAMES filter is applied later inside
-    # ``season_split``, so the train mask here is the raw season cut; that's
-    # fine — dropping a few low-game train rows from the median fit doesn't
-    # reintroduce leakage. Falls back to the full-frame median only when there
-    # are no train rows (synthetic fixtures), preserving prior behaviour there.
+    # Historical readers use the configured fit seasons. Training providers
+    # defer this operation until the actual fit population is known.
     if impute_context:
-        train_mask = k_df["season"] <= _TRAIN_MAX_SEASON
-        for col in ["total_line", "implied_team_total"]:
-            train_vals = k_df.loc[train_mask, col]
-            median_val = train_vals.median()
-            if pd.isna(median_val):
-                median_val = k_df[col].median()
-            k_df[col] = k_df[col].fillna(median_val)
+        k_df = impute_context_from_train(k_df, fit_on=_eligible_training_games(k_df))
     if "is_home" not in k_df.columns or k_df["is_home"].isna().any():
         k_df["is_home"] = k_df["is_home"].fillna(0)
 
@@ -665,15 +642,18 @@ def load_data(
     return k_df
 
 
-def impute_context_from_train(df: pd.DataFrame, *, fit_on: pd.DataFrame) -> pd.DataFrame:
-    """Fill a native CV split using only its actual training cohort's Vegas data."""
-    result = df.copy()
+def context_fills(fit_on: pd.DataFrame) -> dict[str, float]:
+    """Vegas-line medians for the eligible fit rows of a single model."""
+    values = {}
     for column in ("total_line", "implied_team_total"):
         median = fit_on[column].median()
-        # No training evidence means the shared neutral fill, never a statistic
-        # learned from validation/test. Ordinary load_data retains its defaults.
-        result[column] = result[column].fillna(0.0 if pd.isna(median) else median)
-    return result
+        values[column] = 0.0 if pd.isna(median) else float(median)
+    return values
+
+
+def impute_context_from_train(df: pd.DataFrame, *, fit_on: pd.DataFrame) -> pd.DataFrame:
+    """Fill missing lines without learning anything from the destination frame."""
+    return df.fillna(context_fills(fit_on))
 
 
 def _load_backfill_pbp(season: int) -> pd.DataFrame:
@@ -1062,28 +1042,26 @@ def filter_to_position(df: pd.DataFrame) -> pd.DataFrame:
     return df.copy()
 
 
-def season_split(k_df: pd.DataFrame) -> tuple:
+def _eligible_training_games(k_df: pd.DataFrame) -> pd.DataFrame:
+    train = k_df.loc[k_df["season"].isin(TRAIN_SEASONS) & k_df["season"].ge(K_FIRST_SEASON)]
+    games = train.groupby(["player_id", "season"])["week"].transform("count")
+    return train.loc[games.ge(MIN_GAMES)].copy()
+
+
+def season_split(k_df: pd.DataFrame, *, filter_training: bool = True) -> tuple:
     """Split kicker data by season (cross-season, matching other positions).
 
-    Train: 2015-2023, Val: 2024, Test: 2025
-
-    Applies the ``MIN_GAMES`` per-(player_id, season) filter to **train
-    only**, mirroring the shared pipeline's train-only ``MIN_GAMES_PER_SEASON``
-    filter at ``src/shared/pipeline.py:640``. Val/test rows are kept
-    regardless of season-game-count so K's holdout distribution matches the
-    other positions.
+    Used by historical readers which need the actual eligible training
+    cohort. Model selection starts from unfiltered seasons so an inner
+    validation game cannot be dropped by a future games-played count.
     """
-    train = k_df[k_df["season"] <= _TRAIN_MAX_SEASON].copy()
-    # Derive val/test from the train ceiling instead of hardcoding 2024/2025 so
-    # the three boundaries can't drift apart (val == +1, test == +2). Inert today
-    # (2024 == _TRAIN_MAX_SEASON + 1, 2025 == + 2). (#362 F3)
-    val = k_df[k_df["season"] == _TRAIN_MAX_SEASON + 1].copy()
-    test = k_df[k_df["season"] == _TRAIN_MAX_SEASON + 2].copy()
-
-    # Train-only MIN_GAMES filter: regress on starters with enough sample for
-    # rolling features to stabilize, but evaluate on every active kicker.
-    train_games = train.groupby(["player_id", "season"])["week"].transform("count")
-    train = train[train_games >= MIN_GAMES].copy()
+    train = (
+        _eligible_training_games(k_df)
+        if filter_training
+        else k_df.loc[k_df["season"].isin(TRAIN_SEASONS) & k_df["season"].ge(K_FIRST_SEASON)].copy()
+    )
+    val = k_df[k_df["season"].isin(VAL_SEASONS)].copy()
+    test = k_df[k_df["season"].isin(TEST_SEASONS)].copy()
 
     print("K cross-season split:")
     if len(train) > 0:
@@ -1093,7 +1071,7 @@ def season_split(k_df: pd.DataFrame) -> tuple:
         )
     else:
         print("  Train: (empty)")
-    print(f"  Val:   2024 ({len(val)} rows)")
-    print(f"  Test:  2025 ({len(test)} rows)")
+    print(f"  Val:   {VAL_SEASONS} ({len(val)} rows)")
+    print(f"  Test:  {TEST_SEASONS} ({len(test)} rows)")
 
     return train, val, test

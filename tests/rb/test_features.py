@@ -86,6 +86,15 @@ class TestComputeRBSpecific:
         temp_cols = [c for c in df.columns if c.startswith("_")]
         assert temp_cols == [], f"Temp columns left: {temp_cols}"
 
+    def test_bounded_fit_preserves_carries_before_window(self):
+        train = _build_player_games(season=2022, n_weeks=2).assign(history_carries=[80, 90])
+        val = _build_player_games(season=2023, n_weeks=2).assign(history_carries=[100, 110])
+        test = _build_player_games(season=2024, n_weeks=1).assign(history_carries=120)
+        train, val, test = add_specific_features(train, val, test)
+        assert train.career_carries.tolist() == [80, 90]
+        assert val.career_carries.tolist() == [100, 110]
+        assert test.career_carries.tolist() == [120]
+
     def test_zero_carries_zero_yards_per_carry(self):
         """Player with 0 carries: yards_per_carry_L3 should also be 0 (in addition to non-inf)."""
         df = _build_player_games(n_weeks=4, carries=0, rushing_yards=0)

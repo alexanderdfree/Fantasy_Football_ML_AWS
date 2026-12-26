@@ -279,7 +279,16 @@ def _model_files(directory: Path, position: str, family: str, targets) -> list[P
 
 
 def write_bundle(
-    directory, position, family, cfg, feature_cols, model, *, preprocessing=None, data_id=None
+    directory,
+    position,
+    family,
+    cfg,
+    feature_cols,
+    model,
+    *,
+    preprocessing=None,
+    data_id=None,
+    season_provenance=None,
 ):
     """Seal one model family after its weights and fitted scaler are saved."""
     directory = Path(directory)
@@ -323,6 +332,7 @@ def write_bundle(
             "build_plan_id": os.environ.get("FF_BUILD_PLAN_ID"),
             "code_id": source_identity(position),
             "dependencies": versions,
+            **(season_provenance or {}),
         },
         "preparation": {
             "specific_features": list(cfg.get("specific_features", [])),
@@ -352,12 +362,42 @@ def write_bundle(
     return bundle
 
 
+def _season_provenance(train_frame, validation_frame, cfg):
+    """Bind the observed fit years to the weights, even during historical replay."""
+
+    def years(frame):
+        if frame is None or "season" not in frame:
+            return []
+        return sorted(int(y) for y in frame["season"].dropna().unique())
+
+    fit = years(train_frame)
+    validation = years(validation_frame)
+    refit = cfg.get("train_refit_policy") or {}
+    return {
+        "fit_seasons": fit,
+        "fit_through": fit[-1] if fit else None,
+        "validation_through": refit.get(
+            "validation_through", validation[-1] if validation else None
+        ),
+        "training_role": refit.get("role", "historical"),
+    }
+
+
 def write_prediction_bundles(
-    directory, position, cfg, feature_cols, models, train_frame, *, attention_features=()
+    directory,
+    position,
+    cfg,
+    feature_cols,
+    models,
+    train_frame,
+    *,
+    attention_features=(),
+    validation_frame=None,
 ):
     """Publish independent descriptors so CPU/NN branch outputs merge cleanly."""
     state = train_frame.attrs.get("preprocessing_state", {})
     identity = train_frame.attrs.get("prepared_data_id")
+    season_provenance = _season_provenance(train_frame, validation_frame, cfg)
     written = {}
     branch = cfg.get("_artifact_branch")
     owned = _BRANCH_FAMILIES.get(branch, set(MODEL_FAMILIES))
@@ -369,7 +409,15 @@ def write_prediction_bundles(
             continue
         features = attention_features if family == "attn_nn" else feature_cols
         written[family] = write_bundle(
-            directory, position, family, cfg, features, model, preprocessing=state, data_id=identity
+            directory,
+            position,
+            family,
+            cfg,
+            features,
+            model,
+            preprocessing=state,
+            data_id=identity,
+            season_provenance=season_provenance,
         ).bundle_id
     for group, members in _BRANCH_FAMILIES.items():
         if members & owned:

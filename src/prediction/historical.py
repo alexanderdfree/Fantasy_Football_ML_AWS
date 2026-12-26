@@ -64,7 +64,11 @@ from src.shared.aggregate_targets import (
     predictions_to_fantasy_points,
 )
 from src.shared.comparison_scoring import score_actual_components
-from src.shared.evaluation_cohorts import PRIOR_IMPORTANCE_COLUMN, prior_season_importance
+from src.shared.evaluation_cohorts import (
+    PRIOR_IMPORTANCE_COLUMN,
+    PRIOR_RANK_COLUMN,
+    prior_season_standings,
+)
 from src.shared.registry import get_inference_spec
 
 
@@ -85,11 +89,13 @@ def _load_k_splits():
     Also returns the per-kick records dataframe needed by the attention NN's
     nested kick-history builder at inference time.
     """
-    k_df = k_data.load_data()
+    # Keep missing inputs intact until the predictor resolves the bundle's
+    # fit-specific medians. Legacy models used the unfiltered training years.
+    k_df = k_data.load_data(impute_context=False)
     k_df = get_inference_spec("K")["compute_targets_fn"](k_df)
     k_features.compute_features(k_df)
     kicks_df = k_data.load_kicks(k_df)
-    train, val, test = k_data.season_split(k_df)
+    train, val, test = k_data.season_split(k_df, filter_training=False)
     return train, val, test, kicks_df
 
 
@@ -99,7 +105,7 @@ def _load_dst_splits():
     D/ST operates at team level (not player level), built from schedule
     scores and opponent offensive stats.
     """
-    dst_df = dst_data.build_data(allow_scoring_fetch=False)
+    dst_df = dst_data.build_data(allow_scoring_fetch=False, impute_context=False)
     dst_df = get_inference_spec("DST")["compute_targets_fn"](dst_df)
     dst_features.compute_features(dst_df)
     train = dst_df[dst_df["season"].isin(TRAIN_SEASONS)].copy()
@@ -148,7 +154,10 @@ def _load_expert(source, loader, *args, required="position", **kwargs):
     """A missing expert should leave only that source unavailable."""
     try:
         frame = loader(*args, **kwargs)
-        if frame is not None and not frame.empty and required in frame:
+        if frame is not None and (
+            (not frame.empty and required in frame)
+            or (source == "espn" and required == "player_id" and frame.attrs.get("archive_stats"))
+        ):
             return frame
     except Exception as exc:
         print(f"[experts] {source} projections unavailable: {exc!r}")
@@ -264,6 +273,10 @@ def _apply_position_models(
     pos = canonical_position
     cache = app_pkg.current_cache()
     reg = get_inference_spec(pos)
+    if upcoming:
+        from src.prediction.forward import live_spec
+
+        reg = live_spec(pos, reg)
     if kick_history is None and pos == "K":
         kick_history = cache.get("k_kicks_df")
     if (
@@ -288,7 +301,8 @@ def _apply_position_models(
         print(f"[prediction] {key}: {error}")
     index = prediction.frame.index
     with app_pkg.current_state().results_write_lock:
-        errors = cache.setdefault("position_load_errors", {})
+        owner = results.attrs if upcoming else cache
+        errors = owner.setdefault("position_load_errors", {})
         for key in list(errors):
             if key == pos or key.startswith(f"{pos}_"):
                 errors.pop(key)
@@ -301,7 +315,18 @@ def _apply_position_models(
                     if totals is not None
                     else np.nan
                 )
+        # Keep the descriptor pinned by the predictor beside its exact raw
+        # heads. Neither belongs in the historical cache for an upcoming game.
+        metadata = {
+            family: bundle.serving_metadata() for family, bundle in prediction.bundles.items()
+        }
         if upcoming:
+            results.attrs.setdefault("archive_models", {})[pos] = metadata
+            for family, raw in prediction.raw.items():
+                for target, values in raw.items():
+                    results.loc[index, f"pred_{family}_{target}"] = np.asarray(
+                        values, dtype=np.float64
+                    )
             return
         for scoring in _VALID_SCORING:
             results.loc[index, f"comparison_actual_{scoring}"] = comparison_actuals(
@@ -333,11 +358,7 @@ def _apply_position_models(
                 )
         cache.setdefault("position_details", {})[pos] = prediction.details
         cache.setdefault("model_bundle_ids", {})[pos] = prediction.bundle_ids
-        # Use the descriptor that was pinned for inference. Rereading mutable
-        # filenames here could describe a newer model generation.
-        cache.setdefault("model_metadata", {})[pos] = {
-            family: bundle.serving_metadata() for family, bundle in prediction.bundles.items()
-        }
+        cache.setdefault("model_metadata", {})[pos] = metadata
 
 
 def _artifact_only():
@@ -382,14 +403,16 @@ def _load_base_splits():
     return train, val, test
 
 
-def _offense_prior_importance(results, val):
+def _offense_prior_standings(results, val):
     """Prior-season shared-component importance for the forecast-free ``elite_top24``.
 
     Each offense position's production target builder scores the validation
     split, so this truth matches the Batch cohort reports. K and D/ST stay
     unavailable: the skill split is not their authoritative source.
     """
-    out = pd.Series(np.nan, index=results.index, dtype=float)
+    out = pd.DataFrame(
+        np.nan, index=results.index, columns=[PRIOR_IMPORTANCE_COLUMN, PRIOR_RANK_COLUMN]
+    )
     if val is None or val.empty or "position" not in results:
         return out
     for pos in ("QB", "RB", "WR", "TE"):
@@ -404,7 +427,7 @@ def _offense_prior_importance(results, val):
             # substitutes a full-fantasy or fabricated prior-season rank.
             print(f"[comparison] {pos} prior-season importance unavailable: missing {missing}")
             continue
-        out.loc[rows] = prior_season_importance(results.loc[rows], [prior], pos).to_numpy()
+        out.loc[rows] = prior_season_standings(results.loc[rows], [prior], pos).to_numpy()
     return out
 
 
@@ -440,7 +463,7 @@ def _load_base_data_locked():
     # The skill parquet also carries kicker rows. Keep only authoritative
     # K/DST inputs and align their indices with the rows prediction writes.
     results = test.loc[~test["position"].isin(_APPENDED_POSITIONS), keep_cols].copy()
-    results[PRIOR_IMPORTANCE_COLUMN] = _offense_prior_importance(results, val)
+    results[[PRIOR_IMPORTANCE_COLUMN, PRIOR_RANK_COLUMN]] = _offense_prior_standings(results, val)
     offset = results.index.max() + 1 if len(results) else 0
     parts = [results]
     for pos in _APPENDED_POSITIONS:
