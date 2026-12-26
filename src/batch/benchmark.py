@@ -10,145 +10,40 @@ Usage:
     python src/batch/benchmark.py --note "attention + LGBM on GPU"
 """
 
-import argparse
 import json
 import os
-import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
 
 import boto3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.batch.launch import (
-    ALL_POSITIONS,
-    AWS_REGION,
-    WAIT_TIMEOUT_SECONDS,
-    download_position,
-    launch_bucket,
-    register_history,
-    submit_job,
-    submit_positions,
-    wait_for_jobs,
-)
+from src.batch import launch, run_history
+from src.benchmarking.benchmark import HISTORY_DIR, RESULTS_FILE, upload_history
 from src.scripts.bench_fingerprint import collect_code_fingerprints
 from src.shared.benchmark_utils import (
     append_to_history,
+    get_git_hash,
     print_comparison_table,
-    summarize_pipeline_result,
     utc_now_iso,
 )
 
-RESULTS_FILE = "benchmark_results.json"
-HISTORY_DIR = "benchmark_history"
-
-# Repo root, so record_benchmark_run() resolves HISTORY_DIR / RESULTS_FILE
-# independent of cwd. main() chdirs here, but src/batch/launch.py's auto-append
-# calls record_benchmark_run() without chdir-ing.
+# Launch resolves local inputs relative to this checkout. History paths are absolute.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-
-
-def get_git_hash():
-    """Identify the same checkout used for fingerprints, regardless of caller cwd."""
-    try:
-        return (
-            subprocess.check_output(
-                ["git", "-C", _REPO_ROOT, "rev-parse", "--short", "HEAD"],
-                stderr=subprocess.DEVNULL,
-            )
-            .decode()
-            .strip()
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
-        return "unknown"
-
-
-# GPU name -> AWS instance family, for the History-tab hardware label derived
-# from the runtime facts src/batch/train.py stamps into benchmark_metrics.json.
-# Each GPU ships on exactly one of these families in the project's AWS targets
-# (T4 -> g4dn.xlarge, A10G -> g5.xlarge, L4 -> g6.xlarge); an unmapped GPU
-# degrades to its own short name so the label stays informative without a code
-# change.
-_INSTANCE_FAMILY_BY_GPU = {
-    "Tesla T4": "g4dn.xlarge",
-    "NVIDIA A10G": "g5.xlarge",
-    "NVIDIA A10": "g5.xlarge",
-    "NVIDIA L4": "g6.xlarge",
-}
-
-
-def _gpu_short(name: str) -> str:
-    """Drop the vendor prefix for a compact label (``Tesla T4`` -> ``T4``)."""
-    for prefix in ("NVIDIA ", "Tesla "):
-        if name.startswith(prefix):
-            return name[len(prefix) :]
-    return name
-
-
-def _derive_instance_label(all_metrics: dict, *, backend: str, fallback: str) -> str:
-    """Build the History-tab hardware label from runtime facts, or ``fallback``.
-
-    Reads the ``gpu_name`` / ``cuda_graph_active`` fields src/batch/train.py
-    stamps per position (``_hardware_metadata``). A diversified Batch compute
-    environment may place different positions on different GPU families in one
-    run, so the label preserves every observed GPU type. ``cuda_graph_active``
-    is True for the run iff any GPU position captured graphs (sm_80+, e.g. A10G
-    or L4 — never the T4). Provisioning comes from ``backend`` (``batch`` ->
-    Spot fan-out, ``ec2`` -> On-Demand rollback).
-
-    Falls back to ``fallback`` (the ``--instance-type`` arg) when no position
-    carries GPU metadata — pre-stamping artifacts or an all-CPU run — so old
-    runs and the degenerate case keep a sensible label. This is the fix for the
-    train-batch.yml hardcoded-label drift: the family auto-tracks a T4->L4 CE
-    migration with no workflow edit.
-    """
-    gpu_names = sorted({m["gpu_name"] for m in all_metrics.values() if m.get("gpu_name")})
-    if not gpu_names:
-        return fallback
-    shorts = [_gpu_short(gpu_name) for gpu_name in gpu_names]
-    families = [_INSTANCE_FAMILY_BY_GPU.get(gpu_name) for gpu_name in gpu_names]
-    provisioning = "On-Demand" if backend == "ec2" else "Spot"
-    graph_active = any(m.get("cuda_graph_active") for m in all_metrics.values())
-    suffix = ", CUDA-graph" if graph_active else ""
-    short_label = "/".join(shorts)
-    if all(families):
-        return f"{'/'.join(families)} ({short_label}, {provisioning}{suffix})"
-    # Unknown GPU: lead with the GPU names themselves rather than guess families.
-    return f"{short_label} ({provisioning}{suffix})"
 
 
 def download_metrics(positions):
     """Read exact-run metrics or, without a run identity, approved generations only."""
-    bucket = launch_bucket()
-    s3 = boto3.client("s3", region_name=AWS_REGION)
+    bucket = launch.launch_bucket()
+    s3 = boto3.client("s3", region_name=launch.AWS_REGION)
 
     def fetch(position):
-        return position, download_position(s3, bucket, position)
+        return position, launch.download_position(s3, bucket, position)
 
     with ThreadPoolExecutor(max_workers=max(1, len(positions))) as pool:
         return {pos: metrics for pos, metrics in pool.map(fetch, positions) if metrics is not None}
-
-
-def find_git_sha_divergence(all_metrics: dict, expected_sha: str | None) -> list[tuple[str, str]]:
-    """Return (pos, recorded_sha_short) pairs whose ``git_sha`` (stamped by
-    src/batch/train.py from FF_TRAIN_GIT_SHA) doesn't match ``expected_sha``.
-
-    Empty when ``expected_sha`` is falsy (workflow_dispatch / local) or when
-    every position with a recorded SHA matches. Positions without a recorded
-    SHA (pre-PR-288 artifacts, or jobs where the env var wasn't forwarded)
-    are skipped rather than flagged — silence here just means "no positive
-    coherency signal," not "divergence detected."
-    """
-    if not expected_sha:
-        return []
-    expected_short = expected_sha[:7]
-    return [
-        (pos, metrics["git_sha"][:7])
-        for pos, metrics in all_metrics.items()
-        if metrics.get("git_sha") and metrics["git_sha"][:7] != expected_short
-    ]
 
 
 def record_benchmark_run(
@@ -162,290 +57,96 @@ def record_benchmark_run(
     run_id=None,
     data_release=None,
 ):
-    """Aggregate already-trained artifacts into one benchmark_history row.
-
-    Downloads ``benchmark_metrics.json`` for ``positions`` (via each manifest),
-    prints the comparison table, writes ``benchmark_history/{run_id}.json``, and
-    mirrors it to S3. Returns the written path, or ``None`` if no metrics were
-    resolvable.
-
-    Shared by ``main()`` (CLI / CI) and ``src/batch/launch.py``'s standalone
-    auto-append so both go through exactly one code path. ``HISTORY_DIR`` /
-    ``RESULTS_FILE`` are resolved against the repo root when relative, so the
-    function is correct regardless of the caller's cwd.
-    """
+    """Collect a registered row or summarize verified artifacts when no run was specified."""
+    release = data_release or os.environ.get("FF_DATA_RELEASE")
+    local_sha = get_git_hash(_REPO_ROOT)[:7]
     if run_id:
-        from src.batch.run_history import complete_run
-
-        bucket = launch_bucket()
-        entry = complete_run(
-            boto3.client("s3", region_name=AWS_REGION),
+        bucket = launch.launch_bucket()
+        entry = run_history.complete_run(
+            boto3.client("s3", region_name=launch.AWS_REGION),
             bucket,
             run_id,
             positions=positions,
             git_sha=git_hash,
-            data_release=data_release or os.environ.get("FF_DATA_RELEASE"),
+            data_release=release,
         )
         if entry is None:
             raise RuntimeError(f"History run {run_id} still has unfinished positions")
-        # The immutable S3 row describes the completing jobs. Only a matching
-        # checkout can add local evidence for those exact committed sources.
-        local_sha = (get_git_hash() or "")[:7]
-        if local_sha and local_sha != "unknown" and entry.get("git_hash") == local_sha:
-            code_fps = collect_code_fingerprints(
-                entry["positions"], repo_root=_REPO_ROOT, source="head"
+        eligible = entry["positions"] if entry["git_hash"] == local_sha else []
+    else:
+        print("\nDownloading benchmark metrics...")
+        metrics = download_metrics(positions)
+        if not metrics:
+            print("No metrics found. Skipping benchmark history append.")
+            return None
+
+        expected = (git_hash or local_sha)[:7]
+        recorded = {p: m["git_sha"][:7] for p, m in metrics.items() if m.get("git_sha")}
+        diverged = [(p, sha) for p, sha in recorded.items() if sha != expected]
+        if diverged:
+            raise ValueError(
+                f"Refusing mismatched training history (expected {expected}): {diverged}. "
+                "Collect the immutable run with --run-id instead."
             )
-            if code_fps:
-                entry = {**entry, "code_fingerprints": code_fps}
-        print_comparison_table(
-            entry["results"], header="AWS Batch Benchmark Results (MAE / R2)", show_time=False
+        if release and any(m.get("data_release") != release for m in metrics.values()):
+            raise ValueError("Refusing metrics from another or unknown data release")
+        entry = run_history.summarize_run(
+            {p: metrics[p] for p in positions if p in metrics},
+            backend=backend,
+            fallback=instance_type,
+            timestamp=utc_now_iso(),
+            git_short=expected,
+            note=note or f"AWS {backend} benchmark",
         )
-        with open(os.path.join(_REPO_ROOT, RESULTS_FILE), "w") as file:
-            json.dump(entry["results"], file, indent=2)
-        return append_to_history(os.path.join(_REPO_ROOT, HISTORY_DIR), entry)
+        print(f"Hardware label: {entry['instance_type']}")
+        eligible = [p for p in entry["positions"] if recorded.get(p) == local_sha]
 
-    print("\nDownloading benchmark metrics...")
-    all_metrics = download_metrics(positions)
-
-    if not all_metrics:
-        print("No metrics found. Skipping benchmark history append.")
-        return None
-
-    # Derive the hardware label from what the jobs actually ran on (gpu_name +
-    # cuda_graph_active stamped by src/batch/train.py), falling back to the
-    # passed instance_type for pre-stamping artifacts. This is what lets the
-    # History tab track a T4->L4 CE migration without a workflow edit.
-    instance_type = _derive_instance_label(all_metrics, backend=backend, fallback=instance_type)
-    print(f"Hardware label: {instance_type}")
-
-    # Per-position git_sha coherency check (see find_git_sha_divergence for
-    # rationale). Defense-in-depth against the lingering manifest-write race
-    # after Layer A's job-def revision pinning.
-    expected_sha = ((git_hash or get_git_hash() or "")[:7]) or None
-    diverged = find_git_sha_divergence(all_metrics, expected_sha)
-    if diverged:
-        raise ValueError(
-            f"Refusing mismatched training history (expected {expected_sha}): {diverged}. "
-            "Collect the immutable run with --run-id instead."
-        )
-    elif expected_sha:
-        with_sha = [p for p, m in all_metrics.items() if m.get("git_sha")]
-        if with_sha:
-            print(f"\ngit_sha coherent at {expected_sha} across {len(with_sha)} positions")
-
-    selected_release = data_release or os.environ.get("FF_DATA_RELEASE")
-    if selected_release and any(
-        metrics.get("data_release") != selected_release for metrics in all_metrics.values()
-    ):
-        raise ValueError("Refusing metrics from another or unknown data release")
-
-    # Build summaries
-    summaries = []
-    for pos in positions:
-        if pos in all_metrics:
-            summaries.append(summarize_pipeline_result(pos, all_metrics[pos]))
-
+    # Only committed code matching the artifact can be local benchmark evidence.
+    # Never write local fingerprints back to an immutable worker-published row.
+    if eligible and local_sha and local_sha != "unknown":
+        fingerprints = collect_code_fingerprints(eligible, repo_root=_REPO_ROOT, source="head")
+        if fingerprints:
+            entry = {**entry, "code_fingerprints": fingerprints}
     print_comparison_table(
-        summaries,
-        header="AWS Batch Benchmark Results (MAE / R2)",
-        show_time=False,
+        entry["results"], header="AWS Batch Benchmark Results (MAE / R2)", show_time=False
     )
-
-    results_path = (
-        RESULTS_FILE if os.path.isabs(RESULTS_FILE) else os.path.join(_REPO_ROOT, RESULTS_FILE)
+    with open(os.path.join(_REPO_ROOT, RESULTS_FILE), "w") as file:
+        json.dump(entry["results"], file, indent=2)
+    path = append_to_history(
+        os.path.join(_REPO_ROOT, HISTORY_DIR),
+        entry,
+        pr_number=None if run_id else pr_number,
     )
-    with open(results_path, "w") as f:
-        json.dump(summaries, f, indent=2)
-    print(f"\nResults saved to {results_path}")
-
-    # Truncate to 7 chars so a CI-supplied full 40-char SHA matches the
-    # short-SHA convention ``get_git_hash()`` already returns.
-    git_short = (git_hash or get_git_hash())[:7]
-    now = utc_now_iso()
-    history_dir = (
-        HISTORY_DIR if os.path.isabs(HISTORY_DIR) else os.path.join(_REPO_ROOT, HISTORY_DIR)
-    )
-    entry = {
-        "run_id": f"{now}_{git_short}",
-        "timestamp": now,
-        "git_hash": git_short,
-        "note": note or f"AWS {backend} benchmark",
-        "backend": backend,
-        "instance_type": instance_type,
-        "positions": [s["position"] for s in summaries],
-        "results": summaries,
-    }
-    # Stamp per-position code fingerprints ONLY for positions whose downloaded
-    # artifact provably trained at THIS checkout's HEAD (per-position git_sha
-    # from the S3 manifest): --download-only and the stable->previous_stable
-    # manifest fallback can resurrect artifacts from arbitrary prior runs, and
-    # fingerprinting those against the local tree would manufacture pre-PR B2
-    # gate evidence for code that never trained. In CI the checkout IS the
-    # merge SHA every job trained at, so all positions qualify; positions with
-    # a missing/divergent git_sha are conservatively skipped (key omitted for
-    # them — the gate then simply doesn't count this entry for that position).
-    local_sha = ((get_git_hash() or "")[:7]) or None
-    fp_positions = [
-        p
-        for p in entry["positions"]
-        if local_sha and (all_metrics.get(p, {}).get("git_sha") or "")[:7] == local_sha
-    ]
-    skipped_fp = [p for p in entry["positions"] if p not in fp_positions]
-    if skipped_fp:
-        print(
-            f"NOTE: code_fingerprints omitted for {skipped_fp} — artifact git_sha "
-            f"missing or != local HEAD {local_sha} (not evidence for this code)"
-        )
-    if fp_positions:
-        # HEAD mode, not worktree: the git_sha gate above proved the artifact
-        # trained at this HEAD — a dirty local tree at append time must not
-        # stamp worktree content as evidence for code that never trained.
-        code_fps = collect_code_fingerprints(fp_positions, repo_root=_REPO_ROOT, source="head")
-        if code_fps:
-            entry["code_fingerprints"] = code_fps
-    written_path = append_to_history(history_dir, entry, pr_number=pr_number)
-
-    # Mirror the new file to S3 so the serving container can pull it at boot
-    # via sync_benchmark_history_from_s3 — git auto-commit is preserved for
-    # auditability but is not on the inference data path. Env-gated to match
-    # the model/data sync pattern in src/artifacts/model_sync.py.
-    _maybe_upload_to_s3(written_path)
-    return written_path
+    if not run_id:
+        upload_history(path, strict=True)
+    return path
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AWS Batch benchmark")
-    parser.add_argument(
-        "--positions",
-        nargs="+",
-        default=ALL_POSITIONS,
-        choices=ALL_POSITIONS,
-        help="Positions to benchmark",
-    )
+    parser = launch.training_parser("AWS Batch benchmark")
     parser.add_argument("--note", default="", help="Describe what changed")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    parser.add_argument(
-        "--wait-timeout",
-        type=int,
-        default=None,
-        help=(
-            f"Override wait-for-jobs timeout in seconds "
-            f"(default: {WAIT_TIMEOUT_SECONDS}, matching src/batch/launch.py)."
-        ),
-    )
     parser.add_argument(
         "--download-only",
         action="store_true",
-        help="Skip launching jobs; retrieve --run-id or validate the current artifacts' SHA",
+        help="Skip launch and retrieve --run-id or validate the current artifacts' SHA",
     )
     parser.add_argument("--run-id", default=os.environ.get("FF_BENCHMARK_RUN_ID"))
-    parser.add_argument(
-        "--backend",
-        choices=["batch", "ec2"],
-        default="batch",
-        help="Backend label recorded in benchmark_history/",
-    )
-    parser.add_argument(
-        "--instance-type",
-        default="g6.xlarge/g5.xlarge (Spot)",
-        help="Instance-type label recorded in benchmark_history/",
-    )
-    parser.add_argument(
-        "--pr-number",
-        type=int,
-        default=None,
-        help=(
-            "Pull-request number associated with this run. CI fills this in "
-            "from `gh api commits/{sha}/pulls`; embedded as a top-level field "
-            "in the JSON so the serving UI can link rows to GitHub."
-        ),
-    )
-    parser.add_argument(
-        "--git-hash",
-        default=None,
-        help=(
-            "Override the recorded ``git_hash`` with the SHA the trained "
-            "docker image was built from. Defaults to the workspace HEAD via "
-            "``get_git_hash()``. CI passes this explicitly because the "
-            "workflow workspace can advance past the image-build SHA when "
-            "subsequent PRs merge while the Batch job is queued — recording "
-            "the workspace HEAD would mislabel runs and break MAE comparison "
-            "across consecutive benchmarks."
-        ),
-    )
-    parser.add_argument(
-        "--skip-upload",
-        action="store_true",
-        help="Use the selected image-compatible published release",
-    )
+    parser.add_argument("--backend", choices=["batch", "ec2"], default="batch")
+    parser.add_argument("--instance-type", default="g6.xlarge/g5.xlarge (Spot)")
+    parser.add_argument("--git-hash", help="Training image SHA when different from the checkout")
     args = parser.parse_args()
-    try:
-        launch_bucket()
-    except RuntimeError as error:
-        parser.error(str(error))
-
-    project_root = os.path.join(os.path.dirname(__file__), "..", "..")
-    os.chdir(project_root)
-
-    if not args.download_only:
-        from src.batch.launch import (
-            prepare_submission,
-            register_submission_source,
-            require_training_identity,
-        )
-
+    if args.download_only:
         try:
-            _, _, source_sha = require_training_identity(allow_unresolved_source=True)
+            launch.launch_bucket()
         except RuntimeError as error:
             parser.error(str(error))
-        if args.git_hash and source_sha and args.git_hash != source_sha:
-            parser.error("--git-hash must match FF_TRAIN_GIT_SHA when submitting training")
-
-        s3_client = boto3.client("s3", region_name=AWS_REGION)
-        batch_client = boto3.client("batch", region_name=AWS_REGION)
-        binding = prepare_submission(
-            args.positions,
-            s3_client,
-            batch_client,
-            skip_upload=args.skip_upload,
-            expected_source=args.git_hash,
-        )
-        source_sha = os.environ["FF_TRAIN_GIT_SHA"]
-        args.git_hash = source_sha
-        register_submission_source(s3_client)
-        args.run_id = register_history(
-            s3_client,
-            args.positions,
-            run_id=args.run_id,
-            pr_number=args.pr_number,
-            seed=args.seed,
-            note=args.note or "AWS Batch training run",
-        )
-
-        total_t0 = time.time()
-        print(f"Submitting {len(args.positions)} benchmark jobs: {args.positions}")
-        job_ids, _ = submit_positions(
-            args.positions,
-            submit_job,
-            args.seed,
-            batch_client=batch_client,
-            history_run_id=args.run_id,
-            binding=binding,
-        )
-        results = wait_for_jobs(
-            job_ids, timeout_seconds=args.wait_timeout, batch_client=batch_client
-        )
-        total_elapsed = time.time() - total_t0
-        print(f"\nAll jobs completed in {total_elapsed:.0f}s wall time")
-
-        failed = [p for p in args.positions if p not in results or results[p][0] != "SUCCEEDED"]
+    else:
+        with chdir(_REPO_ROOT):
+            args.run_id, _, failed = launch.launch_training(parser, args)
         if failed:
-            print(f"Failed positions: {failed}")
             sys.exit(1)
+        args.git_hash = os.environ["FF_TRAIN_GIT_SHA"]
 
-    # Download metrics, build the comparison table, and record the run (writes
-    # benchmark_history/{run_id}.json + S3 mirror). Shared with
-    # src/batch/launch.py's standalone auto-append via record_benchmark_run.
     record_benchmark_run(
         args.positions,
         backend=args.backend,
@@ -455,27 +156,6 @@ def main():
         git_hash=args.git_hash,
         run_id=args.run_id,
     )
-
-
-def _maybe_upload_to_s3(local_path: str) -> None:
-    """Mirror one benchmark JSON to S3 under ``{prefix}/benchmark_history/``.
-
-    Note on layout: the key sits under the same ``FF_MODEL_S3_PREFIX`` as
-    model tarballs (``s3://{bucket}/models/...``). That keeps producer and
-    consumer aligned to a single prefix env var, but it means a lifecycle
-    policy on ``models/*`` would silently expire benchmark history. If we
-    ever add such a policy, move benchmark uploads to a dedicated top-level
-    prefix (e.g. ``benchmark_history/``) and update sync_benchmark_history_
-    from_s3 in lockstep. Cheap to migrate while the history is small.
-    """
-    bucket = os.environ.get("FF_MODEL_S3_BUCKET", "").strip()
-    if not bucket:
-        return
-    prefix = os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/")
-    key = f"{prefix}/benchmark_history/{os.path.basename(local_path)}"
-    s3 = boto3.client("s3", region_name=AWS_REGION)
-    s3.upload_file(local_path, bucket, key)
-    print(f"Uploaded benchmark to s3://{bucket}/{key}")
 
 
 if __name__ == "__main__":

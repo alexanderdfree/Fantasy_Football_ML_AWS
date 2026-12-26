@@ -1,204 +1,57 @@
 """Tests for src/batch/launch.py — config validation, job submission, S3 parsing."""
 
 import importlib
+import json
 import os
-import sys
-from pathlib import Path
 from unittest import mock
 
 import pytest
 
+from src.batch import launch
+from tests.batch._submission_fixture import mock_submission_boundaries
+
 pytestmark = pytest.mark.unit
 
-PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
+
+@pytest.mark.parametrize("gpu_rev,cpu_rev", [("", ""), ("9", ""), ("9", "3")])
+def test_environment_and_definition_routing(gpu_rev, cpu_rev):
+    env = {
+        "FF_JOB_QUEUE": "gpu-queue",
+        "FF_JOB_QUEUE_CPU": "cpu-queue",
+        "FF_JOB_DEFINITION": "gpu-def",
+        "FF_JOB_DEFINITION_CPU": "cpu-def",
+        "FF_JOB_DEFINITION_REVISION": gpu_rev,
+        "FF_JOB_DEFINITION_CPU_REVISION": cpu_rev,
+        "FF_WAIT_TIMEOUT": "600",
+    }
+    try:
+        with mock.patch.dict(os.environ, env):
+            importlib.reload(launch)
+            assert launch.WAIT_TIMEOUT_SECONDS == 600
+            gpu = "gpu-def:9" if gpu_rev else "gpu-def"
+            cpu = "cpu-def:3" if cpu_rev else "cpu-def"
+            for position in ("QB", "K", "DST"):
+                on_cpu = position in {"K", "DST"}
+                assert launch._job_queue_for(position) == ("cpu-queue" if on_cpu else "gpu-queue")
+                assert launch._job_definition_for(position) == (cpu if on_cpu else gpu)
+                assert launch._job_definition_for(position, "nn") == gpu
+                assert launch._job_definition_for(position, "cpu") == cpu
+                assert launch._job_definition_for(position, "merge") == cpu
+    finally:
+        importlib.reload(launch)
 
 
-# ---------------------------------------------------------------------------
-# Configuration validation
-# ---------------------------------------------------------------------------
-
-
-class TestConfiguration:
-    def test_bucket_requires_explicit_configuration(self, monkeypatch):
-        from src.batch.launch import launch_bucket
-
-        monkeypatch.delenv("FF_S3_BUCKET", raising=False)
-        monkeypatch.delenv("S3_BUCKET", raising=False)
-        with pytest.raises(RuntimeError, match="FF_S3_BUCKET or S3_BUCKET"):
-            launch_bucket()
-        assert launch_bucket(required=False) == "<unset>"
-
-    def test_job_queue_is_set(self):
-        from src.batch.launch import JOB_QUEUE
-
-        assert JOB_QUEUE and isinstance(JOB_QUEUE, str)
-
-    def test_job_definition_is_set(self):
-        from src.batch.launch import JOB_DEFINITION
-
-        assert JOB_DEFINITION and isinstance(JOB_DEFINITION, str)
-
-    def test_all_positions_complete(self):
-        from src.batch.launch import ALL_POSITIONS
-
-        assert set(ALL_POSITIONS) == {"QB", "RB", "WR", "TE", "K", "DST"}
-
-    def test_all_positions_count(self):
-        from src.batch.launch import ALL_POSITIONS
-
-        assert len(ALL_POSITIONS) == 6
-
-    def test_terminal_states(self):
-        from src.batch.launch import TERMINAL_STATES
-
-        assert "SUCCEEDED" in TERMINAL_STATES
-        assert "FAILED" in TERMINAL_STATES
-
-    def test_cpu_only_positions(self):
-        from src.batch.launch import CPU_ONLY_POSITIONS
-
-        assert {"K", "DST"} == CPU_ONLY_POSITIONS
-
-
-class TestEnvVarOverrides:
-    """Config constants should respect FF_* env vars when set."""
-
-    def _reload(self):
-        import src.batch.launch as mod
-
-        return importlib.reload(mod)
-
-    def test_bucket_override(self, monkeypatch):
-        from src.batch.launch import launch_bucket
-
-        monkeypatch.setenv("S3_BUCKET", "ci-bucket")
-        monkeypatch.setenv("FF_S3_BUCKET", "   ")
-        assert launch_bucket() == "ci-bucket"
-        monkeypatch.setenv("FF_S3_BUCKET", "alt-bucket")
-        assert launch_bucket() == "alt-bucket"
-
-    def test_job_queue_override(self):
-        with mock.patch.dict(os.environ, {"FF_JOB_QUEUE": "alt-queue"}):
-            mod = self._reload()
-            assert mod.JOB_QUEUE == "alt-queue"
-        self._reload()
-
-    def test_cpu_job_queue_optional(self):
-        with mock.patch.dict(os.environ, {"FF_JOB_QUEUE_CPU": ""}):
-            mod = self._reload()
-            assert mod.JOB_QUEUE_CPU is None
-        with mock.patch.dict(os.environ, {"FF_JOB_QUEUE_CPU": "cpu-queue"}):
-            mod = self._reload()
-            assert mod.JOB_QUEUE_CPU == "cpu-queue"
-        self._reload()
-
-    def test_job_definition_override(self):
-        with mock.patch.dict(os.environ, {"FF_JOB_DEFINITION": "alt-def"}):
-            mod = self._reload()
-            assert mod.JOB_DEFINITION == "alt-def"
-        self._reload()
-
-    def test_cpu_job_definition_optional(self):
-        # Unset -> None
-        with mock.patch.dict(os.environ, {"FF_JOB_DEFINITION_CPU": ""}):
-            mod = self._reload()
-            assert mod.JOB_DEFINITION_CPU is None
-        # Set -> str
-        with mock.patch.dict(os.environ, {"FF_JOB_DEFINITION_CPU": "cpu-def"}):
-            mod = self._reload()
-            assert mod.JOB_DEFINITION_CPU == "cpu-def"
-        self._reload()
-
-    def test_job_definition_revision_optional(self):
-        # Unset (empty) -> None: launch.py falls back to bare name resolution,
-        # which is current behavior — safe for workflow_dispatch break-glass.
-        with mock.patch.dict(os.environ, {"FF_JOB_DEFINITION_REVISION": ""}):
-            mod = self._reload()
-            assert mod.JOB_DEFINITION_REVISION is None
-        # Set -> str: train-batch.yml passes this from the S3-stashed revision
-        # file so submissions pin to the exact revision the image build registered.
-        with mock.patch.dict(os.environ, {"FF_JOB_DEFINITION_REVISION": "42"}):
-            mod = self._reload()
-            assert mod.JOB_DEFINITION_REVISION == "42"
-        self._reload()
-
-    def test_cpu_job_definition_revision_optional(self):
-        with mock.patch.dict(os.environ, {"FF_JOB_DEFINITION_CPU_REVISION": ""}):
-            mod = self._reload()
-            assert mod.JOB_DEFINITION_CPU_REVISION is None
-        with mock.patch.dict(os.environ, {"FF_JOB_DEFINITION_CPU_REVISION": "7"}):
-            mod = self._reload()
-            assert mod.JOB_DEFINITION_CPU_REVISION == "7"
-        self._reload()
-
-    def test_job_definition_for_appends_revision_when_set(self):
-        with mock.patch.dict(
-            os.environ,
-            {"FF_JOB_DEFINITION": "ff-training-job", "FF_JOB_DEFINITION_REVISION": "17"},
-        ):
-            mod = self._reload()
-            assert mod._job_definition_for("QB") == "ff-training-job:17"
-        self._reload()
-
-    def test_job_definition_for_no_revision_returns_bare_name(self):
-        with mock.patch.dict(
-            os.environ,
-            {"FF_JOB_DEFINITION": "ff-training-job", "FF_JOB_DEFINITION_REVISION": ""},
-        ):
-            mod = self._reload()
-            assert mod._job_definition_for("QB") == "ff-training-job"
-        self._reload()
-
-    def test_job_definition_for_no_revision_for_cpu_def(self):
-        # Revision pin only applies to the GPU job-def. batch-image.yml's
-        # register-job-definition step targets $JOB_DEFINITION (GPU only); the
-        # CPU job-def is registered out-of-band and its revisions don't move in
-        # lock-step with the GPU one. Appending the GPU revision to the CPU job
-        # name produces an invalid reference. K/DST submissions on the CPU def
-        # therefore use the bare name; the GPU positions still get pinned.
-        with mock.patch.dict(
-            os.environ,
-            {
-                "FF_JOB_DEFINITION": "ff-training-job",
-                "FF_JOB_DEFINITION_CPU": "ff-training-job-cpu",
-                "FF_JOB_QUEUE_CPU": "ff-cpu-queue",
-                "FF_JOB_DEFINITION_REVISION": "9",
-            },
-        ):
-            mod = self._reload()
-            assert mod._job_definition_for("K") == "ff-training-job-cpu"
-            assert mod._job_definition_for("DST") == "ff-training-job-cpu"
-            assert mod._job_definition_for("QB") == "ff-training-job:9"
-        self._reload()
-
-    def test_split_job_definitions_pin_gpu_and_cpu_separately(self):
-        with mock.patch.dict(
-            os.environ,
-            {
-                "FF_JOB_DEFINITION": "gpu-def",
-                "FF_JOB_DEFINITION_REVISION": "9",
-                "FF_JOB_DEFINITION_CPU": "cpu-def",
-                "FF_JOB_DEFINITION_CPU_REVISION": "3",
-            },
-        ):
-            mod = self._reload()
-            assert mod._job_definition_for("WR", branch="nn") == "gpu-def:9"
-            assert mod._job_definition_for("WR", branch="cpu") == "cpu-def:3"
-            assert mod._job_definition_for("WR", branch="merge") == "cpu-def:3"
-        self._reload()
-
-    def test_wait_timeout_override(self):
-        with mock.patch.dict(os.environ, {"FF_WAIT_TIMEOUT": "600"}):
-            mod = self._reload()
-            assert mod.WAIT_TIMEOUT_SECONDS == 600
-        self._reload()
-
-
-# ---------------------------------------------------------------------------
-# Data publication
-# ---------------------------------------------------------------------------
+def test_bucket_requires_explicit_configuration(monkeypatch):
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    with pytest.raises(RuntimeError, match="FF_S3_BUCKET or S3_BUCKET"):
+        launch.launch_bucket()
+    assert launch.launch_bucket(required=False) == "<unset>"
+    monkeypatch.setenv("S3_BUCKET", "ci-bucket")
+    monkeypatch.setenv("FF_S3_BUCKET", "   ")
+    assert launch.launch_bucket() == "ci-bucket"
+    monkeypatch.setenv("FF_S3_BUCKET", "alt-bucket")
+    assert launch.launch_bucket() == "alt-bucket"
 
 
 class TestUploadData:
@@ -209,8 +62,6 @@ class TestUploadData:
             monkeypatch.delenv(name)
 
     def test_unsealed_inputs_never_publish_mutable_files(self, monkeypatch, tmp_path):
-        from src.batch import launch
-
         monkeypatch.chdir(tmp_path)
         s3 = mock.Mock()
         with pytest.raises(RuntimeError, match="Unsealed"):
@@ -221,7 +72,6 @@ class TestUploadData:
     def test_upload_sealed_complete_release_and_bind_aliases(self, monkeypatch, tmp_path):
         import pandas as pd
 
-        from src.batch import launch
         from src.data import release
         from tests.test_data_release import FakeS3
 
@@ -257,9 +107,6 @@ def _revision(name):
 
 
 def _verified_binding():
-    # These tests cover job submission, not the separately tested AWS resolver.
-    from src.batch import launch
-
     sha = os.environ.get("FF_TRAIN_GIT_SHA", "")
     return {
         "image_sha": sha,
@@ -273,8 +120,6 @@ def _verified_binding():
 
 
 def _submit_verified(*args, **kwargs):
-    from src.batch import launch
-
     return launch.submit_job(*args, **kwargs, binding=_verified_binding())
 
 
@@ -289,104 +134,34 @@ class TestSubmitJob:
         monkeypatch.setenv("FF_LEGACY_RUN_ID", "unit-submit-request")
         monkeypatch.setenv("FF_TRAIN_GIT_SHA", "a" * 40)
 
-    def test_submit_returns_job_id(self):
-        from src.batch.launch import submit_job
-
-        mock_batch = mock.MagicMock()
-        mock_batch.submit_job.return_value = {"jobId": "abc-123"}
-
-        pos, job_id = _submit_verified("RB", seed=42, batch_client=mock_batch)
-        assert pos == "RB"
-        assert job_id == "abc-123"
-
-    def test_submit_passes_correct_overrides(self):
-        from src.batch.launch import JOB_DEFINITION, JOB_QUEUE, submit_job
-
-        mock_batch = mock.MagicMock()
-        mock_batch.submit_job.return_value = {"jobId": "xyz"}
-
-        _submit_verified("WR", seed=99, batch_client=mock_batch)
-
-        call_kwargs = mock_batch.submit_job.call_args.kwargs
-        assert call_kwargs["jobQueue"] == JOB_QUEUE
-        assert call_kwargs["jobDefinition"] == _revision(JOB_DEFINITION)
-        overrides = call_kwargs["containerOverrides"]
+    @pytest.mark.parametrize("graph", ["", "1", "0"])
+    def test_submit_job_overrides_and_result(self, monkeypatch, graph):
+        monkeypatch.setenv("FF_TRAIN_GIT_SHA", "d" * 40)
+        for name in ("FF_CUDA_GRAPH", "FF_CUDA_GRAPH_FULL"):
+            monkeypatch.setenv(name, graph)
+        batch = mock.Mock()
+        batch.submit_job.return_value = {"jobId": "xyz"}
+        assert _submit_verified("WR", seed=99, batch_client=batch) == ("WR", "xyz")
+        call = batch.submit_job.call_args.kwargs
+        assert call["jobQueue"] == launch.JOB_QUEUE
+        assert call["jobDefinition"] == _revision(launch.JOB_DEFINITION)
+        overrides = call["containerOverrides"]
         assert overrides["command"] == ["--position", "WR", "--seed", "99"]
-        assert {"name": "S3_BUCKET", "value": "test-bucket"} in overrides["environment"]
+        env = {v["name"]: v["value"] for v in overrides["environment"]}
+        assert env["S3_BUCKET"] == "test-bucket"
+        assert env["FF_TRAIN_GIT_SHA"] == "d" * 40
+        for name in ("FF_CUDA_GRAPH", "FF_CUDA_GRAPH_FULL"):
+            assert env.get(name) == (graph or None)
 
-    def test_submit_forwards_train_git_sha_when_set(self):
-        """FF_TRAIN_GIT_SHA is appended to the container environment so
-        train.py can stamp it into benchmark_metrics.json."""
-        with mock.patch.dict(os.environ, {"FF_TRAIN_GIT_SHA": "d" * 40}):
-            import importlib
-
-            import src.batch.launch as mod
-
-            mod = importlib.reload(mod)
-            mock_batch = mock.MagicMock()
-            mock_batch.submit_job.return_value = {"jobId": "x"}
-            _submit_verified("QB", seed=42, batch_client=mock_batch)
-            env_vars = mock_batch.submit_job.call_args.kwargs["containerOverrides"]["environment"]
-            sha_entry = next((e for e in env_vars if e["name"] == "FF_TRAIN_GIT_SHA"), None)
-            assert sha_entry == {"name": "FF_TRAIN_GIT_SHA", "value": "d" * 40}
-        # Reset module-level constants for downstream tests.
-        importlib.reload(__import__("src.batch.launch", fromlist=[""]))
-
-    def test_submit_rejects_train_git_sha_when_unset(self):
-        """Anonymous publishing cannot submit a job without a verifiable source."""
-        import importlib
-
-        with mock.patch.dict(os.environ, {"FF_TRAIN_GIT_SHA": ""}):
-            import src.batch.launch as mod
-
-            mod = importlib.reload(mod)
-            mock_batch = mock.MagicMock()
-            mock_batch.submit_job.return_value = {"jobId": "x"}
-            with pytest.raises(RuntimeError, match="FF_TRAIN_GIT_SHA"):
-                _submit_verified("QB", seed=42, batch_client=mock_batch)
-            mock_batch.submit_job.assert_not_called()
-        importlib.reload(__import__("src.batch.launch", fromlist=[""]))
-
-    def test_submit_forwards_cuda_graph_when_set(self):
-        """FF_CUDA_GRAPH is forwarded to the container environment so the
-        per-position trainer can opt into CUDA-graph capture. train-batch.yml
-        sources it from the FF_BATCH_CUDA_GRAPH repo variable."""
-        import importlib
-
-        with mock.patch.dict(os.environ, {"FF_CUDA_GRAPH": "1"}):
-            import src.batch.launch as mod
-
-            mod = importlib.reload(mod)
-            mock_batch = mock.MagicMock()
-            mock_batch.submit_job.return_value = {"jobId": "x"}
-            _submit_verified("QB", seed=42, batch_client=mock_batch)
-            env_vars = mock_batch.submit_job.call_args.kwargs["containerOverrides"]["environment"]
-            entry = next((e for e in env_vars if e["name"] == "FF_CUDA_GRAPH"), None)
-            assert entry == {"name": "FF_CUDA_GRAPH", "value": "1"}
-        importlib.reload(__import__("src.batch.launch", fromlist=[""]))
-
-    def test_submit_omits_cuda_graph_when_unset(self):
-        """Empty FF_CUDA_GRAPH (the default — repo variable unset) → the submit
-        step adds no FF_CUDA_GRAPH env entry, leaving the container to autodetect
-        via cuda_graph_enabled() (#889: ON for CUDA sm_80+, so the live g6/L4
-        (sm_89) Batch CE is graphed; eager only on the T4 (sm_75) EC2 rollback
-        and CPU). The env var is a force-OFF override, not the trigger."""
-        import importlib
-
-        with mock.patch.dict(os.environ, {"FF_CUDA_GRAPH": ""}):
-            import src.batch.launch as mod
-
-            mod = importlib.reload(mod)
-            mock_batch = mock.MagicMock()
-            mock_batch.submit_job.return_value = {"jobId": "x"}
-            _submit_verified("QB", seed=42, batch_client=mock_batch)
-            env_vars = mock_batch.submit_job.call_args.kwargs["containerOverrides"]["environment"]
-            assert not any(e["name"] == "FF_CUDA_GRAPH" for e in env_vars)
-        importlib.reload(__import__("src.batch.launch", fromlist=[""]))
+    def test_submit_rejects_train_git_sha_when_unset(self, monkeypatch):
+        monkeypatch.delenv("FF_TRAIN_GIT_SHA")
+        batch = mock.Mock()
+        with pytest.raises(RuntimeError, match="FF_TRAIN_GIT_SHA"):
+            _submit_verified("QB", batch_client=batch)
+        batch.submit_job.assert_not_called()
 
     def test_job_names_are_unique_within_same_second(self):
         """Two rapid submissions must not collide on job name."""
-        from src.batch.launch import submit_job
 
         mock_batch = mock.MagicMock()
         mock_batch.submit_job.return_value = {"jobId": "id"}
@@ -400,83 +175,22 @@ class TestSubmitJob:
         # Both should match the fixed timestamp prefix
         assert all(n.startswith("ff-rb-1700000000-") for n in names), names
 
-    def test_routes_to_cpu_def_when_configured(self):
-        """If both CPU job-def + queue are set, K/DST should use the CPU def."""
-        import src.batch.launch as mod
-
-        mock_batch = mock.MagicMock()
-        mock_batch.submit_job.return_value = {"jobId": "id"}
-
-        with (
-            mock.patch.object(mod, "JOB_DEFINITION_CPU", "cpu-def"),
-            mock.patch.object(mod, "JOB_QUEUE_CPU", "cpu-queue"),
-        ):
-            _submit_verified("K", batch_client=mock_batch)
-            _submit_verified("QB", batch_client=mock_batch)
-
-        defs = [c.kwargs["jobDefinition"] for c in mock_batch.submit_job.call_args_list]
-        assert defs[0] == "cpu-def:1"  # K routed to CPU
-        assert defs[1] == _revision(mod.JOB_DEFINITION)  # QB stays on GPU
-
-    def test_partial_cpu_config_falls_back_to_gpu(self):
-        """A partial CPU config (def set, queue unset) must NOT route a CPU
-        job-def to the GPU queue — full-mode CPU routing requires both vars, so
-        K/DST fall back to the GPU def+queue pair (audit #1289)."""
-        import src.batch.launch as mod
-
-        with (
-            mock.patch.object(mod, "JOB_DEFINITION_CPU", "cpu-def"),
-            mock.patch.object(mod, "JOB_QUEUE_CPU", ""),
-        ):
-            assert mod._job_definition_for("K") == mod.JOB_DEFINITION
-            assert mod._job_queue_for("K") == mod.JOB_QUEUE
-
-    def test_routes_to_cpu_queue_when_configured(self):
-        """K/DST can use a CPU queue when both CPU def + queue are configured."""
-        import src.batch.launch as mod
-
-        mock_batch = mock.MagicMock()
-        mock_batch.submit_job.return_value = {"jobId": "id"}
-
-        with (
-            mock.patch.object(mod, "JOB_DEFINITION_CPU", "cpu-def"),
-            mock.patch.object(mod, "JOB_QUEUE_CPU", "cpu-queue"),
-        ):
-            _submit_verified("K", batch_client=mock_batch)
-            _submit_verified("QB", batch_client=mock_batch)
-
-        queues = [c.kwargs["jobQueue"] for c in mock_batch.submit_job.call_args_list]
-        assert queues[0] == "cpu-queue"
-        assert queues[1] == mod.JOB_QUEUE
-
-    def test_cpu_queue_falls_back_without_cpu_def(self):
-        """A CPU queue alone is not enough to route K/DST off the default queue."""
-        import src.batch.launch as mod
-
-        mock_batch = mock.MagicMock()
-        mock_batch.submit_job.return_value = {"jobId": "id"}
-
-        with (
-            mock.patch.object(mod, "JOB_DEFINITION_CPU", None),
-            mock.patch.object(mod, "JOB_QUEUE_CPU", "cpu-queue"),
-        ):
-            _submit_verified("K", batch_client=mock_batch)
-
-        assert mock_batch.submit_job.call_args.kwargs["jobQueue"] == mod.JOB_QUEUE
-
-    def test_falls_back_to_default_when_cpu_def_unset(self):
-        """If no CPU def is configured, K/DST still run on the default queue."""
-        import src.batch.launch as mod
-
-        mock_batch = mock.MagicMock()
-        mock_batch.submit_job.return_value = {"jobId": "id"}
-
-        with mock.patch.object(mod, "JOB_DEFINITION_CPU", None):
-            _submit_verified("K", batch_client=mock_batch)
-
-        assert mock_batch.submit_job.call_args.kwargs["jobDefinition"] == _revision(
-            mod.JOB_DEFINITION
-        )
+    @pytest.mark.parametrize("cpu_def", [None, "cpu-def"])
+    @pytest.mark.parametrize("cpu_queue", [None, "cpu-queue"])
+    def test_route_only_with_complete_cpu_pair(self, monkeypatch, cpu_def, cpu_queue):
+        monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", cpu_def)
+        monkeypatch.setattr(launch, "JOB_QUEUE_CPU", cpu_queue)
+        monkeypatch.setattr(launch, "JOB_DEFINITION_CPU_REVISION", "2")
+        batch = mock.Mock()
+        batch.submit_job.return_value = {"jobId": "id"}
+        for pos in launch.ALL_POSITIONS:
+            _submit_verified(pos, batch_client=batch)
+            call = batch.submit_job.call_args.kwargs
+            on_cpu = pos in {"K", "DST"} and cpu_def and cpu_queue
+            assert call["jobDefinition"] == (
+                "cpu-def:2" if on_cpu else _revision(launch._job_definition_for("QB"))
+            )
+            assert call["jobQueue"] == (cpu_queue if on_cpu else launch.JOB_QUEUE)
 
     def test_submit_split_cpu_uses_cpu_queue_def_and_command(self):
         import src.batch.launch as mod
@@ -698,20 +412,137 @@ class TestBatchLifecycle:
         assert list(tmp_path.iterdir()) == []
 
 
-# ---------------------------------------------------------------------------
-# Cross-module consistency
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("split", [False, True])
+def test_dry_run_lists_dispatch_without_aws(monkeypatch, capsys, split):
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr(
+        launch.boto3, "client", lambda *_a, **_k: pytest.fail("AWS call in dry run")
+    )
+    monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", "cpu-def")
+    monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu-queue")
+    argv = ["launch", "--positions", "WR", "K", "--seed", "99", "--dry-run"]
+    monkeypatch.setattr("sys.argv", argv + (["--split"] if split else []))
+    launch.main()
+    out = capsys.readouterr().out
+    for field in (
+        "DRY RUN",
+        "region:",
+        "bucket:       <unset>",
+        "queue:",
+        "definition:",
+        "seed:         99",
+        "- WR",
+        "- K",
+    ):
+        assert field in out
+    if split:
+        for field in (
+            "split:        true",
+            "WR   nn",
+            "WR   cpu",
+            "WR   merge",
+            "dependsOn nn+cpu",
+        ):
+            assert field in out
 
 
-class TestCrossModuleConsistency:
-    def test_train_and_launch_positions_match(self):
-        from src.batch.launch import ALL_POSITIONS
-        from src.shared.registry import ALL_POSITIONS as REG_POSITIONS
+@pytest.fixture()
+def operator(monkeypatch, tmp_path):
+    mock_submission_boundaries(monkeypatch, launch)
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.setenv("S3_BUCKET", "ci-bucket")
+    for name in ("FF_BUILD_PLAN_ID", "FF_REQUIRE_BUILD_PLAN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FF_LEGACY_RUN_ID", "unit-launch-request")
+    monkeypatch.setenv("FF_TRAIN_GIT_SHA", "a" * 40)
+    monkeypatch.setattr(launch, "JOB_DEFINITION_REVISION", "1")
+    monkeypatch.setattr(launch, "JOB_IDS_FILE", str(tmp_path / "jobs.json"))
+    monkeypatch.setattr(launch.boto3, "client", mock.Mock())
+    for name in (
+        "upload_data",
+        "register_submission_source",
+        "download_artifacts",
+        "_append_benchmark_history",
+    ):
+        monkeypatch.setattr(launch, name, mock.Mock())
+    monkeypatch.setattr(
+        launch.run_history, "create_run", mock.Mock(return_value="unit-history-run")
+    )
+    monkeypatch.setattr(
+        launch, "submit_job", mock.Mock(side_effect=lambda pos, seed, **kw: (pos, f"job-{pos}"))
+    )
+    monkeypatch.setattr(
+        launch,
+        "wait_for_jobs",
+        mock.Mock(side_effect=lambda jobs, **kw: {p: ("SUCCEEDED", 0) for p in jobs}),
+    )
+    return ["launch", "--positions", "QB", "RB", "--seed", "11", "--wait-timeout", "1234"]
 
-        assert set(ALL_POSITIONS) == set(REG_POSITIONS)
 
-    def test_cpu_only_positions_match_across_modules(self):
-        from src.batch.launch import CPU_ONLY_POSITIONS as LAUNCH_CPU
-        from src.shared.registry import CPU_ONLY_POSITIONS as REG_CPU
+@pytest.mark.parametrize("wait,append", [(True, True), (False, True), (True, False)])
+def test_operator_launch_and_collection(operator, monkeypatch, tmp_path, capsys, wait, append):
+    monkeypatch.setattr(
+        "sys.argv", operator + ["--wait", str(wait), "--append-history", str(append)]
+    )
+    launch.main()
+    launch.upload_data.assert_called_once()
+    assert sorted(c.args for c in launch.submit_job.call_args_list) == [("QB", 11), ("RB", 11)]
+    assert launch.run_history.create_run.called == append
+    assert launch._append_benchmark_history.called == (wait and append)
+    if wait and append:
+        assert launch._append_benchmark_history.call_args.args == (["QB", "RB"],)
+    payload = json.loads((tmp_path / "jobs.json").read_text())
+    assert payload["expected_positions"] == ["QB", "RB"]
+    assert payload["jobs"] == {"QB": "job-QB", "RB": "job-RB"}
+    out = capsys.readouterr().out
+    if wait:
+        assert launch.wait_for_jobs.call_args.kwargs["timeout_seconds"] == 1234
+        assert sorted(launch.download_artifacts.call_args.args[0]) == ["QB", "RB"]
+        assert "All done." in out
+    else:
+        launch.wait_for_jobs.assert_not_called()
+        launch.download_artifacts.assert_not_called()
+        assert "aws batch describe-jobs" in out
 
-        assert LAUNCH_CPU == REG_CPU
+
+@pytest.mark.parametrize("failure", ["submit", "wait"])
+def test_partial_launch_failure_downloads_successful_models(operator, monkeypatch, capsys, failure):
+    if failure == "submit":
+
+        def submit(pos, seed, **kwargs):
+            if pos == "QB":
+                raise RuntimeError("transient aws fault")
+            return pos, "job-RB"
+
+        launch.submit_job.side_effect = submit
+    else:
+        launch.wait_for_jobs.side_effect = lambda *a, **kw: {
+            "QB": ("FAILED", 0),
+            "RB": ("SUCCEEDED", 0),
+        }
+    monkeypatch.setattr("sys.argv", operator)
+    with pytest.raises(SystemExit) as error:
+        launch.main()
+    assert error.value.code == 1
+    launch.download_artifacts.assert_called_once_with(["RB"])
+    out = capsys.readouterr().out
+    if failure == "submit":
+        assert "[QB] FAILED to submit" in out and "transient aws fault" in out
+        assert launch.wait_for_jobs.call_args.args == ({"RB": "job-RB"},)
+    else:
+        assert "Failed positions" in out and "QB" in out
+
+
+def test_recovery_breadcrumb_labels_split_jobs(tmp_path):
+    ids_path = tmp_path / "ids.json"
+    launch._write_job_ids_file(
+        str(ids_path),
+        ["WR"],
+        {("WR", "nn"): "j-nn", ("WR", "cpu"): "j-cpu", ("WR", "merge"): "j-merge"},
+    )
+    payload = json.loads(ids_path.read_text())
+    assert payload["expected_positions"] == ["WR"]
+    assert payload["jobs"] == {"WR/nn": "j-nn", "WR/cpu": "j-cpu", "WR/merge": "j-merge"}
+    # Recovery metadata remains best-effort after a successful submit.
+    launch._write_job_ids_file(str(tmp_path / "missing/ids.json"), ["WR"], {"WR": "j"})

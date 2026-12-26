@@ -76,6 +76,17 @@ and successful `ecs_rollout`. Inspect `/ff/training` for logs. A bare
 `FF_TRAIN_IMAGE` as a digest URI and a unique `FF_LEGACY_RUN_ID` reused
 only for retries of that request.
 
+The [SSM runner](ssm.sh) handles instance startup, command submission,
+polling, cancellation and logs for training and both manual diagnostics.
+[RB ablation](../../.github/workflows/ablate-rb-gate.yml) and
+[LightGBM tuning](../../.github/workflows/retune-lgbm.yml) use the shared
+[diagnostic command builder](diagnostic.py) with the same trainer lock.
+Both pin the current image digest and a compatible release before starting
+the instance, then verify the image’s baked source SHA before executing.
+They do not publish production models. Training
+records history through the [same script as Batch](../../scripts/record-benchmark.sh)
+before rollout.
+
 ## Auto-shutdown
 
 Bootstrap enables `ff-auto-shutdown.timer`. Every 15 minutes it checks

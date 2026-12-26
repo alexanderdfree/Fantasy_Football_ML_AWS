@@ -8,7 +8,9 @@ data releases, build plans and output verification.
 
 ## First-time setup
 
-Use AWS CLI v2 and the GitHub CLI with the intended account and region.
+Install Python 3 and use AWS CLI v2 and the GitHub CLI with the intended account and region.
+[Job definitions](../../src/batch/job_definition.py) share the same CPU limits,
+thread caps and retry policy during setup, image builds and job submission.
 Check `AWS_REGION` against the repository variable and local CLI configuration.
 The script defaults to `us-east-1`. Provisioning can modify existing resources.
 

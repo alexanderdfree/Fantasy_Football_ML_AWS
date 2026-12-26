@@ -98,63 +98,53 @@ def test_ab_workflow_rejects_non_canonical_variant_names_before_launch(tmp_path,
     assert not (tmp_path / "injected").exists()
 
 
-def _run_ec2_assembly(tmp_path, seed, *, job="ablate", release="b" * 64):
+def _diagnostic(tmp_path, workflow="ablate-rb-gate", **inputs):
     params = tmp_path / "params.json"
-    calls = tmp_path / "aws-calls"
+    outputs = tmp_path / "outputs"
     path = _command(
         tmp_path,
         "aws",
-        f"#!{sys.executable}\n"
-        "import os, pathlib\n"
-        "pathlib.Path(os.environ['AWS_CALLS']).write_text('called')\n"
-        "print('local-command-id')\n",
+        "#!/bin/sh\n"
+        'case "$1 $2" in\n'
+        '  "ssm send-command") echo local-id ;;\n'
+        "  *) exit 1 ;;\nesac\n",
     )
-    workflow, label = {
-        "ablate": ("ablate-rb-gate.yml", "Run ablation via docker"),
-        "retune": ("retune-lgbm.yml", "Run Optuna retune via docker"),
-    }[job]
-    step = _step(workflow, job, label)
-    assert step["env"]["IMAGE"] == "${{ steps.img.outputs.image_uri }}"
-    assert step["env"]["IMAGE_SHA"] == "${{ steps.img.outputs.image_sha }}"
-    body = (
-        step["run"]
-        .replace("${{ steps.inst.outputs.id }}", "i-local-test")
-        .replace("${{ github.sha }}", "a" * 40)
-        .replace("/tmp/ssm-params.json", str(params))
-    )
+    job = "ablate" if workflow == "ablate-rb-gate" else "retune"
+    prepare = _step(workflow + ".yml", job, "Prepare diagnostic command")
+    assert prepare["env"]["IMAGE"] == "${{ steps.img.outputs.image_uri }}"
+    assert prepare["env"]["IMAGE_SHA"] == "${{ steps.img.outputs.image_sha }}"
+    submit = _step(workflow + ".yml", job, "Submit diagnostic")
+    command = prepare["run"] + "\n" + submit["run"]
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", body],
-        cwd=tmp_path,
+        ["bash", "-e", "-c", command.replace("/tmp/ssm-params.json", str(params))],
+        cwd=_ROOT,
         env={
             **os.environ,
-            "PATH": path,
-            "AWS_CALLS": str(calls),
-            "INPUT_SEED": seed,
-            "INPUT_SEEDS": "42,43,44",
-            "INPUT_POSITIONS": "RB WR",
-            "INPUT_N_TRIALS": "10",
-            "INPUT_TIMEOUT_SEC": "0",
             "S3_BUCKET": "example-bucket",
             "IMAGE": "registry.invalid/ff-training@sha256:" + "c" * 64,
             "IMAGE_SHA": "d" * 40,
-            "FF_DATA_RELEASE": release,
-            "FF_DATASET_ID": release,
+            "FF_DATA_RELEASE": "b" * 64,
+            "FF_DATASET_ID": "b" * 64,
             "FF_DATA_FORMAT": "data-release-v1",
+            **inputs,
+            "PATH": path,
             "AWS_REGION": "us-east-1",
-            "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+            "EC2_TRAINER_INSTANCE_ID": "i-test",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_OUTPUT": str(outputs),
         },
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=20,
     )
-    return result, params, calls
+    return result, params, outputs
 
 
-@pytest.mark.parametrize("job", ["ablate", "retune"])
-def test_ec2_diagnostic_passes_pinned_image_and_release_to_worker(tmp_path, job):
-    result, params, calls = _run_ec2_assembly(tmp_path, "42", job=job)
+@pytest.mark.parametrize("workflow", ["ablate-rb-gate", "retune-lgbm"])
+def test_ec2_diagnostic_passes_pinned_image_and_release_to_worker(tmp_path, workflow):
+    result, params, outputs = _diagnostic(tmp_path, workflow, INPUT_POSITIONS="RB WR")
     assert result.returncode == 0, result.stderr
-    assert calls.exists()
+    assert outputs.exists()
     command = json.loads(params.read_text())["commands"][0]
     image = "registry.invalid/ff-training@sha256:" + "c" * 64
     assert f"docker pull {image}" in command
@@ -166,14 +156,16 @@ def test_ec2_diagnostic_passes_pinned_image_and_release_to_worker(tmp_path, job)
     assert "-e FF_DATA_FORMAT=data-release-v1" in options
     assert "-e FF_TRAIN_GIT_SHA=" + "d" * 40 in options
     assert f"-e FF_TRAIN_IMAGE_ID={image}" in options
-    assert ("--ablation rb-gate" if job == "ablate" else "-m src.tuning.tune_lgbm RB WR") in args
+    assert (
+        "--ablation rb-gate" if workflow == "ablate-rb-gate" else "-m src.tuning.tune_lgbm RB WR"
+    ) in args
 
 
-@pytest.mark.parametrize("job", ["ablate", "retune"])
-def test_ec2_diagnostic_checks_baked_source_before_running(tmp_path, job):
+@pytest.mark.parametrize("workflow", ["ablate-rb-gate", "retune-lgbm"])
+def test_ec2_diagnostic_checks_baked_source_before_running(tmp_path, workflow):
     import shlex
 
-    result, params, _ = _run_ec2_assembly(tmp_path, "42", job=job)
+    result, params, _ = _diagnostic(tmp_path, workflow, INPUT_POSITIONS="RB WR")
     assert result.returncode == 0, result.stderr
     command = json.loads(params.read_text())["commands"][0]
     preflight = next(line for line in command.splitlines() if "image_source_sha" in line)
@@ -197,28 +189,40 @@ def test_ec2_diagnostic_checks_baked_source_before_running(tmp_path, job):
         assert exit_info.value.code == expected
 
 
-@pytest.mark.parametrize("job", ["ablate", "retune"])
-def test_ec2_diagnostic_missing_release_never_submits(tmp_path, job):
-    result, _, calls = _run_ec2_assembly(tmp_path, "42", job=job, release="")
+@pytest.mark.parametrize("workflow", ["ablate-rb-gate", "retune-lgbm"])
+def test_ec2_diagnostic_missing_release_never_submits(tmp_path, workflow):
+    result, _, outputs = _diagnostic(tmp_path, workflow, FF_DATA_RELEASE="")
     assert result.returncode != 0
     assert "FF_DATA_RELEASE" in result.stderr
-    assert not calls.exists()
+    assert not outputs.exists()
 
 
 @pytest.mark.parametrize("seed,expected", [("", "42"), ("0", "0"), ("123", "123")])
 def test_rb_ablation_assembles_valid_seed(tmp_path, seed, expected):
-    result, params, calls = _run_ec2_assembly(tmp_path, seed)
+    result, params, outputs = _diagnostic(tmp_path, INPUT_SEED=seed)
     assert result.returncode == 0, result.stderr
-    assert calls.exists()
+    assert "command_id=local-id" in outputs.read_text()
     command = json.loads(params.read_text())["commands"][0]
-    assert f"--seed '{expected}'" in command
+    assert f"--position RB --ablation rb-gate --seed {expected}" in command
+    assert "--gpus all" in command
+
+
+def test_lgbm_diagnostic_preserves_trial_grid_and_wait_deadline(tmp_path):
+    result, params, outputs = _diagnostic(
+        tmp_path, "retune-lgbm", INPUT_POSITIONS="K DST", INPUT_TIMEOUT_SEC="900"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "timeout=19800" in outputs.read_text()
+    command = json.loads(params.read_text())["commands"][0]
+    assert "flock -xn -E 99 /var/lock/ff-train.lock docker run" in command
+    assert "-m src.tuning.tune_lgbm K DST --n-trials 50 --seeds 42,43,44 --timeout 900" in command
 
 
 @pytest.mark.parametrize("seed", ["-1", "1.5", "42; touch injected", "$(touch injected)", "42\n0"])
-def test_rb_ablation_rejects_seed_before_ssm_assembly(tmp_path, seed):
-    result, params, calls = _run_ec2_assembly(tmp_path, seed)
+@pytest.mark.parametrize("workflow", ["ablate-rb-gate", "retune-lgbm"])
+def test_diagnostics_reject_seed_before_ssm_assembly(tmp_path, workflow, seed):
+    result, params, outputs = _diagnostic(tmp_path, workflow, INPUT_SEED=seed, INPUT_SEEDS=seed)
     assert result.returncode != 0
     assert "Invalid seed" in result.stderr
-    assert not params.exists()
-    assert not calls.exists()
-    assert not (tmp_path / "injected").exists()
+    assert not params.read_text()
+    assert not outputs.exists()

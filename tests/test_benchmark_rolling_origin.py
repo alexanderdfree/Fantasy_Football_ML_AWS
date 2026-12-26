@@ -47,7 +47,7 @@ def _patch_benchmark_io(monkeypatch, tmp_path):
     monkeypatch.setattr(b, "collect_pos_config", lambda pos: {"position": pos})
     monkeypatch.setattr(b, "get_git_hash", lambda: "abc1234")
     monkeypatch.setattr(b, "utc_now_iso", lambda: "2026-06-01T12:00:00")
-    monkeypatch.setattr(b, "_maybe_upload_to_s3", lambda path: pytest.fail("unexpected S3 sync"))
+    monkeypatch.setattr(b, "upload_history", lambda path: pytest.fail("unexpected S3 sync"))
 
 
 def test_aggregate_rolling_origin_mean_std_math():
@@ -164,42 +164,26 @@ def test_sequential_rolling_origin_marks_history(tmp_path, monkeypatch, capsys):
     assert entry["results"][0]["rolling_origin"]["test_seasons"] == [2025]
 
 
-def test_k_rolling_origin_reuses_run_pipeline_kick_history_closure(monkeypatch):
-    import src.k.data as k_data
-    import src.k.features as k_features
-    import src.k.run_pipeline as k_run
-    import src.k.targets as k_targets
+@pytest.mark.parametrize("position", ["K", "DST"])
+def test_rolling_origin_uses_native_fold_preparation(monkeypatch, position):
+    from src.config import ROLLING_ORIGIN_TEST_SEASONS
+    from src.shared import position_data
 
-    weekly = pd.DataFrame(
-        {
-            "player_id": ["K1", "K1", "K1"],
-            "season": [2023, 2024, 2025],
-            "week": [1, 1, 1],
-            "team": ["KC", "KC", "KC"],
-        }
+    seasons = list(
+        range(min(ROLLING_ORIGIN_TEST_SEASONS) - 3, max(ROLLING_ORIGIN_TEST_SEASONS) + 1)
     )
-    kicks = pd.DataFrame({"player_id": ["K1"], "kick_distance": [33]})
-    sentinel = object()
-    seen: dict = {}
+    weekly = pd.DataFrame({"season": seasons})
+    prepared = object()
 
-    def _load(*, impute_context):
-        assert impute_context is False
-        return weekly.copy()
+    def native(pos, cfg, *, cross_validation):
+        assert pos == position and cfg and cross_validation
+        return weekly, prepared
 
-    monkeypatch.setattr(k_data, "load_data", _load)
-    monkeypatch.setattr(k_data, "load_kicks", lambda df: kicks)
-    monkeypatch.setattr(k_targets, "compute_targets", lambda df: df)
-    monkeypatch.setattr(k_features, "compute_features", lambda df: None)
-
-    def _fake_closure(cfg, kicks_df):
-        seen["cfg"] = cfg
-        seen["kicks_df"] = kicks_df
-        return sentinel
-
-    monkeypatch.setattr(k_run, "_build_kick_history_closure", _fake_closure)
-
-    frame, cfg = b._self_load_full_frame_and_cfg("K")
-    assert frame.equals(weekly)
-    assert cfg["attn_history_builder_fn"] is sentinel
-    assert seen["cfg"] is cfg
-    assert seen["kicks_df"] is kicks
+    monkeypatch.setattr(position_data, "native_frame_and_config", native)
+    origins, config = b._rolling_origin_inputs(position)
+    assert config is prepared
+    assert [origin[0] for origin in origins] == list(ROLLING_ORIGIN_TEST_SEASONS)
+    for season, train, val, test in origins:
+        assert train.season.max() == season - 2
+        assert val.season.tolist() == [season - 1]
+        assert test.season.tolist() == [season]

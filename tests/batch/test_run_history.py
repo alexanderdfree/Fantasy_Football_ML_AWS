@@ -1,7 +1,5 @@
 """Completion-side history publication, independent of serving state or a live waiter."""
 
-import hashlib
-import io
 import json
 import os
 import subprocess
@@ -9,50 +7,30 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from botocore.exceptions import ClientError
 
 from src.artifacts import publication, source
 from src.artifacts.model_sync import manifest_key
 from src.batch import benchmark, launch, run_history, train
 from src.shared.registry import ALL_POSITIONS
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 
 
-class MemoryS3:
-    """Strongly consistent S3 boundary with conditional writes and separate clients."""
+class HistoryStore(MemoryS3):
+    """Make conditional writes atomic for simultaneous completion tests."""
 
     def __init__(self):
-        self.objects = {}
+        super().__init__()
         self.lock = threading.Lock()
 
-    def get_object(self, *, Bucket, Key):
+    def get_object(self, **kwargs):
         with self.lock:
-            if Key not in self.objects:
-                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-            return {
-                "Body": io.BytesIO(self.objects[Key]),
-                "ETag": hashlib.sha256(self.objects[Key]).hexdigest(),
-            }
+            return super().get_object(**kwargs)
 
-    def put_object(self, *, Bucket, Key, Body, ContentType=None, IfNoneMatch=None, IfMatch=None):
+    def put_object(self, **kwargs):
         with self.lock:
-            if IfNoneMatch == "*" and Key in self.objects:
-                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-            if IfMatch is not None and (
-                Key not in self.objects or hashlib.sha256(self.objects[Key]).hexdigest() != IfMatch
-            ):
-                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-            self.objects[Key] = Body
-
-    def upload_file(self, path, bucket, key, **kwargs):
-        with open(path, "rb") as file:
-            self.put_object(Bucket=bucket, Key=key, Body=file.read())
-
-    def download_file(self, bucket, key, path):
-        from pathlib import Path
-
-        Path(path).write_bytes(self.get_object(Bucket=bucket, Key=key)["Body"].read())
+            return super().put_object(**kwargs)
 
     def history(self):
         return [json.loads(v) for k, v in self.objects.items() if "/benchmark_history/" in k]
@@ -74,7 +52,7 @@ def s3(monkeypatch):
         source, "image_source_sha", lambda: os.environ.get("FF_TRAIN_GIT_SHA", "a" * 40)
     )
     monkeypatch.setattr(publication, "image_source_sha", lambda: source.image_source_sha())
-    return MemoryS3()
+    return HistoryStore()
 
 
 def metrics(sha="a" * 40, value=1.0):
@@ -311,7 +289,7 @@ def test_collected_run_retains_only_sha_verified_local_fingerprints(
     monkeypatch.setattr(benchmark, "HISTORY_DIR", str(tmp_path / "history"))
     monkeypatch.setattr(benchmark, "RESULTS_FILE", str(tmp_path / "results.json"))
     monkeypatch.setattr(
-        benchmark, "get_git_hash", lambda: "a" * 8 if matching_checkout else "b" * 8
+        benchmark, "get_git_hash", lambda *_: "a" * 8 if matching_checkout else "b" * 8
     )
     calls = []
 

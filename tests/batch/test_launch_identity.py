@@ -8,7 +8,7 @@ import pytest
 
 from src.artifacts import intent, model_sync, receipts
 from src.batch import benchmark, launch
-from tests.orchestration.test_datasets import MemoryS3
+from tests.artifacts.storage import MemoryS3
 from tests.shared._helpers import make_tarball
 
 pytestmark = pytest.mark.unit
@@ -39,7 +39,7 @@ def test_unbound_training_refuses_before_effects(monkeypatch, entrypoint, source
     monkeypatch.setattr("sys.argv", ["operator", "--positions", "QB"])
     effects = Mock(side_effect=AssertionError("Unbound request produced an effect"))
     for name in ("upload_data", "submit_job", "wait_for_jobs"):
-        monkeypatch.setattr(launch if name == "upload_data" else entrypoint, name, effects)
+        monkeypatch.setattr(launch, name, effects)
     monkeypatch.setattr(entrypoint.boto3, "client", effects)
     if entrypoint is benchmark:
         monkeypatch.setattr(entrypoint, "record_benchmark_run", effects)
@@ -180,7 +180,7 @@ def test_newer_global_head_cannot_replace_own_download_or_benchmark(monkeypatch,
 def test_explicit_download_only_retains_latest_retrieval(monkeypatch):
     recorded = Mock()
     monkeypatch.setattr(benchmark, "record_benchmark_run", recorded)
-    monkeypatch.setattr(benchmark, "submit_job", lambda *_: pytest.fail("Unexpected submission"))
+    monkeypatch.setattr(launch, "submit_job", lambda *_: pytest.fail("Unexpected submission"))
     monkeypatch.setattr("sys.argv", ["benchmark", "--positions", "QB", "--download-only"])
     benchmark.main()
     assert recorded.call_args.args == (["QB"],)
@@ -200,8 +200,8 @@ def test_training_benchmark_records_requested_source_not_operator_checkout(monke
 
     mock_submission_boundaries(monkeypatch, launch)
     monkeypatch.setattr(launch, "upload_data", lambda *_, **__: None)
-    monkeypatch.setattr(benchmark, "submit_job", lambda pos, _, **kw: (pos, "job"))
-    monkeypatch.setattr(benchmark, "wait_for_jobs", lambda _, **kw: {"QB": ("SUCCEEDED", 0)})
+    monkeypatch.setattr(launch, "submit_job", lambda pos, _, **kw: (pos, "job"))
+    monkeypatch.setattr(launch, "wait_for_jobs", lambda _, **kw: {"QB": ("SUCCEEDED", 0)})
     recorded = Mock()
     monkeypatch.setattr(benchmark, "record_benchmark_run", recorded)
     monkeypatch.setattr("sys.argv", ["benchmark", "--positions", "QB"])

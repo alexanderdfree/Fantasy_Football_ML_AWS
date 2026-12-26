@@ -15,99 +15,18 @@ from unittest import mock
 import pytest
 from botocore.exceptions import ClientError
 
-PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-
-
-def _nosuchkey_error(key: str) -> ClientError:
-    return ClientError(
-        error_response={"Error": {"Code": "NoSuchKey", "Message": f"{key} not found"}},
-        operation_name="GetObject",
-    )
-
-
-class _FakeBody:
-    def __init__(self, data: bytes):
-        self._data = data
-
-    def read(self) -> bytes:
-        return self._data
-
-
-class _FakePaginator:
-    def __init__(self, objects: dict):
-        self._objects = objects
-
-    def paginate(self, Bucket: str, Prefix: str):  # noqa: N803
-        contents = [{"Key": k} for k in self._objects if k.startswith(Prefix)]
-        yield {"Contents": contents}
-
-
-class _FakeS3Producer:
-    """In-memory S3 fake supporting the operations ``upload_artifacts`` uses:
-    ``upload_file`` (local → key), ``put_object`` (bytes → key), ``get_object``,
-    ``list_objects_v2`` (via paginator), and ``delete_objects``.
-
-    The ``ops`` list records writes so tests can verify output claiming precedes
-    promotion and protected publication never rewrites legacy objects.
-    Missing keys raise ``ClientError`` with code ``NoSuchKey`` to mirror real
-    boto3 semantics.
-    """
-
-    def __init__(self):
-        self.objects: dict[str, bytes] = {}
-        self.ops: list[tuple[str, str]] = []
-        self.metadata: dict[str, dict] = {}
-
-    def upload_file(self, local_path, Bucket, Key, ExtraArgs=None):  # noqa: N803
-        with open(local_path, "rb") as f:
-            self.objects[Key] = f.read()
-        self.ops.append(("upload_file", Key))
-        self.metadata[Key] = (ExtraArgs or {}).get("Metadata", {})
-
-    def put_object(self, Bucket, Key, Body, ContentType=None, IfMatch=None, IfNoneMatch=None):  # noqa: N803
-        existing = self.objects.get(Key)
-        etag = None if existing is None else hashlib.sha256(existing).hexdigest()
-        if (IfMatch is not None and IfMatch != etag) or (
-            IfNoneMatch == "*" and existing is not None
-        ):
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        if hasattr(Body, "read"):
-            Body = Body.read()
-        self.objects[Key] = Body
-        self.ops.append(("put_object", Key))
-
-    def get_object(self, Bucket, Key):  # noqa: N803
-        if Key not in self.objects:
-            raise _nosuchkey_error(Key)
-        return {
-            "Body": _FakeBody(self.objects[Key]),
-            "ETag": hashlib.sha256(self.objects[Key]).hexdigest(),
-        }
-
-    def download_file(self, Bucket, Key, Filename):
-        Path(Filename).write_bytes(self.get_object(Bucket, Key)["Body"].read())
-
-    def get_paginator(self, op):
-        assert op == "list_objects_v2"
-        return _FakePaginator(self.objects)
-
-    def delete_objects(self, Bucket, Delete):  # noqa: N803
-        for obj in Delete["Objects"]:
-            self.objects.pop(obj["Key"], None)
-            self.ops.append(("delete", obj["Key"]))
+from tests.artifacts.storage import MemoryS3
 
 
 def _write_fake_model_dir(d: Path, pos: str, *, metrics=None) -> None:
     """Populate ``d`` with the exact set of files the inference registry will
     expect for ``pos`` plus ``benchmark_metrics.json``. Keeps validation
     tests honest — if a future position adds a required file, the registry
-    change flows straight through here via ``INFERENCE_REGISTRY[pos]``.
+    change flows straight through here via ``get_inference_spec(pos)``.
     """
-    from src.shared.registry import INFERENCE_REGISTRY
+    from src.shared.registry import get_inference_spec
 
-    reg = INFERENCE_REGISTRY[pos]
+    reg = get_inference_spec(pos)
     files = {
         reg["nn_file"]: b"fake-nn-weights",
         "nn_scaler.pkl": b"fake-scaler",
@@ -478,7 +397,7 @@ class TestUploadArtifacts:
     def test_identified_upload_writes_exact_receipt_and_plan_ownership(self, monkeypatch, tmp_path):
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         monkeypatch.setattr(train, "_try_smoke_test", lambda *_: True)
         metrics = _publication_metrics(fake, monkeypatch, tmp_path / "image")
@@ -498,21 +417,21 @@ class TestUploadArtifacts:
                 json.dumps(receipt["publication_intent"], sort_keys=True).encode()
             ).hexdigest(),
         }
-        assert fake.ops.index(("put_object", receipt_key)) < fake.ops.index(
-            ("put_object", "models/releases/v3/RB/manifest.json")
+        assert fake.writes.index(receipt_key) < fake.writes.index(
+            "models/releases/v3/RB/manifest.json"
         )
 
     def test_held_collection_lock_aborts_before_upload(self, monkeypatch, tmp_path):
         from src.artifacts.model_sync import ManifestLockedError
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         fake.objects["models/releases/v3/RB/manifest.json"] = b'{"gc_lock":{"owner":"operator"}}'
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         _write_fake_model_dir(tmp_path, "RB")
         with pytest.raises(ManifestLockedError, match="lock is held"):
             train.upload_artifacts("bucket", "RB", str(tmp_path))
-        assert fake.ops == []
+        assert fake.writes == [] and fake.deleted == []
 
     @pytest.mark.parametrize("existing_manifest", [False, True])
     def test_same_intent_concurrent_uploads_share_first_successful_canonical_output(
@@ -521,7 +440,7 @@ class TestUploadArtifacts:
         from src.artifacts.model_sync import build_manifest
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         manifest_key = "models/releases/v3/RB/manifest.json"
         old_key = "models/releases/v3/RB/history/old/model.tar.gz"
@@ -546,7 +465,7 @@ class TestUploadArtifacts:
         monkeypatch.setattr(train, "_try_smoke_test", smoke)
         train.upload_artifacts("bucket", "RB", str(a))
         live = json.loads(fake.objects[manifest_key])
-        uploads = [key for op, key in fake.ops if op == "upload_file"]
+        uploads = [key for key in fake.writes if key.endswith("/model.tar.gz")]
         assert len(uploads) == 2
         assert live["stable"]["key"] == uploads[1]
         receipt = json.loads(
@@ -555,7 +474,7 @@ class TestUploadArtifacts:
         assert receipt["key"] == live["stable"]["key"]
         assert "promoted" not in receipt
         assert all(key in fake.objects for key in uploads)
-        assert not any(op == "delete" for op, _ in fake.ops)
+        assert not fake.deleted
         if existing_manifest:
             assert live["previous_stable"]["key"] == old_key
 
@@ -563,7 +482,7 @@ class TestUploadArtifacts:
     def test_manifest_read_error_aborts_before_upload(self, monkeypatch, tmp_path, code):
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         monkeypatch.setattr(
             fake,
@@ -573,13 +492,13 @@ class TestUploadArtifacts:
         _write_fake_model_dir(tmp_path, "RB")
         with pytest.raises(ClientError, match=code):
             train.upload_artifacts("bucket", "RB", str(tmp_path))
-        assert fake.ops == []
+        assert fake.writes == [] and fake.deleted == []
 
     def test_failed_first_smoke_cannot_be_served(self, monkeypatch, tmp_path):
         from src.artifacts import model_sync
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         monkeypatch.setattr(train, "_try_smoke_test", lambda *_: False)
         metrics = _publication_metrics(fake, monkeypatch, tmp_path / "image")
@@ -594,7 +513,7 @@ class TestUploadArtifacts:
     ):
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         monkeypatch.setattr(train, "_try_smoke_test", mock.Mock(side_effect=[False, True]))
         metrics = _publication_metrics(fake, monkeypatch, tmp_path / "image")
@@ -615,7 +534,7 @@ class TestUploadArtifacts:
     ):
         from src.batch.train import upload_artifacts
 
-        fake_s3 = _FakeS3Producer()
+        fake_s3 = MemoryS3()
         mock_boto_client.return_value = fake_s3
 
         d = tmp_path / "model"
@@ -658,7 +577,7 @@ class TestUploadArtifacts:
         manifest write — otherwise a promoted bad artifact sticks."""
         from src.batch.train import upload_artifacts
 
-        fake_s3 = _FakeS3Producer()
+        fake_s3 = MemoryS3()
         mock_boto_client.return_value = fake_s3
 
         d = tmp_path / "model"
@@ -684,13 +603,13 @@ class TestUploadArtifacts:
         upload_file to store only the first 32 bytes."""
         from src.batch.train import upload_artifacts
 
-        fake_s3 = _FakeS3Producer()
+        fake_s3 = MemoryS3()
         original_upload = fake_s3.upload_file
 
         def truncated_upload(local_path, Bucket, Key, ExtraArgs=None):  # noqa: N803
             with open(local_path, "rb") as f:
                 fake_s3.objects[Key] = f.read()[:32]  # deliberately truncated
-            fake_s3.ops.append(("upload_file", Key))
+            fake_s3.writes.append(Key)
 
         mock_boto_client.return_value = fake_s3
         fake_s3.upload_file = truncated_upload  # type: ignore[method-assign]
@@ -707,7 +626,7 @@ class TestUploadArtifacts:
             fake_s3.upload_file = original_upload  # type: ignore[method-assign]
 
         assert "models/releases/v3/RB/manifest.json" not in fake_s3.objects
-        assert len([op for op in fake_s3.ops if op[0] == "upload_file"]) == 1
+        assert len([key for key in fake_s3.writes if key.endswith("/model.tar.gz")]) == 1
 
     @mock.patch("src.batch.train.boto3.client")
     def test_new_training_intent_retains_previous_approved_output(
@@ -719,7 +638,7 @@ class TestUploadArtifacts:
         back to #1's versioned key via manifest.previous."""
         from src.batch.train import upload_artifacts
 
-        fake_s3 = _FakeS3Producer()
+        fake_s3 = MemoryS3()
         mock_boto_client.return_value = fake_s3
 
         d = tmp_path / "model"
@@ -763,7 +682,7 @@ class TestUploadArtifacts:
         from src.artifacts import model_sync
         from src.batch.train import upload_artifacts
 
-        fake_s3 = _FakeS3Producer()
+        fake_s3 = MemoryS3()
         mock_boto_client.return_value = fake_s3
 
         d = tmp_path / "model"
@@ -785,7 +704,7 @@ class TestUploadArtifacts:
     ):
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         older = _publication_metrics(
             fake, monkeypatch, tmp_path / "images", run_id="older", source_sha="d" * 40
@@ -814,7 +733,7 @@ class TestUploadArtifacts:
 
         monkeypatch.setattr(train, "_try_smoke_test", smoke)
         train.upload_artifacts("bucket", "RB", str(a))
-        uploads = [key for operation, key in fake.ops if operation == "upload_file"]
+        uploads = [key for key in fake.writes if key.endswith("/model.tar.gz")]
         manifest = json.loads(fake.objects["models/releases/v3/RB/manifest.json"])
         old_receipt = json.loads(
             fake.objects[f"build-plans/{older['build_plan_id']}/artifacts/RB.json"]
@@ -829,14 +748,14 @@ class TestUploadArtifacts:
     def test_upload_authenticates_actual_baked_source(self, monkeypatch, tmp_path):
         from src.batch import train
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
         metrics = _publication_metrics(fake, monkeypatch, tmp_path / "image")
         _write_fake_model_dir(tmp_path, "RB", metrics={**metrics, "git_sha": "e" * 40})
-        fake.ops.clear()
+        fake.writes.clear()
         with pytest.raises(RuntimeError, match="actual image"):
             train.upload_artifacts("bucket", "RB", str(tmp_path))
-        assert fake.ops == []
+        assert fake.writes == [] and fake.deleted == []
 
     def test_raises_on_empty_model_dir(self, tmp_path):
         from src.batch.train import upload_artifacts
@@ -978,17 +897,46 @@ class TestMergedSplitMetrics:
             "phase_seconds": {"run_pipeline": 80.0},
         }
 
-    def test_merged_metrics_carry_all_four_rankings(self):
-        from src.batch.train import _merged_split_metrics
+    @pytest.mark.unit
+    @pytest.mark.parametrize("conflict", [False, True])
+    def test_split_archives_round_trip_before_replacing_model_dir(
+        self, monkeypatch, tmp_path, conflict
+    ):
+        from src.batch import train
+        from src.shared.registry import get_inference_spec
 
-        merged = _merged_split_metrics(
-            "WR",
-            "run-1",
-            self._nn_branch_metrics(),
-            self._cpu_branch_metrics(),
-            {"merge_split_artifacts": 5.0},
-            time.monotonic(),
-        )
+        store = MemoryS3()
+        monkeypatch.setattr(train.boto3, "client", lambda _: store)
+        monkeypatch.setenv("FF_TRAIN_GIT_SHA", self._nn_branch_metrics()["git_sha"])
+        monkeypatch.setattr(train, "upload_artifacts", mock.Mock())
+        nn, cpu, model = (tmp_path / name for name in ("nn", "cpu", "model"))
+        for directory in (nn, cpu, model):
+            directory.mkdir()
+        (model / "old").write_text("stale")
+        _write_fake_model_dir(nn, "WR", metrics=self._nn_branch_metrics())
+        for target in [*get_inference_spec("WR")["targets"], "lightgbm"]:
+            (cpu / target).mkdir()
+            (cpu / target / "fit").write_text("model")
+        if conflict:
+            (cpu / "nn_scaler.pkl").write_text("unexpected")
+        (cpu / "benchmark_metrics.json").write_text(json.dumps(self._cpu_branch_metrics()))
+        for branch, directory in (("nn", nn), ("cpu", cpu)):
+            train._upload_split_branch_artifacts("bucket", "WR", branch, "run-1", directory, 42)
+        train.upload_artifacts.assert_not_called()
+        args = ("bucket", "WR", "run-1", model, {}, time.monotonic())
+        if conflict:
+            with pytest.raises(RuntimeError, match="artifact conflict"):
+                train._merge_split_artifacts(*args)
+            assert (model / "old").read_text() == "stale"
+            train.upload_artifacts.assert_not_called()
+            return
+
+        train._merge_split_artifacts(*args)
+        train.upload_artifacts.assert_called_once_with("bucket", "WR", model)
+        assert not (model / "old").exists() and not (model / "split_branch.json").exists()
+        assert (model / "nn_scaler.pkl").is_file()
+        assert (model / "lightgbm/fit").is_file()
+        merged = json.loads((model / "benchmark_metrics.json").read_bytes())
         for key in ("ridge_ranking", "nn_ranking", "attn_nn_ranking", "lgbm_ranking"):
             assert key in merged, key
         assert merged["nn_ranking"]["season_avg_hit_rate"] == 0.44
@@ -1136,7 +1084,7 @@ class TestSplitBranchHelpers:
 
         class _FakeS3:
             def get_object(self, Bucket, Key):  # noqa: N803
-                return {"Body": _FakeBody(json.dumps(manifest).encode())}
+                return {"Body": io.BytesIO(json.dumps(manifest).encode())}
 
         with pytest.raises(RuntimeError, match="SHA mismatch"):
             _download_split_branch_artifacts(
@@ -1157,7 +1105,7 @@ class TestSplitBranchHelpers:
 
 class TestHardwareMetadata:
     """``_hardware_metadata`` stamps the runtime GPU facts benchmark.py turns
-    into the History-tab instance label (see ``_derive_instance_label``)."""
+    into the History-tab instance label (see ``src.batch.run_history.summarize_run``)."""
 
     def test_stamps_gpu_name_sm_and_graph_active(self, monkeypatch):
         """L4/sm_89 with capture on → fields benchmark.py renders as a
@@ -1329,7 +1277,7 @@ class TestMainIntegration:
     ):
         import pandas as pd
 
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         _publication_metrics(fake, monkeypatch, tmp_path / "image", bucket="test-bucket")
         monkeypatch.setenv("FF_TRAIN_GIT_SHA", "d" * 40)
         monkeypatch.setattr("src.batch.train.boto3.client", lambda *_: fake)
@@ -1406,7 +1354,7 @@ class TestMainIntegration:
         REQUIRE_GPU. sync_raw_data() still runs for all positions — K/DST's
         self-contained loaders (and weather features) read from data/raw/.
         """
-        fake = _FakeS3Producer()
+        fake = MemoryS3()
         monkeypatch.setenv("S3_BUCKET", "test-bucket")
         _publication_metrics(
             fake, monkeypatch, tmp_path / "image", position="K", bucket="test-bucket"

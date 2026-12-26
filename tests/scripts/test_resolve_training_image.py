@@ -58,8 +58,6 @@ def test_manual_batch_pins_actual_current_revision_when_latest_changes(monkeypat
     monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setattr(launch, "JOB_DEFINITION", "ff-training-job")
     monkeypatch.setattr(launch, "JOB_DEFINITION_REVISION", resolved["revision"])
-    monkeypatch.setattr(launch, "TRAIN_GIT_SHA", resolved["image_sha"])
-    monkeypatch.setattr(launch, "data_release_environment", lambda: [])
     batch.submit_job.return_value = {"jobId": "pinned-job"}
     monkeypatch.setenv("FF_TRAIN_GIT_SHA", SHA_A)
     monkeypatch.setenv("FF_LEGACY_RUN_ID", "resolved-image-test")

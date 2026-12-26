@@ -15,7 +15,8 @@ import uuid
 
 from botocore.exceptions import ClientError
 
-from src.shared.benchmark_utils import summarize_pipeline_result, utc_now_iso
+from src.artifacts.storage import MISSING_KEYS
+from src.shared.benchmark_utils import run_filename, summarize_pipeline_result, utc_now_iso
 from src.shared.registry import ALL_POSITIONS
 
 
@@ -33,7 +34,7 @@ def _read(s3, bucket, key):
     try:
         return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
     except ClientError as exc:
-        if exc.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+        if exc.response["Error"]["Code"] in MISSING_KEYS:
             return None
         raise
 
@@ -118,6 +119,17 @@ def _check_sha(expected, actual):
         raise ValueError(f"Training history SHA mismatch: expected {expected}, got {actual}")
 
 
+def _check_metrics(descriptor, metrics):
+    _check_sha(descriptor["git_sha"], metrics.get("git_sha"))
+    for name in ("build_plan_id", "dataset_id", "data_release"):
+        if descriptor.get(name) is not None and descriptor[name] != metrics.get(name):
+            raise ValueError(f"Training history {name} differs from its registered request")
+    if descriptor.get("legacy_run_id") is not None and (
+        metrics.get("publication_intent", {}).get("run_id") != descriptor["legacy_run_id"]
+    ):
+        raise ValueError("Training history publication run differs from its registered request")
+
+
 def publish_position(
     s3,
     bucket,
@@ -133,14 +145,7 @@ def publish_position(
     descriptor = _descriptor(s3, bucket, run_id)
     if position not in descriptor["positions"]:
         raise ValueError(f"Unexpected position {position} for history run {run_id}")
-    _check_sha(descriptor["git_sha"], metrics.get("git_sha"))
-    for name in ("build_plan_id", "dataset_id", "data_release"):
-        if descriptor.get(name) is not None and descriptor[name] != metrics.get(name):
-            raise ValueError(f"Training history {name} differs from its registered request")
-    if descriptor.get("legacy_run_id") is not None and (
-        metrics.get("publication_intent", {}).get("run_id") != descriptor["legacy_run_id"]
-    ):
-        raise ValueError("Training history publication run differs from its registered request")
+    _check_metrics(descriptor, metrics)
     result = {
         "run_id": run_id,
         "position": position,
@@ -165,6 +170,39 @@ def publish_position(
     return complete_run(s3, bucket, run_id)
 
 
+_INSTANCE_FAMILY_BY_GPU = {
+    "Tesla T4": "g4dn.xlarge",
+    "NVIDIA A10G": "g5.xlarge",
+    "NVIDIA A10": "g5.xlarge",
+    "NVIDIA L4": "g6.xlarge",
+}
+
+
+def summarize_run(metrics, *, backend, fallback, timestamp, git_short, note):
+    """Report observed GPU families and scores for both worker and operator histories."""
+    names = sorted({m["gpu_name"] for m in metrics.values() if m.get("gpu_name")})
+    label = fallback
+    if names:
+        short = "/".join(name.removeprefix("NVIDIA ").removeprefix("Tesla ") for name in names)
+        families = [_INSTANCE_FAMILY_BY_GPU.get(name) for name in names]
+        provision = "On-Demand" if backend == "ec2" else "Spot"
+        graphs = ", CUDA-graph" if any(m.get("cuda_graph_active") for m in metrics.values()) else ""
+        if all(families):
+            label = f"{'/'.join(families)} ({short}, {provision}{graphs})"
+        else:
+            label = f"{short} ({provision}{graphs})"
+    return {
+        "run_id": f"{timestamp}_{git_short}",
+        "timestamp": timestamp,
+        "git_hash": git_short,
+        "backend": backend,
+        "instance_type": label,
+        "note": note,
+        "positions": list(metrics),
+        "results": [summarize_pipeline_result(p, m) for p, m in metrics.items()],
+    }
+
+
 def complete_run(s3, bucket, run_id, *, positions=None, git_sha=None, data_release=None):
     """Return/publish an immutable summary, or None while any position is missing.
 
@@ -186,32 +224,27 @@ def complete_run(s3, bucket, run_id, *, positions=None, git_sha=None, data_relea
             return None
         if result["run_id"] != run_id or result["position"] != position:
             raise ValueError("Training result belongs to another run or position")
-        _check_sha(descriptor["git_sha"], result["metrics"].get("git_sha"))
-        for name in ("build_plan_id", "dataset_id", "data_release"):
-            if descriptor.get(name) is not None and result["metrics"].get(name) != descriptor[name]:
-                raise ValueError(f"Training history {name} differs from its registered request")
+        _check_metrics(descriptor, result["metrics"])
         results.append(result)
-
-    # Reuse the existing hardware label; local import avoids CLI import cycles.
-    from src.batch.benchmark import _derive_instance_label
 
     metrics = {r["position"]: r["metrics"] for r in results}
     timestamp = max(r["completed_at"] for r in results)
     git_short = (descriptor["git_sha"] or "unknown")[:7]
     entry = {
+        **summarize_run(
+            metrics,
+            backend="batch",
+            fallback="AWS Batch",
+            timestamp=timestamp,
+            git_short=git_short,
+            note=descriptor["note"],
+        ),
         "run_id": f"{timestamp}_{git_short}_{run_id}",
         "training_run_id": run_id,
-        "timestamp": timestamp,
-        "git_hash": git_short,
         "pr_number": descriptor["pr_number"],
-        "backend": "batch",
-        "instance_type": _derive_instance_label(metrics, backend="batch", fallback="AWS Batch"),
-        "note": descriptor["note"],
-        "positions": descriptor["positions"],
         "data_release": descriptor.get("data_release"),
         "dataset_id": descriptor.get("dataset_id"),
         "build_plan_id": descriptor.get("build_plan_id"),
-        "results": [summarize_pipeline_result(p, metrics[p]) for p in descriptor["positions"]],
         "artifacts": {r["position"]: r["artifact_key"] for r in results},
         "accepted_positions": [r["position"] for r in results if r.get("smoke_passed", True)],
         "validation_status": (
@@ -235,5 +268,5 @@ def complete_run(s3, bucket, run_id, *, positions=None, git_sha=None, data_relea
         entry["run_id"] += (
             "_validation_failed_" + hashlib.sha256(identity.encode()).hexdigest()[:12]
         )
-    filename = entry["run_id"].replace(":", "-") + ".json"
+    filename = run_filename(entry)
     return _write_once(s3, bucket, f"{_prefix()}/benchmark_history/{filename}", entry)

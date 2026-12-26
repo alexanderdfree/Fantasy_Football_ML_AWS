@@ -24,7 +24,6 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Mapping
 from pathlib import Path
 
 # Ensure project root is on path (baked into /opt/ml/code/ in the container)
@@ -39,14 +38,17 @@ from src.artifacts.model_sync import (
     manifest_key,
     new_history_key,
 )
+from src.artifacts.storage import file_digest, list_keys
+from src.batch.job_definition import cpu_branch_environment
+from src.data.release import SPLIT_NAMES
 from src.orchestration.build_plan import provenance, verify_training_plan
 from src.shared.core_pool import ENV_ADDR, ENV_POS, lease_cores, start_coordinator
 from src.shared.platform_detect import detect_platform
 from src.shared.registry import (
     ALL_POSITIONS,
-    INFERENCE_REGISTRY,
     accepts_dataframes,
     get_config,
+    get_inference_spec,
     get_runner,
     is_cpu_only,
 )
@@ -56,6 +58,7 @@ from src.shared.utils import timed as _timed
 
 SPLIT_BRANCHES = {"nn", "cpu"}
 SPLIT_ROOT_PREFIX = "split-runs"
+_SPLIT_PROVENANCE = ("dataset_id", "build_plan_id", "data_release", "data_format")
 
 
 def _download_if_stale(s3, bucket, key, local_path):
@@ -245,15 +248,14 @@ def download_data(s3_bucket, s3_prefix, local_dir):
         )
     s3 = boto3.client("s3")
     os.makedirs(local_dir, exist_ok=True)
-    names = ("train.parquet", "val.parquet", "test.parquet")
 
     def _download_one(name):
         s3_key = f"{s3_prefix}/{name}"
         local_path = os.path.join(local_dir, name)
         _download_if_stale(s3, s3_bucket, s3_key, local_path)
 
-    with ThreadPoolExecutor(max_workers=len(names)) as pool:
-        for _ in pool.map(_download_one, names):
+    with ThreadPoolExecutor(max_workers=len(SPLIT_NAMES)) as pool:
+        for _ in pool.map(_download_one, SPLIT_NAMES):
             pass
     print("Data download complete.")
 
@@ -275,14 +277,39 @@ def sync_raw_data(s3_bucket):
         )
     s3 = boto3.client("s3")
     os.makedirs("data/raw", exist_ok=True)
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=s3_bucket, Prefix="data/raw/"):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if not key.endswith(".parquet"):
-                continue
-            local_path = key
-            _download_if_stale(s3, s3_bucket, key, local_path)
+    for key in list_keys(s3, s3_bucket, "data/raw/"):
+        if key.endswith(".parquet"):
+            _download_if_stale(s3, s3_bucket, key, key)
+
+
+def _required_nn_files(position):
+    reg = get_inference_spec(position)
+    required = {reg["nn_file"], "nn_scaler.pkl", "nn_scaler_meta.json"}
+    if reg.get("train_attention_nn") and reg.get("attn_nn_file"):
+        required.update(
+            {reg["attn_nn_file"], "attention_nn_scaler.pkl", "attention_nn_scaler_meta.json"}
+        )
+    return required
+
+
+@contextlib.contextmanager
+def _model_archive(model_dir):
+    """Package a staged branch or a complete generation with its wire metadata."""
+    with tempfile.TemporaryDirectory(prefix="ff-model-") as directory:
+        archive = Path(directory) / "model.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for item in Path(model_dir).iterdir():
+                tar.add(item, arcname=item.name)
+        digest = file_digest(archive)
+        yield (
+            str(archive),
+            {
+                "sha256": digest,
+                "sha7": digest[:7],
+                "bytes": archive.stat().st_size,
+                "uploaded_at": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H-%M-%SZ"),
+            },
+        )
 
 
 def _validate_remote_tarball(
@@ -322,21 +349,7 @@ def _validate_remote_tarball(
                 f"{position}: {bench} in s3://{bucket}/{key} is not valid JSON: {e}"
             ) from e
 
-    reg = INFERENCE_REGISTRY[position]
-    required = {reg["nn_file"], "nn_scaler.pkl", "nn_scaler_meta.json"}
-    if reg.get("train_attention_nn") and reg.get("attn_nn_file"):
-        required.update(
-            {
-                reg["attn_nn_file"],
-                "attention_nn_scaler.pkl",
-                "attention_nn_scaler_meta.json",
-            }
-        )
-    # Ridge and LightGBM save into per-target subdirs or with dispatching file
-    # names; leaving those out of the strict allowlist avoids false positives
-    # on legitimate layouts. The NN weight + scaler pair is the canonical
-    # "successful train" signal.
-    missing = required - members
+    missing = _required_nn_files(position) - members
     if missing:
         raise RuntimeError(
             f"{position}: uploaded tarball s3://{bucket}/{key} is missing "
@@ -385,31 +398,11 @@ def _artifact_provenance():
 
 
 def upload_artifacts(s3_bucket, position, model_dir):
-    """Tar, upload to a versioned history key, validate, smoke-test, atomically
-    promote the manifest.
+    """Validate a versioned upload before conditional publication.
 
-    Order (each step raises on failure unless noted):
-      1. Structural check of ``model_dir`` (fast-fail before S3 round-trips).
-      2. Read manifest content and ETag; build tarball and versioned history key.
-      3. Upload to ``history/{ts}-{sha7}/model.tar.gz``.
-      4. Re-download + validate (reopenable, expected files present).
-      5. Run load+predict smoke test on the local ``model_dir`` (non-fatal —
-         only gates whether the new manifest's ``stable`` pointer advances).
-      6. Build new ``manifest.json`` with ``current=new, previous=old.current``
-         and ``stable`` advanced iff smoke test passed — **this write is the
-         atomic promotion** only if its ETag is unchanged. A conflict fails
-         this publication; it must not silently retry over newer state.
-         Any earlier raise leaves the old manifest in
-         place and the site keeps serving the previous good artifact.
-      7. Retain all uploaded objects. Destructive collection is deferred until
-         it can coordinate with publishers and protect in-flight candidates.
-
-    Note: the legacy ``models/{POS}/model.tar.gz`` mirror is no longer written
-    here. Two parallel train-batch runs writing the same legacy key were
-    last-write-wins; the manifest's atomic single-PUT promotion is the only
-    artifact pointer needed. Consumers — serving via
-    ``src.artifacts.model_sync._sync_one`` and CI benchmark aggregation via
-    ``src.batch.benchmark.download_metrics`` — both read the manifest now.
+    Only smoke-approved candidates may claim the canonical output receipt.
+    Retries publish that first accepted output, including its original metrics.
+    The collector owns retention for all attempts.
     """
     if not os.path.isdir(model_dir):
         raise RuntimeError(
@@ -439,22 +432,9 @@ def upload_artifacts(s3_bucket, position, model_dir):
         metrics = json.load(stream)
     context = artifact_context(s3, s3_bucket, s3_prefix, position, metrics)
 
-    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
-        tmp_path = tmp.name
-
-    try:
-        with tarfile.open(tmp_path, "w:gz") as tar:
-            for item in items:
-                full_path = os.path.join(model_dir, item)
-                tar.add(full_path, arcname=item)
-
-        tar_bytes = os.path.getsize(tmp_path)
-        with open(tmp_path, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()
-            sha7 = digest[:7]
-        ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
-        new_key = new_history_key(s3_prefix, position, ts, digest)
-
+    with _model_archive(model_dir) as (tmp_path, archive):
+        digest = archive["sha256"]
+        new_key = new_history_key(s3_prefix, position, archive["uploaded_at"], digest)
         print(f"Uploading artifacts to s3://{s3_bucket}/{new_key}")
         upload_options = {
             "ExtraArgs": {
@@ -478,11 +458,8 @@ def upload_artifacts(s3_bucket, position, model_dir):
 
         entry = {
             "key": new_key,
-            "sha7": sha7,
-            "sha256": digest,
-            "bytes": tar_bytes,
-            "uploaded_at": ts,
             "smoke_passed": smoke_passed,
+            **archive,
             **{
                 key: metrics[key]
                 for key in (
@@ -504,10 +481,9 @@ def upload_artifacts(s3_bucket, position, model_dir):
             from src.artifacts.receipts import claim_successful_output, download_output_artifact
 
             canonical = claim_successful_output(s3, s3_bucket, s3_prefix, position, entry)
-            accepted_metrics = metrics
             if canonical["key"] != entry["key"]:
                 with tempfile.TemporaryDirectory(prefix="canonical-output-") as directory:
-                    accepted_metrics = download_output_artifact(
+                    metrics = download_output_artifact(
                         s3, s3_bucket, canonical, Path(directory) / "model.tar.gz"
                     )
                 _validate_remote_tarball(
@@ -535,7 +511,7 @@ def upload_artifacts(s3_bucket, position, model_dir):
                 s3_bucket,
                 history_run_id,
                 position,
-                accepted_metrics if smoke_passed else metrics,
+                metrics,
                 entry["key"],
                 smoke_passed=smoke_passed,
                 publication_status=(
@@ -553,8 +529,6 @@ def upload_artifacts(s3_bucket, position, model_dir):
         else:
             print("Publication superseded; retaining this run's own artifact and metrics.")
         print("Artifact upload complete.")
-    finally:
-        os.unlink(tmp_path)
 
 
 def _hardware_metadata() -> dict:
@@ -599,7 +573,7 @@ def _extract_metrics(position, result):
         cohorts=metrics["cohorts"],
         execution_regime="eager",
         use_environment=True,
-        actual_columns=INFERENCE_REGISTRY[position]["targets"],
+        actual_columns=get_inference_spec(position)["targets"],
     ).to_dict()
 
     for model_key in MODEL_SOURCES:
@@ -683,12 +657,9 @@ def _replace_model_dir_contents(src: str, dst: str) -> None:
     shutil.copytree(src, dst, dirs_exist_ok=True)
 
 
-def _split_root_prefix() -> str:
-    return os.environ.get("FF_SPLIT_S3_PREFIX", SPLIT_ROOT_PREFIX).strip("/") or SPLIT_ROOT_PREFIX
-
-
 def _split_key(split_run_id: str, position: str, branch: str, name: str) -> str:
-    return f"{_split_root_prefix()}/{split_run_id}/{position}/{branch}/{name}"
+    root = os.environ.get("FF_SPLIT_S3_PREFIX", SPLIT_ROOT_PREFIX).strip("/") or SPLIT_ROOT_PREFIX
+    return f"{root}/{split_run_id}/{position}/{branch}/{name}"
 
 
 def _branch_config(position: str, branch: str) -> dict:
@@ -696,19 +667,14 @@ def _branch_config(position: str, branch: str) -> dict:
     if branch not in SPLIT_BRANCHES:
         raise ValueError(f"Unsupported split branch: {branch}")
     cfg = copy.deepcopy(get_config(position))
-    cfg["_artifact_branch"] = branch
-    # Split mode intentionally publishes only the served model families.
-    cfg["train_tabpfn"] = False
-    if branch == "nn":
-        cfg["train_base_nn"] = True
-        cfg["train_attention_nn"] = True
-        cfg["train_ridge"] = False
-        cfg["train_lightgbm"] = False
-    else:
-        cfg["train_base_nn"] = False
-        cfg["train_attention_nn"] = False
-        cfg["train_ridge"] = True
-        cfg["train_lightgbm"] = True
+    cfg.update(
+        _artifact_branch=branch,
+        train_tabpfn=False,
+        train_base_nn=branch == "nn",
+        train_attention_nn=branch == "nn",
+        train_ridge=branch == "cpu",
+        train_lightgbm=branch == "cpu",
+    )
     return cfg
 
 
@@ -739,17 +705,7 @@ def _dynamic_cpu_core_pool(position: str):
     addr, set_active_count, stop = start_coordinator(cores, socket_dir)
     set_active_count(1)
 
-    managed_env = {
-        ENV_ADDR: addr,
-        ENV_POS: position,
-        "FF_DEVICE": "cpu",
-        "LGBM_N_JOBS": "1",
-        "LOKY_MAX_CPU_COUNT": str(requested),
-        "OPENBLAS_NUM_THREADS": "1",
-        "OMP_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-        "NUMEXPR_NUM_THREADS": "1",
-    }
+    managed_env = {ENV_ADDR: addr, ENV_POS: position, **cpu_branch_environment(requested)}
     previous = {key: os.environ.get(key) for key in managed_env}
     os.environ.update(managed_env)
     try:
@@ -770,33 +726,15 @@ def _dynamic_cpu_core_pool(position: str):
         shutil.rmtree(socket_dir, ignore_errors=True)
 
 
-def _tar_directory(directory: str, tmp_path: str) -> None:
-    items = os.listdir(directory)
-    if not items:
-        raise RuntimeError(f"{directory} is empty; refusing to create split artifact")
-    with tarfile.open(tmp_path, "w:gz") as tar:
-        for item in items:
-            full_path = os.path.join(directory, item)
-            tar.add(full_path, arcname=item)
-
-
 def _validate_split_dir(position: str, branch: str, directory: str) -> None:
     if not os.path.isdir(directory):
         raise RuntimeError(f"{branch} split artifact directory missing: {directory}")
     required = {"benchmark_metrics.json", "split_branch.json"}
-    reg = INFERENCE_REGISTRY[position]
     if branch == "nn":
-        required.update({reg["nn_file"], "nn_scaler.pkl", "nn_scaler_meta.json"})
-        if reg.get("train_attention_nn") and reg.get("attn_nn_file"):
-            required.update(
-                {
-                    reg["attn_nn_file"],
-                    "attention_nn_scaler.pkl",
-                    "attention_nn_scaler_meta.json",
-                }
-            )
+        required.update(_required_nn_files(position))
     elif branch == "cpu":
-        required.update(set(reg["targets"]))
+        reg = get_inference_spec(position)
+        required.update(reg["targets"])
         if reg.get("train_lightgbm", False):
             required.add("lightgbm")
     else:
@@ -812,28 +750,6 @@ def _validate_split_dir(position: str, branch: str, directory: str) -> None:
         )
 
 
-def _write_split_branch_metadata(
-    *,
-    position: str,
-    branch: str,
-    split_run_id: str,
-    seed: int,
-    model_dir: str,
-) -> None:
-    doc = {
-        "schema_version": 1,
-        "position": position,
-        "branch": branch,
-        "split_run_id": split_run_id,
-        "seed": seed,
-        "git_sha": os.environ.get("FF_TRAIN_GIT_SHA", "").strip(),
-        **_artifact_provenance(),
-        "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
-    }
-    with open(os.path.join(model_dir, "split_branch.json"), "w") as f:
-        json.dump(doc, f, indent=2)
-
-
 def _upload_split_branch_artifacts(
     s3_bucket: str,
     position: str,
@@ -843,35 +759,26 @@ def _upload_split_branch_artifacts(
     seed: int,
 ) -> None:
     """Upload a branch artifact to split staging without touching prod manifests."""
+    identity = {
+        "schema_version": 1,
+        "position": position,
+        "branch": branch,
+        "split_run_id": split_run_id,
+        "seed": seed,
+        "git_sha": os.environ.get("FF_TRAIN_GIT_SHA", "").strip(),
+        **_artifact_provenance(),
+    }
+    doc = {**identity, "created_at": datetime.datetime.now(datetime.UTC).isoformat()}
+    with open(os.path.join(model_dir, "split_branch.json"), "w") as f:
+        json.dump(doc, f, indent=2)
     _validate_split_dir(position, branch, model_dir)
     s3 = boto3.client("s3")
-    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
-        tmp_path = tmp.name
-    try:
-        _tar_directory(model_dir, tmp_path)
-        with open(tmp_path, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()
-        sha7 = digest[:7]
-        size = os.path.getsize(tmp_path)
-        uploaded_at = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
+    with _model_archive(model_dir) as (tmp_path, archive):
         tar_key = _split_key(split_run_id, position, branch, "model.tar.gz")
         manifest_key_ = _split_key(split_run_id, position, branch, "manifest.json")
         print(f"[split-{branch}] Uploading staged artifact to s3://{s3_bucket}/{tar_key}")
         s3.upload_file(tmp_path, s3_bucket, tar_key)
-        manifest = {
-            "schema_version": 1,
-            "split_run_id": split_run_id,
-            "position": position,
-            "branch": branch,
-            "seed": seed,
-            "git_sha": os.environ.get("FF_TRAIN_GIT_SHA", "").strip(),
-            **_artifact_provenance(),
-            "key": tar_key,
-            "sha256": digest,
-            "sha7": sha7,
-            "bytes": size,
-            "uploaded_at": uploaded_at,
-        }
+        manifest = {**identity, "key": tar_key, **archive}
         s3.put_object(
             Bucket=s3_bucket,
             Key=manifest_key_,
@@ -879,9 +786,6 @@ def _upload_split_branch_artifacts(
             ContentType="application/json",
         )
         print(f"[split-{branch}] Wrote manifest s3://{s3_bucket}/{manifest_key_}")
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp_path)
 
 
 def _load_split_manifest(s3, bucket: str, split_run_id: str, position: str, branch: str) -> dict:
@@ -915,8 +819,9 @@ def _download_split_branch_artifacts(
     parent_dir: str,
 ) -> tuple[str, dict]:
     manifest = _load_split_manifest(s3, bucket, split_run_id, position, branch)
-    for name in ("dataset_id", "build_plan_id", "data_release", "data_format"):
-        expected = provenance().get(name)
+    identity = provenance()
+    for name in _SPLIT_PROVENANCE:
+        expected = identity.get(name)
         if expected and manifest.get(name) != expected:
             raise RuntimeError(f"{position} {branch} split artifact {name} mismatch")
     git_sha = str(manifest.get("git_sha") or "")
@@ -934,8 +839,7 @@ def _download_split_branch_artifacts(
     os.makedirs(out_dir, exist_ok=True)
     print(f"[split-merge] Downloading {branch} artifact s3://{bucket}/{key}")
     s3.download_file(bucket, key, tmp_tar)
-    with open(tmp_tar, "rb") as f:
-        digest = hashlib.sha256(f.read()).hexdigest()
+    digest = file_digest(Path(tmp_tar))
     if manifest.get("sha256") and digest != manifest["sha256"]:
         raise RuntimeError(
             f"{position} {branch} split artifact checksum mismatch: "
@@ -953,43 +857,11 @@ def _download_split_branch_artifacts(
         raise RuntimeError(f"{position} {branch} split artifact is not a valid tarball") from e
     _validate_split_dir(position, branch, out_dir)
 
-    with open(os.path.join(out_dir, "split_branch.json")) as f:
-        branch_doc = json.load(f)
-    for name in ("dataset_id", "build_plan_id", "data_release", "data_format"):
+    branch_doc = json.loads((Path(out_dir) / "split_branch.json").read_bytes())
+    for name in (*_SPLIT_PROVENANCE, "split_run_id", "position", "branch"):
         if branch_doc.get(name) != manifest.get(name):
             raise RuntimeError(f"{position} {branch} split metadata {name} mismatch")
-    for name, value in {
-        "split_run_id": split_run_id,
-        "position": position,
-        "branch": branch,
-    }.items():
-        if branch_doc.get(name) != value:
-            raise RuntimeError(
-                f"{position} {branch} split_branch.json mismatch for {name}: "
-                f"{branch_doc.get(name)!r} != {value!r}"
-            )
     return out_dir, manifest
-
-
-def _copy_merge_artifacts(src: str, dst: str) -> None:
-    os.makedirs(dst, exist_ok=True)
-    skipped = {"benchmark_metrics.json", "split_branch.json"}
-    for name in os.listdir(src):
-        if name in skipped:
-            continue
-        source = os.path.join(src, name)
-        target = os.path.join(dst, name)
-        if os.path.exists(target):
-            raise RuntimeError(f"Split merge artifact conflict at {target}")
-        if os.path.isdir(source) and not os.path.islink(source):
-            shutil.copytree(source, target)
-        else:
-            shutil.copy2(source, target)
-
-
-def _read_json_file(path: str) -> dict:
-    with open(path) as f:
-        return json.load(f)
 
 
 def _merged_split_metrics(
@@ -1052,7 +924,7 @@ def _merged_split_metrics(
         cohorts=metrics["cohorts"],
         execution_regime="eager",
         use_environment=False,
-        actual_columns=INFERENCE_REGISTRY[position]["targets"],
+        actual_columns=get_inference_spec(position)["targets"],
     ).to_dict()
     metrics["evaluation_record"]["branches"] = {
         branch: values.get("evaluation_record")
@@ -1073,45 +945,41 @@ def _merge_split_artifacts(
     expected_git_sha = os.environ.get("FF_TRAIN_GIT_SHA", "").strip()
     s3 = boto3.client("s3")
     with tempfile.TemporaryDirectory(prefix=f"ff-split-merge-{position}-") as tmpdir:
-        nn_dir, nn_manifest = _download_split_branch_artifacts(
-            s3, s3_bucket, split_run_id, position, "nn", expected_git_sha, tmpdir
-        )
-        cpu_dir, cpu_manifest = _download_split_branch_artifacts(
-            s3, s3_bucket, split_run_id, position, "cpu", expected_git_sha, tmpdir
-        )
-        if (
-            nn_manifest.get("git_sha")
-            and cpu_manifest.get("git_sha")
-            and nn_manifest["git_sha"] != cpu_manifest["git_sha"]
-        ):
-            raise RuntimeError(
-                f"{position} split artifact SHA mismatch between branches: "
-                f"nn={nn_manifest['git_sha']}, cpu={cpu_manifest['git_sha']}"
+        # Both branches are extracted beside the merged tree. Validate them
+        # before replacing any files in the persistent EC2 output mount.
+        staged = Path(tmpdir) / "merged"
+        staged.mkdir()
+        branch_metrics = {}
+        identity = provenance()
+        for branch in ("nn", "cpu"):
+            directory, manifest = _download_split_branch_artifacts(
+                s3, s3_bucket, split_run_id, position, branch, expected_git_sha, tmpdir
             )
-        _replace_model_dir_contents(nn_dir, model_dir)
-        # Drop branch-only metadata copied by the first replace before adding CPU files.
-        for name in ("benchmark_metrics.json", "split_branch.json"):
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(os.path.join(model_dir, name))
-        _copy_merge_artifacts(cpu_dir, model_dir)
-
-        nn_metrics = _read_json_file(os.path.join(nn_dir, "benchmark_metrics.json"))
-        cpu_metrics = _read_json_file(os.path.join(cpu_dir, "benchmark_metrics.json"))
-        for branch_metrics in (nn_metrics, cpu_metrics):
-            for name in ("dataset_id", "build_plan_id", "data_release", "data_format"):
-                expected = provenance().get(name)
-                if expected and branch_metrics.get(name) != expected:
+            expected_git_sha = expected_git_sha or manifest.get("git_sha")
+            source = Path(directory)
+            payload = json.loads((source / "benchmark_metrics.json").read_bytes())
+            for name in _SPLIT_PROVENANCE:
+                if identity.get(name) and payload.get(name) != identity[name]:
                     raise RuntimeError(f"Split metrics {name} mismatch")
+            branch_metrics[branch] = payload
+            for item in source.iterdir():
+                if item.name in {"benchmark_metrics.json", "split_branch.json"}:
+                    continue
+                target = staged / item.name
+                if target.exists() or target.is_symlink():
+                    raise RuntimeError(f"Split merge artifact conflict at {target}")
+                item.rename(target)
 
-    metrics = _merged_split_metrics(
-        position, split_run_id, nn_metrics, cpu_metrics, phase_seconds, t_total
-    )
-
-    metrics_path = os.path.join(model_dir, "benchmark_metrics.json")
-    with open(metrics_path, "w") as f:
-        json.dump(metrics, f, indent=2)
-    print(f"[split-merge] Wrote merged metrics to {metrics_path}")
-
+        metrics = _merged_split_metrics(
+            position,
+            split_run_id,
+            branch_metrics["nn"],
+            branch_metrics["cpu"],
+            phase_seconds,
+            t_total,
+        )
+        (staged / "benchmark_metrics.json").write_text(json.dumps(metrics, indent=2))
+        _replace_model_dir_contents(staged, model_dir)
     upload_artifacts(s3_bucket, position, model_dir)
 
 
@@ -1260,29 +1128,16 @@ def main():
         # job fails fast instead of running half a pipeline.
         if args.ablation or args.dry_run:
             parser.error("--mode=tune is mutually exclusive with --ablation/--dry-run")
-        # Forward to src.tuning.tune_nn's CLI. We replace sys.argv rather than
-        # constructing the parser dance — keeps tune_nn's behaviour identical
-        # whether the operator runs it directly or through this dispatcher.
-        # --checkpoint-s3 is always on because Batch runs are Spot-resilient.
         from src.tuning import tune_nn
 
-        tune_argv = ["tune_nn", pos, "--checkpoint-s3", "--seed", str(args.seed)]
-        if args.n_trials is not None:
-            tune_argv += ["--n-trials", str(args.n_trials)]
-        if args.timeout is not None:
-            tune_argv += ["--timeout", str(args.timeout)]
-        if args.parallel_backend is not None:
-            tune_argv += ["--parallel-backend", args.parallel_backend]
-        if args.n_jobs is not None:
-            tune_argv += ["--n-jobs", str(args.n_jobs)]
-        # _assert_gpu and seed_everything below are training-path setup; tune
-        # mode handles its own seeding inside tune_nn.main(). But REQUIRE_GPU
-        # still matters — attention training is the bulk of each trial. Run
-        # _assert_gpu here so a misconfigured GPU job fails before Optuna
-        # spends 10 minutes per CPU-bound trial.
+        # Preserve Optuna defaults for omitted options. Batch always checkpoints to S3.
         _assert_gpu(pos, force=True)
-        sys.argv = tune_argv
-        tune_nn.main()
+        tune_args = [pos, "--checkpoint-s3", "--seed", str(args.seed)]
+        for name in ("n_trials", "timeout", "parallel_backend", "n_jobs"):
+            value = getattr(args, name)
+            if value is not None:
+                tune_args.extend(["--" + name.replace("_", "-"), str(value)])
+        tune_nn.main(tune_args)
         return
 
     plan = None
@@ -1324,9 +1179,7 @@ def main():
             parser.error(str(error))
 
     # Print build fingerprint so stale container images are immediately obvious.
-    _fingerprint_file = os.path.join(os.path.dirname(__file__), "train.py")
-    with open(_fingerprint_file, "rb") as _f:
-        _hash = hashlib.sha256(_f.read()).hexdigest()[:12]
+    _hash = file_digest(Path(__file__))[:12]
     print(f"[src/batch/train.py] build fingerprint: {_hash}")
 
     _t_total = time.monotonic()
@@ -1400,8 +1253,7 @@ def main():
                 download_data(s3_bucket, s3_prefix, data_dir)
         with _timed("read_parquets", store=phase_seconds):
             frames = tuple(
-                _read_parquet_cached(os.path.join(data_dir, name))
-                for name in ("train.parquet", "val.parquet", "test.parquet")
+                _read_parquet_cached(os.path.join(data_dir, name)) for name in SPLIT_NAMES
             )
             print(
                 f"Loaded data: train={len(frames[0])}, val={len(frames[1])}, test={len(frames[2])}"
@@ -1463,8 +1315,7 @@ def main():
     # lgbm_train, etc.) into the outer phase dict under a ``pipeline.`` prefix
     # so persisted metrics distinguish "data sync + S3 + outer wrap" from the
     # phases that actually dominate the GPU box.
-    inner_phases = result.get("phase_seconds", {}) if isinstance(result, Mapping) else {}
-    for phase, secs in inner_phases.items():
+    for phase, secs in result.get("phase_seconds", {}).items():
         phase_seconds[f"pipeline.{phase}"] = secs
     # Record end-to-end elapsed and the per-phase breakdown so the run
     # written under benchmark_history/ by src/batch/benchmark.py --download-only
@@ -1487,13 +1338,6 @@ def main():
         shutil.copy2(gpu_profile_csv, os.path.join(model_dir, f"gpu_profile_{pos}.csv"))
 
     if args.branch in SPLIT_BRANCHES:
-        _write_split_branch_metadata(
-            position=pos,
-            branch=args.branch,
-            split_run_id=args.split_run_id,
-            seed=args.seed,
-            model_dir=model_dir,
-        )
         with _timed("upload_split_branch_artifacts", store=phase_seconds):
             _upload_split_branch_artifacts(
                 s3_bucket,

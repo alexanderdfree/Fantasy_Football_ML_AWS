@@ -40,48 +40,30 @@ HISTORY_DIR = "benchmark_history"
 
 
 def collect_global_config():
-    from src.config import (
-        NN_BATCH_SIZE,
-        NN_DROPOUT,
-        NN_EPOCHS,
-        NN_LR,
-        NN_PATIENCE,
-        TEST_SEASONS,
-        TRAIN_SEASONS,
-        VAL_SEASONS,
-    )
+    from src import config
 
     return {
-        "train_seasons": TRAIN_SEASONS,
-        "val_seasons": VAL_SEASONS,
-        "test_seasons": TEST_SEASONS,
-        "nn_epochs": NN_EPOCHS,
-        "nn_batch_size": NN_BATCH_SIZE,
-        "nn_patience": NN_PATIENCE,
-        "nn_dropout": NN_DROPOUT,
-        "nn_lr": NN_LR,
+        "train_seasons": config.TRAIN_SEASONS,
+        "val_seasons": config.VAL_SEASONS,
+        "test_seasons": config.TEST_SEASONS,
+        "nn_epochs": config.NN_EPOCHS,
+        "nn_batch_size": config.NN_BATCH_SIZE,
+        "nn_patience": config.NN_PATIENCE,
+        "nn_dropout": config.NN_DROPOUT,
+        "nn_lr": config.NN_LR,
     }
 
 
 def collect_pos_config(pos):
-    import importlib
+    """Record the actual objectives from the registered position configuration."""
+    from src.shared.registry import position_config
 
-    mod = importlib.import_module(f"src.{pos.lower()}.config")
-    prefix = f"{pos}_"
-    cfg = {
-        k[len(prefix) :].lower(): v
-        for k, v in vars(mod).items()
-        if k.startswith(prefix) and not k.endswith("FEATURES") and k != f"{prefix}RIDGE_ALPHA_GRIDS"
+    cfg = position_config(pos)
+    return {
+        "lgbm_objective": cfg.lgbm_objective,
+        "head_losses": dict(cfg.head_losses),
+        "loss_weights": dict(cfg.loss_weights),
     }
-    # The loss machinery now lives on POSITION_CONFIG (not module-level
-    # constants), so surface the loss-objective knobs explicitly — this is what
-    # records a Huber<->MSE objective switch in the benchmark history entry.
-    pc = getattr(mod, "POSITION_CONFIG", None)
-    if pc is not None:
-        cfg["lgbm_objective"] = getattr(pc, "lgbm_objective", None)
-        cfg["head_losses"] = dict(getattr(pc, "head_losses", {}) or {})
-        cfg["loss_weights"] = dict(getattr(pc, "loss_weights", {}) or {})
-    return cfg
 
 
 def score_single_split(position, *, significance=False):
@@ -101,38 +83,15 @@ def score_single_split(position, *, significance=False):
     return summary
 
 
-def _maybe_upload_to_s3(local_path: str) -> None:
-    """Mirror one local benchmark JSON to S3 so the run reaches the website's History tab.
-
-    The serving container downloads ``s3://{bucket}/{prefix}/benchmark_history/*.json`` at
-    boot (``src/artifacts/model_sync.py::sync_benchmark_history_from_s3``) and serves it via
-    ``/api/benchmark_history``; uploading here is what makes a *local* run eventually appear
-    on the site. Env-gated on ``FF_MODEL_S3_BUCKET`` (no-op for pure-local dev without a
-    bucket configured) and writes the same ``{prefix}/benchmark_history/{basename}`` key the
-    cloud path uses, so producer and consumer stay aligned.
-
-    Mirror of ``src/batch/benchmark.py::_maybe_upload_to_s3`` — deliberately kept here rather
-    than lifted to the otherwise-natural ``src/shared/benchmark_utils.py``, because any edit
-    under ``src/shared/`` fires the 6-position GPU retrain in
-    ``src/scripts/scope_positions.py`` and this is a serving/tooling change that touches no
-    model artifact. Two intentional differences from the batch copy:
-
-    1. **Best-effort:** a network/credential failure warns and returns rather than crashing
-       the run — the local ``benchmark_history/{run_id}.json`` is already durably written by
-       ``append_to_history`` (tmp + ``os.replace``), so the result is never lost. The batch
-       copy lets the exception propagate because CI wants a hard failure signal; a dev's
-       local benchmark must not die just because S3 is unreachable.
-    2. **Lazy ``import boto3``** inside the function, so the no-bucket path has no boto3
-       dependency at all.
-
-    Do not "fix" #1 to match the batch copy.
-    """
+def upload_history(local_path: str, *, strict: bool = False) -> None:
+    """Mirror the local row to the dashboard. Only CI treats upload errors as fatal."""
     bucket = os.environ.get("FF_MODEL_S3_BUCKET", "").strip()
     if not bucket:
-        print(
-            "FF_MODEL_S3_BUCKET unset — skipping cloud sync; this run won't appear on the "
-            "website (set FF_MODEL_S3_BUCKET + AWS creds to enable, or pass --no-sync to silence)."
-        )
+        if not strict:
+            print(
+                "FF_MODEL_S3_BUCKET unset — skipping cloud sync. "
+                "Set it and AWS credentials or pass --no-sync to silence."
+            )
         return
     prefix = os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/")
     key = f"{prefix}/benchmark_history/{os.path.basename(local_path)}"
@@ -143,7 +102,9 @@ def _maybe_upload_to_s3(local_path: str) -> None:
         s3 = boto3.client("s3", region_name=region)
         s3.upload_file(local_path, bucket, key)
         print(f"Uploaded benchmark to s3://{bucket}/{key}")
-    except Exception as exc:  # noqa: BLE001 — network/credential boundary, see CLAUDE.md
+    except Exception as exc:
+        if strict:
+            raise
         print(f"WARNING: benchmark S3 sync failed ({exc}); local JSON kept at {local_path}")
 
 
@@ -191,43 +152,6 @@ def _slice_origin(df, test_season, min_train_season=None):
     return tr, va, te
 
 
-def _self_load_full_frame_and_cfg(position):
-    """Build a self-loading position's (K/DST) full featured frame + runtime cfg once.
-
-    Mirrors each position's ``run()`` data assembly so per-origin slices feed the
-    exact same pipeline; K additionally needs the ``attn_history_builder_fn``
-    closure (captures ``kicks_df``) injected into a copied cfg.
-    """
-    if position == "DST":
-        from src.dst.data import build_data
-        from src.dst.features import compute_features
-        from src.dst.run_pipeline import CONFIG, with_fold_imputation
-        from src.dst.targets import compute_targets
-
-        df = build_data(impute_context=False)
-        df = compute_targets(df)
-        compute_features(df)
-        return df, with_fold_imputation(CONFIG)
-    if position == "K":
-        from src.k.config import POSITION_CONFIG
-        from src.k.data import load_data, load_kicks
-        from src.k.features import compute_features
-        from src.k.run_pipeline import CONFIG, _build_kick_history_closure, with_fold_imputation
-        from src.k.targets import compute_targets
-
-        df = load_data(impute_context=False)
-        df = compute_targets(df)
-        compute_features(df)
-        kicks_df = load_kicks(df)
-        cfg = with_fold_imputation(CONFIG)
-        cfg.setdefault("attn_kick_stats", POSITION_CONFIG.attn_kick_stats)
-        cfg.setdefault("attn_max_games", POSITION_CONFIG.attn_max_games)
-        cfg.setdefault("attn_max_kicks_per_game", POSITION_CONFIG.attn_max_kicks_per_game)
-        cfg["attn_history_builder_fn"] = _build_kick_history_closure(cfg, kicks_df)
-        return df, cfg
-    raise ValueError(f"_self_load_full_frame_and_cfg: unexpected position {position!r}")
-
-
 def _rolling_origin_inputs(position):
     """Return ``[(test_season, train_df, val_df, test_df), ...]`` for one position.
 
@@ -246,7 +170,10 @@ def _rolling_origin_inputs(position):
         origins = [(ROLLING_ORIGIN_TEST_SEASONS[i], tr, va, te) for (i, tr, va, te) in folds]
         return origins, None
 
-    full_df, cfg = _self_load_full_frame_and_cfg(position)
+    from src.shared.position_data import native_frame_and_config
+    from src.shared.registry import get_config
+
+    full_df, cfg = native_frame_and_config(position, get_config(position), cross_validation=True)
     origins = [(ts, *_slice_origin(full_df, ts)) for ts in ROLLING_ORIGIN_TEST_SEASONS]
     return origins, cfg
 
@@ -450,7 +377,7 @@ def _record_and_sync(
         entry["mode"] = "rolling_origin"
     written_path = append_to_history(HISTORY_DIR, entry)
     if not no_sync:
-        _maybe_upload_to_s3(written_path)
+        upload_history(written_path)
     print_history_comparison(HISTORY_DIR, summaries, exclude_path=written_path)
 
 
