@@ -1,9 +1,9 @@
 ### [FIXED] Runtime audit follow-ups for worker devices, A/B inputs, roster IDs and native diagnostics (#1565)
 
-**File(s)** include `src/benchmarking/parallel_train.py`, `.github/workflows/ab-batch.yml`,
+**File(s)** include `tests/test_parallel_train.py`, `.github/workflows/ab-batch.yml`,
 `src/scripts/feature_manifest.py`, `src/data/nflcom_loader.py` and the analysis
 callers in `src/analysis/{analysis_data_completeness,artifact_eval,cohort_analysis,covariate_shift}.py`.
-These changes reconcile the September audit at `7af61481` against `cb81e675`.
+These changes reconcile the September audit at `7af61481` against `649ae2f5`.
 
 **What** went wrong
 
@@ -18,14 +18,16 @@ These changes reconcile the September audit at `7af61481` against `cb81e675`.
 
 **Fix** and verification
 
-- Workers honor explicit devices and otherwise autodetect. Dispatch validates names
-  and binds each one with `--only=NAME`. The manifest diff reports order and
-  multiplicity. Tests exercise a child process, shell arguments and CLI output.
+- #1672 restored device autodetection and explicit overrides. Exercise that fix
+  in a child process with the shared benchmark scorer stubbed. Dispatch validates
+  names and binds each one with `--only=NAME`. The manifest diff reports order
+  and multiplicity. Tests cover shell arguments and CLI output.
 - Validate identities before roster deduplication and reject stale string-null IDs
   on cache reads. Preserve genuine unmatched rows in the match-rate denominator.
   The NFL.com loader is a data producer, so merging changes the release fingerprint
   and scopes training to all six positions. NFL.com remains excluded from grading.
-- Use the shared native loaders, including the kicker history binding. Disable
+- Use `read_splits` for regular-season player rows and the native K/DST loaders
+  for those positions, including the kicker history binding. Disable
   artifact and report writes during KEEP/CUT runs. Compare shared components
   on matching regular-season player-weeks, separate seasons in weekly rankings,
   and report paired MAE and RMSE without choosing a winner from the KEEP arm.

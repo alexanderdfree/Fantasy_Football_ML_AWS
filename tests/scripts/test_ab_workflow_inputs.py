@@ -87,8 +87,13 @@ def test_ab_workflow_forwards_variant_names_as_argv_data(tmp_path, only, expecte
     assert list(resolve_spec(args.spec, only=args.only).variants) == expected
 
 
-def test_ab_workflow_passes_leading_dash_as_variant_data(tmp_path):
-    result, args_file = _launch_ab(tmp_path, "-opp_def", "src.tuning.ab_opp_def")
+def test_ab_workflow_passes_leading_dash_as_variant_data(tmp_path, monkeypatch):
+    from src.tuning import ab_example
+    from src.tuning.ab_harness import Variant
+
+    # Keep the historical name as a fixture after the study itself was archived.
+    monkeypatch.setattr(ab_example, "VARIANTS", [*ab_example.VARIANTS, Variant("-opp_def")])
+    result, args_file = _launch_ab(tmp_path, "-opp_def")
     assert result.returncode == 0, result.stdout + result.stderr
     args = _build_parser().parse_args(json.loads(args_file.read_text())[2:])
     assert list(resolve_spec(args.spec, only=args.only).variants) == ["baseline", "-opp_def"]
