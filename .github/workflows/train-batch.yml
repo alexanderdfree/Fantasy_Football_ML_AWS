@@ -504,18 +504,15 @@ jobs:
         # before/after cold-start win has a durable queue_provision_s baseline
         # to diff against — as shipped the ledger is otherwise log-only and
         # vanishes with the run's CloudWatch logs. if: always() because the
-        # train step exits non-zero on a Spot timeout, yet launch.py still
-        # writes a ledger for every job that reached a terminal state
-        # (SUCCEEDED/FAILED) — so a partial fan-out is still captured. A run
-        # where NO job terminated (pure Spot starvation / all TIMED_OUT) or
-        # where launch.py died before submitting writes nothing, and the
-        # file-existence guard below skips cleanly.
+        # train step exits non-zero on a Spot timeout. Preserve the last
+        # observed attempts even for unfinished jobs. A launcher that exited
+        # before submission or was killed before the ledger write has no file.
         if: always()
         env:
           HEAD_SHA: ${{ steps.build_plan.outputs.git_sha }}
         run: |
           if [ ! -f batch_lifecycle.json ]; then
-            echo "No batch_lifecycle.json — launch.py wrote no ledger (no jobs reached terminal state); skipping."
+            echo "No batch_lifecycle.json was written. Skipping ledger upload."
             exit 0
           fi
           key="batch_lifecycle/${HEAD_SHA}-${GITHUB_RUN_ID}.json"

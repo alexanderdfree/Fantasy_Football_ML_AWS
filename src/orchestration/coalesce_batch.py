@@ -41,6 +41,21 @@ _EXECUTION_ENV = (
 )
 
 
+def _image_roles(plan):
+    """Compare the actual repositories, not just the 'gpu' and 'cpu' keys.
+
+    Definition revisions and SHA tags change with each source commit. A move
+    between the CUDA and CPU-only repositories is an independent change.
+    """
+    roles = {}
+    for role, definition in plan["job_definitions"].items():
+        repo, _, sha = definition["image"].rpartition(":")
+        if not repo or sha != plan["git_sha"]:
+            raise ValueError("Unpinned training image")
+        roles[role] = repo
+    return roles
+
+
 def _covers(plan, candidate):
     return (
         candidate["git_sha"] != plan["git_sha"]
@@ -49,7 +64,7 @@ def _covers(plan, candidate):
         and candidate["dataset_id"] == plan["dataset_id"]
         and candidate["source_id"] == plan["source_id"]
         and candidate["seed"] == plan["seed"]
-        and candidate["job_definitions"].keys() == plan["job_definitions"].keys()
+        and _image_roles(candidate) == _image_roles(plan)
         and set(plan["positions"]).issubset(candidate["positions"])
         and all(
             candidate["publication_revisions"][pos] == plan["publication_revisions"][pos]

@@ -55,7 +55,9 @@ def make_plan(s3, sha, *, positions=("QB",), lineage=None, epoch=None, **overrid
         "run_id": run,
         "positions": list(positions),
         "seed": 42,
-        "job_definitions": {"gpu": {}, "cpu": {}},
+        "job_definitions": {
+            role: {"image": f"registry:5000/train:{sha}"} for role in ("gpu", "cpu")
+        },
         "publication_revisions": dict.fromkeys(positions, epoch),
         **overrides,
     }
@@ -146,7 +148,14 @@ def test_newer_automatic_fleet_finishes_while_older_gate_waits(tmp_path, monkeyp
         {"dataset_id": "d" * 64},
         {"source_id": "c" * 64},
         {"model_prefix": "sandbox"},
-        {"job_definitions": {"gpu": {}}},
+        {"job_definitions": {"gpu": {"image": f"registry:5000/train:{NEW}"}}},
+        {
+            "job_definitions": {
+                "gpu": {"image": f"registry:5000/train:{NEW}"},
+                "cpu": {"image": f"registry:5000/train-cpu:{NEW}"},
+            },
+        },
+        {"job_definitions": {"gpu": {"image": "registry/train:latest"}, "cpu": {}}},
         {"lineage": [NEW, "e" * 40]},
         {"epoch": "rolled-back"},
     ],

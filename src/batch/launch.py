@@ -703,6 +703,29 @@ def _emit_batch_lifecycle_ledger(lifecycle):
         print(f"[batch-lifecycle] could not write {path}: {e!r}")
 
 
+def _observed_job(job):
+    """Retain timing and termination evidence without container environment data."""
+    return {
+        "job_id": job["jobId"],
+        "last_observed_status": job["status"],
+        "created_at_ms": job.get("createdAt"),
+        "started_at_ms": job.get("startedAt"),
+        # Attempt numbers join against batch_resources[_start] logs.
+        # A reclaim or OOM may prevent the final sample from arriving.
+        "attempts": [
+            {
+                "attempt": i,
+                "started_at_ms": attempt.get("startedAt"),
+                "stopped_at_ms": attempt.get("stoppedAt"),
+                "exit_code": (attempt.get("container") or {}).get("exitCode"),
+                "reason": attempt.get("statusReason")
+                or (attempt.get("container") or {}).get("reason"),
+            }
+            for i, attempt in enumerate(job.get("attempts", []), 1)
+        ],
+    }
+
+
 def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
     """Poll Batch until all jobs reach a terminal state (or timeout).
 
@@ -735,8 +758,15 @@ def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
             print(f"\nTimeout after {timeout_seconds}s; giving up on {list(remaining.keys())}")
             for pos in remaining:
                 results[pos] = ("TIMED_OUT", None)
-                lifecycle[pos] = _job_lifecycle(_job_label(pos), "TIMED_OUT", None, None, None)
-                lifecycle[pos]["job_id"] = remaining[pos]
+                observed = lifecycle.get(pos, {"job_id": remaining[pos]})
+                lifecycle[pos] = _job_lifecycle(
+                    _job_label(pos),
+                    "TIMED_OUT",
+                    observed.get("created_at_ms"),
+                    observed.get("started_at_ms"),
+                    None,
+                )
+                lifecycle[pos].update(observed)
             break
 
         ids = list(remaining.values())
@@ -753,31 +783,20 @@ def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
                 print(f"[{label}] {status}")
                 last_status[job_id] = status
 
+            lifecycle[pos] = _observed_job(job)
+            task_arns[pos] = (job.get("container") or {}).get("taskArn")
             if status in TERMINAL_STATES:
                 stopped_at = job.get("stoppedAt")  # ms since epoch or None
                 results[pos] = (status, stopped_at)
-                lifecycle[pos] = _job_lifecycle(
-                    label,
-                    status,
-                    job.get("createdAt"),  # ms; job submitted
-                    job.get("startedAt"),  # ms; container RUNNING (post provision+pull)
-                    stopped_at,
+                lifecycle[pos].update(
+                    _job_lifecycle(
+                        label,
+                        status,
+                        job.get("createdAt"),  # ms; job submitted
+                        job.get("startedAt"),  # ms; container RUNNING (post provision+pull)
+                        stopped_at,
+                    )
                 )
-                task_arns[pos] = (job.get("container") or {}).get("taskArn")
-                # Attempt numbers join against batch_resources[_start] logs.
-                # A reclaim or OOM may prevent the final sample from arriving.
-                lifecycle[pos]["job_id"] = job_id
-                lifecycle[pos]["attempts"] = [
-                    {
-                        "attempt": i,
-                        "started_at_ms": attempt.get("startedAt"),
-                        "stopped_at_ms": attempt.get("stoppedAt"),
-                        "exit_code": (attempt.get("container") or {}).get("exitCode"),
-                        "reason": attempt.get("statusReason")
-                        or (attempt.get("container") or {}).get("reason"),
-                    }
-                    for i, attempt in enumerate(job.get("attempts", []), 1)
-                ]
                 if status == "FAILED":
                     reason = job.get("statusReason") or ""
                     container = job.get("container") or {}

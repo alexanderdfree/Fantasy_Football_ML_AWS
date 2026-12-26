@@ -496,7 +496,18 @@ class TestBatchLifecycle:
                         {"container": {"exitCode": 0}, "startedAt": 5000, "stoppedAt": 8000},
                     ],
                 },
-                {"jobId": "job-2", "status": "RUNNABLE"},
+                {
+                    "jobId": "job-2",
+                    "status": "RUNNABLE",
+                    "createdAt": 2000,
+                    "attempts": [
+                        {
+                            "startedAt": 3400,
+                            "stoppedAt": 5600,
+                            "container": {"exitCode": 137, "reason": "reclaimed"},
+                        }
+                    ],
+                },
             ]
         }
         with (
@@ -507,6 +518,18 @@ class TestBatchLifecycle:
         ledger = json.loads(path.read_text())
         assert ledger["TE"]["status"] == "TIMED_OUT"
         assert ledger["TE"]["job_id"] == "job-2"
+        assert ledger["TE"]["created_at_ms"] == 2000
+        assert ledger["TE"]["last_observed_status"] == "RUNNABLE"
+        assert ledger["TE"]["stopped_at_ms"] is ledger["TE"]["total_s"] is None
+        assert ledger["TE"]["attempts"] == [
+            {
+                "attempt": 1,
+                "started_at_ms": 3400,
+                "stopped_at_ms": 5600,
+                "exit_code": 137,
+                "reason": "reclaimed",
+            }
+        ]
         attempts = ledger["RB"]["attempts"]
         assert [r["exit_code"] for r in attempts] == [137, 0]
         assert attempts[0]["reason"] == "Host EC2 reclaimed"
