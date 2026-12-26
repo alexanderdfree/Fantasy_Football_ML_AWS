@@ -334,6 +334,10 @@ snapshot generation built outside the server. See [ADR-0027](docs/adr/0027-versi
 
 ## Frontend build (dashboard UI)
 
+To explore the dashboard with synthetic data, open `src/serving/templates/index.html`
+from disk. See [Offline preview](src/serving/frontend/README.md#offline-preview)
+for the portable HTML export.
+
 Edit [the React sources](src/serving/frontend/). Use Node.js 22 to match
 [CI](.github/workflows/tests.yml). From the repository root, install after
 dependency changes, run the frontend unit tests and rebuild.

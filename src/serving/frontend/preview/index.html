@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en" data-offline-preview>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
+    <title>Fantasy Football Predictor · Offline preview</title>
+    <script>
+        try { if (localStorage.getItem("ffp-theme") === "oled") document.documentElement.setAttribute("data-theme", "oled"); } catch (e) {}
+    </script>
+    <link rel="stylesheet" href="../../static/css/style.css">
+    <style>
+        .preview-banner {
+            padding: 7px 14px;
+            text-align: center;
+            background: var(--accent-dim);
+            color: var(--text-primary);
+            font-size: 13px;
+        }
+        .preview-banner strong { color: #93c5fd; }
+    </style>
+</head>
+<body>
+    <div class="preview-banner"><strong>Offline preview</strong> · Sample data only. Projections and scores are illustrative.</div>
+    <div id="root">
+        Open this preview inside the repository, or run <code>npm run preview</code>
+        in <code>src/serving/frontend</code> to create a portable copy.
+    </div>
+    <script src="../../static/js/vendor/chart.umd.min.js"></script>
+    <script src="samples.js"></script>
+    <script src="../../static/js/app.js"></script>
+</body>
+</html>

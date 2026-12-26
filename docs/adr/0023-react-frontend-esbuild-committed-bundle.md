@@ -81,6 +81,10 @@ front:
 
 ## Changelog
 
+- 2026-12-25 · Opening the template from disk selects a separate offline
+  preview. The [preview and portable export](../../src/serving/frontend/README.md#offline-preview)
+  reuse the committed assets. Only the preview loads sample responses, and
+  the serving image excludes the preview directory. HTTP keeps the Flask API.
 - 2026-12-25 · Group dashboard pages by task in a desktop sidebar and mobile
   menu. Keep existing hash links, including Wiki anchors. The former timeline
   now shows weekly accuracy, with release notes at `#releases` using the same

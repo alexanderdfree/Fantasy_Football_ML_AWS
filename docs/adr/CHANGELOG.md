@@ -1,5 +1,7 @@
 # ADR Changelog
 
+- 2026-12-25 · Isolate the file-based dashboard preview and portable HTML export from Flask · (PR #1677) · → ADR-0023
+
 - 2026-12-25 · Fix mid-week upcoming-week history cutoff (`week < target_week`), add official NFL.com 90-minute gameday inactives with `INA` vacancy parity and `:47` gameday crons, repair ATL/IND roof HTML parsers, resolve Week 16 roster/practice identity gaps, and auto-close `refresh-splits` alert issues on recovery · (PR pending) · → ADR-0018
 
 - 2026-12-25 · Group dashboard pages by task, add a model guide and separate release notes from weekly accuracy · (PR #1669) · → ADR-0023

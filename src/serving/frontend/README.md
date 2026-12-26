@@ -4,6 +4,23 @@ Edit the [React sources](src/) and rebuild the committed `../static/js/app.js`
 with [esbuild](build.mjs). Never edit the bundle directly. Commit the rebuilt
 bundle with any source changes that affect it.
 
+## Offline preview
+
+Open [the dashboard template](../templates/index.html) directly from a local
+checkout. File URLs open the Model guide by default. The sidebar and mobile
+menu let you explore all ten pages with synthetic examples. The preview uses
+the committed React bundle and Chart.js without Flask, models or network access.
+The example scores, comparisons, release notes and wiki excerpts only illustrate
+the interface. Some details, including individual stat breakdowns, are unavailable.
+
+To create a portable copy, run `npm run preview` in this directory. Open or
+copy `Dashboard-Preview.html` anywhere. The export uses Node built-ins and
+embeds the same scripts and stylesheet. Rebuild the React bundle first if
+you have edited the sources. Keep the generated HTML out of version control.
+
+For real results use the [Flask dashboard](../../../SETUP.md#run-the-flask-app-locally)
+over HTTP. A missing API response never switches that dashboard to sample data.
+
 ## Build and test
 
 From the repository root with Node.js 22 (the version used in
