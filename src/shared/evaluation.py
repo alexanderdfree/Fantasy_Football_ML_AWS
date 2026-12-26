@@ -267,17 +267,17 @@ def print_comparison_table(
     - ``position is None``: generic table of ``{model_name: {mae, rmse, r2}}``,
       used by simple smoke runs / single-target callers (previously a dedicated
       metrics helper module, now consolidated here).
-    - ``position`` set: position-aware table with ``total``, per-target MAE,
+    - ``position`` set: position-aware table with ``total``, per-target RMSE and MAE,
       and optional gated-head diagnostics. ``target_names`` is required here.
     """
     if position is None:
         # Generic single-table form: results is {model_name: {mae, rmse, r2}}.
         print("\n" + "=" * 60)
-        print(f"{'Model':<25} {'MAE':>8} {'RMSE':>8} {'R2':>8}")
+        print(f"{'Model':<25} {'RMSE':>8} {'MAE':>8} {'R2':>8}")
         print("-" * 52)
         for model_name, metrics in results.items():
             print(
-                f"{model_name:<25} {metrics['mae']:>8.3f} {metrics['rmse']:>8.3f} {metrics['r2']:>8.3f}"
+                f"{model_name:<25} {metrics['rmse']:>8.3f} {metrics['mae']:>8.3f} {metrics['r2']:>8.3f}"
             )
         print("=" * 60)
         return
@@ -285,24 +285,25 @@ def print_comparison_table(
     print("\n" + "=" * 80)
     print(f"{position} Model Comparison -- Total Fantasy Points")
     print("=" * 80)
-    print(f"{'Model':<30} {'MAE':>8} {'RMSE':>8} {'R2':>8}")
+    print(f"{'Model':<30} {'RMSE':>8} {'MAE':>8} {'R2':>8}")
     print("-" * 56)
     for model_name, metrics in results.items():
         m = metrics["total"]
-        print(f"{model_name:<30} {m['mae']:>8.3f} {m['rmse']:>8.3f} {m['r2']:>8.3f}")
+        print(f"{model_name:<30} {m['rmse']:>8.3f} {m['mae']:>8.3f} {m['r2']:>8.3f}")
 
-    # Per-target MAE
     labels = {t: t.replace("_", " ").title() for t in target_names}
     header = "".join(f"{labels[t]:>12}" for t in target_names)
-    print(f"\n{'=' * 80}")
-    print(f"{position} Model Comparison -- Per-Target MAE")
-    print("=" * 80)
-    print(f"{'Model':<30} {header}")
-    print("-" * (30 + 12 * len(target_names)))
-    for model_name, metrics in results.items():
-        if target_names[0] in metrics:
-            vals = "".join(f"{metrics[t]['mae']:>12.3f}" for t in target_names)
-            print(f"{model_name:<30} {vals}")
+    for metric in ("rmse", "mae"):
+        print(f"\n{'=' * 80}")
+        print(f"{position} Model Comparison -- Per-Target {metric.upper()}")
+        print("=" * 80)
+        print(f"{'Model':<30} {header}")
+        print("-" * (30 + 12 * len(target_names)))
+        for model_name, metrics in results.items():
+            if target_names[0] in metrics:
+                values = (metrics[t].get(metric) for t in target_names)
+                vals = "".join(f"{v:>12.3f}" if v is not None else f"{'—':>12}" for v in values)
+                print(f"{model_name:<30} {vals}")
 
     # Gated-head diagnostics — only printed for models whose per-target metrics
     # contain gate_auc / gate_brier / cond_mae (attention NN with GatedHead).
@@ -317,7 +318,7 @@ def print_comparison_table(
         print(f"\n{'=' * 80}")
         print(f"{position} Gated-Head Diagnostics")
         print("=" * 80)
-        header = f"{'Model':<22}{'Target':<18}{'Gate AUC':>10}{'Brier':>10}{'Pos rate':>12}{'Pred pos':>12}{'Cond MAE':>12}{'Cond RMSE':>12}"
+        header = f"{'Model':<22}{'Target':<18}{'Gate AUC':>10}{'Brier':>10}{'Pos rate':>12}{'Pred pos':>12}{'Cond RMSE':>12}{'Cond MAE':>12}"
         print(header)
         print("-" * len(header))
         for model_name, target, tm in gated_entries:
@@ -332,7 +333,7 @@ def print_comparison_table(
                 f"{tm.get('gate_brier', float('nan')):>10.3f}"
                 f"{tm.get('positive_rate', float('nan')):>12.3f}"
                 f"{tm.get('predicted_positive_rate', float('nan')):>12.3f}"
-                f"{cond_mae_str}{cond_rmse_str}"
+                f"{cond_rmse_str}{cond_mae_str}"
             )
 
 

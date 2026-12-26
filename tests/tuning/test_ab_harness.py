@@ -501,17 +501,24 @@ def test_print_report_runs(capsys):
         positions=("K",),
         seeds=(1,),
     )
-    agg = H.aggregate(
-        spec,
-        [
-            _cell_result("K", "baseline", 1, 5.0, lgbm_mae=4.0),
-            _cell_result("K", "v", 1, 5.0, lgbm_mae=3.9),
-        ],
-    )
+    baseline = _cell_result("K", "baseline", 1, 5.0, lgbm_mae=4.0)
+    variant = _cell_result("K", "v", 1, 5.0, lgbm_mae=3.9)
+    variant["metrics"]["LightGBM"]["rmse"] = 4.25
+    agg = H.aggregate(spec, [baseline, variant])
     H.print_report(spec, agg, jobs=2)
     out = capsys.readouterr().out
+    assert "[LightGBM]  metric=rmse" in out and "+0.250" in out
     assert "Ridge-invariance sentinel" in out
     assert "feature cache DISABLED" in out
+    H.print_report(spec, agg, jobs=2, primary="mae")
+    out = capsys.readouterr().out
+    assert "[LightGBM]  metric=mae" in out and "-0.100" in out
+
+    for result in (baseline, variant):
+        del result["metrics"]["LightGBM"]["rmse"]
+    H.print_report(spec, H.aggregate(spec, [baseline, variant]), jobs=2)
+    out = capsys.readouterr().out
+    assert "[LightGBM]  metric=mae" in out and "[Ridge]  metric=rmse" in out
 
 
 def test_cli_list_mode(capsys):

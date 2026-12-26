@@ -66,7 +66,7 @@ def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
     out: dict[str, dict[str, float]] = {}
     for name in models:
         col = MODELS[name]
-        row: dict[str, float] = {"mae": overall[name]["mae"]}
+        row: dict[str, float] = {key: overall[name][key] for key in ("rmse", "mae")}
         rank = compute_ranking_metrics(df, pred_col=col, top_k=12)
         row["hit12"] = rank["season_avg_hit_rate"]
         row["spearman"] = rank["season_avg_spearman"]
@@ -77,6 +77,8 @@ def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
         row["elite24_available"] = float(available)
         row["elite24_n"] = float(cell.get("n", 0) or 0)
         if available:
+            if cell.get("rmse") is not None:
+                row["elite24_rmse"] = float(cell["rmse"])
             row["elite24_mae"] = float(cell["mae"])
             row["elite24_bias"] = float(cell["bias"])
         out[name] = row

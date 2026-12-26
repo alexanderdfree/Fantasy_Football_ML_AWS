@@ -103,7 +103,7 @@ def _synthetic_result(with_elite_col=True):
     elite = (
         {
             "status": "available",
-            "models": {"Ridge": {"n": 12, "mae": 2.5, "bias": 1.25}},
+            "models": {"Ridge": {"n": 12, "rmse": 3.0, "mae": 2.5, "bias": 1.25}},
         }
         if with_elite_col
         else {"status": "unavailable", "models": {}}
@@ -115,7 +115,7 @@ def test_metric_fn_emits_ridge_mae_and_rank_metrics():
     out = team_week.metric_fn(_synthetic_result(), "RB")
     assert out["Ridge"]["mae"] == pytest.approx(1.0, abs=1e-6)  # sentinel feed
     for model_row in out.values():
-        assert {"mae", "hit12", "spearman", "regret12", "regret_lineup"} <= set(model_row)
+        assert {"rmse", "mae", "hit12", "spearman", "regret12", "regret_lineup"} <= set(model_row)
     # Perfectly rank-preserving offsets -> perfect ordering metrics, zero regret.
     assert out["Ridge"]["hit12"] == pytest.approx(1.0)
     assert out["Ridge"]["spearman"] == pytest.approx(1.0, abs=1e-3)
@@ -126,9 +126,11 @@ def test_metric_fn_uses_canonical_cohort_without_legacy_column_fallback():
     with_elite = team_week.metric_fn(_synthetic_result(True), "RB")
     assert "elite24_mae" in with_elite["Ridge"] and "elite24_bias" in with_elite["Ridge"]
     assert with_elite["Ridge"]["elite24_bias"] == 1.25
+    assert with_elite["Ridge"]["elite24_rmse"] == 3.0
     assert with_elite["Ridge"]["elite24_mae"] == 2.5
     assert with_elite["Ridge"]["elite24_n"] == 12
     without = team_week.metric_fn(_synthetic_result(False), "RB")
+    assert "elite24_rmse" not in without["Ridge"]
     assert "elite24_mae" not in without["Ridge"]
     assert without["Ridge"]["elite24_available"] == 0
 

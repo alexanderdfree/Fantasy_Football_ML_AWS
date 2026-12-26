@@ -112,7 +112,7 @@ def test_execute_job_keeps_orchestration_metadata_out_of_typed_recipe(
         assert recipe["train_ridge"] is True and recipe["train_base_nn"] is False
         assert seed == 42
         return {
-            "ridge_metrics": {"total": {"mae": float(len(calls))}},
+            "ridge_metrics": {"total": {"mae": float(len(calls)), "rmse": len(calls) + 0.5}},
             "phase_seconds": {"ridge_train": 0.25},
         }
 
@@ -125,7 +125,14 @@ def test_execute_job_keeps_orchestration_metadata_out_of_typed_recipe(
     result = abl._execute_ridge_pca_job(job)
     assert calls == [2022, 2023]
     assert result["metadata"]["evaluation_split"] == {"role": "development", "seasons": calls}
-    assert result["metrics"] == {"val_mae": 1.0, "test_mae": 2.0, "pca_n": pca_n}
+    assert result["metrics"] == {
+        "val_rmse": 1.5,
+        "test_rmse": 2.5,
+        "val_mae": 1.0,
+        "test_mae": 2.0,
+        "pca_n": pca_n,
+    }
+    assert result["timings"]["ridge_train_sec"] == 0.5
     assert result["metadata"]["pca_n"] == pca_n
     assert "_job_pca_n" not in job.base_cfg
     assert "ridge_pca_components" not in job.base_cfg
@@ -162,8 +169,25 @@ def test_summarize_results_no_consistent_improver():
     assert "NO pca_n" in summary["QB"]["recommendation"]
 
 
-def test_summarize_results_best_by_test_mae():
-    """When multiple consistent improvers exist, the best by test MAE is highlighted."""
+def test_summarize_results_ranks_by_paired_rmse_across_both_development_years(capsys):
+    # MAE and second-year RMSE alone both favor pca55. Equal-season RMSE favors pca80.
+    baseline = _result("QB", 42, "none", 5.0, 6.0)
+    pca80 = _result("QB", 42, "pca80", 4.9, 5.9)
+    pca55 = _result("QB", 42, "pca55", 4.8, 5.8)
+    baseline.metrics.update(val_rmse=6.0, test_rmse=7.0)
+    pca80.metrics.update(val_rmse=5.5, test_rmse=6.8)
+    pca55.metrics.update(val_rmse=5.8, test_rmse=6.7)
+    variants = ["none", "pca80", "pca55"]
+    summary = abl.summarize_results([baseline, pca80, pca55], variants=variants)
+    assert "best paired development RMSE = pca_n=80" in summary["QB"]["recommendation"]
+    rec = summary["QB"]["variants"]["pca80"]
+    assert rec["test_mae"]["mean"] == pytest.approx(5.9)
+    assert rec["test_delta_vs_baseline"]["mean"] == pytest.approx(-0.2)
+    abl.print_summary(summary, variants)
+    assert "val_RMSE" in capsys.readouterr().out
+
+
+def test_summarize_results_uses_mae_for_legacy_development_results():
     results = [
         _result("QB", 42, "none", val_mae=5.00, test_mae=6.00),
         _result("QB", 42, "pca80", val_mae=4.95, test_mae=5.95),
@@ -171,7 +195,7 @@ def test_summarize_results_best_by_test_mae():
     ]
     summary = abl.summarize_results(results, variants=["none", "pca80", "pca55"])
     assert set(summary["QB"]["consistent_improvers"]) == {"pca80", "pca55"}
-    assert "pca_n=55" in summary["QB"]["recommendation"]
+    assert "best paired development MAE = pca_n=55" in summary["QB"]["recommendation"]
 
 
 def test_summarize_results_delta_vs_baseline_sign():
@@ -274,11 +298,13 @@ def test_ridge_job_uses_native_frames_and_preserves_holdouts_and_seed(monkeypatc
         if position == "K":
             assert cfg["attn_history_builder_fn"] is history_builder
         calls.append([f.season.tolist() for f in (tr, va, te)])
-        return {"ridge_metrics": {"total": {"mae": float(len(calls))}}}
+        return {"ridge_metrics": {"total": {"mae": float(len(calls)), "rmse": len(calls) + 0.5}}}
 
     monkeypatch.setattr(pipeline, "run_pipeline", evaluate)
     job = AblationJob(position, 17, "none", abl._execute_ridge_pca_job, _base_cfg(), {})
     result = abl._execute_ridge_pca_job(job)
+    assert result["metrics"]["val_rmse"] == 1.5
+    assert result["metrics"]["test_rmse"] == 2.5
     assert result["metrics"]["val_mae"] == 1.0
     assert result["metrics"]["test_mae"] == 2.0
     assert calls == [
@@ -325,7 +351,7 @@ def test_validation_scoring_preserves_cross_split_history(monkeypatch, position,
         assert config["ridge_pca_components"] == 30
         assert config["ridge_alpha_grids"] == cfg["ridge_alpha_grids"]
         assert config.get("ridge_cv_folds", 4) == cfg.get("ridge_cv_folds", 4)
-        return {"ridge_metrics": {"total": {"mae": 1.0}}}
+        return {"ridge_metrics": {"total": {"mae": 1.0, "rmse": 1.5}}}
 
     monkeypatch.setattr("src.data.split.read_split", lambda path: source)
     monkeypatch.setattr(pipeline, "run_pipeline", run)

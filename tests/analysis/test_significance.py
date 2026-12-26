@@ -127,11 +127,41 @@ def test_reference_not_present_raises():
         sig.paired_bootstrap(df, _COLS, reference="Nonexistent")
 
 
-def test_player_unit_forces_mae_only():
+def test_player_unit_keeps_error_metrics_only():
     df = _synth_test_df()
     res = sig.paired_bootstrap(df, _COLS, n_boot=200, unit="player")
-    assert all(p["metric"] == "mae" for p in res["pairs"])
+    assert {p["metric"] for p in res["pairs"]} == {"rmse", "mae"}
     assert res["unit"] == "player"
+
+
+def test_rmse_resamples_pool_rows_before_taking_roots():
+    # Uneven blocks, with one outlier large enough to reverse the model order.
+    df = pd.DataFrame(
+        {
+            "week": [1, 1, 1, 2, 3, 4, 5],
+            "fantasy_points": 0.0,
+            "ridge": 3.0,
+            "nn": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+        }
+    )
+    cols = {"Ridge": "ridge", "Neural Net": "nn"}
+    res = sig.paired_bootstrap(df, cols, n_boot=500, seed=7, top_k=1)
+    rmse, mae, _ = res["pairs"]
+    assert rmse["metric"] == "rmse" and "RMSE" in rmse["verdict"]
+    assert rmse["delta"] == pytest.approx(3 - np.sqrt(100 / 7))
+    assert mae["delta"] == pytest.approx(3 - 10 / 7)
+
+    blocks = [group["nn"].to_numpy() for _, group in df.groupby("week")]
+    draws = np.random.default_rng(7).integers(0, len(blocks), size=(500, len(blocks)))
+    expected = []
+    for draw in draws:
+        rows = np.concatenate([blocks[i] for i in draw])
+        expected.append(3 - np.sqrt(np.mean(rows**2)))
+    assert [rmse["ci_lo"], rmse["ci_hi"]] == pytest.approx(np.percentile(expected, [2.5, 97.5]))
+    assert sig.compact_significance(res)["best_model"] == "Ridge"
+    legacy = sig.compact_significance(res, metric="mae")
+    assert legacy["best_model"] == "Neural Net"
+    assert legacy["best_vs_reference"]["mae_delta"] == mae["delta"]
 
 
 def test_compact_significance_json_serializable():
@@ -139,8 +169,21 @@ def test_compact_significance_json_serializable():
     res = sig.paired_bootstrap(df, _COLS, n_boot=200)
     compact = sig.compact_significance(res)
     assert compact["best_model"] == "Neural Net"
+    assert compact["metric"] == "rmse"
+    assert compact["best_vs_reference"]["rmse_delta"] == res["pairs"][0]["delta"]
     json.dumps(compact)  # must not raise (native floats only)
     json.dumps(res)
+
+
+def test_reference_still_has_a_baseline_gap_when_it_wins_on_rmse():
+    df = _synth_test_df(ridge_sigma=1.0, nn_sigma=5.0)
+    res = sig.paired_bootstrap(df, _COLS, n_boot=200)
+    compact = sig.compact_significance(res)
+    assert compact["best_model"] == "Ridge"
+    points = res["point_metrics"]
+    assert compact["best_vs_baseline"]["rmse_delta"] == pytest.approx(
+        points["Season Avg"]["rmse"] - points["Ridge"]["rmse"]
+    )
 
 
 def test_pred_columns_from_test_df_subset():
@@ -151,6 +194,15 @@ def test_pred_columns_from_test_df_subset():
 
 # ---------- Layer 1 primitives (from PR #447 — model-vs-expert) --------------
 # Diebold-Mariano
+
+
+def test_paired_error_defaults_follow_rmse_when_mae_disagrees():
+    a, b = [0.0, 0.0, 0.0, 8.0], [3.0] * 4
+    assert sig.diebold_mariano_test(a, b)["mean_loss_diff"] == pytest.approx(7.0)
+    assert sig.diebold_mariano_test(a, b, power=1)["mean_loss_diff"] == pytest.approx(-1.0)
+    boot = sig.paired_bootstrap_metric_ci(a, b, n_boot=50)
+    assert boot["metric"] == "rmse"
+    assert boot["delta"] == pytest.approx(1.0)
 
 
 def test_dm_model_strictly_better_is_significant():

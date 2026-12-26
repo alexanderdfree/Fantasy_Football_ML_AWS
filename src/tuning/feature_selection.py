@@ -7,9 +7,7 @@ screens themselves are shared-harness A/B specs that run on the GPU Batch fleet
 this driver never trains — it plans launches, collects per-cell results from S3,
 and post-processes them.
 
-Stages (coarse -> fine, judged on the real pipeline per the 0.02 FP-MAE noise
-floor — single-feature leave-one-out is mostly noise, which is why the screens
-work on families/sub-groups):
+Stages (coarse -> fine, ranked by fantasy-point RMSE on the real pipeline):
 
   1. FAMILY screen   — [ab_feature_screen.py](ab_feature_screen.py) (core 8) +
      [ab_feature_screen_extended.py](ab_feature_screen_extended.py) (+ specific)
@@ -21,7 +19,7 @@ work on families/sub-groups):
      count (just another screen run with a hand-built --only set).
 
 Per the design decisions: the report is **per-model** (Ridge / LightGBM / base-NN
-/ Attention NN separately) with **both MAE and RMSE**, and carries NO automatic
+/ Attention NN separately) with **both RMSE and MAE**, and carries NO automatic
 drop rule — it ranks candidates and flags a clearly-labelled *suggested*
 conservative cut, but the final whitelist is the operator's call. ``apply`` then
 takes the operator's chosen drop-set and opens a DRAFT PR (CI + benchmark gated;
@@ -63,10 +61,9 @@ from src.tuning.feature_groups import (  # noqa: E402
     main_effects,
 )
 
-# Per AGENTS.md: judge FP-MAE deltas against a 0.02 noise floor; reuse it as the
-# (rough) bar for "dropping this group doesn't hurt" on both MAE and RMSE.
+# Retain the historical FP-MAE tolerance as a screening heuristic for RMSE.
 NOISE_FLOOR = 0.02
-METRICS = ("mae", "rmse")
+METRICS = ("rmse", "mae")
 # Report models in a stable, meaningful order; only those present are shown.
 MODEL_ORDER = ("Ridge", "LightGBM", "NN", "Attention NN")
 DEFAULT_OUT_DIR = "todo/feature_selection"
@@ -180,25 +177,38 @@ def position_effects(
     return out
 
 
+def decision_metric(effects: dict[str, dict]) -> str:
+    """Use one metric across models and groups. Older screens may have only MAE."""
+    for metric in METRICS:
+        if any(model.get(metric) for model in effects.values()):
+            return metric
+    return METRICS[0]
+
+
+def _group_effects(effects: dict[str, dict], grp: str, metric: str) -> list[float]:
+    """Withhold the verdict if a model measured this group only on another metric."""
+    values = []
+    for model in effects.values():
+        if grp in model.get(metric, {}):
+            values.append(model[metric][grp]["mean_effect"])
+        elif any(grp in model.get(m, {}) for m in METRICS):
+            return []
+    return values
+
+
 def suggested_cut(
     effects: dict[str, dict[str, dict[str, dict[str, float]]]],
     group_names: list[str],
     *,
     noise: float = NOISE_FLOOR,
 ) -> list[str]:
-    """Groups whose removal is neutral-or-helpful (MAE mean_effect <= noise) for
-    EVERY model present. A *suggestion* only — the operator decides. Empty models
-    are ignored; a group with no measured effect anywhere is not suggested."""
-    suggestion: list[str] = []
-    for grp in group_names:
-        verdicts = []
-        for by_metric in effects.values():
-            eff = by_metric.get("mae", {}).get(grp)
-            if eff is not None:
-                verdicts.append(eff["mean_effect"] <= noise)
-        if verdicts and all(verdicts):
-            suggestion.append(grp)
-    return suggestion
+    """Suggest groups whose removal is neutral or helpful for every measured model."""
+    metric = decision_metric(effects)
+    return [
+        grp
+        for grp in group_names
+        if _verdict(effects, grp, noise=noise, metric=metric) == "DROP-CAND"
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -256,20 +266,36 @@ def _fmt_effect(eff: dict[str, float] | None) -> str:
     return f"{eff['mean_effect']:+.3f}±{eff['std_effect']:.3f}"
 
 
-def _verdict(effects: dict[str, dict], grp: str, *, noise: float) -> str:
-    """One-word verdict from the per-model MAE effects of a group."""
-    maes = [
-        by_metric["mae"][grp]["mean_effect"]
-        for by_metric in effects.values()
-        if grp in by_metric.get("mae", {})
-    ]
-    if not maes:
+def _verdict(effects: dict[str, dict], grp: str, *, noise: float, metric: str | None = None) -> str:
+    """One-word verdict from the per-model effects of a group."""
+    values = _group_effects(effects, grp, metric or decision_metric(effects))
+    if not values:
         return "n/a"
-    if max(maes) <= noise:
+    if max(values) <= noise:
         return "DROP-CAND"  # neutral-or-helpful for every model
-    if min(maes) > noise:
+    if min(values) > noise:
         return "KEEP"  # carries signal for every model
     return "MIXED"  # helps some models, hurts others — operator's call
+
+
+def _effect_table(
+    effects: dict[str, dict], group_names: list[str], *, label: str, noise: float
+) -> list[str]:
+    """Rank family and sub-family tables by the same metric used for verdicts."""
+    metric = decision_metric(effects)
+
+    def _sort_key(grp: str) -> float:
+        return min(_group_effects(effects, grp, metric), default=float("inf"))
+
+    header = [label, "verdict", *(f"{m} {k.upper()}" for m in effects for k in METRICS)]
+    lines = ["| " + " | ".join(header) + " |", "|" + "|".join(["---"] * len(header)) + "|"]
+    for grp in sorted(group_names, key=_sort_key):
+        row = [f"`{grp}`", _verdict(effects, grp, noise=noise, metric=metric)]
+        row.extend(
+            _fmt_effect(model.get(k, {}).get(grp)) for model in effects.values() for k in METRICS
+        )
+        lines.append("| " + " | ".join(row) + " |")
+    return [*lines, ""]
 
 
 def render_report_md(
@@ -284,7 +310,7 @@ def render_report_md(
     group_cols: dict[str, frozenset[str]] | None = None,
     noise: float = NOISE_FLOOR,
 ) -> str:
-    """Render the per-position markdown report (per-model MAE+RMSE effect tables,
+    """Render the per-position markdown report (per-model RMSE+MAE effect tables,
     ranked drop candidates, suggested conservative cut, caveats)."""
     audit_flags = audit_flags or {}
     lines: list[str] = []
@@ -293,9 +319,8 @@ def render_report_md(
     lines.append(f"- spec: `{spec_dotted}`")
     lines.append(f"- run-id: `{run_id}`")
     lines.append(f"- seeds: {seeds}")
-    lines.append(
-        f"- noise floor: {noise} FP (AGENTS.md); effect = MAE/RMSE delta when the group is DROPPED."
-    )
+    metric = decision_metric(effects).upper()
+    lines.append(f"- Ranking and verdicts use {metric} with a screening tolerance of {noise} FP.")
     lines.append(
         "- **Sign:** `+` = dropping RAISES error = group carries signal (keep). `-` = dropping LOWERS error = drop candidate."
     )
@@ -305,40 +330,18 @@ def render_report_md(
         "config (Stage 3 / the benchmark gate), not this screen's Ridge column."
     )
     lines.append("")
-    models = list(effects)
-
-    # Per-group summary across models (sorted: best drop candidates first).
-    def _sort_key(grp: str) -> float:
-        maes = [
-            by_metric["mae"][grp]["mean_effect"]
-            for by_metric in effects.values()
-            if grp in by_metric.get("mae", {})
-        ]
-        return min(maes) if maes else 0.0
-
-    lines.append("## Per-group effect by model (MAE | RMSE)")
+    lines.append("## Per-group effect by model (RMSE | MAE)")
     lines.append("")
-    header = ["group", "verdict"]
-    for m in models:
-        header += [f"{m} MAE", f"{m} RMSE"]
-    lines.append("| " + " | ".join(header) + " |")
-    lines.append("|" + "|".join(["---"] * len(header)) + "|")
-    for grp in sorted(group_names, key=_sort_key):
-        row = [f"`{grp}`", _verdict(effects, grp, noise=noise)]
-        for m in models:
-            row.append(_fmt_effect(effects[m].get("mae", {}).get(grp)))
-            row.append(_fmt_effect(effects[m].get("rmse", {}).get(grp)))
-        lines.append("| " + " | ".join(row) + " |")
-    lines.append("")
+    lines += _effect_table(effects, group_names, label="group", noise=noise)
 
     cut = suggested_cut(effects, group_names, noise=noise)
     lines.append("## Suggested conservative cut (review — not auto-applied)")
     lines.append("")
     if cut:
         lines.append(
-            "Groups neutral-or-helpful (MAE effect ≤ noise) for **every** model present. "
-            "Dropping them should not regress any model beyond the noise floor — but confirm "
-            "with a combined-drop run at high seed count (Stage 3) before applying:"
+            f"Dropping each of these groups raised {metric} by at most {noise} FP for "
+            "**every** measured model. Confirm the combined drop at high seed count "
+            "(Stage 3) before applying."
         )
         lines.append("")
         for grp in cut:
@@ -374,8 +377,8 @@ def render_report_md(
     lines.append("## Caveats")
     lines.append("")
     lines.append(
-        "- **Neutral overall ≠ useless.** A group flat on overall MAE/RMSE may still carry "
-        "subgroup signal (rookies/RB, returners). Judge subgroup value by *bias*, not overall MAE "
+        "- **Neutral overall ≠ useless.** A group flat on overall RMSE/MAE may still carry "
+        "subgroup signal (rookies/RB, returners). Judge subgroup value by *bias* "
         "(draft-capital lesson). Check `result['test_df']` cohorts before dropping a borderline group."
     )
     lines.append(
@@ -426,6 +429,7 @@ def write_report(
         "evaluation_split": development_split(),
         "seeds": seeds,
         "noise_floor": NOISE_FLOOR,
+        "decision_metric": decision_metric(effects),
         "effects": effects,
         "suggested_cut": suggested_cut(effects, group_names),
         "static_audit_flags": audit_flags,
@@ -553,7 +557,7 @@ def _open_draft_pr(position: str, drops: list[str]) -> None:
         f"({len(drops)} columns dropped from `include_features` / `all_features` and the "
         "attention static branch).\n\n"
         f"Dropped: {', '.join(f'`{c}`' for c in sorted(drops))}\n\n"
-        f"Chosen from the per-model MAE+RMSE effect report (`{report}`). **Behavioral — fires a "
+        f"Chosen from the per-model RMSE+MAE effect report (`{report}`). **Behavioral — fires a "
         "6-position retrain.** DRAFT: review the benchmark delta before un-drafting; do not "
         "auto-merge.\n"
     )
@@ -859,7 +863,7 @@ def cmd_confirm(args) -> int:
     print(f"       {smoke}")
     print("  2. Run the confirm:")
     print(f"       {cmd}")
-    print("  3. Report it (production PCA-Ridge, per-model MAE+RMSE):")
+    print("  3. Report it (production PCA-Ridge, per-model RMSE+MAE):")
     print(f"       python -m src.tuning.feature_selection confirm-report --position {pos}")
     fs2.write_confirm_plan(
         pos,
@@ -1002,7 +1006,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     cr = sub.add_parser(
         "confirm-report",
-        help="Stage 3: report a confirm run (production PCA-Ridge per-model MAE+RMSE)",
+        help="Stage 3: report a confirm run (production PCA-Ridge per-model RMSE+MAE)",
     )
     cr.add_argument("--position", required=True)
     cr.add_argument("--run-id", default=None, help="(default: the recorded confirm_plan.json run)")

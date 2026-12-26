@@ -2,7 +2,7 @@
 
 This read-only analysis separates two questions that are easy to conflate:
 
-* cohort error: MAE/RMSE/R2/bias on players who actually finished in a
+* cohort error: RMSE/MAE/R2/bias on players who actually finished in a
   season-total top-N cohort;
 * selection accuracy: whether a forecaster selected/ranked the same weekly or
   season-total top-N players.
@@ -292,14 +292,14 @@ def _finite_metric_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def error_metrics(df: pd.DataFrame) -> dict[str, float | int]:
-    """MAE/RMSE/R2/bias/residual sigma for a source frame."""
+    """RMSE/MAE/R2/bias/residual sigma for a source frame."""
     work = _finite_metric_frame(df)
     if work.empty:
         return {
             "n_rows": 0,
             "n_players": 0,
-            "mae": _nan(),
             "rmse": _nan(),
+            "mae": _nan(),
             "r2": _nan(),
             "bias": _nan(),
             "resid_std": _nan(),
@@ -311,8 +311,8 @@ def error_metrics(df: pd.DataFrame) -> dict[str, float | int]:
     return {
         "n_rows": int(len(work)),
         "n_players": int(work["player_id"].nunique()) if "player_id" in work else 0,
-        "mae": float(metrics["mae"]),
         "rmse": float(metrics["rmse"]),
+        "mae": float(metrics["mae"]),
         "r2": float(metrics["r2"]) if metrics["r2"] is not None else _nan(),
         "bias": float(residual.mean()),
         "resid_std": float(residual.std(ddof=0)),
@@ -576,7 +576,7 @@ def paired_uncertainty_rows(
     n_boot: int,
     seed: int,
 ) -> list[dict[str, Any]]:
-    """Paired model-vs-expert MAE/RMSE bootstrap and DM rows."""
+    """Paired model-vs-expert RMSE/MAE bootstrap and DM rows."""
     rows: list[dict[str, Any]] = []
     for model_meta, model_df in model_sources:
         m = model_df[[*_KEY_COLS, ACTUAL_COL, PRED_COL]].rename(columns={PRED_COL: "model_pred"})
@@ -593,7 +593,7 @@ def paired_uncertainty_rows(
                 dtype=float
             )
             groups = joined["week"].to_numpy()
-            for metric in ("mae", "rmse"):
+            for metric in ("rmse", "mae"):
                 boot = paired_bootstrap_metric_ci(
                     e_model, e_expert, metric=metric, groups=groups, n_boot=n_boot, seed=seed
                 )
@@ -682,8 +682,8 @@ def td_calibration_rows(
                 "pred_positive_rate": float(prob_positive.mean()),
                 "actual_mean": float(actual.mean()),
                 "pred_mean": float(pred.mean()),
-                "mae": float(np.abs(err).mean()),
                 "rmse": float(np.sqrt(np.mean(err**2))),
+                "mae": float(np.abs(err).mean()),
                 "bias": float(err.mean()),
                 "brier_td_positive": float(np.mean((prob_positive - positive.astype(float)) ** 2)),
                 "auc_td_positive": _binary_auc(prob_positive, positive),
@@ -1182,7 +1182,7 @@ def render_summary(metrics: pd.DataFrame, coverage: pd.DataFrame, report: dict[s
             & (metrics["top_n"] == 30)
             & (metrics["slice_family"] == "global")
         ]
-        cols = ["position", "source_label", "n_rows", "mae", "rmse", "r2", "bias"]
+        cols = ["position", "source_label", "n_rows", "rmse", "mae", "r2", "bias"]
         lines.append(_simple_table(_rounded_records(top30, cols)))
         lines.extend(["", "## Season Top-30 Selection", ""])
         sel = metrics[(metrics["metric_group"] == "season_selection") & (metrics["top_n"] == 30)]

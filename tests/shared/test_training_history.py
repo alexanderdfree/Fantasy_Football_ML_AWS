@@ -58,6 +58,7 @@ def test_fit_selects_attention_settings_and_eager_nested_policy(monkeypatch, att
     assert group["lr"] == (0.02 if attention else 0.01)
     assert group["weight_decay"] == (0.3 if attention else 0.1)
     assert fit["patience"] == (4 if attention else 2)
+    assert fit["selection_metric"] == "fantasy_rmse_ppr"
     assert fit["epoch_callback"] is (cfg["epoch_callback"] if attention else None)
     assert fit["criterion"].gated_targets == (["a"] if attention else [])
     assert fit["criterion"].gate_weight == (0.25 if attention else 1.0)

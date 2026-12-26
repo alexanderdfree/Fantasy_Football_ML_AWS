@@ -113,7 +113,15 @@ def test_print_top_error_sources_table(_results, capsys):
     print_top_error_sources(sources, "Ridge")
     out = capsys.readouterr().out
     assert "Top Error Sources: Ridge" in out
+    assert out.index("RMSE") < out.index("MAE")
     assert "rushing_yards" in out or "rushing_tds" in out
+
+
+@pytest.mark.unit
+def test_top_error_sources_default_to_rmse_when_rankings_disagree(_results):
+    _results["snap_bucket"]["Ridge"]["rushing_yards"].loc[0, "rmse"] = 35.0
+    assert find_top_error_sources(_results, "Ridge")[0]["bucket"] == "bench"
+    assert find_top_error_sources(_results, "Ridge", metric="mae")[0]["bucket"] == "starter"
 
 
 # --------------------------------------------------------------------------

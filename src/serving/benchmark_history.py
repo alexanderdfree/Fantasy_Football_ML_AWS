@@ -93,14 +93,10 @@ def _extract_per_target(raw, metric: str) -> dict:
 def _benchmark_row(entry: dict) -> dict:
     """Project one benchmark_history JSON into the row payload the UI consumes.
 
-    Each model's pill list always has six entries in ``POSITIONS``
-    order. A pair (position, model) whose MAE is missing from ``results``
-    (untrained position on a partial run, sentinel file for a [docs-only]
-    commit, or NaN scrubbed by ``_safe_num``) carries ``mae=None``; the
-    frontend renders those as ``--``. ``training_skipped`` is true when the
-    file is a no-train sentinel (``results=[]`` or an explicit flag from the
-    CI sentinel workflow) so the UI can style the row distinctively if it
-    wants.
+    Each model's pill list has six entries in ``POSITIONS`` order. The
+    dashboard renders unavailable errors as ``--``. Missing RMSE is omitted,
+    while older clients expect an explicit ``mae=None``. A no-train sentinel
+    sets ``training_skipped`` through an empty results list or an explicit flag.
     """
     results = entry.get("results") or []
     by_pos = {r.get("position"): r for r in results if r.get("position")}

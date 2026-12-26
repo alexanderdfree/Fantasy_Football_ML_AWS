@@ -79,6 +79,24 @@ def test_aggregate_excludes_model_not_in_every_origin():
     assert "lgbm_mae" in ro["per_origin"][0] and "lgbm_mae" not in ro["per_origin"][1]
 
 
+def test_rolling_origin_reports_rmse_first_without_averaging_incomplete_series(capsys):
+    origins = [
+        (2024, {**_summary("RB", 4.7, 4.6), "ridge_rmse": 6.0, "nn_rmse": 6.5}),
+        (2025, {**_summary("RB", 4.5, 4.4), "ridge_rmse": 7.0}),
+    ]
+    ro = b._aggregate_rolling_origin(origins)
+    assert ro["aggregate"]["ridge"]["rmse_mean"] == 6.5
+    assert ro["aggregate"]["ridge"]["rmse_std"] == round(statistics.stdev([6.0, 7.0]), 4)
+    assert ro["per_origin"][0]["nn_rmse"] == 6.5
+    assert "nn_rmse" not in ro["per_origin"][1]
+    assert ro["aggregate"]["nn"]["rmse_mean"] is None
+    assert ro["aggregate"]["nn"]["rmse_std"] is None
+    b._print_rolling_origin_table([{"position": "RB", "rolling_origin": ro}])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "ridge RMSE 6.5000 +/- 0.7071 MAE 4.6000" in out
+    assert "nn RMSE — +/- — MAE 4.5000" in out
+
+
 def test_aggregate_single_origin_std_is_zero():
     ro = b._aggregate_rolling_origin([(2025, _summary("K", 3.0, 2.9))])
     assert ro["n_origins"] == 1

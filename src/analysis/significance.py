@@ -1,16 +1,16 @@
 """Paired (block) bootstrap significance CIs for model comparison on the test season.
 
 The headline benchmark compares Ridge / Neural Net / Attention NN / LightGBM / baselines
-on a **single** test season (2025). A 0.02 MAE gap between two models can be pure season
+on a **single** test season (2025). A 0.02 RMSE gap between two models can be pure season
 noise. This module resamples the test season's weeks (a *block* bootstrap) to put a 95%
 confidence interval and a bootstrap p-value on each pairwise gap, so "Attention NN beats
-Ridge by 0.15 MAE" becomes "… by 0.15 MAE, 95% CI [0.04, 0.27], p=0.01" — or honestly
+Ridge by 0.15 RMSE" becomes "… by 0.15 RMSE, 95% CI [0.04, 0.27], p=0.01" — or honestly
 "within noise."
 
 This file also hosts the lower-level **paired-error primitives** —
 :func:`diebold_mariano_test` and :func:`paired_bootstrap_metric_ci` — that
 ``analysis_expert_comparison.py`` uses to compare the model against an expert
-baseline (NFL.com). Both layers share one home for the "is this forecast-accuracy
+baseline. Both layers share one home for the "is this forecast-accuracy
 gap real?" question; see the Layer 1 / Layer 2 banners below.
 
 **Scope — within-season sampling noise only.** This cannot estimate season-to-season
@@ -25,7 +25,7 @@ errors are correlated; resampling rows i.i.d. would understate variance and prod
 anti-conservative CIs. Top-k hit rate is a within-week rank statistic, so the week block
 is also the only unit that can bootstrap it. With ~18 blocks the CIs are deliberately wide
 — that is the point: one season is little evidence about a model-vs-model gap. A secondary
-``--unit player`` mode gives an MAE-only cross-check with more blocks (tighter CIs, ignores
+``--unit player`` mode gives an RMSE and MAE cross-check with more blocks (tighter CIs, ignores
 within-week correlation, no hit-rate).
 
 Usage::
@@ -61,16 +61,16 @@ DEFAULT_BASELINES: tuple[str, ...] = ("Season Avg",)
 # ===========================================================================
 # Layer 1 — low-level paired-error primitives (model-vs-EXPERT).
 # Pure NumPy/SciPy, no model/data deps. Consumed by
-# ``analysis_expert_comparison.py`` to decide whether a model-vs-NFL.com gap is
+# ``analysis_expert_comparison.py`` to decide whether a model-vs-expert gap is
 # real. ``paired_bootstrap`` below (Layer 2) is the model-vs-MODEL test-season
-# tool that fuses an MAE block-bootstrap with the within-week top-k pass; it is
+# tool that fuses an error block-bootstrap with the within-week top-k pass; it is
 # kept separate because the top-k hit-rate is a rank statistic these row-level
-# error primitives can't express, but its MAE arm is the same idea as
+# error primitives can't express, but its error metrics use the same idea as
 # ``paired_bootstrap_metric_ci(..., groups=week)``.
 # ===========================================================================
 _METRIC_FNS = {
-    "mae": lambda e: float(np.mean(np.abs(e))),
     "rmse": lambda e: float(np.sqrt(np.mean(np.square(e)))),
+    "mae": lambda e: float(np.mean(np.abs(e))),
 }
 
 
@@ -94,12 +94,12 @@ def _autocov(x: np.ndarray, k: int) -> float:
     return float(np.sum((x[k:] - xbar) * (x[: n - k] - xbar)) / n)
 
 
-def diebold_mariano_test(errors_a, errors_b, *, power: int = 1, h: int = 1) -> dict:
+def diebold_mariano_test(errors_a, errors_b, *, power: int = 2, h: int = 1) -> dict:
     """Paired Diebold-Mariano test of equal predictive accuracy (HLN-corrected).
 
     Tests H0: forecaster A and forecaster B have equal expected loss, on the
-    *paired* forecast errors. The loss is ``L(e) = |e|**power`` — ``power=1``
-    matches an MAE headline, ``power=2`` matches RMSE.
+    *paired* forecast errors. The default squared loss (``power=2``) tests
+    the ordering used by RMSE. Use ``power=1`` for MAE.
 
     Args:
         errors_a: forecast errors of model A (``pred - actual``).
@@ -168,7 +168,7 @@ def paired_bootstrap_metric_ci(
     errors_a,
     errors_b,
     *,
-    metric: str = "mae",
+    metric: str = "rmse",
     groups=None,
     n_boot: int = 1000,
     seed: int = 0,
@@ -185,7 +185,7 @@ def paired_bootstrap_metric_ci(
     Args:
         errors_a: forecast errors of model A (``pred - actual``).
         errors_b: forecast errors of model B, same observations / order.
-        metric: ``"mae"`` or ``"rmse"``.
+        metric: ``"rmse"`` (default) or ``"mae"``.
         groups: optional cluster id per observation (len == n). ``None`` ⇒ i.i.d.
             row resampling.
         n_boot: number of bootstrap replicates.
@@ -254,7 +254,7 @@ def _block_indices(test_df: pd.DataFrame, unit: str) -> list[np.ndarray]:
     """Return one positional-index array per resampling block.
 
     ``unit="week"`` blocks by ``week`` (the default — clusters correlated
-    within-slate rows); ``unit="player"`` blocks by ``player_id`` (MAE-only
+    within-slate rows); ``unit="player"`` blocks by ``player_id`` (RMSE and MAE
     cross-check). The arrays index into ``test_df.reset_index(drop=True)``.
     """
     if unit not in ("week", "player"):
@@ -273,8 +273,8 @@ def _per_block_stats(
     pred_col: str,
     true_col: str,
     top_k: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per-block (sum_abs_error, n_rows, top_k_hit_rate) for one model.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per-block (sum_squared_error, sum_abs_error, n_rows, top_k_hit_rate).
 
     ``hit_rate`` is NaN for blocks with fewer than ``top_k`` rows (mirrors
     ``src/shared/backtest.py``, which skips those weeks). Block stats are
@@ -283,12 +283,16 @@ def _per_block_stats(
     df = test_df.reset_index(drop=True)
     true = df[true_col].to_numpy(dtype=float)
     pred = df[pred_col].to_numpy(dtype=float)
-    abs_err = np.abs(pred - true)
+    err = pred - true
+    squared_err = np.square(err)
+    abs_err = np.abs(err)
 
+    sse = np.empty(len(blocks))
     sae = np.empty(len(blocks))
     n = np.empty(len(blocks))
     hr = np.empty(len(blocks))
     for i, idx in enumerate(blocks):
+        sse[i] = squared_err[idx].sum()
         sae[i] = abs_err[idx].sum()
         n[i] = idx.size
         if idx.size >= top_k:
@@ -299,19 +303,24 @@ def _per_block_stats(
             hr[i] = len(actual_top & pred_top) / top_k
         else:
             hr[i] = np.nan
-    return sae, n, hr
+    return sse, sae, n, hr
 
 
 def _bootstrap_metric(
     metric: str,
     boot_idx: np.ndarray,
+    sse: np.ndarray,
     sae: np.ndarray,
     n: np.ndarray,
     hr: np.ndarray,
 ) -> np.ndarray:
     """Vectorised per-resample metric value over a ``(n_boot, B)`` block-index matrix."""
-    if metric == "mae":
-        return sae[boot_idx].sum(axis=1) / n[boot_idx].sum(axis=1)
+    if metric in _METRIC_FNS:
+        # Pool the drawn rows before rooting. Week sizes vary, and averaging
+        # weekly RMSEs would estimate a different quantity.
+        loss = sse if metric == "rmse" else sae
+        mean_loss = loss[boot_idx].sum(axis=1) / n[boot_idx].sum(axis=1)
+        return np.sqrt(mean_loss) if metric == "rmse" else mean_loss
     # top_k_hit_rate: weight each drawn block by its resample multiplicity,
     # ignoring NaN (too-small) blocks. den==0 -> NaN (resample had no scorable week).
     valid = (~np.isnan(hr)).astype(float)
@@ -320,13 +329,6 @@ def _bootstrap_metric(
     den = valid[boot_idx].sum(axis=1)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(den > 0, num / den, np.nan)
-
-
-def _point_metric(metric: str, sae: np.ndarray, n: np.ndarray, hr: np.ndarray) -> float:
-    if metric == "mae":
-        total_n = n.sum()
-        return float(sae.sum() / total_n) if total_n > 0 else float("nan")
-    return float(np.nanmean(hr)) if np.any(~np.isnan(hr)) else float("nan")
 
 
 def paired_bootstrap(
@@ -339,14 +341,14 @@ def paired_bootstrap(
     seed: int = 42,
     unit: str = "week",
     top_k: int = TOP_K_RANKING,
-    metrics: tuple[str, ...] = ("mae", "top_k_hit_rate"),
+    metrics: tuple[str, ...] = ("rmse", "mae", "top_k_hit_rate"),
     baselines: tuple[str, ...] = DEFAULT_BASELINES,
 ) -> dict:
     """Paired block-bootstrap CIs + p-values for model-vs-model gaps on one test season.
 
     Compares every model against ``reference`` (default Ridge) and against each present
-    baseline. For MAE the gap is ``mae(other) - mae(model)`` (positive = model better); for
-    hit rate it is ``hr(model) - hr(other)`` (positive = model better). The p-value is a
+    baseline. A positive gap favors the model. It is ``error(other) - error(model)``
+    for RMSE and MAE and ``hr(model) - hr(other)`` for hit rate. The p-value is a
     two-sided bootstrap sign-flip probability, floored to ``1/n_boot`` (never exactly 0).
 
     Returns a JSON-serialisable dict; see ``format_significance_table`` for a printable view.
@@ -355,8 +357,11 @@ def paired_bootstrap(
         raise ValueError(
             f"reference model {reference!r} not in pred_columns {sorted(pred_columns)}"
         )
+    for metric in metrics:
+        if metric not in _METRIC_FNS and metric != "top_k_hit_rate":
+            raise ValueError(f"Unsupported metric: {metric!r}")
     if unit == "player":
-        metrics = tuple(m for m in metrics if m == "mae") or ("mae",)
+        metrics = tuple(m for m in metrics if m in _METRIC_FNS) or ("rmse",)
 
     seed_everything(seed)
     rng = np.random.default_rng(seed)
@@ -365,6 +370,8 @@ def paired_bootstrap(
     n_blocks = len(blocks)
     low_power = n_blocks < 3
     boot_idx = rng.integers(0, n_blocks, size=(n_boot, n_blocks))
+    # Evaluate the observed season with the same reducer, drawing each block once.
+    observed_idx = np.arange(n_blocks)[None, :]
 
     # Precompute per-block stats once per model.
     stats = {
@@ -376,15 +383,15 @@ def paired_bootstrap(
     point_metrics: dict[str, dict[str, float]] = {}
     boot_cache: dict[tuple[str, str], np.ndarray] = {}
     for name in models:
-        sae, n, hr = stats[name]
-        point_metrics[name] = {m: _point_metric(m, sae, n, hr) for m in metrics}
+        point_metrics[name] = {}
         for m in metrics:
-            boot_cache[(name, m)] = _bootstrap_metric(m, boot_idx, sae, n, hr)
+            point_metrics[name][m] = float(_bootstrap_metric(m, observed_idx, *stats[name])[0])
+            boot_cache[(name, m)] = _bootstrap_metric(m, boot_idx, *stats[name])
 
     def _compare(model: str, other: str, metric: str) -> dict:
         pm, po = point_metrics[model][metric], point_metrics[other][metric]
-        if metric == "mae":
-            delta_hat = po - pm  # positive => model has lower MAE => better
+        if metric in _METRIC_FNS:
+            delta_hat = po - pm  # positive => model has lower error => better
             delta_boot = boot_cache[(other, metric)] - boot_cache[(model, metric)]
         else:
             delta_hat = pm - po  # positive => model has higher hit rate => better
@@ -419,10 +426,11 @@ def paired_bootstrap(
             if model != reference and model not in baselines:
                 pairs.append(_compare(model, reference, metric))
         for base in baselines:
-            if base not in pred_columns:
+            if base not in pred_columns or base == reference:
                 continue
             for model in models:
-                if model != base and model != reference:
+                # The reference can be the lowest-RMSE model. Keep its baseline gap.
+                if model not in baselines:
                     pairs.append(_compare(model, base, metric))
 
     return {
@@ -452,7 +460,7 @@ def _verdict(
     p: float,
     significant: bool,
 ) -> str:
-    unit_word = "MAE" if metric == "mae" else "top-k hit rate"
+    unit_word = metric.upper() if metric in _METRIC_FNS else "top-k hit rate"
     if not np.isfinite(delta):
         return f"{model} vs {other}: undetermined ({unit_word})"
     if significant:
@@ -487,29 +495,30 @@ def format_significance_table(result: dict) -> str:
     return "\n".join(lines)
 
 
-def compact_significance(result: dict) -> dict | None:
-    """Compact best-model-vs-reference + best-vs-baseline MAE gaps for benchmark fold-in.
+def compact_significance(result: dict, *, metric: str = "rmse") -> dict | None:
+    """Summarize the lowest-error model's gaps against the reference and first baseline.
 
-    Picks the model with the lowest point MAE (excluding baselines) and reports its MAE gap
-    vs the reference and vs the first baseline. JSON-native floats only. Returns None if no
-    MAE pairs were computed.
+    Use ``metric="mae"`` to summarize by MAE. Returns None if the requested
+    metric has no finite point estimates.
     """
-    mae_point = {
-        m: v["mae"]
+    if metric not in _METRIC_FNS:
+        raise ValueError(f"Unsupported error metric: {metric!r}")
+    points = {
+        m: v[metric]
         for m, v in result["point_metrics"].items()
-        if m not in result["baselines"] and np.isfinite(v.get("mae", float("nan")))
+        if m not in result["baselines"] and np.isfinite(v.get(metric, float("nan")))
     }
-    if not mae_point:
+    if not points:
         return None
-    best = min(mae_point, key=mae_point.get)
+    best = min(points, key=points.__getitem__)
 
     def _gap(other: str) -> dict | None:
         for pr in result["pairs"]:
-            if pr["metric"] == "mae" and pr["model"] == best and pr["other"] == other:
+            if pr["metric"] == metric and pr["model"] == best and pr["other"] == other:
                 return {
                     "model": best,
                     "other": other,
-                    "mae_delta": float(pr["delta"]),
+                    f"{metric}_delta": float(pr["delta"]),
                     "ci_lo": float(pr["ci_lo"]),
                     "ci_hi": float(pr["ci_hi"]),
                     "p_value": float(pr["p_value"]),
@@ -517,7 +526,12 @@ def compact_significance(result: dict) -> dict | None:
                 }
         return None
 
-    out: dict = {"unit": result["unit"], "n_boot": result["n_boot"], "best_model": best}
+    out: dict = {
+        "unit": result["unit"],
+        "n_boot": result["n_boot"],
+        "metric": metric,
+        "best_model": best,
+    }
     vs_ref = _gap(result["reference"])
     if vs_ref is not None:
         out["best_vs_reference"] = vs_ref

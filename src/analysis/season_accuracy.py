@@ -25,13 +25,18 @@ import pandas as pd
 from botocore.exceptions import ClientError
 
 from src.analysis.season_actuals import load_actuals, load_schedule
+from src.analysis.season_espn_results import load_espn_results
 from src.artifacts import snapshot_runtime, upcoming
 from src.artifacts.upcoming_transfer import decode_artifact
 from src.contracts.api import MODEL_SOURCES, POSITIONS, PREDICTION_FIELDS, SCORING_FORMATS
-from src.serving.season_accuracy import FILENAME, decode_report, s3_key
+from src.serving.season_accuracy import EXPERTS, FILENAME, decode_report, s3_key
 
 SEASON = 2026
 _KEYS = ["week", "team", "position", "player_id"]
+_EXPERT_FIELDS = {"espn": "espn_pred", "sleeper": "rotowire_pred"}
+# #1566 switched Sleeper from position-specific heads to all offensive stats.
+# The first two Week 1 slates predate that deployment (one lacks a revision).
+_SLEEPER_FULL_SCORING = datetime(2026, 9, 12, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -145,25 +150,72 @@ def _pregame_rows(game, publication):
             )
             for key in PREDICTION_FIELDS:
                 record[f"{fmt}_{key}"] = row.get(key)
+            if row["position"] in ("QB", "RB", "WR", "TE"):
+                for source, key in _EXPERT_FIELDS.items():
+                    if source == "sleeper" and generated < _SLEEPER_FULL_SCORING:
+                        continue
+                    score = row.get(key)
+                    if type(score) in (float, int) and np.isfinite(score):
+                        record[f"{fmt}_{source}_pred"] = score
     return list(forecasts.values())
 
 
-def _metrics(rows, fmt):
-    """Pool the individual errors, never an unweighted average of week MAEs."""
-    matched = rows.loc[rows.matched]
-    models = {}
-    for source in MODEL_SOURCES:
-        errors = matched[f"{fmt}_{source}_pred"] - matched[fmt]
-        models[source] = (
-            {
-                "mae": round(float(errors.abs().mean()), 4),
-                "rmse": round(float(np.sqrt((errors**2).mean())), 4),
-                "bias": round(float(errors.mean()), 4),
-            }
-            if len(errors)
-            else dict.fromkeys(("mae", "rmse", "bias"))
+def _expert_masks(rows):
+    """Grade only published native totals with matching provider-specific outcomes.
+
+    The archive has no raw expert components. Never use model points as a
+    substitute, infer a missing format or treat an all-zero placeholder as a
+    projection. NFL.com has no independent verified forecast in this season.
+    """
+    for source in EXPERTS:
+        if source not in _EXPERT_FIELDS:
+            rows[f"{source}_projected"] = rows[f"{source}_matched"] = False
+            continue
+        preds = rows.reindex(columns=[f"{fmt}_{source}_pred" for fmt in SCORING_FORMATS]).astype(
+            float
         )
-    return {"n": len(matched), "projected": len(rows), "models": models}
+        actuals = rows.reindex(
+            columns=[f"{source}_actual_{fmt}" for fmt in SCORING_FORMATS]
+        ).astype(float)
+        projected = np.isfinite(preds).all(axis=1) & preds.ne(0).any(axis=1)
+        rows[f"{source}_projected"] = projected
+        rows[f"{source}_matched"] = projected & np.isfinite(actuals).all(axis=1)
+
+
+def _expert_counts(rows):
+    return {
+        source: {
+            "n": int(rows[f"{source}_matched"].sum()),
+            "projected": int(rows[f"{source}_projected"].sum()),
+        }
+        for source in EXPERTS
+    }
+
+
+def _errors(errors):
+    if errors is None or not len(errors):
+        return dict.fromkeys(("rmse", "mae", "bias"))
+    return {
+        "rmse": round(float(np.sqrt((errors**2).mean())), 4),
+        "mae": round(float(errors.abs().mean()), 4),
+        "bias": round(float(errors.mean()), 4),
+    }
+
+
+def _metrics(rows, fmt):
+    """Pool individual errors on each source's scoring basis."""
+    matched = rows.loc[rows.matched]
+    models = {
+        source: _errors(matched[f"{fmt}_{source}_pred"] - matched[fmt]) for source in MODEL_SOURCES
+    }
+    experts = _expert_counts(rows)
+    for source, stats in experts.items():
+        errors = None
+        if stats["n"]:
+            sample = rows.loc[rows[f"{source}_matched"]]
+            errors = sample[f"{fmt}_{source}_pred"] - sample[f"{source}_actual_{fmt}"]
+        stats.update(_errors(errors))
+    return {"n": len(matched), "projected": len(rows), "models": models, "experts": experts}
 
 
 def _by_position(rows, fmt):
@@ -197,6 +249,7 @@ def build_report(schedule, actuals, publications, as_of):
             "status": status,
             "n": 0,
             "projected": 0,
+            "experts": {source: {"n": 0, "projected": 0} for source in EXPERTS},
         }
         games[game.week].append(entry)
         if not completed or kickoff is None:
@@ -225,12 +278,27 @@ def build_report(schedule, actuals, publications, as_of):
         )
 
     columns = [f"{fmt}_{key}" for fmt in SCORING_FORMATS for key in PREDICTION_FIELDS]
+    expert_columns = [
+        f"{fmt}_{source}_pred" for fmt in SCORING_FORMATS for source in _EXPERT_FIELDS
+    ]
     rows = pd.DataFrame(
-        forecasts, columns=[*_KEYS, "game_id", "version_id", "forecast_roster_release", *columns]
+        forecasts,
+        columns=[
+            *_KEYS,
+            "game_id",
+            "version_id",
+            "forecast_roster_release",
+            *columns,
+            *expert_columns,
+        ],
     )
     rows = rows.merge(actuals, how="left", on=_KEYS, validate="one_to_one")
     # All model columns use the same sample. A zero on either side is real.
     rows["matched"] = np.isfinite(rows[[*columns, *SCORING_FORMATS]].astype(float)).all(axis=1)
+    _expert_masks(rows)
+    provider_counts = {
+        game_id: _expert_counts(sample) for game_id, sample in rows.groupby("game_id")
+    }
     counts = rows.groupby("game_id").matched.sum().to_dict()
     results = set(zip(actuals.week, actuals.team, strict=True))
     for week, entries in games.items():
@@ -239,6 +307,7 @@ def build_report(schedule, actuals, publications, as_of):
                 continue
             n = int(counts[entry["game_id"]])
             entry["n"] = n
+            entry["experts"] = provider_counts[entry["game_id"]]
             if n:
                 entry["status"] = "graded"
             elif any((week, entry[side]) in results for side in ("away_team", "home_team")):
@@ -315,6 +384,11 @@ def publish(s3, bucket, key, body):
                 or prior["sha256"] != current["sha256"]
                 or prior["published_at"] != current["published_at"]
                 or current["n"] < prior["n"]
+                or any(
+                    current.get("experts", {}).get(source, {}).get("n", -1) < counts["n"]
+                    or current["experts"][source]["projected"] != counts["projected"]
+                    for source, counts in prior.get("experts", {}).items()
+                )
             ):
                 raise ValueError(f"{game_id} lost results or changed its publication")
         condition = {"IfMatch": previous["ETag"]}
@@ -357,9 +431,13 @@ def main():
     s3 = boto3.client("s3")
     schedule = load_schedule(SEASON)
     roster_frames, roster_release = _roster_inputs(s3, args.bucket)
-    actuals = load_actuals(SEASON, schedule, roster_frames=roster_frames)
+    actuals = load_actuals(SEASON, schedule, roster_frames=roster_frames, include_experts=True)
     as_of = datetime.now(UTC)
     played = schedule.loc[schedule.completed & schedule.kickoff.lt(as_of)]
+    espn = load_espn_results(SEASON, played.week.unique())
+    actuals = actuals.merge(
+        espn, on=["week", "team", "player_id"], how="left", validate="many_to_one"
+    )
     publications = load_publications(
         s3, args.bucket, upcoming._s3_artifact_key(), played.kickoff.unique()
     )
@@ -379,6 +457,8 @@ def main():
         f"{graded_count}/{len(played)} games graded, "
         f"{summary['n']}/{summary['projected']} player-weeks matched. Wrote {args.output}"
     )
+    for source, stats in summary["experts"].items():
+        print(f"{source}: {stats['n']}/{stats['projected']} offensive player-weeks graded")
     if args.publish:
         publish(s3, args.bucket, s3_key(os.getenv("FF_MODEL_S3_PREFIX", "models")), body)
 

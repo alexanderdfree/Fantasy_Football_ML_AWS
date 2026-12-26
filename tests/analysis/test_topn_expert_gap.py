@@ -38,6 +38,7 @@ def test_cohort_error_uses_actual_season_total_topn_players():
     # rows are scored: abs errors 2, 3, 2, 1.
     assert global_row["n_rows"] == 4
     assert global_row["n_players"] == 2
+    assert global_row["rmse"] == pytest.approx((18 / 4) ** 0.5)
     assert global_row["mae"] == pytest.approx(2.0)
     assert global_row["bias"] == pytest.approx((-2.0 - 3.0 - 2.0 + 1.0) / 4.0)
 

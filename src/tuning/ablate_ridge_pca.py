@@ -1,9 +1,9 @@
 """Compare Ridge principal-component counts using production position loaders.
 
 Each job fits Ridge independently on both development origins with the
-full set of schedule and position features. The legacy keys val_mae and
-test_mae denote the first and second development score years. Rank models
-improving both by their equal-season mean change before freezing candidates.
+full set of schedule and position features. The legacy val_ and test_ prefixes
+denote the first and second development score years. Rank candidates that
+improve RMSE in both years by their equally weighted mean paired change.
 
 Run with bounded BLAS threads because alpha selection already parallelizes the
 solves. Check split provenance in agent-guides/environment.md before fitting.
@@ -82,25 +82,20 @@ def _execute_ridge_pca_job(job: AblationJob) -> dict[str, Any]:
     """
     base_cfg = job.base_cfg
     pca_n = VARIANTS[job.variant]
-    errors = []
+    metrics = {"pca_n": pca_n}
     times = []
-    for year in DEVELOPMENT_SEASONS:
+    for split, year in zip(("val", "test"), DEVELOPMENT_SEASONS, strict=True):
         run_fn = get_runner(job.position, origin=year)
         result = run_fn(seed=job.seed, config=_make_cfg(base_cfg, pca_n))
         total = (result.get("ridge_metrics") or {}).get("total")
         if not total:
             raise RuntimeError(f"{job.position}: missing Ridge metrics for development year {year}")
-        errors.append(float(total["mae"]))
+        for metric in ("rmse", "mae"):
+            metrics[f"{split}_{metric}"] = float(total[metric])
         seconds = (result.get("phase_seconds") or {}).get("ridge_train")
         if seconds is not None:
             times.append(float(seconds))
-    val_mae, test_mae = errors
-    metrics = {
-        "val_mae": val_mae,
-        "test_mae": test_mae,
-        "pca_n": pca_n,
-    }
-    timings = {"ridge_train_sec": sum(times) if len(times) == len(errors) else None}
+    timings = {"ridge_train_sec": sum(times) if len(times) == len(DEVELOPMENT_SEASONS) else None}
     metadata = {"variant_label": f"pca_n={pca_n}"}
     metadata["evaluation_split"] = {"role": "development", "seasons": DEVELOPMENT_SEASONS}
     metadata["pca_n"] = pca_n
@@ -114,9 +109,9 @@ def summarize_results(
 ) -> dict[str, Any]:
     """Build a decision summary keyed by position.
 
-    Consistent improver = beats the ``none`` (no-PCA) baseline on BOTH val
-    and test MAE across all seeds. Decision mirrors the original sequential
-    harness's rule exactly.
+    A consistent improver beats the no-PCA baseline on paired mean RMSE
+    in both development seasons. Older MAE-only archives retain their
+    original decision metric.
     """
     experiment_results = [
         result for result in results if result.metadata.get("run_kind") == "experiment"
@@ -125,7 +120,15 @@ def summarize_results(
     summary: dict[str, Any] = {}
 
     for position in positions:
+        has_rmse = all(
+            "val_rmse" in r.metrics and "test_rmse" in r.metrics
+            for r in experiment_results
+            if r.position == position and r.error is None
+        )
+        metrics = ("rmse", "mae") if has_rmse else ("mae",)
+        metric = metrics[0]
         pos_summary: dict[str, Any] = {
+            "primary_metric": metric,
             "variants": {},
             "consistent_improvers": [],
             "recommendation": None,
@@ -137,25 +140,25 @@ def summarize_results(
                 for r in experiment_results
                 if r.position == position and r.variant == variant_key and r.error is None
             ]
-            val_vals = [float(r.metrics["val_mae"]) for r in rows]
-            test_vals = [float(r.metrics["test_mae"]) for r in rows]
+            stats = {
+                f"{split}_{key}": mean_std([float(r.metrics[f"{split}_{key}"]) for r in rows])
+                for split in ("val", "test")
+                for key in metrics
+            }
             pca_n = VARIANTS[variant_key]
-
-            val_stat = mean_std(val_vals)
-            test_stat = mean_std(test_vals)
 
             val_delta_vals = paired_deltas(
                 experiment_results,
                 variant=variant_key,
                 baseline_variant=BASELINE_VARIANT,
-                metric_key="val_mae",
+                metric_key=f"val_{metric}",
                 position=position,
             )
             test_delta_vals = paired_deltas(
                 experiment_results,
                 variant=variant_key,
                 baseline_variant=BASELINE_VARIANT,
-                metric_key="test_mae",
+                metric_key=f"test_{metric}",
                 position=position,
             )
             val_delta = mean_std(val_delta_vals)
@@ -171,8 +174,7 @@ def summarize_results(
             )
             pos_summary["variants"][variant_key] = {
                 "pca_n": pca_n,
-                "val_mae": val_stat,
-                "test_mae": test_stat,
+                **stats,
                 "val_delta_vs_baseline": val_delta,
                 "test_delta_vs_baseline": test_delta,
                 "consistent_improver": consistent,
@@ -202,7 +204,7 @@ def summarize_results(
             test_d_str = f"{test_d:+.4f}" if test_d is not None else "n/a"
             pos_summary["recommendation"] = (
                 f"consistent improvers: {[VARIANTS[k] for k in pos_summary['consistent_improvers']]}; "
-                f"best paired development MAE = pca_n={best_pca_n} "
+                f"best paired development {metric.upper()} = pca_n={best_pca_n} "
                 f"({DEVELOPMENT_SEASONS[0]} {val_d_str}, {DEVELOPMENT_SEASONS[1]} {test_d_str})"
             )
         else:
@@ -216,9 +218,11 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
     print(f"\nRidge-PCR development summary (val/test columns = {DEVELOPMENT_SEASONS})")
     print("=" * 78)
     for position, pos_summary in summary.items():
+        metric = pos_summary.get("primary_metric", "mae")
         print(f"\n{'=' * 78}\n=== {position} ===\n{'=' * 78}")
         print(
-            f"{'pca_n':>6} {'val_MAE':>18} {'val_dN':>18} {'test_MAE':>18} {'test_dN':>18} {'improver':>10}"
+            f"{'pca_n':>6} {'val_' + metric.upper():>18} {'val_dN':>18} "
+            f"{'test_' + metric.upper():>18} {'test_dN':>18} {'improver':>10}"
         )
         print("-" * 96)
         for variant_key in variants:
@@ -233,8 +237,8 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
                     return "n/a"
                 return f"{stat['mean']:.4f}±{stat['std']:.4f}"
 
-            val_str = format_stat(rec["val_mae"])
-            test_str = format_stat(rec["test_mae"])
+            val_str = format_stat(rec[f"val_{metric}"])
+            test_str = format_stat(rec[f"test_{metric}"])
             vd_mean = rec["val_delta_vs_baseline"].get("mean")
             td_mean = rec["test_delta_vs_baseline"].get("mean")
             vd_str = f"{vd_mean:+.4f}" if vd_mean is not None else ""

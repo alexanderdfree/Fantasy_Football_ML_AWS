@@ -65,6 +65,32 @@ def pipeline_run(request, tmp_path_factory):
 # ---------------------------------------------------------------------------
 
 
+def _check_saved_validation_score(result, models_dir, position, family, selection):
+    """Recompute the reported PPR score through the saved inference bundle."""
+    from src.prediction.predictor import PredictionInputs, Predictor
+
+    device = next(result.models[family].parameters()).device if family == "nn" else None
+    loaded = Predictor.from_bundle(models_dir, family, position=position, device=device)
+    assert loaded.bundle is not None
+    # Use the exact validation rows and batch boundaries of the selected run.
+    x = result.prepared.X_val
+    batch = result.recipe["nn_batch_size"] if family == "nn" else len(x)
+    predicted = []
+    for start in range(0, len(x), batch):
+        inputs = PredictionInputs(loaded.schema, x[start : start + batch])
+        predicted.append(loaded.score(loaded.predict_raw(inputs), "ppr"))
+    errors = np.concatenate(predicted) - loaded.score(result.prepared.y_val, "ppr")
+    assert selection["metric"] == "fantasy_rmse_ppr"
+    assert selection["scoring_format"] == "ppr"
+    assert selection["score"] == pytest.approx(np.sqrt(np.mean(errors**2)))
+    if family == "nn":
+        for name, state in result.models[family].state_dict().items():
+            assert state.equal(loaded.model.state_dict()[name]), name
+        assert selection["validation_metrics"]["val_fantasy_mae_ppr"] == pytest.approx(
+            np.mean(np.abs(errors))
+        )
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize(
     "pipeline_run,position",
@@ -130,6 +156,11 @@ def test_pipeline_writes_model_artifacts(pipeline_run, position):
     scaler_path = models_dir / "nn_scaler.pkl"
     assert scaler_path.exists(), f"{position}: NN scaler not saved at {scaler_path}"
 
+    result = pipeline_run["result"]
+    _check_saved_validation_score(
+        result, models_dir, position, "nn", result["history"]["checkpoint_selection"]
+    )
+
     # Ridge models are saved as per-target subdirectories. Every target must
     # have its own dir containing at least one .pkl artefact — the specific
     # files differ between the plain Ridge, two-stage classifier, and ordinal
@@ -186,8 +217,8 @@ def test_pipeline_split_branch_carries_rankings(tmp_path_factory, branch):
     cfg = build_tiny_config("QB")
     cfg["_artifact_branch"] = branch
     if branch == "cpu":
-        # Exercise both CPU model families through the actual short-circuit
-        # result and saved artifacts; legacy selection emits no provenance.
+        # Exercise both CPU model families through the short-circuit result
+        # and saved artifacts.
         cfg["train_base_nn"] = False
         cfg["train_attention_nn"] = False
         cfg["train_ridge"] = True
@@ -212,28 +243,28 @@ def test_pipeline_split_branch_carries_rankings(tmp_path_factory, branch):
     assert {name for name, model in result.models.items() if model is not None} == families
     for family in families:
         assert f"pred_{family}_total" in result["test_df"]
-    if branch == "nn":
-        from src.batch.train import _extract_metrics
+    from src.batch.train import _extract_metrics
 
+    extracted = _extract_metrics("QB", result)
+    if branch == "nn":
         history = result["history"]
         selection = history["checkpoint_selection"]
-        assert selection["metric"] == "weighted_mae"
-        assert selection["scoring_format"] is None
+        assert selection["metric"] == "fantasy_rmse_ppr"
+        assert selection["scoring_format"] == "ppr"
         assert selection["epoch"] >= 1
         assert np.isfinite(selection["score"])
-        assert selection["score"] == history["val_mae_weighted"][selection["epoch"] - 1]
-        assert _extract_metrics("QB", result)["nn_selection"] == selection
+        assert selection["score"] == history["val_fantasy_rmse_ppr"][selection["epoch"] - 1]
+        assert extracted["nn_selection"] == selection
     else:
-        from src.batch.train import _extract_metrics
-
-        # Legacy Ridge/LightGBM selection records no provenance, so neither the
-        # split result nor its Batch extraction carries any.
-        assert result["ridge_selection"] is None
-        assert result["lgbm_selection"] is None
-        assert result.models["lgbm"].selected_iterations == {}
-        extracted = _extract_metrics("QB", result)
-        assert "ridge_selection" not in extracted
-        assert "lgbm_selection" not in extracted
+        assert result["ridge_selection"]["metric"] == "mean_cv_fantasy_rmse_ppr"
+        assert result["ridge_selection"]["n_folds"] > 0
+        assert result["lgbm_selection"]["iterations"] == result.models["lgbm"].selected_iterations
+        for family in families:
+            key = f"{family}_selection"
+            assert extracted[key] == result[key] == result.models[family].selection_info
+        _check_saved_validation_score(
+            result, workdir / "qb" / "outputs" / "models", "QB", "lgbm", result["lgbm_selection"]
+        )
 
     present, absent = (
         ("ridge_ranking", "nn_ranking") if branch == "cpu" else ("nn_ranking", "ridge_ranking")

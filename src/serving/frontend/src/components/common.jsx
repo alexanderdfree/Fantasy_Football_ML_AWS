@@ -3,6 +3,12 @@
 import { fmt, sizedHeadshot, errDelta, deltaClass, fmtDelta } from "../lib/format.js";
 import { TeamLogo, MatchupLabel, TeamLabel } from "./TeamLabel.jsx";
 
+export const ERROR_METRICS = [
+    { value: "rmse", label: "RMSE" },
+    { value: "mae", label: "MAE" },
+];
+export const DEFAULT_ERROR_METRIC = ERROR_METRICS[0].value;
+
 /* Single-select pill row (position filters, metric toggles). `options` is
  * [{value, label, disabled?, title?}]; parent owns the active value. */
 export function PillGroup({ id, options, value, onChange, className = "pill-group" }) {
@@ -14,6 +20,7 @@ export function PillGroup({ id, options, value, onChange, className = "pill-grou
                     type="button"
                     className={`pill${o.value === value ? " active" : ""}`}
                     data-value={o.value}
+                    aria-pressed={o.value === value}
                     disabled={o.disabled || undefined}
                     title={o.title || undefined}
                     onClick={() => { if (!o.disabled && o.value !== value) onChange(o.value); }}

@@ -20,6 +20,7 @@ from src.shared.count_math import (
     _log_exprel,
     _nb2_zero_mass_terms,
 )
+from src.shared.position_config import DEFAULT_SELECTION_METRIC
 from src.shared.utils import (
     amp_dtype,
     cuda_graph_enabled,
@@ -29,9 +30,9 @@ from src.shared.utils import (
 
 SUPPORTED_HEAD_LOSSES = ("huber", "mse", "poisson_nll", "hurdle_negbin", "hurdle_poisson")
 SELECTION_HISTORY_KEYS = {
-    "weighted_mae": "val_mae_weighted",
-    "weighted_rmse": "val_rmse_weighted",
     "fantasy_rmse_ppr": "val_fantasy_rmse_ppr",
+    "weighted_rmse": "val_rmse_weighted",
+    "weighted_mae": "val_mae_weighted",
 }
 _TRUE_ENV = {"1", "true", "yes", "on"}
 _CUDA_GRAPH_RESTORE_BN_ENV = "FF_CUDA_GRAPH_RESTORE_BN"
@@ -860,7 +861,7 @@ class MultiHeadTrainer:
         log_every=10,
         epoch_callback=None,
         use_amp=False,
-        selection_metric="weighted_mae",
+        selection_metric=None,
         allow_cuda_graph=True,
         refit=False,
     ):
@@ -880,10 +881,15 @@ class MultiHeadTrainer:
         self.patience = patience
         self.scheduler_per_batch = scheduler_per_batch
         self.log_every = log_every
+        self.selection_position = infer_position(target_names)
+        if selection_metric is None:
+            # Standalone raw-head probes have no PPR scoring formula.
+            selection_metric = (
+                DEFAULT_SELECTION_METRIC if self.selection_position is not None else "weighted_rmse"
+            )
         if selection_metric not in SELECTION_HISTORY_KEYS:
             raise ValueError(f"Unknown NN selection metric: {selection_metric}")
         self.selection_metric = selection_metric
-        self.selection_position = infer_position(target_names)
         if selection_metric == "fantasy_rmse_ppr" and self.selection_position is None:
             raise ValueError(
                 "Fantasy-point selection requires a complete known position target set"
@@ -1246,25 +1252,22 @@ class MultiHeadTrainer:
             for k in [
                 "train_loss",
                 "val_loss",
-                "val_mae_weighted",
                 "val_rmse_weighted",
+                "val_mae_weighted",
                 "val_selection_metric",
                 "epoch_sec",
                 "peak_mem_gb",
                 *[f"val_loss_{t}" for t in self.target_names],
-                *[f"val_mae_{t}" for t in self.target_names],
                 *[f"val_rmse_{t}" for t in self.target_names],
+                *[f"val_mae_{t}" for t in self.target_names],
             ]
         }
         if self.selection_position is not None:
             for fmt in ("ppr", "half_ppr", "standard"):
                 history[f"val_fantasy_rmse_{fmt}"] = []
                 history[f"val_fantasy_mae_{fmt}"] = []
-        # Loss-weighted MAE (the default selector) mirrors the training loss's
-        # per-target weighting so high-scale targets (yards) don't dominate the
-        # selection criterion. The weighted-RMSE and fantasy-point selectors
-        # are opt-in alternatives (``selection_metric``); every score is
-        # recorded so histories stay comparable across selectors.
+        # Keep loss-weighted raw-stat errors alongside the default PPR RMSE
+        # so histories stay comparable across selectors.
         loss_weights = getattr(self.criterion, "loss_weights", None) or {}
         weight_sum = sum(loss_weights.get(t, 1.0) for t in self.target_names) or 1.0
         _cuda = torch.cuda.is_available() and self.device.type == "cuda"
@@ -1508,7 +1511,7 @@ class MultiHeadTrainer:
                     history[f"val_mae_{k}"].append(float("inf"))
                     history[f"val_rmse_{k}"].append(float("inf"))
 
-            for metric in ("mae", "rmse"):
+            for metric in ("rmse", "mae"):
                 weighted = (
                     sum(
                         loss_weights.get(t, 1.0) * history[f"val_{metric}_{t}"][-1]
@@ -1563,8 +1566,8 @@ class MultiHeadTrainer:
             # --- LR Scheduler ---
             self._advance_epoch_schedule(avg_val_loss)
 
-            # --- Early stopping and checkpoint selection (``selection_metric``;
-            # default loss-weighted MAE, strict ``<`` improvement) ---
+            # Early stopping and checkpoint selection use the same score.
+            # Strict improvement keeps the earliest epoch in a tie.
             if np.isfinite(selection_score) and selection_score < self.best_val_metric:
                 self.best_val_metric = selection_score
                 self.best_epoch = epoch + 1
@@ -1582,8 +1585,10 @@ class MultiHeadTrainer:
 
             # --- Logging ---
             if (epoch + 1) % self.log_every == 0:
-                target_maes = " | ".join(
-                    f"{t}: {history[f'val_mae_{t}'][-1]:.3f}" for t in self.target_names
+                target_errors = " | ".join(
+                    f"{t}: RMSE={history[f'val_rmse_{t}'][-1]:.3f}, "
+                    f"MAE={history[f'val_mae_{t}'][-1]:.3f}"
+                    for t in self.target_names
                 )
                 print(
                     f"Epoch {epoch + 1:3d} | "
@@ -1591,7 +1596,7 @@ class MultiHeadTrainer:
                     f"Val: {avg_val_loss:.4f} | "
                     f"{self.selection_metric}: {selection_score:.3f} | "
                     f"epoch_sec={_epoch_sec:.2f} peak_mem_gb={_peak_mem_gb:.3f} | "
-                    f"{target_maes}"
+                    f"{target_errors}"
                 )
         else:
             # Loop completed all n_epochs without early stopping. Without this,
@@ -1658,14 +1663,15 @@ def plot_training_curves(history: dict, target_names: list[str], save_path: str)
     axes[1].set_title("Per-Target Validation Loss")
     axes[1].legend()
 
-    # Panel 3: Per-target MAE
+    # Older saved histories may predate per-target RMSE.
+    metric = "rmse" if any(f"val_rmse_{t}" in history for t in target_names) else "mae"
     for t in target_names:
-        key = f"val_mae_{t}"
+        key = f"val_{metric}_{t}"
         if key in history:
             axes[2].plot(history[key], label=t.replace("_", " ").title())
     axes[2].set_xlabel("Epoch")
-    axes[2].set_ylabel("MAE")
-    axes[2].set_title("Per-Target Validation MAE")
+    axes[2].set_ylabel(metric.upper())
+    axes[2].set_title(f"Per-Target Validation {metric.upper()}")
     axes[2].legend()
 
     plt.tight_layout()

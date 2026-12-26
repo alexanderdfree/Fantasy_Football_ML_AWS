@@ -9,8 +9,8 @@ These tests exercise:
   * Unsupported positions (K, DST) are rejected at the CLI boundary.
   * MultiHeadTrainer.train()'s epoch_callback propagates raised exceptions
     (i.e. optuna.TrialPruned would bubble out of trainer.train()).
-  * The objective wrapper consumes a stubbed runner end-to-end and returns
-    min(captured_val_losses) without touching real data.
+  * The objective returns selected validation RMSE, falling back to the
+    captured trajectory for runners without checkpoint metadata.
 """
 
 from __future__ import annotations
@@ -742,6 +742,24 @@ def test_objective_returns_min_of_captured_val_losses(monkeypatch, pos):
     study.optimize(objective, n_trials=1)
 
     assert study.best_value == pytest.approx(0.6)
+
+
+def test_objective_scores_the_retained_checkpoint(monkeypatch):
+    selected = {"metric": "fantasy_rmse_ppr", "score": 1.234567891, "fixed_epochs": True}
+
+    def fake_runner(seed, config):
+        config["epoch_callback"](0, 0.8)
+        config["epoch_callback"](1, selected["score"])
+        return {"attn_history": {"checkpoint_selection": selected}}
+
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
+    objective = tune_nn._make_objective("RB", {}, seed=42)
+    study = optuna.create_study(direction="minimize")
+    assert objective(study.ask()) == selected["score"]
+
+    selected["metric"] = "weighted_mae"
+    with pytest.raises(RuntimeError, match="invalid fantasy_rmse_ppr checkpoint score"):
+        objective(study.ask())
 
 
 def test_objective_validates_overrides_before_training(monkeypatch):

@@ -17,7 +17,8 @@ capture. Differences vs the LightGBM tuner:
 * Search space targets the **attention NN** (architecture + optimizer + scheduler knobs).
 * Pruner is HyperbandPruner, fed by the `epoch_callback` hook on
   `MultiHeadTrainer` — kills clearly-bad trials at low epoch counts.
-* Trial objective is the minimum observed validation PPR RMSE trajectory.
+* Eager trials use the retained checkpoint's validation PPR RMSE. Stacked
+  trials use the lowest mean validation PPR RMSE across epochs.
 * For development origin T, train through T−3 and prune/select on T−2.
   Reserve T−1 for finalist checkpointing. No score frame enters any trial.
 
@@ -81,6 +82,7 @@ import contextlib
 import copy
 import itertools
 import json
+import math
 import multiprocessing as mp
 import os
 import shutil
@@ -876,8 +878,20 @@ def _make_objective(
                     epoch_callback=epoch_callback,
                 )
                 result = runner(seed=seed, config=cfg)
+                history = result.get("attn_history") or {}
+                selection = history.get("checkpoint_selection")
+                if selection is not None:
+                    # Fixed-epoch runs retain the last checkpoint, which can
+                    # have a higher validation RMSE than an earlier epoch.
+                    score = selection.get("score")
+                    if (
+                        selection.get("metric") != OBJECTIVE_METRIC
+                        or score is None
+                        or not math.isfinite(score)
+                    ):
+                        raise RuntimeError(f"{pos}: invalid {OBJECTIVE_METRIC} checkpoint score")
+                    return float(score)
                 if not captured:
-                    history = result.get("attn_history") or {}
                     captured.extend(history.get("val_fantasy_rmse_ppr") or [])
         if not captured:
             raise RuntimeError(

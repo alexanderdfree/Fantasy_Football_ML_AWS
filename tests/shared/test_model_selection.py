@@ -9,16 +9,16 @@ import pytest
 
 from src.shared import model_selection as selection
 from src.shared.models import LightGBMMultiTarget, RidgeMultiTarget
-from src.shared.pipeline import _tune_ridge_alphas_cv
+from src.shared.pipeline import _build_lgbm, _tune_ridge_alphas_cv
 from src.shared.registry import get_config
+from src.shared.run_pipeline_factory import build_tiny_config
 
 pytestmark = pytest.mark.unit
 
 
-def test_ridge_scores_joint_ppr_instead_of_independent_head_rmse(monkeypatch):
-    # Copy before mutating: the registry recipe is shared across tests.
-    cfg = dict(get_config("K"))
-    cfg["ridge_selection_metric"] = "fantasy_rmse_ppr"  # opt-in; production stays raw_mae
+@pytest.mark.parametrize("use_recipe", [True, False])
+def test_ridge_scores_joint_ppr_instead_of_independent_head_rmse(monkeypatch, use_recipe):
+    cfg = get_config("K")
     targets = cfg["targets"]
 
     def candidate(X, y, folds, target, alpha, config, pca):
@@ -39,7 +39,7 @@ def test_ridge_scores_joint_ppr_instead_of_independent_head_rmse(monkeypatch):
         n_cv_folds=1,
         refine_points=0,
         n_jobs=1,
-        cfg=cfg,
+        cfg=cfg if use_recipe else None,
         selection_info=info,
     )
     # alpha=2 has lower individual yard-point RMSE; alpha=1 cancels the miss
@@ -116,7 +116,8 @@ def test_ridge_candidates_fit_only_their_training_fold(monkeypatch):
 
 def test_lightgbm_selects_joint_prefix_even_when_head_rmse_prefers_another():
     cfg = get_config("K")
-    model = LightGBMMultiTarget(cfg["targets"], selection_metric="fantasy_rmse_ppr")
+    model = LightGBMMultiTarget(cfg["targets"])
+    assert model.selection_metric == "fantasy_rmse_ppr"
 
     class FakeHead:
         def __init__(self, prefixes, rmse):
@@ -164,11 +165,12 @@ def test_real_lightgbm_prefixes_and_roundtrip_match_selected_predictions(tmp_pat
     )
     reference = LightGBMMultiTarget(targets, **params)
     reference.fit(X[:36], y, feature_names=names)
+    assert reference.selection_info is None
     val = pd.DataFrame(X[36:], columns=names)
     # Make round 1 exactly optimal so the persistence test must honor a
     # non-default tree prefix rather than coincidentally selecting all trees.
     truth = {t: reference._models[t].predict(val, num_iteration=1) for t in targets}
-    model = LightGBMMultiTarget(targets, selection_metric="fantasy_rmse_ppr", **params)
+    model = LightGBMMultiTarget(targets, **params)
     model.fit(X[:36], y, X[36:], truth, feature_names=names)
     assert model.selection_info["score"] == pytest.approx(0.0, abs=1e-10)
     assert set(model.selected_iterations.values()) == {1}
@@ -180,9 +182,12 @@ def test_real_lightgbm_prefixes_and_roundtrip_match_selected_predictions(tmp_pat
     model.save(tmp_path)
     loaded = LightGBMMultiTarget(targets)
     loaded.load(tmp_path)
+    assert loaded.selection_metric == "fantasy_rmse_ppr"
     assert loaded.selection_info == model.selection_info
     assert all(m.booster_.current_iteration() == 1 for m in loaded._models.values())
-    for target, values in loaded.predict(X[36:]).items():
+    restored = loaded.predict(X[36:])
+    assert selection.ppr_rmse("K", truth, restored) == pytest.approx(model.selection_info["score"])
+    for target, values in restored.items():
         np.testing.assert_array_equal(values, expected[target])
     assert set(loaded.get_feature_importance(names)) == set(targets)
 
@@ -203,12 +208,19 @@ def test_ridge_selection_metadata_roundtrip(tmp_path):
 
 
 @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
-def test_all_positions_keep_legacy_selection_defaults(position):
-    """The PPR selectors are opt-in machinery; no production default changes."""
-    cfg = get_config(position)
-    assert cfg["ridge_selection_metric"] == "raw_mae"
-    assert cfg["nn_selection_metric"] == "weighted_mae"
-    assert cfg["lgbm_selection_metric"] == "per_target"
+def test_all_positions_select_on_ppr_rmse(position):
+    for cfg in (get_config(position), build_tiny_config(position)):
+        for family in ("ridge", "nn", "lgbm"):
+            assert cfg[f"{family}_selection_metric"] == "fantasy_rmse_ppr"
+        assert selection.selection_position(cfg["targets"])
+        model = _build_lgbm(cfg["targets"], cfg, seed=42, n_jobs=1)
+        assert model.selection_metric == "fantasy_rmse_ppr"
+
+
+def test_production_lightgbm_requires_validation_even_when_selector_is_omitted():
+    model = _build_lgbm(get_config("K")["targets"], {}, seed=42, n_jobs=1)
+    with pytest.raises(ValueError, match="requires validation data"):
+        model.fit(np.zeros((2, 1)), {})
 
 
 def test_legacy_ridge_metric_uses_the_independent_search_and_records_nothing(monkeypatch):
@@ -216,13 +228,19 @@ def test_legacy_ridge_metric_uses_the_independent_search_and_records_nothing(mon
         raise AssertionError("legacy Ridge selection must not call the PPR search")
 
     monkeypatch.setattr(selection, "tune_ridge_ppr", boom)
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(24, 3))
-    y = {"receptions": np.maximum(0, 3 + X[:, 0] + rng.normal(scale=0.1, size=24))}
-    splits = np.repeat([1, 2, 3, 4], 6)
-    grids = {"receptions": [0.1, 1.0, 10.0]}
-    common = dict(n_cv_folds=2, n_jobs=1)
+
+    def scripted_prediction(fold, target, alpha):
+        return np.array([0.0, 0.0, 6.0]) if alpha == 1.0 else np.full(3, 2.5)
+
+    monkeypatch.setattr("src.training.ridge_folds.LinearFold.ridge_basis", lambda fold, n: fold)
+    monkeypatch.setattr("src.training.ridge_folds.LinearFold.predict_ridge", scripted_prediction)
+    X = np.zeros((6, 1))
+    y = {"receptions": np.zeros(6)}
+    splits = np.repeat([1, 2], 3)
+    grids = {"receptions": [1.0, 2.0]}
+    common = dict(n_cv_folds=1, n_jobs=1, refine_points=0)
     reference = _tune_ridge_alphas_cv(X, y, splits, ["receptions"], grids, **common)
+    assert reference == {"receptions": 2.0}  # raw RMSE on an incomplete target set
     info = {}
     legacy = _tune_ridge_alphas_cv(
         X,
@@ -234,7 +252,7 @@ def test_legacy_ridge_metric_uses_the_independent_search_and_records_nothing(mon
         selection_info=info,
         **common,
     )
-    assert legacy == reference
+    assert legacy == {"receptions": 1.0}
     assert info == {}
     with pytest.raises(ValueError, match="Unknown Ridge selection metric"):
         _tune_ridge_alphas_cv(
@@ -256,7 +274,7 @@ def test_legacy_lightgbm_selection_keeps_per_target_early_stopping_layout(tmp_pa
         objective="regression",
         n_jobs=1,
     )
-    model = LightGBMMultiTarget(targets, **params)
+    model = LightGBMMultiTarget(targets, selection_metric="per_target", **params)
     assert model.selection_metric == "per_target"
     model.fit(X[:36], y, X[36:], y_val, feature_names=["a", "b", "c"])
     assert model.selected_iterations == {}

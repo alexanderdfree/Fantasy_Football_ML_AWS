@@ -34,7 +34,7 @@ only) wins, the magnitude was. If both are flat, the encoding is not the lever.
 test rows, so the global MAE delta is near-unmeasurable by construction; the
 same trap the ``ablate_injury_features`` docstring calls out. The decision
 metric is the questionable cohort, and per AGENTS.md ("subgroup error = bias,
-not MAE") the sign that matters is the *bias* — the printed table shows MAE, so
+not MAE") the sign that matters is the *bias* — the printed table shows RMSE, so
 pull ``bias`` out of the per-cell JSON for the call.
 
 Local (CPU/MPS). Pass ``--no-stacked-seeds`` on a CUDA box: stacked mode runs

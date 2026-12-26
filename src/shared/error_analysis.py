@@ -111,7 +111,7 @@ def compute_stratum_metrics(
     y_pred_col: str,
     group_col: str,
 ) -> pd.DataFrame:
-    """Compute MAE, RMSE, and signed bias per stratum.
+    """Compute RMSE, MAE, and signed bias per stratum.
 
     Args:
         df: DataFrame with actual and predicted columns.
@@ -120,7 +120,7 @@ def compute_stratum_metrics(
         group_col: Column to group by (a stratification bucket).
 
     Returns:
-        DataFrame with columns: [group_col, n, mae, rmse, bias].
+        DataFrame with columns: [group_col, n, rmse, mae, bias].
         bias = mean(pred - actual), positive means over-prediction.
     """
     tmp = df[[group_col, y_true_col, y_pred_col]].dropna()
@@ -133,8 +133,8 @@ def compute_stratum_metrics(
         tmp.groupby(group_col, observed=True)
         .agg(
             n=("_error", "size"),
-            mae=("_abs_error", "mean"),
             rmse=("_sq_error", "mean"),
+            mae=("_abs_error", "mean"),
             bias=("_error", "mean"),
         )
         .reset_index()
@@ -192,7 +192,7 @@ def print_stratified_table(
     print(f"\n{'=' * 80}")
     print(f"Error Stratification: {model_name} — {target_name}")
     print(f"{'=' * 80}")
-    print(f"{'Stratum':<20} {'Bucket':<16} {'N':>5} {'MAE':>7} {'RMSE':>7} {'Bias':>8}")
+    print(f"{'Stratum':<20} {'Bucket':<16} {'N':>5} {'RMSE':>7} {'MAE':>7} {'Bias':>8}")
     print("-" * 80)
 
     for stratum, model_dict in results.items():
@@ -204,7 +204,7 @@ def print_stratified_table(
         for _, row in metrics_df.iterrows():
             print(
                 f"{stratum:<20} {str(row.iloc[0]):<16} {int(row['n']):>5} "
-                f"{row['mae']:>7.3f} {row['rmse']:>7.3f} {row['bias']:>+8.3f}"
+                f"{row['rmse']:>7.3f} {row['mae']:>7.3f} {row['bias']:>+8.3f}"
             )
         print("-" * 80)
 
@@ -212,7 +212,7 @@ def print_stratified_table(
 def find_top_error_sources(
     results: dict,
     model_name: str,
-    metric: str = "mae",
+    metric: str = "rmse",
     top_k: int = 10,
     min_n: int = 20,
 ) -> list[dict]:
@@ -233,8 +233,8 @@ def find_top_error_sources(
                             "bucket": str(row.iloc[0]),
                             "target": target_name,
                             "n": int(row["n"]),
-                            "mae": row["mae"],
                             "rmse": row["rmse"],
+                            "mae": row["mae"],
                             "bias": row["bias"],
                         }
                     )
@@ -247,12 +247,15 @@ def print_top_error_sources(sources: list[dict], model_name: str) -> None:
     print(f"\n{'=' * 90}")
     print(f"Top Error Sources: {model_name}")
     print(f"{'=' * 90}")
-    print(f"{'#':<4} {'Stratum':<16} {'Bucket':<16} {'Target':<18} {'N':>5} {'MAE':>7} {'Bias':>8}")
+    print(
+        f"{'#':<4} {'Stratum':<16} {'Bucket':<16} {'Target':<18} {'N':>5} "
+        f"{'RMSE':>7} {'MAE':>7} {'Bias':>8}"
+    )
     print("-" * 90)
     for i, s in enumerate(sources, 1):
         print(
             f"{i:<4} {s['stratum']:<16} {s['bucket']:<16} {s['target']:<18} "
-            f"{s['n']:>5} {s['mae']:>7.3f} {s['bias']:>+8.3f}"
+            f"{s['n']:>5} {s['rmse']:>7.3f} {s['mae']:>7.3f} {s['bias']:>+8.3f}"
         )
     print("=" * 90)
 
@@ -268,8 +271,10 @@ def plot_error_by_stratum(
     stratum_name: str,
     target_names: list[str],
     save_path: str,
+    *,
+    metric: str = "rmse",
 ) -> None:
-    """Grouped bar chart: MAE by stratum bucket for each target."""
+    """Grouped bar chart of error by stratum bucket for each target."""
     if stratum_name not in results or model_name not in results[stratum_name]:
         return
 
@@ -282,7 +287,7 @@ def plot_error_by_stratum(
         df = model_results[target]
         if buckets is None:
             buckets = [str(b) for b in df.iloc[:, 0]]
-        data[target] = df["mae"].values
+        data[target] = df[metric].values
 
     if buckets is None or not data:
         return
@@ -291,11 +296,11 @@ def plot_error_by_stratum(
     width = 0.8 / len(data)
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    for i, (target, maes) in enumerate(data.items()):
-        ax.bar(x + i * width, maes, width, label=target.replace("_", " ").title())
+    for i, (target, errors) in enumerate(data.items()):
+        ax.bar(x + i * width, errors, width, label=target.replace("_", " ").title())
 
     ax.set_xlabel(stratum_name.replace("_", " ").title())
-    ax.set_ylabel("MAE")
+    ax.set_ylabel(metric.upper())
     ax.set_title(f"Error by {stratum_name.replace('_', ' ').title()} — {model_name}")
     ax.set_xticks(x + width * (len(data) - 1) / 2)
     ax.set_xticklabels(buckets)
@@ -402,11 +407,12 @@ def plot_td_zero_vs_scored(
         if len(errors) == 0:
             continue
         ax.hist(errors, bins=30, alpha=0.7, edgecolor="black", linewidth=0.5)
+        rmse = np.sqrt(errors.pow(2).mean())
         mae = errors.abs().mean()
         bias = errors.mean()
         ax.axvline(0, color="black", linestyle="--", linewidth=1)
         ax.axvline(bias, color="red", linestyle="-", linewidth=2, label=f"Bias: {bias:+.2f}")
-        ax.set_title(f"{label} (n={mask.sum()}, MAE={mae:.2f})")
+        ax.set_title(f"{label} (n={mask.sum()}, RMSE={rmse:.2f}, MAE={mae:.2f})")
         ax.set_xlabel("Prediction Error (pred - actual)")
         ax.legend()
 

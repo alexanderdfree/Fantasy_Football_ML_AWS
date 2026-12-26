@@ -26,7 +26,7 @@ The scheduler is the ONLY thing that differs between a position's variants:
 
 Both the base MLP NN (``nn_metrics``) and the production attention NN
 (``attn_nn_metrics``) build their optimizer/scheduler through the same
-``_build_scheduler``, so deltas are reported for both; the attention NN is the
+``_build_scheduler``, so deltas are reported for both. Attention NN FP RMSE is the
 headline.
 
 Hyperparameters per type are ASYMMETRIC by design — the comparison asks "should
@@ -44,7 +44,7 @@ and the alternatives use canonical settings:
 
 Read the results as: an UNTUNED alternative beating the tuned production type is
 STRONG evidence to switch; the production type winning is WEAK evidence (it had
-the tuned home-field advantage). Single-seed NN MAE is noisy — the project
+the tuned home-field advantage). Single-seed NN RMSE is noisy — the project
 default is >=3 seeds, reported mean±std; treat a delta inside the seed band as
 flat.
 
@@ -98,8 +98,7 @@ _TYPE_KEYS = {
     "plateau": ("plateau_factor", "plateau_patience"),
 }
 
-# A mean Δ FP MAE smaller than this (or within seed noise) counts as "no
-# meaningful difference" — ~0.5% of a typical ~4 pt/game baseline.
+# Keep the historical fantasy-point screening threshold alongside seed noise.
 FLAT_NOISE_THRESHOLD = 0.02
 
 
@@ -168,6 +167,9 @@ def _extract(
         "is_production": is_prod,
         "params": {k: float(v) for k, v in params.items()},
         "seed": seed,
+        "attn_fp_rmse": float(attn["total"]["rmse"]),
+        "base_fp_rmse": float(base["total"]["rmse"]),
+        "attn_targets_rmse": {t: float(attn[t]["rmse"]) for t in targets},
         "attn_fp_mae": float(attn["total"]["mae"]),
         "base_fp_mae": float(base["total"]["mae"]),
         "ridge_fp_mae": float(ridge["total"]["mae"]),
@@ -241,14 +243,23 @@ def print_position_summary(position: str, pos_rows: list[dict], prod_type: str, 
     seeds = sorted({r["seed"] for r in pos_rows})
     multi = len(seeds) > 1
 
+    # Rows archived before RMSE capture only support MAE comparisons.
+    metrics = ("rmse", "mae") if all("attn_fp_rmse" in r for r in pos_rows) else ("mae",)
+    primary = metrics[0]
     agg: dict[str, dict] = {}
     for s in scheds:
         srows = [r for r in pos_rows if r["scheduler_type"] == s]
-        agg[s] = {
-            "attn": _mean_std([r["attn_fp_mae"] for r in srows]),
-            "base": _mean_std([r["base_fp_mae"] for r in srows]),
-            "targets": {t: _mean_std([r["attn_targets"][t] for r in srows]) for t in targets},
-        }
+        agg[s] = {}
+        for metric in metrics:
+            for model in ("attn", "base"):
+                key = f"{model}_fp_{metric}"
+                mean, std = _mean_std([r[key] for r in srows])
+                agg[s][f"{key}_mean"] = mean
+                agg[s][f"{key}_std"] = std
+            target_key = "attn_targets_rmse" if metric == "rmse" else "attn_targets"
+            agg[s][f"{target_key}_mean"] = {
+                t: statistics.mean(r[target_key][t] for r in srows) for t in targets
+            }
 
     print(f"\n{'#' * 92}")
     print(
@@ -258,49 +269,54 @@ def print_position_summary(position: str, pos_rows: list[dict], prod_type: str, 
     )
     print(f"{'#' * 92}")
 
-    print(f"\n  {'scheduler':<22}{'attn FP MAE':>18}{'base FP MAE':>18}")
-    print("  " + "-" * 56)
-    for s in scheds:
-        am, asd = agg[s]["attn"]
-        bm, bsd = agg[s]["base"]
-        mark = "  <- production" if s == prod_type else ""
-        print(f"  {s:<22}{_fmt(am, asd, multi):>18}{_fmt(bm, bsd, multi):>18}{mark}")
+    for metric in metrics:
+        print(
+            f"\n  {'scheduler':<22}{'attn FP ' + metric.upper():>18}{'base FP ' + metric.upper():>18}"
+        )
+        print("  " + "-" * 56)
+        for s in scheds:
+            mark = "  <- production" if s == prod_type else ""
+            cells = ""
+            for model in ("attn", "base"):
+                key = f"{model}_fp_{metric}"
+                cells += f"{_fmt(agg[s][key + '_mean'], agg[s][key + '_std'], multi):>18}"
+            print(f"  {s:<22}{cells}{mark}")
 
     print("\n  Data-identity sentinel (Ridge FP MAE — must match across types per seed):")
     sok, smsgs = _sentinel_ok(pos_rows)
     for m in smsgs:
         print(m)
 
-    print("\n  Per-target attention-NN MAE (mean across seeds):")
-    head = f"  {'target':<20}" + "".join(f"{SHORT[s]:>12}" for s in scheds)
-    print(head)
-    print("  " + "-" * (len(head) - 2))
-    for t in targets:
-        cells = "".join(f"{agg[s]['targets'][t][0]:>12.4f}" for s in scheds)
-        print(f"  {t:<20}{cells}")
+    for metric in metrics:
+        print(f"\n  Per-target attention-NN {metric.upper()} (mean across seeds):")
+        head = f"  {'target':<20}" + "".join(f"{SHORT[s]:>12}" for s in scheds)
+        print(head)
+        print("  " + "-" * (len(head) - 2))
+        target_key = "attn_targets_rmse_mean" if metric == "rmse" else "attn_targets_mean"
+        for t in targets:
+            cells = "".join(f"{agg[s][target_key][t]:>12.4f}" for s in scheds)
+            print(f"  {t:<20}{cells}")
 
-    verdict = _position_verdict(position, agg, scheds, prod_type, multi, sok)
+    verdict = _position_verdict(position, agg, scheds, prod_type, multi, sok, primary)
     return {
         "position": position.upper(),
         "production_type": prod_type,
         "seeds": seeds,
         "sentinel_ok": sok,
-        "aggregated": {
-            s: {
-                "attn_fp_mae_mean": agg[s]["attn"][0],
-                "attn_fp_mae_std": agg[s]["attn"][1],
-                "base_fp_mae_mean": agg[s]["base"][0],
-                "base_fp_mae_std": agg[s]["base"][1],
-                "attn_targets_mean": {t: agg[s]["targets"][t][0] for t in targets},
-            }
-            for s in scheds
-        },
+        "primary_metric": primary,
+        "aggregated": agg,
         "verdict": verdict,
     }
 
 
 def _position_verdict(
-    position: str, agg: dict, scheds: list[str], prod_type: str, multi: bool, sentinel_ok: bool
+    position: str,
+    agg: dict,
+    scheds: list[str],
+    prod_type: str,
+    multi: bool,
+    sentinel_ok: bool,
+    metric: str = "rmse",
 ) -> dict:
     print(f"\n  {'-' * 88}")
     if not sentinel_ok:
@@ -314,26 +330,27 @@ def _position_verdict(
         print("  VERDICT: incomplete — comparison needs production and an alternative scheduler.")
         return {"winner": None, "note": "incomplete"}
 
-    attn_means = {s: agg[s]["attn"][0] for s in scheds}
+    attn_means = {s: agg[s][f"attn_fp_{metric}_mean"] for s in scheds}
     winner = min(attn_means, key=attn_means.get)
-    prod_mae = attn_means.get(prod_type)
-    win_mae = attn_means[winner]
+    prod_score = attn_means[prod_type]
+    win_score = attn_means[winner]
     comparator = (
         min((s for s in scheds if s != prod_type), key=attn_means.get)
         if winner == prod_type
         else winner
     )
+    std_key = f"attn_fp_{metric}_std"
     pooled_sd = (
-        (agg[prod_type]["attn"][1] ** 2 + agg[comparator]["attn"][1] ** 2) ** 0.5 if multi else 0.0
+        (agg[prod_type][std_key] ** 2 + agg[comparator][std_key] ** 2) ** 0.5 if multi else 0.0
     )
 
     if winner == prod_type:
         alts = {s: m for s, m in attn_means.items() if s != prod_type}
         best_alt = min(alts, key=alts.get)
-        margin = attn_means[best_alt] - prod_mae  # >0 => production ahead
+        margin = attn_means[best_alt] - prod_score  # >0 => production ahead
         print(
-            f"  VERDICT ({position.upper()}): production '{prod_type}' is best on attention FP MAE "
-            f"({win_mae:.4f}); best alt '{best_alt}' +{margin:.4f}."
+            f"  VERDICT ({position.upper()}): production '{prod_type}' is best on attention FP "
+            f"{metric.upper()} ({win_score:.4f}). Best alt '{best_alt}' +{margin:.4f}."
         )
         if margin < FLAT_NOISE_THRESHOLD or (multi and margin <= pooled_sd):
             print(
@@ -347,10 +364,10 @@ def _position_verdict(
             )
             note = "production_best"
     else:
-        margin = prod_mae - win_mae  # >0 => alt better than production
+        margin = prod_score - win_score  # >0 => alt better than production
         print(
-            f"  VERDICT ({position.upper()}): alternative '{winner}' ({win_mae:.4f}) beats "
-            f"production '{prod_type}' ({prod_mae:.4f}) by {margin:.4f} on attention FP MAE."
+            f"  VERDICT ({position.upper()}): alternative '{winner}' ({win_score:.4f}) beats "
+            f"production '{prod_type}' ({prod_score:.4f}) by {margin:.4f} on attention FP {metric.upper()}."
         )
         if margin < FLAT_NOISE_THRESHOLD or (multi and margin <= pooled_sd):
             print("    FLAT: gap within noise — not a real lead. Keep production.")
@@ -369,9 +386,13 @@ def _position_verdict(
             note = "alt_candidate_multiseed"
     return {
         "winner": winner,
-        "winner_attn_fp_mae": win_mae,
-        "production_attn_fp_mae": prod_mae,
-        "margin_vs_production": float(prod_mae - win_mae),
+        **{
+            f"{role}_attn_fp_{key}": agg[s][f"attn_fp_{key}_mean"]
+            for role, s in (("winner", winner), ("production", prod_type))
+            for key in ("rmse", "mae")
+            if f"attn_fp_{key}_mean" in agg[s]
+        },
+        "margin_vs_production": float(prod_score - win_score),
         "pooled_std": float(pooled_sd),
         "note": note,
     }
@@ -414,10 +435,10 @@ def run_position(
 
 def print_cross_position(summaries: list[dict]) -> None:
     print(f"\n\n{'=' * 92}")
-    print("CROSS-POSITION ROLLUP — attention-NN FP MAE by scheduler type (lower = better)")
+    print("CROSS-POSITION ROLLUP — attention-NN FP error by scheduler type (lower = better)")
     print(f"{'=' * 92}")
     header = (
-        f"  {'position':<10}{'prod':<10}"
+        f"  {'position':<10}{'prod':<10}{'metric':<8}"
         + "".join(f"{SHORT[s]:>12}" for s in SCHEDULERS)
         + f"{'winner':>14}{'Δ vs prod':>12}"
     )
@@ -426,11 +447,13 @@ def print_cross_position(summaries: list[dict]) -> None:
     n_switch = 0
     for sm in summaries:
         agg = sm["aggregated"]
+        metric = sm.get("primary_metric", "mae")
+        key = f"attn_fp_{metric}_mean"
         cells = ""
         for s in SCHEDULERS:
             if s in agg:
                 mark = "*" if s == sm["production_type"] else " "
-                cells += f"{agg[s]['attn_fp_mae_mean']:>11.4f}{mark}"
+                cells += f"{agg[s][key]:>11.4f}{mark}"
             else:
                 cells += f"{'-':>12}"
         v = sm["verdict"]
@@ -444,12 +467,12 @@ def print_cross_position(summaries: list[dict]) -> None:
             n_switch += 1
         print(
             f"  {sm['position']:<10}{SHORT.get(sm['production_type'], sm['production_type']):<10}"
-            f"{cells}{SHORT.get(winner, winner):>14}{mstr:>12}{'  <<' if switch else ''}"
+            f"{metric.upper():<8}{cells}{SHORT.get(winner, winner):>14}{mstr:>12}{'  <<' if switch else ''}"
         )
     print("  " + "-" * (len(header) - 2))
     print(
-        "  ( * = production type ;  Δ vs prod = MAE(prod) − MAE(winner), + means winner better ;"
-        "  << = candidate switch )"
+        "  * = production type. Δ vs prod = error(prod) − error(winner). "
+        "Positive means winner better. << = candidate switch."
     )
     print(f"\n  Candidate switches flagged: {n_switch}/{len(summaries)}.")
     if n_switch:

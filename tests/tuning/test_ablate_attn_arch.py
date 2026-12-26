@@ -290,7 +290,9 @@ def test_print_summary_shows_rmse_row(capsys):
     ]
     aaa.print_summary(results, targets, ["baseline", "condq"])
     out = capsys.readouterr().out
-    assert "FP RMSE" in out
+    assert out.index("FP RMSE") < out.index("FP MAE")
+    assert "VERDICT (attention NN FP RMSE, headline)" in out
+    assert "PROMISING" in out
 
 
 def test_print_summary_tolerates_missing_rmse(capsys):
@@ -311,3 +313,4 @@ def test_print_summary_tolerates_missing_rmse(capsys):
     out = capsys.readouterr().out
     assert "FP MAE" in out
     assert "FP RMSE" not in out  # skipped gracefully
+    assert "VERDICT (attention NN FP MAE, headline)" in out

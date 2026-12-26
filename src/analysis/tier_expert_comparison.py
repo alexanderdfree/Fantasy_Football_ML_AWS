@@ -10,7 +10,7 @@ LightGBM) and each expert compare — and does the expert also under-predict eli
 For each position it selects tiers before forecast coverage, then intersects
 finite player-weeks across every available model and expert. Actuals and prior
 scores use the shared projected components. It reports per tier
-{elite_top_drafted, field}: per-model and expert **MAE** and signed **bias**
+{elite_top_drafted, field}: per-model and expert **RMSE**, **MAE** and signed **bias**
 (``mean(pred - actual)``; negative = under-prediction). "All models matter" — we do
 not collapse to the served best model.
 
@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 
-import numpy as np
 import pandas as pd
 
 from src.analysis.analysis_expert_comparison import (
@@ -51,18 +50,12 @@ from src.analysis.comparison_frames import (
 )
 from src.config import TEST_SEASONS
 from src.data.split import read_splits
+from src.evaluation.metrics import per_model_metrics
 from src.shared.comparison_scoring import EXCLUDED_SOURCES
 from src.tuning._execution import _worker_environment
 
 DEFAULT_POSITIONS = ["QB", "RB", "WR", "TE"]
 EVAL_SEASONS_DEFAULT = tuple(TEST_SEASONS) if TEST_SEASONS else (2025,)
-
-
-def _mae_bias(actual: np.ndarray, pred: np.ndarray) -> tuple[float, float, int]:
-    if len(actual) == 0:
-        return float("nan"), float("nan"), 0
-    err = pred - actual
-    return float(np.abs(err).mean()), float(err.mean()), int(len(actual))
 
 
 def compare_position(
@@ -74,7 +67,7 @@ def compare_position(
     *,
     tier_topn: int,
 ) -> None:
-    """Print per-tier model-vs-expert MAE/bias tables for one position."""
+    """Print per-tier model-vs-expert RMSE/MAE/bias tables for one position."""
     models = available_models(test_df)
     if not models or ACTUAL not in test_df.columns:
         print(f"  ! {pos}: no prediction/actual columns; skipping.")
@@ -115,14 +108,16 @@ def compare_position(
     for bucket in (TIER_ELITE, TIER_FIELD):
         common_n = max((int(frame[TIER_BUCKET].eq(bucket).sum()) for frame in paired), default=0)
         print(f"\n  {bucket}  (n={common_n})")
-        print(f"    {'forecaster':<18}{'MAE':>9}{'bias':>9}")
+        print(f"    {'forecaster':<18}{'RMSE':>9}{'MAE':>9}{'bias':>9}")
         for (name, _), frame in zip(source_frames, paired, strict=True):
             sub = frame.loc[frame[TIER_BUCKET].eq(bucket)]
             if sub.empty:
                 print(f"    {name:<18}{'unavailable':>18}")
                 continue
-            mae, bias, _ = _mae_bias(sub[ACTUAL].to_numpy(), sub["pred_total"].to_numpy())
-            print(f"    {name:<18}{mae:>9.3f}{bias:>+9.3f}")
+            metrics = per_model_metrics(sub, {name: "pred_total"}, actual=ACTUAL)[name]
+            print(
+                f"    {name:<18}{metrics['rmse']:>9.3f}{metrics['mae']:>9.3f}{metrics['bias']:>+9.3f}"
+            )
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -882,7 +882,7 @@ def _fmt(mean: float, std: float) -> str:
     return f"{mean:7.3f}±{std:5.3f}"
 
 
-def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "mae") -> None:
+def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "rmse") -> None:
     split = agg["evaluation_splits"][spec.baseline]
     print(f"Evaluation role = {split['role']} · baseline season = {split['season']}")
     table = agg["table"]
@@ -893,11 +893,17 @@ def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "mae") -> N
         models = list({m for v in table[pos].values() for m in v})
         models.sort()
         for model in models:
-            print(f"\n  [{model}]  metric={primary}")
-            print(f"    {'variant':22}{primary + ' (mean±std)':>20}{'Δ vs base':>14}")
+            # Legacy MAE-only cells can still be reported. Never mix metrics
+            # between variants when only part of a comparison has RMSE.
+            available = {k for row in table[pos].values() for k in row.get(model, {})}
+            metric = primary
+            if primary == "rmse" and "rmse" not in available and "mae" in available:
+                metric = "mae"
+            print(f"\n  [{model}]  metric={metric}")
+            print(f"    {'variant':22}{metric + ' (mean±std)':>20}{'Δ vs base':>14}")
             print("    " + "-" * 56)
             for v in spec.variants:
-                cell = table[pos].get(v, {}).get(model, {}).get(primary)
+                cell = table[pos].get(v, {}).get(model, {}).get(metric)
                 if not cell:
                     continue
                 label = spec.variants[v].label or v

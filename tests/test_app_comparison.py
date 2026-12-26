@@ -72,7 +72,7 @@ def test_quartile_bias_from_results():
             "fantasy_points": a,
             "ridge_pred_ppr": a + 1.0,  # constant +1 residual → bias +1 every bin
             "nflcom_pred_ppr": a - 2.0,  # constant −2 residual → bias −2 every bin
-            "espn_pred_ppr": a + 3.0,
+            "espn_pred_ppr": a + 6.0 * (i % 2),
             "nn_pred_ppr": np.nan,  # column present but all-NaN → None cells
         }
         for i, a in enumerate(actuals)
@@ -80,9 +80,9 @@ def test_quartile_bias_from_results():
     qb = comparison._quartile_bias_from_results(pd.DataFrame(rows), "ppr")
     assert set(qb) == {"Q1", "Q2", "Q3", "Q4"}
     for q in ("Q1", "Q2", "Q3", "Q4"):
-        assert qb[q]["ridge"] == {"n": 2, "mae": 1.0, "bias": 1.0}
-        assert qb[q]["espn"] == {"n": 2, "mae": 3.0, "bias": 3.0}
-        assert qb[q]["nflcom"] == {"n": 2, "mae": 2.0, "bias": -2.0}
+        assert qb[q]["ridge"] == {"n": 2, "rmse": 1.0, "mae": 1.0, "bias": 1.0}
+        assert qb[q]["espn"] == {"n": 2, "rmse": 4.2426, "mae": 3.0, "bias": 3.0}
+        assert qb[q]["nflcom"] == {"n": 2, "rmse": 2.0, "mae": 2.0, "bias": -2.0}
         assert qb[q]["nn"] is None  # all-NaN preds
         assert qb[q]["lgbm"] is None  # column absent entirely
     assert comparison._quartile_bias_from_results(pd.DataFrame(rows[:3]), "ppr") is None
@@ -158,7 +158,7 @@ def test_comparison_scores_cached_sources_on_shared_component_actuals(app_module
 def test_comparison_includes_quartile_bias(app_module, synthetic_cache):
     """The live per-source quartile-bias block replaces the former reliability /
     interval blocks: six positions, each Q1–Q4 × the model + expert sources with
-    {n, mae, bias}, computed from the cached test rows. The removed payload keys
+    {n, rmse, mae, bias}, computed from the cached test rows. The removed payload keys
     are gone."""
     current_cache().update(synthetic_cache)
     app_module.app.config["TESTING"] = True
@@ -183,7 +183,7 @@ def test_comparison_includes_quartile_bias(app_module, synthetic_cache):
     for q in ("Q1", "Q2", "Q3", "Q4"):
         for key in _MODEL_KEYS:  # QB has all four live model columns
             assert qbq[q][key] is not None, (q, key)
-            assert {"n", "mae", "bias"} == set(qbq[q][key])
+            assert {"n", "rmse", "mae", "bias"} == set(qbq[q][key])
         assert qbq[q]["nflcom"] is None  # NFL.com offense is not graded
         assert qbq[q]["rotowire"] is not None
     # Coverage holes survive: NFL.com has no DST, RotoWire has no K (every quartile).

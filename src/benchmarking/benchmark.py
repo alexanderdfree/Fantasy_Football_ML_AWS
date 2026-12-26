@@ -112,7 +112,7 @@ def upload_history(local_path: str, *, strict: bool = False) -> None:
 
 
 def _significance_block(result):
-    """Compact within-season bootstrap CI on the best model's MAE gaps, for history fold-in.
+    """Compact within-season bootstrap CI on the best model's RMSE gaps, for history fold-in.
 
     Schema-safe: the website History tab (``src/serving/benchmark_history.py::_benchmark_row``) and
     ``print_history_comparison`` read only known keys, so this extra ``significance`` key is
@@ -452,7 +452,7 @@ def _record_and_sync(
     if rolling_origin:
         _print_rolling_origin_table(summaries)
     print_comparison_table(
-        summaries, header="MAE comparison (historical regression)", show_time=True
+        summaries, header="Model comparison (historical regression)", show_time=True
     )
     with open(RESULTS_FILE, "w") as f:
         json.dump(summaries, f, indent=2)
@@ -508,7 +508,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--significance",
         action="store_true",
-        help="Attach a within-season paired-bootstrap CI on the best model's MAE gap vs Ridge "
+        help="Attach a within-season paired-bootstrap CI on the best model's RMSE gap vs Ridge "
         "and vs the baseline (src/analysis/significance.py). Single-split only.",
     )
     parser.add_argument(

@@ -13,6 +13,9 @@ import pandas as pd
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.preprocessing import StandardScaler
 
+from src.shared.aggregate_targets import infer_position
+from src.shared.position_config import DEFAULT_SELECTION_METRIC
+
 
 # LightGBM thread count for tree learning. Default ``1`` (single-threaded).
 # Override via ``LGBM_N_JOBS`` env var — typically set to ``-1`` only on the
@@ -596,9 +599,18 @@ class LightGBMMultiTarget:
         seed=42,
         n_jobs=None,
         non_negative_targets: set | None = None,
-        selection_metric="per_target",
+        selection_metric=None,
     ):
         self.target_names = target_names
+        # A standalone fit may omit validation entirely. Production passes
+        # its selector explicitly. Fixed refits have a frozen tree budget.
+        self._select_when_validated = (
+            selection_metric is None and infer_position(target_names) is not None
+        )
+        if selection_metric is None:
+            selection_metric = (
+                DEFAULT_SELECTION_METRIC if self._select_when_validated else "per_target"
+            )
         if selection_metric not in ("per_target", "fantasy_rmse_ppr"):
             raise ValueError(f"Unknown LightGBM selection metric: {selection_metric}")
         self.selection_metric = selection_metric
@@ -664,6 +676,10 @@ class LightGBMMultiTarget:
                 for count in fixed_iterations.values()
             ):
                 raise ValueError("Invalid fixed LightGBM tree budget")
+        elif self._select_when_validated:
+            self.selection_metric = (
+                "per_target" if X_val is None and y_val_dict is None else DEFAULT_SELECTION_METRIC
+            )
         joint = fixed_iterations is None and self.selection_metric == "fantasy_rmse_ppr"
         if joint:
             from src.shared.model_selection import selection_position
@@ -885,6 +901,7 @@ class LightGBMMultiTarget:
         self.target_names = meta["target_names"]
         self._feature_names = meta.get("feature_names")
         self._params = meta.get("params", self._params)
+        self._select_when_validated = False
         self.selection_metric = meta.get("selection_metric", "per_target")
         self.selected_iterations = meta.get("selected_iterations", {})
         self.selection_info = meta.get("selection_info")

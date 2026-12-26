@@ -199,8 +199,13 @@ def test_maybe_local_core_pool_disabled_preserves_thread_guard(monkeypatch):
         assert os.environ["LGBM_N_JOBS"] == "1"
 
 
-@pytest.mark.parametrize("objective", ["huber", "fair", "regression"])
-def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, objective):
+@pytest.mark.parametrize(
+    "objective,selector",
+    [("huber", "fantasy_rmse_ppr"), ("fair", "per_target"), ("regression", None)],
+)
+def test_multiseed_comparison_returns_per_seed_and_aggregate(
+    monkeypatch, capsys, objective, selector
+):
     calls = []
 
     @contextlib.contextmanager
@@ -219,6 +224,7 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
                     "n_jobs": n_jobs,
                     "tuned": self.tuned,
                     "objective": params.get("objective"),
+                    "selection_metric": params.get("selection_metric"),
                 }
             )
 
@@ -232,6 +238,9 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
     def fake_prepare(pos, cfg, train_df, val_df, test_df):
         import pandas as pd
 
+        assert train_df["season"].tolist() == [2021]
+        assert val_df["season"].tolist() == [2022]
+        assert test_df["season"].tolist() == [2023]
         return PreparedDataset(
             np.array([[0.0]]),
             np.array([[0.0]]),
@@ -276,8 +285,14 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
         "lgbm_num_leaves": 31,
         "aggregate_fn": lambda preds: preds["points"],
     }
-    result = tune_lgbm._run_comparison("QB", cfg, {"num_leaves": 99}, seeds=(1, 2))
+    if selector is not None:
+        cfg["lgbm_selection_metric"] = selector
+    result = tune_lgbm._run_comparison("QB", cfg, {"num_leaves": 99}, seeds=(1, 2), origin=2023)
 
+    output = capsys.readouterr().out
+    assert output.index("Total RMSE") < output.index("Total MAE")
+    assert result["development_season"] == 2023
+    assert result["tree_selection"] == (selector or "fantasy_rmse_ppr")
     assert result["seeds"] == [1, 2]
     assert [row["seed"] for row in result["per_seed"]] == [1, 2]
     assert result["aggregate"]["old_metrics"]["total"]["mae"] == {
@@ -292,6 +307,7 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
     assert result["aggregate"]["old_ranking"]["hit_rate"]["mean"] == pytest.approx(101.5)
     assert all(call["n_jobs"] == 5 for call in calls)
     assert all(call["objective"] == objective for call in calls)
+    assert all(call["selection_metric"] == result["tree_selection"] for call in calls)
 
 
 @pytest.mark.parametrize("logical,expected", [(32, 16), (16, 16), (8, 8), (4, 4), (1, 1)])

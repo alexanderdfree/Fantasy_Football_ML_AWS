@@ -12,8 +12,10 @@ from contextvars import copy_context
 import numpy as np
 import pandas as pd
 
+from src.config import SCORING_PPR
 from src.data import nfl_source
 from src.data.dst_scoring import PBP_COLUMNS, aggregate_dst_scoring_events
+from src.data.expert_sources import score_offensive_projections
 from src.data.identity import bridge_snap_counts, schedule_team_code_normalization, valid_player_ids
 from src.data.participation import restore_offensive_appearances
 from src.data.providers.snapshot import live_provider_sources
@@ -26,6 +28,7 @@ from src.shared.aggregate_targets import (
 from src.shared.comparison_scoring import comparison_actuals, score_actual_components
 
 _FORMATS = ("ppr", "half_ppr", "standard")
+_SLEEPER_COLUMNS = {fmt: f"sleeper_actual_{fmt}" for fmt in _FORMATS}
 _IDENTITY = ["week", "team", "position", "player_id"]
 _GAME = ["season", "week", "game_id"]
 _PLAY_COLUMNS = (*PBP_COLUMNS, "qtr", "desc")
@@ -62,7 +65,23 @@ def _team_games(completed):
     return pd.concat(sides, ignore_index=True)
 
 
-def _player_results(weekly, rejected, snaps, seasonal, weekly_rosters, ids):
+def _sleeper_actuals(frame):
+    # Published Sleeper points include all nine offensive stats, even rushing
+    # yards for a WR. The projection scorer fills sparse forecasts with zero,
+    # so pass it only fully observed outcomes, including verified snap-only zeros.
+    stats = frame.reindex(columns=list(SCORING_PPR)).apply(pd.to_numeric, errors="coerce")
+    complete = np.isfinite(stats.to_numpy(dtype=float, na_value=np.nan)).all(axis=1)
+    observed = stats.loc[complete]
+    return pd.DataFrame(
+        {
+            column: score_offensive_projections(observed, fmt)
+            for fmt, column in _SLEEPER_COLUMNS.items()
+        },
+        index=observed.index,
+    )
+
+
+def _player_results(weekly, rejected, snaps, seasonal, weekly_rosters, ids, *, include_experts):
     weekly = weekly.loc[valid_player_ids(weekly.player_id)].copy()
     weekly_rosters = weekly_rosters.loc[weekly_rosters.game_type.eq("REG")].copy()
     weekly_rosters["team"] = weekly_rosters.team.replace(_TEAMS)
@@ -110,6 +129,8 @@ def _player_results(weekly, rejected, snaps, seasonal, weekly_rosters, ids):
         scored = frame[_IDENTITY].copy()
         for fmt in _FORMATS:
             scored[fmt] = score_actual_components(frame, position, fmt)
+        if include_experts:
+            scored = scored.join(_sleeper_actuals(frame))
         results.append(scored)
 
     # Modern weekly records contain the total distance of made FGs, including
@@ -233,17 +254,22 @@ def _defense_results(games, teams, pbp):
     )
 
 
-def load_actuals(season: int, schedule: pd.DataFrame, *, roster_frames=None) -> pd.DataFrame:
+def load_actuals(
+    season: int, schedule: pd.DataFrame, *, roster_frames=None, include_experts: bool = False
+) -> pd.DataFrame:
     """Score only completed regular-season games represented in the stat feeds.
 
     Missing player or team results remain absent from this lookup, including
     games where the schedule has updated ahead of the weekly stats or PBP.
+    With include_experts, separate Sleeper outcomes are available for complete
+    offensive lines only. Missing expert results preserve the model's scores.
     """
     completed = schedule.loc[
         schedule.season.eq(season) & schedule.completed & schedule.game_type.eq("REG")
     ]
     if completed.empty:
-        return pd.DataFrame(columns=[*_IDENTITY, *_FORMATS])
+        extra = _SLEEPER_COLUMNS.values() if include_experts else ()
+        return pd.DataFrame(columns=[*_IDENTITY, *_FORMATS, *extra])
     games = _team_games(completed)
     with live_provider_sources(), ThreadPoolExecutor(max_workers=7) as pool:
 
@@ -296,7 +322,9 @@ def load_actuals(season: int, schedule: pd.DataFrame, *, roster_frames=None) -> 
         on=snap_key,
         validate="many_to_one",
     )
-    results = _player_results(players, rejected, appearances, *roster_inputs)
+    results = _player_results(
+        players, rejected, appearances, *roster_inputs, include_experts=include_experts
+    )
     stats, _ = verified_matchups(teams, "team")
     plays = regular(pbp)
     for side in ("home_team", "away_team"):

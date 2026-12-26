@@ -4,8 +4,8 @@ import { contract } from "../api-contract.js";
 import { MODEL_COLUMNS } from "../lib/predictionFilters.js";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { fetchJSON } from "../api.js";
-import { fmt, formatTargetMae } from "../lib/format.js";
-import { PosBadge } from "../components/common.jsx";
+import { fmt, formatTargetError } from "../lib/format.js";
+import { DEFAULT_ERROR_METRIC, ERROR_METRICS, PillGroup, PosBadge } from "../components/common.jsx";
 
 const { positions, model_sources: models } = contract;
 
@@ -24,7 +24,7 @@ function formatTrainingTime(seconds) {
 function formatHistoryDelta(delta) {
     // Signed 2-decimal delta vs the prior run, as plain tooltip text (the caller
     // wraps it in the title attribute and may append an "all-time best" note);
-    // U+2212 minus matches the displayed glyphs. Lower MAE is better. Returns ""
+    // U+2212 minus matches the displayed glyphs. Lower error is better. Returns ""
     // when there's no baseline (first appearance / metric absent on prior run).
     if (delta == null || !Number.isFinite(delta)) return "";
     const sign = delta < 0 ? "−" : "+";
@@ -78,7 +78,7 @@ function historyPillTitle(e) {
 
 /* Generic pill list: each entry is
  * {label, value, deltaClass?, delta?, intensity?, isRecord?, isBest?}.
- * `value` is the active metric (MAE or RMSE). label is a position
+ * `value` is the active metric (RMSE or MAE). label is a position
  * (group-by-model layout) or a model name (group-by-position). value=null
  * renders as "--" (that position-model pair didn't train in this run, or has
  * no value for the active metric); empty list renders an em-dash. The pill
@@ -107,10 +107,10 @@ function SummaryPills({ entries }) {
 
 function historyColumns(groupByPosition, metric) {
     if (groupByPosition) {
-        return positions.map(pos => ({ key: pos, label: pos, cls: "col-history-mae" }));
+        return positions.map(pos => ({ key: pos, label: pos, cls: "col-history-error" }));
     }
     return MODEL_COLUMNS.map(({ key, label, cls }) => ({
-        key, label: `${label} ${metric.toUpperCase()}`, cls: `col-history-mae ${cls}`,
+        key, label: `${label} ${metric.toUpperCase()}`, cls: `col-history-error ${cls}`,
     }));
 }
 
@@ -132,7 +132,7 @@ function historyCellEntries(row, columnKey, groupByPosition) {
 function historyRowHasDetail(row) {
     // A run is expandable only when some (position, model) cell carries
     // per-target detail — skipped/sentinel runs and old totals-only runs aren't.
-    return models.some(m => (row[m] || []).some(p => p && p.per_target));
+    return models.some(m => (row[m] || []).some(p => p?.per_target_rmse || p?.per_target));
 }
 
 /* PR/commit identifier cell. If the API didn't return a slug (test scenario,
@@ -238,7 +238,7 @@ function historyRows(rows, metric) {
 
 /* One block per trained position: a target(rows) x model(cols) table that
  * mirrors the Model Performance tab's per-position detail, reusing
- * formatTargetMae for units + fantasy-point equivalents. Orientation is fixed
+ * formatTargetError for units + fantasy-point equivalents. Orientation is fixed
  * (per-position blocks) regardless of the group-by-position toggle — targets
  * are position-specific, so model-as-column is the only clean layout. */
 function HistoryDetailRow({ row, colSpan, metric, targetLabels, targetUnits, scoring }) {
@@ -249,16 +249,13 @@ function HistoryDetailRow({ row, colSpan, metric, targetLabels, targetUnits, sco
         <tr className="history-detail-row">
             <td colSpan={colSpan}>
                 {positions.map((pos, posIdx) => {
-                    // Target set/order always comes from the MAE map (per_target),
-                    // which is present whenever a cell has detail — so a run with
-                    // no per-target RMSE still lists its targets (rendered "--"
-                    // under the RMSE view) rather than collapsing the block.
-                    let targets = null;
-                    for (const m of models) {
-                        const pt = row[m][posIdx]?.per_target;
-                        if (pt) { targets = Object.keys(pt); break; }
-                    }
-                    if (!targets || !targets.length) return null;
+                    // Older runs may only have MAE. Keep targets visible and
+                    // show missing values as "--" in the selected metric.
+                    const targets = [...new Set(models.flatMap(m => {
+                        const cell = row[m][posIdx];
+                        return [...Object.keys(cell?.per_target_rmse || {}), ...Object.keys(cell?.per_target || {})];
+                    }))];
+                    if (!targets.length) return null;
                     return (
                         <div className="history-detail-block" key={pos}>
                             <div className="history-detail-pos"><PosBadge position={pos} /></div>
@@ -273,7 +270,7 @@ function HistoryDetailRow({ row, colSpan, metric, targetLabels, targetUnits, sco
                                                     const val = row[m][posIdx]?.[ptKey]?.[tkey];
                                                     return (
                                                         <td className="tm-val" key={m}>
-                                                            {formatTargetMae(val, tkey, targetUnits[tkey], scoring)}
+                                                            {formatTargetError(val, tkey, targetUnits[tkey], scoring)}
                                                         </td>
                                                     );
                                                 })}
@@ -297,9 +294,9 @@ export function HistoryView({ scoring }) {
     const [detailed, setDetailed] = useState(false);
     // Checkbox is "Group by model"; default (unchecked) groups by position.
     const [groupByModel, setGroupByModel] = useState(false);
-    // Active error metric (MAE/RMSE toggle, mirrors the Comparison tab).
+    // Active error metric (RMSE/MAE toggle, mirrors the Comparison tab).
     // Re-renders from cached data on change — never refetches.
-    const [metric, setMetric] = useState("mae");
+    const [metric, setMetric] = useState(DEFAULT_ERROR_METRIC);
     const [expanded, setExpanded] = useState(() => new Set());
     const [retryVersion, setRetryVersion] = useState(0);
 
@@ -392,10 +389,8 @@ export function HistoryView({ scoring }) {
                     <input type="checkbox" id="history-group-by-model-toggle" checked={groupByModel} onChange={onGroupByModel} />
                     {" "}Group by model
                 </label>
-                <span className="pill-group history-metric-toggle" id="history-metric-toggle">
-                    <button className={`pill${metric === "mae" ? " active" : ""}`} type="button" data-metric="mae" onClick={() => onMetric("mae")}>MAE</button>
-                    <button className={`pill${metric === "rmse" ? " active" : ""}`} type="button" data-metric="rmse" onClick={() => onMetric("rmse")}>RMSE</button>
-                </span>
+                <PillGroup id="history-metric-toggle" className="pill-group history-metric-toggle"
+                    options={ERROR_METRICS} value={metric} onChange={onMetric} />
                 <span className="history-legend">
                     <span className="history-legend-swatch history-pill-improve"></span> better than prior run{" "}
                     <span className="history-legend-swatch history-pill-regress"></span> worse{" "}

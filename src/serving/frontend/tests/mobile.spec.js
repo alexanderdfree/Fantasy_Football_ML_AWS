@@ -58,7 +58,9 @@ async function localAPI(page, { longWiki = false } = {}) {
         });
     }
     const sources = [...models, "espn"];
-    const mae = Object.fromEntries(sources.map(source => [source, 2]));
+    // ESPN has fewer absolute points of error, but larger misses than the models.
+    const mae = Object.fromEntries(sources.map(source => [source, source === "espn" ? 1.8 : 2]));
+    const rmse = Object.fromEntries(sources.map(source => [source, source === "espn" ? 3.5 : 3]));
     const sourceN = Object.fromEntries(sources.map(source => [source, 24]));
     const historyRows = Array.from({ length: 12 }, (_, index) => ({
         run_id: `mobile-${index}`, timestamp: `2026-09-${String(18 - index).padStart(2, "0")}T12:00:00`,
@@ -75,6 +77,8 @@ async function localAPI(page, { longWiki = false } = {}) {
         }
         if (!url.pathname.startsWith("/api/")) return route.continue();
         const scoring = url.searchParams.get("scoring") || "ppr";
+        const metric = url.searchParams.get("metric");
+        const scores = metric === "rmse" ? rmse : mae;
         let body = {};
         if (url.pathname === "/api/snapshot") body = snapshot;
         else if (url.pathname === "/api/predictions") body = { ...fixtures.predictions[scoring], players: snapshot.scoring[scoring] };
@@ -87,30 +91,40 @@ async function localAPI(page, { longWiki = false } = {}) {
         else if (url.pathname === "/api/model_architecture") body = architecture;
         else if (url.pathname === "/api/metrics") body = Object.fromEntries(
             ["Ridge Regression", "Neural Network", "Attention NN", "LightGBM"].map(label => [label, {
-                overall: { mae: 2, rmse: 3, r2: 0.7 }, by_position: [{ position: "QB", mae: 2, r2: 0.7 }],
+                overall: { mae: 2, rmse: 3, r2: 0.7 }, by_position: [{ position: "QB", rmse: 3, mae: 2, r2: 0.7 }],
             }]),
         );
-        else if (url.pathname === "/api/weekly_accuracy") body = { weeks: [1], ridge_mae: [2], nn_mae: [2], attn_nn_mae: [2], lgbm_mae: [2] };
+        else if (url.pathname === "/api/weekly_accuracy") body = {
+            weeks: [1], ridge_rmse: [3], nn_rmse: [3], attn_nn_rmse: [3], lgbm_rmse: [3],
+            ridge_mae: [2], nn_mae: [2], attn_nn_mae: [2], lgbm_mae: [2],
+        };
         else if (url.pathname === "/api/position_details") body = { QB: {
             label: "Quarterback", n_features: 10, n_samples_test: 24,
             targets: [{ key: "passing_yards", label: "Passing yards", formula: "yards / 25" }],
+            target_metrics: {
+                passing_yards: { unit: "yds", ridge_rmse: 37, ridge_mae: 28, nn_mae: 29 },
+                total: { ridge_rmse: 3, ridge_mae: 2 },
+            },
             architecture: { backbone: [128, 64], head_hidden: 16 }, specific_features: ["passing_yards"],
         } };
         else if (url.pathname === "/api/benchmark_history") body = { repo_slug: "owner/repo", rows: historyRows };
         else if (url.pathname === "/api/timeline") body = {
-            schema_version: 2, season: 2025, positions: ["QB"], experts: ["espn"], sources, model_labels: modelLabels,
+            schema_version: 2, season: 2025, metric, positions: ["QB"], experts: ["espn"], sources, model_labels: modelLabels,
             scoring_components: { QB: ["passing_yards"] }, excluded_sources: {},
             releases: [
                 { version: "v2026.09.18", date: "2026-09-18", family: "attn_nn", model: "Attention NN",
                     title: "Updated game history for receivers", summary: "Revised the per-game inputs for wide receivers and tight ends.",
-                    mae: 4.12, r2: 0.31, prev_mae: 4.25, pr: 201 },
+                    rmse: 5.20, prev_rmse: 5.44, mae: 4.12, r2: 0.31, prev_mae: 4.25, pr: 201 },
                 { version: "v2026.09.01", date: "2026-09-01", family: "ridge", model: "Ridge",
                     title: "First kicker baseline", summary: "Added a linear model for kicker projections.",
                     mae: 3.25, r2: -0.021, prev_mae: null, pr: 200 },
             ],
-            weekly: [{ week: 1, n: 24, cohort_n: 24, actual_n: 24, source_n: sourceN, mae, edges: mae }],
+            weekly: [{ week: 1, n: 24, cohort_n: 24, actual_n: 24, source_n: sourceN, rmse, mae,
+                edges: Object.fromEntries(models.map(model => [model, scores.espn - scores[model]])) }],
             summary: { n: 24, cohort_n: 24, actual_n: 24, source_n: sourceN, evaluated_weeks: 1, total_weeks: 1,
-                models: Object.fromEntries(models.map(model => [model, { mae: 2, beat_experts: 0, evaluated_weeks: 1 }])) },
+                models: Object.fromEntries(models.map(model => [model, {
+                    rmse: rmse[model], mae: mae[model], beat_experts: Number(scores[model] < scores.espn), evaluated_weeks: 1,
+                }])) },
         };
         else if (url.pathname === "/api/wiki/index") body = wikiIndex;
         else if (url.pathname === "/api/wiki/architecture") body = { html: `<h1>Architecture</h1><p>Mobile documentation fixture.</p><ul><li><a id="mobile-prose-link" href="${wikiPath}">${wikiPath}</a></li><li><code id="mobile-inline-code">${wikiPath}</code></li></ul><pre><code>${"wide_code_column ".repeat(20)}</code></pre>${wikiProse}` };
@@ -484,6 +498,32 @@ test("the tracker flags a failed refresh and drops old grades if the selected re
     }
 });
 
+test("weekly records, edges and errors follow the requested metric", async ({ page }) => {
+    await localAPI(page);
+    const metrics = [];
+    page.on("request", request => {
+        const url = new URL(request.url());
+        if (url.pathname === "/api/timeline") metrics.push(url.searchParams.get("metric"));
+    });
+    await page.goto("/#timeline");
+    const record = page.locator(".timeline-track-card .stat-block").first();
+    const cell = page.locator("#timeline-table tbody .col-pred").first();
+    const toggle = page.locator("#timeline-metric-toggle");
+    await expect(toggle.locator(".active")).toHaveText("RMSE");
+    await expect(record).toContainText("Ridge · RMSE");
+    await expect(record).toContainText("Beat ESPN: 1 / 1 weeks");
+    await expect(cell).toHaveText("3.00");
+    await expect(cell).toHaveAttribute("title", "RMSE edge vs experts 0.500");
+    await toggle.getByRole("button", { name: "MAE" }).click();
+    await expect(record).toContainText("Ridge · MAE");
+    await expect(record).toContainText("Beat ESPN: 0 / 1 weeks");
+    await expect(cell).toHaveText("2.00");
+    await expect(cell).toHaveAttribute("title", "MAE edge vs experts -0.200");
+    await toggle.getByRole("button", { name: "RMSE" }).click();
+    await expect(cell).toHaveText("3.00");
+    expect(metrics).toEqual(["rmse", "mae"]);
+});
+
 test("release notes share a pending weekly accuracy request", async ({ page }) => {
     await localAPI(page);
     const { requests, release } = await holdAPI(page, "/api/timeline");
@@ -516,6 +556,10 @@ test("release notes reuse filtered weekly data and offer separate model filters"
     const releases = page.locator(".release-card");
     await expect(releases).toHaveCount(2);
     expect(queries).toEqual([["offense", "ppr"], ["dst", "ppr"], ["dst", "standard"]]);
+    await expect(releases.first().locator(".release-metric-label").first()).toHaveText("RMSE");
+    await expect(releases.first()).toContainText("+0.24");
+    await expect(releases.last()).not.toContainText("RMSE");
+    await expect(releases.last()).toContainText("MAE");
     const family = page.getByRole("group", { name: "Model family" });
     await family.getByRole("button", { name: "Attention NN" }).click();
     await expect(releases).toHaveCount(1);
@@ -576,17 +620,40 @@ test("wiki navigation ignores a stale response and retries a failed page", async
     await expect(page).toHaveURL("/#wiki:guide-2");
 });
 
+test("model accuracy switches the target table and both error charts together", async ({ page }) => {
+    await localAPI(page);
+    await page.goto("/#model-performance");
+    await expect(page.locator("#ridge-metrics .metric-label")).toHaveText(["RMSE", "MAE", "R²"]);
+    const table = page.locator("#pos-model-detail table");
+    const toggle = page.locator("#perf-metric-toggle");
+    const chartValues = metric => page.evaluate(key => ["weekly", "position"].map(kind =>
+        window.Chart.getChart(`${kind}-${key}-chart`)?.data.datasets[0].data[0]), metric);
+    await expect(toggle.locator(".active")).toHaveText("RMSE");
+    await expect(table).toContainText("Ridge RMSE");
+    await expect(page.locator("#pos-model-detail")).toContainText("Some results only include MAE.");
+    await expect(table.locator("tbody .tm-val").first()).toHaveText("37.00 yds");
+    await expect(table.locator("tbody .tm-val").nth(1)).toHaveText("--");
+    await expect(table.locator(".tm-total-row .tm-val").first()).toHaveText("3.00");
+    await expect.poll(() => chartValues("rmse")).toEqual([3, 3]);
+    await toggle.getByRole("button", { name: "MAE" }).click();
+    await expect(table).toContainText("Ridge MAE");
+    await expect(table.locator("tbody .tm-val").first()).toHaveText("28.00 yds");
+    await expect(table.locator("tbody .tm-val").nth(1)).toHaveText("29.00 yds");
+    await expect(table.locator(".tm-total-row .tm-val").first()).toHaveText("2.00");
+    await expect.poll(() => chartValues("mae")).toEqual([2, 2]);
+});
+
 test("weekly accuracy skips malformed series on browsers without replaceAll", async ({ page }) => {
     await localAPI(page);
     await page.addInitScript(() => { delete String.prototype.replaceAll; });
     await page.route("**/api/weekly_accuracy?*", route => route.fulfill({
-        json: { weeks: [1], ridge_mae: "n/a", nn_mae: [2], attn_nn_mae: [null] },
+        json: { weeks: [1], ridge_rmse: "n/a", nn_rmse: [3], attn_nn_rmse: [null] },
     }));
     await page.goto("/#model-performance");
-    await expect(page.locator("#attn-nn-mae")).toHaveText("2.000");
+    await expect(page.locator("#attn-nn-rmse")).toHaveText("3.000");
     await expect.poll(() => page.evaluate(() =>
-        window.Chart.getChart("weekly-mae-chart")?.data.datasets.map(d => d.label)
-    )).toEqual(["Neural Net MAE"]);
+        window.Chart.getChart("weekly-rmse-chart")?.data.datasets.map(d => d.label)
+    )).toEqual(["Neural Net RMSE"]);
 });
 
 test("an empty report shows an error and can be retried", async ({ page }) => {

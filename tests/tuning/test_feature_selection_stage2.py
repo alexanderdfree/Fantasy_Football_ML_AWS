@@ -108,6 +108,17 @@ def test_select_comprehensive_rule_synthetic():
         assert p.cells == p.n_variants * 24
 
 
+def test_select_uses_rmse_over_legacy_mae_suggestions_and_finds_rmse_only_families():
+    effects = _effects(["share", "trend"], {"share": -0.05})
+    effects["Ridge"]["rmse"]["share"]["mean_effect"] = 0.20
+    del effects["Ridge"]["mae"]["trend"]
+    payload = _payload("RB", effects=effects, suggested_cut=["share"])
+    picks, skipped = fs2.select_subscreens("RB", payload)
+    assert [p.family for p in picks] == ["trend"]
+    assert skipped[0]["family"] == "share"
+    assert "verdict=KEEP" in skipped[0]["reason"]
+
+
 def test_select_real_rb_skill_structural():
     picks, skipped = fs2.select_subscreens("RB", _load_real("RB"))
     names = {p.family for p in picks}
@@ -364,6 +375,23 @@ def test_render_and_write_stage2_report(tmp_path):
     assert payload["combined_suggested_drop_cols"] == ["x1", "x2", "z1"]
     assert set(payload["families"]) == {"share", "matchup"}
     assert payload["families"]["share"]["suggested_drop_cols"] == ["x1", "x2"]
+    assert payload["families"]["share"]["decision_metric"] == "rmse"
+
+
+def test_stage2_and_confirmation_use_rmse_when_mae_favors_dropping(tmp_path):
+    fr = _family_report("share", {"x": frozenset({"x1"})}, drop_grp="x")
+    fr["effects"]["Ridge"]["rmse"]["x"]["mean_effect"] = 0.10
+    assert fs2.combined_drop_cols([fr]) == []
+    assert "| `x` | MIXED" in fs2.render_stage2_md("RB", [fr])
+    eff = _effects(["confirmed_drop"], {"confirmed_drop": -0.05})
+    eff["Ridge"]["rmse"]["confirmed_drop"]["mean_effect"] = 0.10
+    md_path, json_path = fs2.write_confirm_report(
+        "RB", ["x1"], "rid", [42], eff, out_dir=str(tmp_path)
+    )
+    md = Path(md_path).read_text()
+    assert "| verdict | RMSE | MAE |" in md and "| Ridge | KEEP | +0.100" in md
+    payload = json.loads(Path(json_path).read_text())
+    assert payload["decision_metric"] == "rmse" and payload["verdict"] == "KEEP"
 
 
 def test_render_confirm_report_verdicts():

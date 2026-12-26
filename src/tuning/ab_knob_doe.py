@@ -81,7 +81,8 @@ def summary_fn(spec: Spec, results: list[dict], sentinel: list[dict]) -> dict:
     """Only complete, Ridge-identical designs support the high-minus-low estimate."""
     summaries = {}
     for pos in spec.positions:
-        values = extract_variant_seed_metric(results, pos, "Attention NN")
+        # Preserve the #720 test-MAE diagnostic alongside the harness RMSE report.
+        values = extract_variant_seed_metric(results, pos, "Attention NN", metric="mae")
         checks = [row for row in sentinel if row["position"] == pos]
         complete = all(
             math.isfinite(values.get(arm, {}).get(seed, math.nan))

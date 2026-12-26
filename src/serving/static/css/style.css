@@ -1192,10 +1192,6 @@ tbody tr:last-child td {
     margin-bottom: 28px;
 }
 
-.pos-model-section > .pill-group {
-    margin-bottom: 16px;
-}
-
 .pos-model-detail {
     min-height: 100px;
 }
@@ -1663,7 +1659,7 @@ tbody tr:last-child td {
 #history-table .col-history-pr { white-space: nowrap; width: 90px; }
 #history-table .col-history-ts { white-space: nowrap; width: 150px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 #history-table .col-history-time { white-space: nowrap; width: 110px; font-variant-numeric: tabular-nums; }
-#history-table .col-history-mae { vertical-align: top; }
+#history-table .col-history-error { vertical-align: top; }
 
 .history-pill {
     display: inline-flex;
@@ -2262,6 +2258,7 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
 }
 .timeline-track-card .meta-badge { margin-left: auto; }
 
+.accuracy-controls,
 .release-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: var(--space-4); }
 .release-list { margin-bottom: var(--space-7); }
 .release-item {

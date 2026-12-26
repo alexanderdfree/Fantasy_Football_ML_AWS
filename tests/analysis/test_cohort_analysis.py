@@ -76,6 +76,36 @@ def test_ascension_data_only_does_not_require_splits(monkeypatch):
     assert calls == [True]
 
 
+def test_injury_and_final_week_reports_select_by_rmse(monkeypatch, capsys):
+    from src.shared import registry
+
+    frame = pd.DataFrame(
+        {
+            "player_id": ["a", "b", "c"],
+            "season": 2025,
+            "week": [1, 1, 2],
+            "is_returning_from_absence": [0, 0, 1],
+            "fantasy_points": [10.0, 20.0, 30.0],
+            "pred_ridge_total": [10.0, 20.0, 35.0],
+            "pred_nn_total": [12.0, 22.0, 32.0],
+        }
+    )
+    ca._print_injury_detailed("RB", frame)
+    out = capsys.readouterr().out
+    assert "lowest GLOBAL RMSE): NN = 2.000" in out
+    assert "NN RMSE on returning" in out
+    cut = frame.assign(pred_nn_total=frame["fantasy_points"] + 1.0)
+    runs = iter([frame, cut])
+    monkeypatch.setattr(ca, "read_splits", lambda _: (frame, frame, frame))
+    monkeypatch.setattr(
+        registry, "get_runner", lambda _: lambda *args, **kwargs: {"test_df": next(runs)}
+    )
+    ca.run_ablation(["RB"], "", top_k=12, eval_max_week=16)
+    out = capsys.readouterr().out
+    assert out.index("RMSE_keep") < out.index("MAE_keep")
+    assert "best=NN: dRMSE=-1.0000" in out
+
+
 def test_prior_season_fp_attaches_S_minus_1_mean_to_season_S():
     frame = pd.DataFrame(
         {

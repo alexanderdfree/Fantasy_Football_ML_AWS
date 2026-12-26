@@ -68,7 +68,14 @@ def build_model_pred_cols(df, targets):
 def main():
     parser = argparse.ArgumentParser(description="RB Error Stratification Analysis")
     parser.add_argument("--no-plots", action="store_true", help="Skip figure generation")
+    parser.add_argument(
+        "--metric",
+        choices=("rmse", "mae"),
+        default="rmse",
+        help="Error metric for rankings, model comparisons and bar charts (default: rmse)",
+    )
     args = parser.parse_args()
+    metric = args.metric
 
     targets = POSITION_CONFIG.targets
 
@@ -103,15 +110,17 @@ def main():
         print_stratified_table(results, primary_model, target)
 
     # Top error sources
-    sources = find_top_error_sources(results, primary_model, top_k=15)
+    sources = find_top_error_sources(results, primary_model, metric=metric, top_k=15)
     print_top_error_sources(sources, primary_model)
 
-    # Comparison: print total MAE by stratum for Ridge vs Attention NN
+    # Compare total fantasy point errors on each stratum.
     if "Ridge" in model_pred_cols and "total" in model_pred_cols["Ridge"]:
         print(f"\n{'=' * 80}")
-        print("Model Comparison by Stratum (Total MAE)")
+        print(f"Model Comparison by Stratum (Total {metric.upper()})")
         print(f"{'=' * 80}")
-        print(f"{'Stratum':<20} {'Bucket':<16} {'N':>5} {'Ridge':>8} {'Attn NN':>8} {'Delta':>8}")
+        print(
+            f"{'Stratum':<20} {'Bucket':<16} {'N':>5} {'Ridge':>8} {primary_model:>12} {'Delta':>8}"
+        )
         print("-" * 80)
         for stratum in STRATA_COLS:
             if stratum not in results:
@@ -124,10 +133,11 @@ def main():
                 attn_data, on=ridge_data.columns[0], suffixes=("_ridge", "_attn")
             )
             for _, row in merged.iterrows():
-                delta = row["mae_attn"] - row["mae_ridge"]
+                ridge = row[f"{metric}_ridge"]
+                primary = row[f"{metric}_attn"]
                 print(
                     f"{stratum:<20} {str(row.iloc[0]):<16} {int(row['n_ridge']):>5} "
-                    f"{row['mae_ridge']:>8.3f} {row['mae_attn']:>8.3f} {delta:>+8.3f}"
+                    f"{ridge:>8.3f} {primary:>12.3f} {primary - ridge:>+8.3f}"
                 )
             print("-" * 80)
 
@@ -144,7 +154,8 @@ def main():
                 primary_model,
                 stratum,
                 all_targets,
-                os.path.join(FIGURE_DIR, f"rb_error_mae_by_{stratum}.png"),
+                os.path.join(FIGURE_DIR, f"rb_error_{metric}_by_{stratum}.png"),
+                metric=metric,
             )
 
         plot_bias_heatmap(

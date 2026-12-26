@@ -31,7 +31,7 @@ private func valueIsBest(_ value: Double?, _ best: Double?) -> Bool {
 /// Our models vs experts, preserving server scoring and cohort semantics.
 struct ComparisonView: View {
     @State private var store = EndpointStore<Comparison>()
-    @State private var metric: MetricKind = .mae
+    @State private var metric: MetricKind = .defaultError
 
     var body: some View {
         LoadStateView(state: store.state, retry: { Task { await store.load(.comparison) } }) { comparison in
@@ -68,7 +68,7 @@ struct ComparisonView: View {
     private var metricBar: some View {
         VStack(spacing: 4) {
             Picker("Metric", selection: $metric) {
-                ForEach([MetricKind.mae, .rmse, .r2]) { Text($0.label).tag($0) }
+                ForEach(MetricKind.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, FFSpacing.lg)

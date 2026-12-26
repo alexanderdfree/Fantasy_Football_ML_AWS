@@ -19,7 +19,7 @@ Four pieces (the 4 subcommands map 1:1):
      the ``substage`` subcommand prints them + writes a ``plan.json``.
   3. REPORT      — :func:`build_subscreen_spec` + :func:`collect_effects` collect each
      sub-screen run from S3 and :func:`write_stage2_report` consolidates them into one
-     per-position report (per-model MAE+RMSE, same shape as Stage 1).
+     per-position report (per-model RMSE+MAE, same shape as Stage 1).
   4. CONFIRM     — :func:`confirm_launch_command` re-runs a chosen drop-set TOGETHER on
      the **production PCA-Ridge** config ([ab_feature_confirm.py](ab_feature_confirm.py));
      :func:`build_confirm_spec` collects it for a faithful final decision.
@@ -132,9 +132,12 @@ def _eager_seed_list(n: int) -> list[int]:
 
 def _stage1_families(payload: dict) -> list[str]:
     """Family/group names present in a Stage-1 payload's ``effects`` (any model)."""
+    from src.tuning import feature_selection as fs
+
     out: set[str] = set()
     for by_metric in payload.get("effects", {}).values():
-        out.update(by_metric.get("mae", {}))
+        for metric in fs.METRICS:
+            out.update(by_metric.get(metric, {}))
     return sorted(out)
 
 
@@ -157,6 +160,8 @@ def _should_zoom(
         n_cols = sum(len(c) for c in group_cols.values())
         if n_cols >= KDST_MIN_COLS_TO_ZOOM:
             return True, f"large K/DST partition ({n_cols} cols, verdict={verdict} is 3-seed-noisy)"
+    if verdict == "n/a":
+        return False, "incomplete effects across models"
     return False, f"all-signal KEEP (verdict={verdict})"
 
 
@@ -187,7 +192,14 @@ def select_subscreens(
     stacked = pos in SKILL_POSITIONS
     seeds = _stacked_seed_list(stacked_n) if stacked else _eager_seed_list(kdst_n)
     effects = stage1_payload.get("effects", {})
-    suggested = set(stage1_payload.get("suggested_cut", []))
+    # Older Stage-1 reports based suggested_cut on MAE even when they also
+    # recorded RMSE. Only reuse that list if it matches the current metric.
+    metric = fs.decision_metric(effects)
+    suggested = (
+        set(stage1_payload.get("suggested_cut", []))
+        if stage1_payload.get("decision_metric", "mae") == metric
+        else set()
+    )
     only_set = {f for f in (only or [])}
     skip_set = {f for f in (skip or [])}
 
@@ -206,7 +218,7 @@ def select_subscreens(
             continue
         group_cols = subfamily_groups(pos, family)
         n_sub = len(group_cols)
-        verdict = fs._verdict(effects, family, noise=fs.NOISE_FLOOR)
+        verdict = fs._verdict(effects, family, noise=fs.NOISE_FLOOR, metric=metric)
         if n_sub < 2:
             # Nothing finer to resolve: an atomic KEEP is "all-signal", an atomic
             # drop-candidate is "dead-as-a-block" (apply the whole column wholesale).
@@ -490,7 +502,7 @@ def collect_effects(
     *,
     s3_prefix: str = "ab_runs",
 ) -> dict:
-    """Download a run's per-cell JSONs from S3 and compute per-model MAE+RMSE effects
+    """Download a run's per-cell JSONs from S3 and compute per-model RMSE+MAE effects
     (reuses ``launch_ab.collect_results`` + ``feature_selection.position_effects``)."""
     import boto3
     from botocore.config import Config
@@ -513,29 +525,30 @@ def collect_effects(
 # --------------------------------------------------------------------------- #
 # Consolidated Stage-2 report
 # --------------------------------------------------------------------------- #
-def combined_drop_cols(family_reports: list[dict]) -> list[str]:
+def combined_drop_cols(family_reports: list[dict], *, noise: float | None = None) -> list[str]:
     """Union of each family's suggested sub-cut (sub-groups neutral-or-helpful for
     every model), mapped back to columns — the combined drop-set to confirm."""
     from src.tuning import feature_selection as fs
 
+    noise = fs.NOISE_FLOOR if noise is None else noise
     cols: set[str] = set()
     for fr in family_reports:
-        sub_cut = fs.suggested_cut(fr["effects"], list(fr["group_cols"]))
+        sub_cut = fs.suggested_cut(fr["effects"], list(fr["group_cols"]), noise=noise)
         for grp in sub_cut:
             cols.update(fr["group_cols"].get(grp, ()))
     return sorted(cols)
 
 
 def _family_section(position: str, fr: dict, *, noise: float) -> list[str]:
-    """One family's H2 sub-section: per-sub-group verdict + per-model MAE|RMSE."""
+    """One family's H2 sub-section with per-sub-group verdicts and model effects."""
     from src.tuning import feature_selection as fs
 
     effects = fr["effects"]
     group_cols = fr["group_cols"]
     group_names = sorted(group_cols)
-    models = list(effects)
     lines = [f"## `{fr['family']}` sub-groups", ""]
     lines.append(f"- run-id: `{fr['run_id']}`  seeds: {fr['seeds']}")
+    lines.append(f"- Ranking and verdicts use {fs.decision_metric(effects).upper()}.")
     sub_cut = fs.suggested_cut(effects, group_names, noise=noise)
     drop_cols = sorted({c for g in sub_cut for c in group_cols.get(g, ())})
     lines.append(
@@ -543,28 +556,10 @@ def _family_section(position: str, fr: dict, *, noise: float) -> list[str]:
         + (f"  -> columns: {', '.join(f'`{c}`' for c in drop_cols)}" if drop_cols else "")
     )
     lines.append("")
-    if not models:
+    if not effects:
         lines += ["_no cells collected for this family yet._", ""]
         return lines
-    header = ["sub-group", "verdict"]
-    for m in models:
-        header += [f"{m} MAE", f"{m} RMSE"]
-    lines.append("| " + " | ".join(header) + " |")
-    lines.append("|" + "|".join(["---"] * len(header)) + "|")
-
-    def _sort_key(grp: str) -> float:
-        maes = [
-            bm["mae"][grp]["mean_effect"] for bm in effects.values() if grp in bm.get("mae", {})
-        ]
-        return min(maes) if maes else 0.0
-
-    for grp in sorted(group_names, key=_sort_key):
-        row = [f"`{grp}`", fs._verdict(effects, grp, noise=noise)]
-        for m in models:
-            row.append(fs._fmt_effect(effects[m].get("mae", {}).get(grp)))
-            row.append(fs._fmt_effect(effects[m].get("rmse", {}).get(grp)))
-        lines.append("| " + " | ".join(row) + " |")
-    lines.append("")
+    lines += fs._effect_table(effects, group_names, label="sub-group", noise=noise)
     return lines
 
 
@@ -578,7 +573,7 @@ def _stage2_caveats() -> list[str]:
         "attribution; production RB/WR/DST ship PCA-Ridge. The combined drop-set MUST be "
         "confirmed on the production config (Stage 3) before `apply`.",
         "- **Stacked vs eager / subgroup bias.** Skill stacks (vmap, FP32/LN/fixed-epochs); "
-        "K/DST eager. Judge borderline sub-groups by subgroup *bias*, not overall MAE, and "
+        "K/DST eager. Judge borderline sub-groups by subgroup *bias* and "
         "confirm the combined drop at high seed count — PB main effects assume additivity.",
         "",
     ]
@@ -592,11 +587,11 @@ def render_stage2_md(
     from src.tuning import feature_selection as fs
 
     noise = fs.NOISE_FLOOR if noise is None else noise
-    combined = combined_drop_cols(family_reports)
+    combined = combined_drop_cols(family_reports, noise=noise)
     lines = [f"# Feature-selection Stage-2 (sub-family zoom) — {position.upper()}", ""]
     fams = ", ".join(f"`{fr['family']}`" for fr in family_reports) or "_none_"
     lines.append(f"- families zoomed: {fams}")
-    lines.append(f"- noise floor: {noise} FP (AGENTS.md)")
+    lines.append(f"- Screening tolerance is {noise} FP.")
     lines.append("")
     lines.append("## Combined suggested drop columns (review — not auto-applied)")
     lines.append("")
@@ -626,8 +621,7 @@ def render_stage2_md(
         ]
     else:
         lines += [
-            "_No sub-group is neutral-or-helpful across all models — nothing suggested for "
-            "removal. The zoomed families carry signal at the sub-group level._",
+            "_No sub-group has enough evidence to suggest removal across all models._",
             "",
         ]
     for fr in family_reports:
@@ -659,6 +653,7 @@ def write_stage2_report(
             "spec": SUBSCREEN_SPEC,
             "group_cols": {g: sorted(c) for g, c in fr["group_cols"].items()},
             "effects": fr["effects"],
+            "decision_metric": fs.decision_metric(fr["effects"]),
             "suggested_subcut": sub_cut,
             "suggested_drop_cols": sorted(
                 {c for g in sub_cut for c in fr["group_cols"].get(g, ())}
@@ -682,7 +677,7 @@ def write_stage2_report(
 def render_confirm_md(
     position: str, drop_cols: list[str], run_id: str, seeds: list[int], effects: dict
 ) -> str:
-    """The combined-drop confirm report (production PCA-Ridge), per-model MAE+RMSE."""
+    """The combined-drop confirm report (production PCA-Ridge), per-model RMSE+MAE."""
     from src.tuning import feature_selection as fs
 
     pos = position.upper()
@@ -695,41 +690,42 @@ def render_confirm_md(
         "- **Production config — PCA-Ridge ON.** This is the faithful gate the skip-PCA "
         "screen feeds; judge the combined drop here, not on the screen's raw-Ridge column."
     )
+    metric = fs.decision_metric(effects)
     lines.append(
-        "- **Sign:** `+` = dropping the set RAISES error = the set carries signal (KEEP it). "
-        f"`-`/flat (≤ {fs.NOISE_FLOOR} FP) = the combined drop is safe."
+        f"- Verdicts use the change in {metric.upper()} after dropping the set. "
+        f"An increase above {fs.NOISE_FLOOR} FP favors keeping it."
     )
     lines.append("")
     models = list(effects)
     grp = "confirmed_drop"
-    lines.append("## Combined drop-set effect by model (MAE | RMSE)")
+    lines.append("## Combined drop-set effect by model (RMSE | MAE)")
     lines.append("")
-    lines.append("| model | verdict | MAE | RMSE |")
+    lines.append("| model | verdict | RMSE | MAE |")
     lines.append("|---|---|---|---|")
     for m in models:
-        v = fs._verdict({m: effects[m]}, grp, noise=fs.NOISE_FLOOR)
-        lines.append(
-            f"| {m} | {v} | {fs._fmt_effect(effects[m].get('mae', {}).get(grp))} "
-            f"| {fs._fmt_effect(effects[m].get('rmse', {}).get(grp))} |"
-        )
+        v = fs._verdict({m: effects[m]}, grp, noise=fs.NOISE_FLOOR, metric=metric)
+        cells = [fs._fmt_effect(effects[m].get(k, {}).get(grp)) for k in fs.METRICS]
+        lines.append("| " + " | ".join([m, v, *cells]) + " |")
     lines.append("")
     overall = fs._verdict(effects, grp, noise=fs.NOISE_FLOOR)
     if overall == "DROP-CAND":
         lines.append(
-            "**Confirmed:** the combined drop is neutral-or-helpful for every model on the "
-            "production config — safe to `apply` (draft PR; fires a 6-position retrain — "
-            "review the benchmark delta)."
+            f"**Confirmed** on {metric.upper()} for every measured model on the production "
+            "config. Review the benchmark delta before merging the draft PR from `apply`. "
+            "Merging triggers retraining for all six positions."
         )
     elif overall == "KEEP":
         lines.append(
-            "**Not confirmed:** dropping the set together RAISES error on production PCA-Ridge "
-            "(an interaction the additive screen missed) — do NOT drop as a block."
+            f"**Not confirmed** because dropping the set together raises {metric.upper()} "
+            "beyond the tolerance for every measured model. Keep the set."
+        )
+    elif overall == "MIXED":
+        lines.append(
+            f"**Mixed** results on {metric.upper()} across production models. "
+            "Consider a smaller subset and re-confirm."
         )
     else:
-        lines.append(
-            "**Mixed:** helps some models, hurts others on the production config — operator's "
-            "call; consider a smaller subset and re-confirm."
-        )
+        lines.append(f"**Unconfirmed** because {metric.upper()} effects are incomplete.")
     lines.append("")
     return "\n".join(lines)
 
@@ -762,6 +758,7 @@ def write_confirm_report(
         "seeds": seeds,
         "drop_cols": sorted(drop_cols),
         "noise_floor": fs.NOISE_FLOOR,
+        "decision_metric": fs.decision_metric(effects),
         "verdict": fs._verdict(effects, "confirmed_drop", noise=fs.NOISE_FLOOR),
         "effects": effects,
     }

@@ -38,8 +38,7 @@ from src.tuning.development import get_runner
 
 ABLATION_NAME = "attn_arch"
 
-# A mean Δ FP MAE smaller than this (or within seed noise) counts as "no
-# meaningful difference" — ~0.5% of a typical ~4 pt/game baseline.
+# Keep the historical fantasy-point screening threshold alongside seed noise.
 FLAT_NOISE_THRESHOLD = 0.02
 
 BASELINE = "baseline"
@@ -164,7 +163,7 @@ def print_summary(
     print(f"{'=' * 90}")
 
     # Older archived runs may only have MAE.
-    for metric in ("MAE", "RMSE"):
+    for metric in ("RMSE", "MAE"):
         key = f"attn_fp_{metric.lower()}"
         if metric == "RMSE" and not any(key in metrics for metrics in by.values()):
             continue
@@ -176,11 +175,10 @@ def print_summary(
             delta = "—" if v == BASELINE else fmt_mean_std(_paired_deltas(by, v, seeds, key))
             print(f"  {v:<12}{absolute:>16}{delta:>20}  {VARIANTS[v][0]}")
 
-    # --- Base MLP NN (attention-free) — should also be ~flat across variants ---
-    print("\nBase NN — FP MAE (mean±std):  ", end="")
-    print(
-        "  ".join(f"{v}={fmt_mean_std(_vals(by, v, seeds, 'base_fp_mae'))}" for v in variants_run)
-    )
+        # Base MLP has no attention, so should be flat across variants.
+        base_key = f"base_fp_{metric.lower()}"
+        print(f"\nBase NN — FP {metric} (mean±std):  ", end="")
+        print("  ".join(f"{v}={fmt_mean_std(_vals(by, v, seeds, base_key))}" for v in variants_run))
 
     # --- Data-identity sentinel: Ridge is attention-free → identical per seed ---
     print("\nData-identity sentinel (Ridge FP MAE — must be identical across variants):")
@@ -195,21 +193,22 @@ def print_summary(
         flag = "OK" if ok else "*** MISMATCH — variants saw different data/seed ***"
         print(f"  seed {s}: ridge={vals[0]:.6f}  max spread={spread:.2e}  {flag}")
 
-    # --- Per-target attention-NN MAE Δ vs baseline (mean across seeds) ---
-    if flags:
-        print("\nPer-target attention-NN MAE Δ vs baseline (mean across seeds; - = better):")
+    for metric, target_key in (("RMSE", "attn_targets_rmse"), ("MAE", "attn_targets")):
+        if not flags or not any(target_key in metrics for metrics in by.values()):
+            continue
+        print(f"\nPer-target attention-NN {metric} Δ vs baseline (mean across seeds; - = better):")
         for v in flags:
             parts = []
             for t in targets:
                 vv = [
-                    by[(v, s)]["attn_targets"][t]
+                    by[(v, s)][target_key][t]
                     for s in seeds
-                    if (v, s) in by and t in by[(v, s)]["attn_targets"]
+                    if (v, s) in by and t in by[(v, s)].get(target_key, {})
                 ]
                 bb = [
-                    by[(BASELINE, s)]["attn_targets"][t]
+                    by[(BASELINE, s)][target_key][t]
                     for s in seeds
-                    if (BASELINE, s) in by and t in by[(BASELINE, s)]["attn_targets"]
+                    if (BASELINE, s) in by and t in by[(BASELINE, s)].get(target_key, {})
                 ]
                 if vv and bb:
                     parts.append(f"{t}={statistics.mean(vv) - statistics.mean(bb):+.4f}")
@@ -236,17 +235,18 @@ def _verdict(
         )
         return
 
-    # Rank flags by mean paired Δ FP MAE (most negative = biggest improvement).
+    # Use one metric across the entire comparison, including archived runs.
+    metric = "rmse" if all("attn_fp_rmse" in row for row in by.values()) else "mae"
     scored = []
     for v in flags:
-        deltas = _paired_deltas(by, v, seeds, "attn_fp_mae")
+        deltas = _paired_deltas(by, v, seeds, f"attn_fp_{metric}")
         if deltas:
             mean_d = statistics.mean(deltas)
             sd = statistics.stdev(deltas) if len(deltas) > 1 else 0.0
             scored.append((v, mean_d, sd, len(deltas)))
     scored.sort(key=lambda x: x[1])
 
-    print(f"VERDICT (attention NN FP MAE, headline) over {len(seeds)} seed(s):")
+    print(f"VERDICT (attention NN FP {metric.upper()}, headline) over {len(seeds)} seed(s):")
     single_seed = len(seeds) < 2
     for v, mean_d, sd, _n in scored:
         if abs(mean_d) < FLAT_NOISE_THRESHOLD or abs(mean_d) <= sd:

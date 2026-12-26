@@ -32,6 +32,27 @@ from src.serving.state import core
 
 
 @pytest.mark.unit
+def test_position_details_score_raw_stats_and_format_totals():
+    frame = pd.DataFrame(
+        {
+            "receptions": [0.0, 5.0],
+            "fantasy_points": [2.0, 11.0],
+            "fantasy_points_standard": [2.0, 6.0],
+        }
+    )
+    raw = {"ridge": {"receptions": [0, 3]}}
+    totals = {"ridge": {"ppr": [2, 7], "half_ppr": [2, 5.5], "standard": [2, 4]}}
+    details = prediction_frames._details(frame, raw, totals, 1, ["receptions"])
+    metrics = details["target_metrics"]
+    assert metrics["receptions"]["ridge_rmse"] == 1.414
+    assert metrics["receptions"]["ridge_mae"] == 1
+    assert metrics["total"] == {"ridge_rmse": 2.828, "ridge_mae": 2}
+    assert metrics["total_by_format"]["standard"] == {"ridge_rmse": 1.414, "ridge_mae": 1}
+    # An unavailable actual for a reception-dependent format must stay missing.
+    assert "half_ppr" not in metrics["total_by_format"]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("position", ["../attacker", "/tmp/model", "QB/../../other", "qb", ""])
 def test_model_selection_rejects_unregistered_names_before_artifact_lookup(monkeypatch, position):
     def lookup(key):

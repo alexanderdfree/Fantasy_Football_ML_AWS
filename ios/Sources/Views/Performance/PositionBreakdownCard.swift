@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// Per-position model detail: target-by-model MAE grid (with FP equivalents),
+/// Per-position model detail: target-by-model error grid (with FP equivalents),
 /// position-specific feature chips, and the NN architecture summary line.
 struct PositionBreakdownCard: View {
     let details: PositionDetailsResponse
     @Binding var position: Position
+    let metric: MetricKind
     let scoring: ScoringFormat
     let selectedModel: PredictionModel?
 
@@ -16,7 +17,7 @@ struct PositionBreakdownCard: View {
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: FFSpacing.md) {
-                SectionLabel(text: "Per-Position Breakdown")
+                SectionLabel(text: "Per-Position Breakdown · \(metric.label)")
                 PositionPills(selection: posBinding, includeAll: false)
                 if let detail = details[position.rawValue] {
                     content(detail)
@@ -54,7 +55,7 @@ struct PositionBreakdownCard: View {
                     GridRow {
                         Text(target.label).font(.caption).foregroundStyle(FFColor.textPrimary)
                         ForEach(models) { m in
-                            Text(Fmt.targetMae(row?.mae(for: m), targetKey: target.key, unit: row?.unit, scoring: scoring))
+                            Text(Fmt.targetError(row?.value(metric, for: m), targetKey: target.key, unit: row?.unit, scoring: scoring))
                                 .font(.caption).monospacedDigit().foregroundStyle(FFColor.textSecondary)
                                 .gridColumnAlignment(.trailing)
                         }
@@ -65,11 +66,18 @@ struct PositionBreakdownCard: View {
                     GridRow {
                         Text("Total (FP)").font(.caption.weight(.bold)).foregroundStyle(FFColor.textPrimary)
                         ForEach(models) { m in
-                            Text(Fmt.num(total.mae(for: m), 2)).font(.caption.weight(.bold)).monospacedDigit()
+                            Text(Fmt.num(total.value(metric, for: m), 2)).font(.caption.weight(.bold)).monospacedDigit()
                                 .foregroundStyle(FFColor.textPrimary).gridColumnAlignment(.trailing)
                         }
                     }
                 }
+            }
+
+            if detail.targets.contains(where: { target in
+                models.contains { detail.targetMetrics?[target.key]?.value(metric, for: $0) == nil }
+            }) {
+                Text("A dash means \(metric.label) is unavailable for that target.")
+                    .font(.caption2).foregroundStyle(FFColor.textMuted)
             }
 
             if !detail.specificFeatures.isEmpty {

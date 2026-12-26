@@ -102,21 +102,21 @@ class TestTimelineEndpoint:
         assert data["edge_basis"] == "common_rows_per_model"
         assert data["actual_basis"] == ACTUAL_BASIS
         assert data["schema_version"] == 2
+        assert data["metric"] == "rmse"
         assert data["model_labels"]["attn_nn"] == "Attention NN"
         assert isinstance(data["releases"], list)
         weekly = data["weekly"]
         assert weekly, "synthetic cache has weeks 1-7"
         for entry in weekly:
-            assert set(("week", "n", "cohort_n", "source_n", "mae", "edges")).issubset(entry)
+            assert {"week", "n", "cohort_n", "source_n", "rmse", "mae", "edges"} <= entry.keys()
             assert "winner" not in entry
-            for src in (*_MODELS, *_EXPERTS):
-                assert src in entry["mae"]
-            assert "nflcom" not in entry["mae"]
+            for metric in ("rmse", "mae"):
+                assert set(entry[metric]) == {*_MODELS, *_EXPERTS}
         assert data["experts"] == list(_EXPERTS)
         assert "RotoWire" in data["excluded_sources"]["nflcom"]
         assert data["edge_uncertainty"]["method"] == "player_clustered_paired_bootstrap"
         for report in data["summary"]["models"].values():
-            assert {"edge_ci", "edge_verdict"} <= set(report)
+            assert {"rmse", "mae", "edge_ci", "edge_verdict"} <= set(report)
 
     def test_summary_is_consistent_with_weekly(self, client_with_data):
         data = client_with_data.get("/api/timeline").get_json()
@@ -130,17 +130,17 @@ class TestTimelineEndpoint:
 
     def test_scoring_routes_to_format_slice(self, client_with_data):
         # The synthetic cache builds each format at a different multiplier, so
-        # the weekly MAEs must differ across formats (proves the scoring param
+        # the weekly RMSEs must differ across formats (proves the scoring param
         # reaches the cache slot, mirroring the other format-aware endpoints).
         ppr = client_with_data.get("/api/timeline?scoring=ppr").get_json()["weekly"]
         std = client_with_data.get("/api/timeline?scoring=standard").get_json()["weekly"]
         assert any(
-            a["mae"]["ridge"] != b["mae"]["ridge"]
+            a["rmse"]["ridge"] != b["rmse"]["ridge"]
             for a, b in zip(ppr, std, strict=True)
             if a["n"] and b["n"]
         )
 
-    @pytest.mark.parametrize("query", ["group=ALL", "season=invalid"])
+    @pytest.mark.parametrize("query", ["group=ALL", "season=invalid", "metric=mse"])
     def test_invalid_selection(self, client_with_data, query):
         assert client_with_data.get(f"/api/timeline?{query}").status_code == 400
 
@@ -153,6 +153,30 @@ class TestTimelineEndpoint:
         assert payload["group"] == "k" and payload["season"] == 2025
         assert payload["sources"] == [*_MODELS, "espn"]
         assert payload["summary"]["mae"]["ridge"] == 1
+
+    @pytest.mark.parametrize("query", ["", "?metric=rmse", "?metric=mae"])
+    def test_metric_controls_edges_counts_and_intervals(self, client_with_data, monkeypatch, query):
+        # Every player and every week has errors [0, 0, 9] in some order. The
+        # best expert misses by 4, so MAE and RMSE favor opposite directions.
+        data = records(weeks=(1, 2, 3))
+        data["ridge_pred_ppr"] = [23, 14, 14, 14, 23, 14, 14, 14, 23]
+        data[comparison_column("rotowire")] = 18.0
+        data[comparison_column("espn")] = 20.0
+        monkeypatch.setattr(timeline.core, "_get_data", lambda _scoring: (data, {}))
+        payload = client_with_data.get(f"/api/timeline{query}").get_json()
+        metric = "mae" if query == "?metric=mae" else "rmse"
+        assert payload["metric"] == metric
+        assert payload["edge_uncertainty"]["metrics"] == [metric]
+        report = payload["summary"]["models"]["ridge"]
+        assert report["rmse"] == pytest.approx(np.sqrt(27))
+        assert report["mae"] == 3
+        edge = 4 - report[metric]
+        assert report["edge"] == pytest.approx(edge)
+        assert report["edge_ci"] == [round(edge, 4)] * 2
+        assert report["edge_verdict"] == ("model" if metric == "mae" else "experts")
+        assert report["beat_experts"] == (3 if metric == "mae" else 0)
+        for week in payload["weekly"]:
+            assert week["edges"]["ridge"] == pytest.approx(edge)
 
 
 @pytest.mark.parametrize("fmt,expected", [("ppr", 2.0), ("half_ppr", 1.5), ("standard", 1.0)])
@@ -171,9 +195,9 @@ def test_shared_components_for_every_position_and_format(monkeypatch, fmt, expec
     data = records(positions=(pos,))
     payload = evaluate(monkeypatch, data, fmt, group)
     assert payload["summary"]["n"] == 6
-    assert all(
-        payload["summary"]["mae"][model] == (2.0 if pos == "DST" else expected) for model in _MODELS
-    )
+    for metric in ("rmse", "mae"):
+        for model in _MODELS:
+            assert payload["summary"][metric][model] == (2.0 if pos == "DST" else expected)
     assert payload["summary"]["edges"] == dict.fromkeys(_MODELS, 1.0)
 
 
@@ -188,7 +212,8 @@ def test_same_player_ids_for_every_metric_despite_different_source_populations(m
     assert row["n"] == 1 and row["cohort_n"] == 3
     assert row["source_n"]["ridge"] == 3
     assert row["source_n"]["espn"] == row["source_n"]["rotowire"] == 2
-    assert all(row["mae"][model] == 2 for model in _MODELS)
+    for model in _MODELS:
+        assert row["rmse"][model] == row["mae"][model] == 2
     assert row["edges"] == dict.fromkeys(_MODELS, 1.0)
 
 
@@ -248,7 +273,10 @@ def test_missing_component_never_falls_back_to_full_actuals(monkeypatch, missing
         data["actual_fumbles_lost"] = missing
     payload = evaluate(monkeypatch, data)
     assert payload["summary"]["reason"] == "shared_actual_components_missing"
-    assert all(w["n"] == 0 and all(v is None for v in w["mae"].values()) for w in payload["weekly"])
+    for week in payload["weekly"]:
+        assert week["n"] == 0
+        for key in ("rmse", "mae", "edges"):
+            assert all(v is None for v in week[key].values())
     assert payload["summary"]["models"]["ridge"]["evaluated_weeks"] == 0
 
 
@@ -310,8 +338,9 @@ def test_alternating_winners_never_create_an_oracle_model_record(monkeypatch):
     assert "champion" not in summary and "best_mae" not in summary
     for model in ("ridge", "nn"):
         assert summary["models"][model] == {
+            "rmse": pytest.approx(np.sqrt(8)),
             "mae": 2.0,
-            "edge": 0.0,
+            "edge": pytest.approx(2.0 - np.sqrt(8)),
             # One player cannot support a clustered interval.
             "edge_ci": None,
             "edge_verdict": None,
@@ -321,11 +350,13 @@ def test_alternating_winners_never_create_an_oracle_model_record(monkeypatch):
     assert max(model["beat_experts"] for model in summary["models"].values()) == 1
 
 
-def test_season_mae_pools_player_errors_instead_of_averaging_week_means(monkeypatch):
+def test_season_errors_pool_player_weeks_instead_of_averaging_week_means(monkeypatch):
     data = records()
     data = data[(data.week == 2) | (data.player_id == "WR-0")].copy()
     data["ridge_pred_ppr"] = np.where(data.week == 1, 24.0, 15.0)
-    assert evaluate(monkeypatch, data)["summary"]["mae"]["ridge"] == 3.25
+    summary = evaluate(monkeypatch, data)["summary"]
+    assert summary["rmse"]["ridge"] == pytest.approx(np.sqrt(103 / 4))
+    assert summary["mae"]["ridge"] == 3.25
 
 
 def test_seasons_and_postseason_never_share_a_week(monkeypatch):
@@ -364,8 +395,12 @@ class TestReleaseChangelog:
             # date must parse ISO and family must key into the model hues.
             datetime.date.fromisoformat(e["date"])
             assert e["family"] in timeline.MODEL_LABELS
-            assert isinstance(e["mae"], int | float)
-            assert e.get("prev_mae") is None or isinstance(e["prev_mae"], int | float)
+            assert set(e).intersection(timeline.METRICS)
+            for metric in timeline.METRICS:
+                if metric in e:
+                    assert isinstance(e[metric], int | float)
+                previous = e.get(f"prev_{metric}")
+                assert previous is None or isinstance(previous, int | float)
 
     def test_loader_sorts_newest_first_and_drops_malformed(self, tmp_path, monkeypatch):
         bad = [
@@ -386,7 +421,7 @@ class TestReleaseChangelog:
                 "model": "Attn",
                 "title": "c",
                 "summary": "d",
-                "mae": 4.5,
+                "rmse": 6.5,
             },
         ]
         p = tmp_path / "release_changelog.json"
@@ -394,6 +429,7 @@ class TestReleaseChangelog:
         monkeypatch.setattr(timeline, "_RELEASE_CHANGELOG_PATH", str(p))
         out = timeline.load_release_changelog()
         assert [e["version"] for e in out] == ["v2", "v1"]
+        assert "rmse" not in out[1] and "mae" not in out[0]
 
     def test_missing_file_degrades_to_empty(self, tmp_path, monkeypatch):
         monkeypatch.setattr(timeline, "_RELEASE_CHANGELOG_PATH", str(tmp_path / "absent.json"))
@@ -419,6 +455,6 @@ def test_development_season_is_labelled(monkeypatch):
     assert "development-season backtest" in payload["evaluation_season_note"]
     assert "closing betting lines" in payload["information_set_note"]
     assert "no_verdict_cohorts" not in payload["edge_uncertainty"]
-    assert "MAE alone" in payload["edge_uncertainty"]["winner_rule"]
+    assert "RMSE edge" in payload["edge_uncertainty"]["winner_rule"]
     older = evaluate(monkeypatch, records().assign(season=2019))
     assert older["evaluation_season_note"] is None

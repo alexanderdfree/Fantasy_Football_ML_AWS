@@ -92,8 +92,12 @@ def run_weekly_simulation(
     }
 
 
-def plot_weekly_accuracy(sim_results: dict, position: str, save_path: str) -> None:
-    """Two-panel figure: weekly MAE and top-12 hit rate."""
+def plot_weekly_accuracy(
+    sim_results: dict, position: str, save_path: str, *, metric: str = "rmse"
+) -> None:
+    """Plot weekly prediction error and top-12 hit rate."""
+    if metric not in ("rmse", "mae"):
+        raise ValueError("metric must be 'rmse' or 'mae'")
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 
     seasons = {
@@ -107,11 +111,11 @@ def plot_weekly_accuracy(sim_results: dict, position: str, save_path: str) -> No
 
     for model_name, weekly in sim_results["weekly_metrics"].items():
         weeks = week_labels(weekly)
-        maes = [w["mae"] for w in weekly]
-        ax1.plot(weeks, maes, label=model_name, marker="o", markersize=3)
+        errors = [w[metric] for w in weekly]
+        ax1.plot(weeks, errors, label=model_name, marker="o", markersize=3)
     ax1.set_xlabel("Week")
-    ax1.set_ylabel("MAE")
-    ax1.set_title(f"{position} Weekly MAE by Model")
+    ax1.set_ylabel(metric.upper())
+    ax1.set_title(f"{position} Weekly {metric.upper()} by Model")
     ax1.legend()
 
     for model_name, weekly in sim_results["weekly_ranking"].items():

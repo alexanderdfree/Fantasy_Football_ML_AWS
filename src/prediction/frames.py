@@ -91,30 +91,37 @@ def prepare_position_frame(position, train, val, test, spec, *, fitted_state=Non
     return train, val, test, columns
 
 
+def _model_errors(actual, predictions, key):
+    """Score raw predictions before the snapshot rounds individual values."""
+    actual = np.asarray(actual, dtype=float)
+    scores = {}
+    for family, values in predictions.items():
+        if key not in values:
+            continue
+        residual = np.asarray(values[key], dtype=float) - actual
+        residual = residual[np.isfinite(residual)]
+        if residual.size:
+            scores[f"{family}_rmse"] = round(float(np.sqrt(np.mean(residual**2))), 3)
+            scores[f"{family}_mae"] = round(float(np.mean(np.abs(residual))), 3)
+    return scores
+
+
 def _details(frame, raw, totals, feature_count, targets):
     target_metrics = {}
     for target in targets:
         if target in frame:
-            actual = frame[target].to_numpy()
             target_metrics[target] = {
-                **{
-                    f"{family}_mae": round(float(np.mean(np.abs(predictions[target] - actual))), 3)
-                    for family, predictions in raw.items()
-                    if target in predictions
-                },
+                **_model_errors(frame[target], raw, target),
                 "unit": TARGET_UNITS.get(target, ""),
             }
     total_metrics = {}
     for scoring in SCORING_FORMATS:
         column = _actual_col(scoring)
-        if column not in frame:
+        if column not in frame and "receptions" not in targets:
+            # Only positions without a reception term are format invariant.
             column = "fantasy_points"
         if column in frame:
-            actual = frame[column].to_numpy()
-            total_metrics[scoring] = {
-                f"{family}_mae": round(float(np.mean(np.abs(predictions[scoring] - actual))), 3)
-                for family, predictions in totals.items()
-            }
+            total_metrics[scoring] = _model_errors(frame[column], totals, scoring)
     target_metrics["total"] = total_metrics.get("ppr", {})
     target_metrics["total_by_format"] = total_metrics
     return {

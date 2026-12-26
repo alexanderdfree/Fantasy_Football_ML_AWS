@@ -145,8 +145,12 @@ def _run(tmp_path, **kw):
     return mod.main(**defaults)
 
 
-def test_experts_each_same_sample_and_significance(tmp_path) -> None:
+def test_experts_each_same_sample_and_significance(tmp_path, capsys) -> None:
     result = _run(tmp_path, positions=("QB", "DST"))
+    qb_rows = [
+        line.split() for line in capsys.readouterr().out.splitlines() if line.startswith("QB ")
+    ]
+    assert [row[2] for row in qb_rows[:2]] == ["RMSE", "MAE"]
 
     assert set(result["experts"]) == {"sleeper", "fftoday", "espn"}
     assert result["experts"]["espn"]["positions"]["DST"]["n_matched"] == 8
@@ -165,11 +169,14 @@ def test_experts_each_same_sample_and_significance(tmp_path) -> None:
         assert block["model_col"] == "pred_attn_nn_total"
         for side in ("model", "expert"):
             assert set(block[side]) >= {"mae", "rmse", "r2", "top_k_hit_rate", "spearman"}
-        assert set(block["delta_mae"]) == {"value", "ci_lo", "ci_hi"}
-        assert set(block["dm_mae"]) >= {"dm_stat", "p_value", "favored"}
-        assert "bootstrap_rmse" in block and "wilcoxon_abs_error" in block
-        # delta = model - expert; sign agrees with the raw MAE difference.
-        assert (block["delta_mae"]["value"] < 0) == (block["model"]["mae"] < block["expert"]["mae"])
+        assert "wilcoxon_abs_error" in block
+        for metric in ("rmse", "mae"):
+            assert set(block[f"delta_{metric}"]) == {"value", "ci_lo", "ci_hi"}
+            assert set(block[f"dm_{metric}"]) >= {"dm_stat", "p_value", "favored"}
+            assert block[f"bootstrap_{metric}"]["metric"] == metric
+            assert block[f"delta_{metric}"]["value"] == pytest.approx(
+                block["model"][metric] - block["expert"][metric]
+            )
 
 
 def test_sleeper_skips_kicker(tmp_path) -> None:

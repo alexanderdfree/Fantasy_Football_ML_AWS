@@ -14,6 +14,7 @@ from src.artifacts import snapshot_runtime, upcoming_transfer
 from src.contracts.api import MODEL_SOURCES, POSITIONS, SCORING_FORMATS
 
 FILENAME = "season_accuracy_2026.json"
+EXPERTS = ("espn", "sleeper", "nflcom")
 _MAX_BYTES = 4 * 1024 * 1024
 _REFRESH_SECONDS = 60
 _STATUSES = {
@@ -36,18 +37,41 @@ def _validate_counts(row):
         raise ValueError("Invalid tracker coverage")
 
 
-def _validate_stats(groups):
+def _validate_errors(values, n):
+    for key in ("rmse", "mae", "bias"):
+        value = values[key]
+        if n == 0 and value is None:
+            continue
+        if (
+            n == 0
+            or type(value) not in (float, int)
+            or not math.isfinite(value)
+            or (key != "bias" and value < 0)
+        ):
+            raise ValueError("Invalid tracker metric")
+
+
+def _validate_experts(row, experts, position=None):
+    if ("experts" in row) != bool(experts):
+        raise ValueError("Partial tracker expert data")
+    for source in experts:
+        stats = row["experts"][source]
+        _validate_counts(stats)
+        if stats["projected"] > row["projected"] or (
+            stats["projected"] and (source == "nflcom" or position in ("K", "DST"))
+        ):
+            raise ValueError("Invalid tracker expert coverage")
+        if position:
+            _validate_errors(stats, stats["n"])
+
+
+def _validate_stats(groups, experts):
     for position in ("ALL", *POSITIONS):
         row = groups[position]
         _validate_counts(row)
         for model in MODEL_SOURCES:
-            values = row["models"][model]
-            for key in ("mae", "rmse", "bias"):
-                value = values[key]
-                if row["n"] == 0 and value is None:
-                    continue
-                if row["n"] == 0 or type(value) not in (float, int) or not math.isfinite(value):
-                    raise ValueError("Invalid tracker metric")
+            _validate_errors(row["models"][model], row["n"])
+        _validate_experts(row, experts, position)
     _check_totals(groups["ALL"], [groups[p] for p in POSITIONS])
 
 
@@ -55,6 +79,9 @@ def _check_totals(total, parts):
     for key in ("n", "projected"):
         if total[key] != sum(part[key] for part in parts):
             raise ValueError("Inconsistent tracker totals")
+    if "experts" in total:
+        for source in EXPERTS:
+            _check_totals(total["experts"][source], [part["experts"][source] for part in parts])
 
 
 def _utc(value):
@@ -101,6 +128,8 @@ def decode_report(body: bytes) -> dict:
         data = json.loads(body)
         timestamp = data["ppr"]["as_of"]
         _utc(timestamp)
+        # Rolling deployment can still serve an entirely model-only v1 report.
+        experts = EXPERTS if "experts" in data["ppr"]["summary"]["ALL"] else ()
         coverage = None
         for scoring in SCORING_FORMATS:
             report = data[scoring]
@@ -112,7 +141,7 @@ def decode_report(body: bytes) -> dict:
                 or not report["weeks"]
             ):
                 raise ValueError("Incompatible season tracker")
-            _validate_stats(report["summary"])
+            _validate_stats(report["summary"], experts)
             counts = {}
             games = {}
             for week in report["weeks"]:
@@ -123,14 +152,19 @@ def decode_report(body: bytes) -> dict:
                     raise ValueError("Invalid tracker games")
                 for game in week["games"]:
                     _validate_game(game)
+                    _validate_experts(game, experts)
                     if game["game_id"] in games:
                         raise ValueError("Duplicate tracker game")
                     games[game["game_id"]] = (number, game)
-                _validate_stats(week["by_position"])
+                _validate_stats(week["by_position"], experts)
                 _check_totals(week["by_position"]["ALL"], week["games"])
                 counts[number] = tuple(
-                    (week["by_position"][p]["n"], week["by_position"][p]["projected"])
+                    (row["n"], row["projected"])
                     for p in POSITIONS
+                    for row in (
+                        week["by_position"][p],
+                        *(week["by_position"][p]["experts"][source] for source in experts),
+                    )
                 )
             for pos in POSITIONS:
                 _check_totals(

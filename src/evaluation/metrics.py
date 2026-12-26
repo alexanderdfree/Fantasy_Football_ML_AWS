@@ -50,8 +50,8 @@ def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
     y_true, y_pred = metric_arrays(y_true, y_pred)
     r2 = r2_score(y_true, y_pred) if y_true.size >= 2 else float("nan")
     return {
-        "mae": mean_absolute_error(y_true, y_pred),
         "rmse": root_mean_squared_error(y_true, y_pred),
+        "mae": mean_absolute_error(y_true, y_pred),
         "r2": r2,
     }
 
@@ -65,14 +65,14 @@ def available_models(df: pd.DataFrame, models: dict[str, str] | None = None) -> 
 def per_model_metrics(
     df: pd.DataFrame, models: dict[str, str] | None = None, actual: str = ACTUAL
 ) -> dict[str, dict[str, float]]:
-    """MAE / signed bias / RMSE / n for each model on ``df``.
+    """RMSE / MAE / signed bias / n for each model on ``df``.
 
     Bias = mean(pred - actual): positive means over-prediction.
     """
     models = models or available_models(df)
     if len(df) == 0:
         return {
-            name: {"mae": float("nan"), "bias": float("nan"), "rmse": float("nan"), "n": 0}
+            name: {"rmse": float("nan"), "mae": float("nan"), "bias": float("nan"), "n": 0}
             for name in models
         }
     y = df[actual].to_numpy(dtype=float)
@@ -81,9 +81,9 @@ def per_model_metrics(
         p = df[col].to_numpy(dtype=float)
         m = compute_metrics(y, p)
         out[name] = {
+            "rmse": m["rmse"],
             "mae": m["mae"],
             "bias": float(np.mean(p - y)),
-            "rmse": m["rmse"],
             "n": int(len(df)),
         }
     return out
@@ -96,7 +96,7 @@ def bucket_model_table(
     *,
     actual: str = ACTUAL,
 ) -> pd.DataFrame:
-    """Uniform per-model MAE/RMSE/bias/n by bucket plus dMAE vs global."""
+    """Per-model RMSE/MAE/bias/n by bucket plus error deltas vs global."""
     models = models or prediction_columns(df)
     global_metrics = per_model_metrics(df, models, actual)
     out = []
@@ -108,9 +108,10 @@ def bucket_model_table(
                     "model": name,
                     "bucket": str(bucket),
                     "n": int(m["n"]),
+                    "rmse": m["rmse"],
+                    "drmse": m["rmse"] - global_metrics[name]["rmse"],
                     "mae": m["mae"],
                     "dmae": m["mae"] - global_metrics[name]["mae"],
-                    "rmse": m["rmse"],
                     "bias": m["bias"],
                 }
             )
@@ -128,12 +129,17 @@ def bias_corrected_mae(
     return tmp.groupby(group_col, observed=True)["_abs_centered"].mean()
 
 
-def best_model(df: pd.DataFrame, models: dict[str, str] | None = None) -> tuple[str | None, float]:
-    """Lowest-overall-MAE model present on ``df``."""
+def best_model(
+    df: pd.DataFrame, models: dict[str, str] | None = None, *, metric: str = "rmse"
+) -> tuple[str | None, float]:
+    """Return the model and score with lowest overall RMSE (or explicit MAE)."""
+    if metric not in ("rmse", "mae"):
+        raise ValueError("metric must be 'rmse' or 'mae'")
     models = models or available_models(df)
-    best_name, best_mae = None, float("inf")
+    best_name, best_score = None, float("inf")
     for name, col in models.items():
-        mae = (df[col] - df[ACTUAL]).abs().mean()
-        if mae < best_mae:
-            best_name, best_mae = name, mae
-    return best_name, (best_mae if best_name is not None else float("nan"))
+        error = df[col] - df[ACTUAL]
+        score = np.sqrt(error.pow(2).mean()) if metric == "rmse" else error.abs().mean()
+        if score < best_score:
+            best_name, best_score = name, score
+    return best_name, (best_score if best_name is not None else float("nan"))

@@ -5,10 +5,13 @@ printing, git-hash capture, and history append.
 
 import datetime
 import json
+import math
 import os
 import subprocess
 
 from src.contracts.api import MODEL_SOURCES
+
+_MODEL_LABELS = {"ridge": "Ridge", "nn": "NN", "attn_nn": "Attn", "lgbm": "LGBM"}
 
 
 def utc_now_iso() -> str:
@@ -94,9 +97,10 @@ def model_selection(result: dict, model: str):
 
 def _scores(metrics: dict) -> dict:
     # Dry runs and historical records can lack RMSE. Preserve missingness.
-    scores = {"mae": round(metrics["mae"], 3), "r2": round(metrics["r2"], 3)}
-    if metrics.get("rmse") is not None:
+    scores = {}
+    if metrics.get("rmse") is not None and math.isfinite(metrics["rmse"]):
         scores["rmse"] = round(metrics["rmse"], 3)
+    scores.update(mae=round(metrics["mae"], 3), r2=round(metrics["r2"], 3))
     return scores
 
 
@@ -154,11 +158,14 @@ def summarize_pipeline_result(position: str, result: dict) -> dict:
     (src/batch/benchmark.py with parsed benchmark_metrics.json) — the nested shape
     is identical.
     """
-    summary = {
-        "position": position,
-        "nn_wins_mae": result["nn_metrics"]["total"]["mae"]
-        < result["ridge_metrics"]["total"]["mae"],
-    }
+    summary = {"position": position}
+    nn, ridge = result["nn_metrics"]["total"], result["ridge_metrics"]["total"]
+    for metric in ("rmse", "mae"):
+        if all(
+            scores.get(metric) is not None and math.isfinite(scores[metric])
+            for scores in (nn, ridge)
+        ):
+            summary[f"nn_wins_{metric}"] = bool(nn[metric] < ridge[metric])
     for model in MODEL_SOURCES:
         selection = model_selection(result, model)
         if selection is not None:
@@ -171,10 +178,11 @@ def summarize_pipeline_result(position: str, result: dict) -> dict:
         summary[f"{model}_per_target"] = _per_target(metrics)
         summary[f"{model}_top12"] = _top12_value(result, f"{model}_ranking")
     if "cv_metrics" in result:
-        for model in ("ridge", "nn"):
-            total = result["cv_metrics"][model]["total"]
-            for stat in ("mae_mean", "mae_std"):
-                summary[f"cv_{model}_{stat}"] = round(total[stat], 3)
+        for model, model_metrics in result["cv_metrics"].items():
+            total = model_metrics["total"]
+            for stat in ("rmse_mean", "rmse_std", "mae_mean", "mae_std"):
+                if total.get(stat) is not None:
+                    summary[f"cv_{model}_{stat}"] = round(total[stat], 3)
         summary["best_cv_alphas"] = result["best_cv_alphas"]
     # EC2 path: src/batch/train.py writes these into benchmark_metrics.json so the
     # row appended by src/batch/benchmark.py --download-only carries timing. Local
@@ -205,48 +213,65 @@ def summarize_pipeline_result(position: str, result: dict) -> dict:
 
 def print_comparison_table(summaries: list, *, header: str, show_time: bool = True) -> None:
     """Print comparisons using one column order across positions and metrics."""
-    labels = {"ridge": "Ridge", "nn": "NN", "attn_nn": "Attn", "lgbm": "LGBM"}
     models = [
         key
         for key in MODEL_SOURCES
-        if key in ("ridge", "nn") or any(f"{key}_mae" in row for row in summaries)
+        if key in ("ridge", "nn")
+        or any(f"{key}_rmse" in row or f"{key}_mae" in row for row in summaries)
     ]
-    headings = "".join(f" {'Attn NN' if key == 'attn_nn' else labels[key]:>9}" for key in models)
+    headings = "".join(
+        f" {'Attn NN' if key == 'attn_nn' else _MODEL_LABELS[key]:>9}" for key in models
+    )
     headings += f" {'Best':>9}"
 
     def score_cells(values, metric):
-        available = {key: val for key, val in values.items() if isinstance(val, (int, float))}
-        choose = min if metric == "mae" else max
-        best = labels[choose(available, key=available.get)] if available else "—"
-        # A missing Top-12 observation is distinct from a measured zero.
-        missing = "—" if metric == "top12" else "nan"
+        available = {
+            key: val
+            for key, val in values.items()
+            if isinstance(val, (int, float)) and math.isfinite(val)
+        }
+        choose = min if metric in ("rmse", "mae") else max
+        best = _MODEL_LABELS[choose(available, key=available.get)] if available else "—"
         cells = "".join(
-            f" {available[key]:>9.3f}" if key in available else f" {missing:>9}" for key in models
+            f" {available[key]:>9.3f}" if key in available else f" {'—':>9}" for key in models
         )
         return f"{cells} {best:>9}"
 
     hdr = f"{'Pos':<5}{headings}"
-    if show_time:
-        hdr += f" {'Time':>8}"
-    width = len(hdr)
+    has_rmse = any(f"{key}_rmse" in row for row in summaries for key in models)
+    primary = "rmse" if has_rmse else "mae"
+    time_hdr = f" {'Time':>8}" if show_time else ""
+    width = len(hdr + time_hdr)
     print(f"\n{'=' * width}")
     print(header)
     print("=" * width)
-    for metric, title in (("mae", hdr), ("r2", "R-squared"), ("top12", "Top-12 Hit Rate")):
-        if metric != "mae":
-            print()
-        print(title)
+    for metric, title in (
+        ("rmse", "RMSE"),
+        ("mae", "MAE"),
+        ("r2", "R-squared"),
+        ("top12", "Top-12 Hit Rate"),
+    ):
+        if metric == "rmse" and not has_rmse:
+            continue
+        print(f"\n{title}")
+        print(hdr + time_hdr if metric == primary else hdr)
         print("-" * width)
         for row in summaries:
             values = {key: row.get(f"{key}_{metric}") for key in models}
             line = f"{row['position']:<5}{score_cells(values, metric)}"
-            if show_time and metric == "mae":
+            if show_time and metric == primary:
                 line += f" {row.get('elapsed_sec', 0):>7.0f}s"
             print(line)
         print("=" * width)
 
     pt_hdr = f"  {'Target':<20}{headings}"
-    for metric, title in (("mae", "Per-Target MAE"), ("r2", "Per-Target R²")):
+    for metric, title in (
+        ("rmse", "Per-Target RMSE"),
+        ("mae", "Per-Target MAE"),
+        ("r2", "Per-Target R²"),
+    ):
+        if metric == "rmse" and not has_rmse:
+            continue
         print(f"\n{title}")
         print("=" * len(pt_hdr))
         for row in summaries:
@@ -255,36 +280,45 @@ def print_comparison_table(summaries: list, *, header: str, show_time: bool = Tr
             print("  " + "-" * (len(pt_hdr) - 2))
             for target in row.get("nn_per_target", row.get("ridge_per_target", {})):
                 values = {
-                    key: row[f"{key}_per_target"][target][metric]
+                    key: row[f"{key}_per_target"][target].get(metric)
                     for key in models
                     if target in row.get(f"{key}_per_target", {})
                 }
                 print(f"  {target:<20}{score_cells(values, metric)}")
         print("=" * len(pt_hdr))
 
-    if any("cv_ridge_mae_mean" in row for row in summaries):
-        print(f"\n{'=' * 72}")
-        print("Cross-Validation Metrics (mean +/- std across 4 folds)")
-        print("=" * 72)
-        print(f"{'Pos':<5} {'Ridge MAE':>20} {'NN MAE':>20} {'Best Alphas':>18}")
-        print("-" * 66)
-        for s in summaries:
-            if "cv_ridge_mae_mean" in s:
-                # Per-target alphas -> compact distinct-value summary (the column
-                # used to format a single scalar, which broke after the
-                # per-target rename).
-                alphas = s.get("best_cv_alphas", {})
-                if isinstance(alphas, dict) and alphas:
-                    alpha_str = ",".join(f"{a:g}" for a in sorted(set(alphas.values())))
-                else:
-                    alpha_str = str(alphas)
-                print(
-                    f"{s['position']:<5} "
-                    f"{s['cv_ridge_mae_mean']:>8.3f} +/- {s['cv_ridge_mae_std']:<6.3f} "
-                    f"{s['cv_nn_mae_mean']:>8.3f} +/- {s['cv_nn_mae_std']:<6.3f} "
-                    f"{alpha_str:>16}"
-                )
-        print("=" * 72)
+    def cv_cell(row, model, metric):
+        mean, std = row.get(f"cv_{model}_{metric}_mean"), row.get(f"cv_{model}_{metric}_std")
+        return (
+            f"{mean:>8.3f} +/- {std:<6.3f}"
+            if mean is not None and std is not None
+            else f"{'—':>19}"
+        )
+
+    for metric in ("rmse", "mae"):
+        cv_models = [
+            m for m in MODEL_SOURCES if any(f"cv_{m}_{metric}_mean" in row for row in summaries)
+        ]
+        if not cv_models:
+            continue
+        rows = [row for row in summaries if any(f"cv_{m}_{metric}_mean" in row for m in cv_models)]
+        cols = " ".join(f"{_MODEL_LABELS[m] + ' ' + metric.upper():>19}" for m in cv_models)
+        cv_header = f"{'Pos':<5} {cols} {'Best Alphas':>18}"
+        print(f"\n{'=' * len(cv_header)}")
+        print("Cross-Validation Metrics (mean +/- std across folds)")
+        print("=" * len(cv_header))
+        print(cv_header)
+        print("-" * len(cv_header))
+        for s in rows:
+            # Keep per-target alphas compact by showing distinct values.
+            alphas = s.get("best_cv_alphas", {})
+            if isinstance(alphas, dict) and alphas:
+                alpha_str = ",".join(f"{a:g}" for a in sorted(set(alphas.values())))
+            else:
+                alpha_str = str(alphas)
+            cells = " ".join(cv_cell(s, m, metric) for m in cv_models)
+            print(f"{s['position']:<5} {cells} {alpha_str:>18}")
+        print("=" * len(cv_header))
 
 
 def print_history_comparison(
@@ -299,7 +333,7 @@ def print_history_comparison(
     Reads every ``*.json`` file at the top level of ``history_dir`` (so any
     ``ablations/`` subdir is naturally excluded), filters to entries that
     recorded each position, and prints one table per position with timestamp,
-    git hash, note, and MAE/top-12 columns. Filenames are ISO-timestamp-
+    git hash, note, and RMSE/MAE/top-12 columns. Filenames are ISO-timestamp-
     prefixed, so lexical sort orders display chronologically.
 
     ``exclude_path`` (typically the value returned by ``append_to_history``)
@@ -347,26 +381,19 @@ def print_history_comparison(
                     break
         rows = rows[-last_n:]
 
-        hdr = (
-            f"{'Date':<11} {'Hash':<9} {'Note':<40} "
-            f"{'Ridge':>7} {'NN':>7} {'Attn':>7} {'LGBM':>7} {'Top12':>7}"
-        )
+        hdr = f"{'Date':<11} {'Hash':<9} {'Note':<40}"
+        hdr += "".join(f" {_MODEL_LABELS[key] + ' RMSE/MAE':>16}" for key in MODEL_SOURCES)
+        hdr += f" {'Top12':>7}"
         print(f"\n{'=' * len(hdr)}")
         print(f"{pos} history (last {len(rows)} runs + this run)")
         print("=" * len(hdr))
         print(hdr)
         print("-" * len(hdr))
+        rows.append(("> NEW", "", "(this run)", new))
         for date, h, note, s in rows:
-            print(
-                f"{date:<11} {h:<9} {note:<40} "
-                f"{_fmt(s.get('ridge_mae')):>7} {_fmt(s.get('nn_mae')):>7} "
-                f"{_fmt(s.get('attn_nn_mae')):>7} {_fmt(s.get('lgbm_mae')):>7} "
-                f"{_fmt(s.get('nn_top12')):>7}"
+            scores = "".join(
+                f" {_fmt(s.get(f'{key}_rmse')):>8}/{_fmt(s.get(f'{key}_mae')):>7}"
+                for key in MODEL_SOURCES
             )
-        print(
-            f"{'> NEW':<11} {'':<9} {'(this run)':<40} "
-            f"{_fmt(new.get('ridge_mae')):>7} {_fmt(new.get('nn_mae')):>7} "
-            f"{_fmt(new.get('attn_nn_mae')):>7} {_fmt(new.get('lgbm_mae')):>7} "
-            f"{_fmt(new.get('nn_top12')):>7}"
-        )
+            print(f"{date:<11} {h:<9} {note:<40}{scores} {_fmt(s.get('nn_top12')):>7}")
         print("=" * len(hdr))

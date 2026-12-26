@@ -5,14 +5,14 @@
  * One /api/comparison fetch (mirroring the vanilla comparisonLoaded flag); the
  * metric toggle re-renders from the cached payload. A row names a winner only
  * when the server's paired bootstrap interval for the served model minus the
- * best expert excludes zero under both MAE and RMSE; otherwise it reads "≈ tie",
+ * best expert excludes zero under both RMSE and MAE; otherwise it reads "≈ tie",
  * and a snapshot without a served-model block gets no verdict at all. Sources
  * that are graded nowhere (NFL.com offense) are omitted from the tables. */
 import { useState } from "react";
 import { useJSON } from "../hooks/useJSON.js";
 import { contract } from "../api-contract.js";
 import { SOURCE_LABELS } from "../lib/predictionFilters.js";
-import { PillGroup } from "../components/common.jsx";
+import { DEFAULT_ERROR_METRIC, ERROR_METRICS, PillGroup } from "../components/common.jsx";
 
 const COMPARISON_POSITIONS = contract.positions;
 // Our four model architectures, then the archived expert sources. Keys match the
@@ -23,14 +23,13 @@ const COMPARISON_SOURCES = [...contract.model_sources, ...contract.expert_source
     .map(key => ({ key, label: SOURCE_LABELS[key] || key }));
 const EXPERT_KEYS = new Set(contract.expert_sources);
 const COMPARISON_METRIC_HINTS = {
-    mae: "Mean absolute error — lower is better; it favors median-like forecasts",
-    rmse: "Root mean squared error — lower is better; it rewards accurate expected points",
+    rmse: "Root mean squared error gives larger misses more weight. Lower is better.",
+    mae: "Mean absolute error gives each point of error the same weight. Lower is better.",
     r2: "R² (coefficient of determination) — higher is better",
     bias: "Mean of prediction − actual — positive over-predicts; not ranked",
 };
 const METRIC_OPTIONS = [
-    { value: "mae", label: "MAE" },
-    { value: "rmse", label: "RMSE" },
+    ...ERROR_METRICS,
     { value: "r2", label: "R²" },
     { value: "bias", label: "Bias" },
 ];
@@ -120,7 +119,7 @@ function ComparisonTableHead({ firstLabel, sources }) {
 }
 
 /* One row per position. A cell is highlighted only when the served model's paired
- * interval excludes zero under both MAE and RMSE: the served model's own cell when
+ * interval excludes zero under both RMSE and MAE: the served model's own cell when
  * the models win, the best expert's cell when the experts win. A statistical tie
  * highlights nothing, and tables of hindsight cohorts (``noVerdict``) carry no
  * verdict line at all. Missing cells render an em dash. */
@@ -218,7 +217,7 @@ function gradedSources(data) {
 }
 
 /* Port of quartileBiasCell: signed value, background tinted by magnitude (red =
- * over-, blue = under-prediction); MAE + n on hover. Empty when the source has
+ * over-, blue = under-prediction); errors + n on hover. Empty when the source has
  * no rows in the bin. ~6 pts saturates the tint. */
 function QuartileBiasCell({ cell }) {
     if (!cell || cell.bias === null || cell.bias === undefined || Number.isNaN(cell.bias)) {
@@ -231,7 +230,9 @@ function QuartileBiasCell({ cell }) {
     const alpha = (0.08 + 0.42 * mag).toFixed(3);
     const rgb = bias >= 0 ? "220,38,38" : "37,99,235";
     const style = dir === "even" ? undefined : { background: `rgba(${rgb},${alpha})` };
-    const title = `bias ${sign}${bias.toFixed(2)} pts (${dir}-predicts) · MAE ${cell.mae.toFixed(2)} · n=${cell.n}`;
+    const errors = ERROR_METRICS.filter(({ value }) => cell[value] != null)
+        .map(({ value, label }) => `${label} ${cell[value].toFixed(2)}`);
+    const title = [`bias ${sign}${bias.toFixed(2)} pts (${dir}-predicts)`, ...errors, `n=${cell.n}`].join(" · ");
     return (
         <td className="comparison-num" style={style} title={title}>
             {sign}{bias.toFixed(2)}
@@ -241,7 +242,7 @@ function QuartileBiasCell({ cell }) {
 
 export function ComparisonView({ activateView }) {
     const { data, error } = useJSON("/api/comparison", comparisonCache);
-    const [metric, setMetric] = useState("mae");
+    const [metric, setMetric] = useState(DEFAULT_ERROR_METRIC);
     const [quartilePos, setQuartilePos] = useState("QB");
 
     const sources = gradedSources(data);
@@ -351,9 +352,9 @@ export function ComparisonView({ activateView }) {
                         source's <strong>signed bias</strong>, mean(prediction − actual), in that quartile:{" "}
                         <span style={{ color: "#dc2626", fontWeight: 600 }}>red over-predicts (+)</span>,{" "}
                         <span style={{ color: "#2563eb", fontWeight: 600 }}>blue under-predicts (−)</span>. This exposes
-                        patterns hidden by the overall MAE. Selecting high-scoring weeks after the fact naturally
+                        patterns hidden by the overall error. Selecting high-scoring weeks after the fact naturally
                         produces negative bias, even for sensible forecasts; it is not a target for raising every
-                        projection. Hover a cell for its MAE and sample size.
+                        projection. Hover a cell for its available error metrics and sample size.
                     </div>
                     <div className="quartile-controls">
                         <span className="comparison-metric-label">Position</span>
@@ -396,8 +397,8 @@ export function ComparisonView({ activateView }) {
                         <ul className="comparison-note-list">
                             {data.quartile_bias_meta?.seasons?.length > 0 && <li><strong>Evaluation seasons.</strong> {data.quartile_bias_meta.seasons.join(", ")}.{data.evaluation_season_note ? ` ${data.evaluation_season_note}` : ""}</li>}
                             <li><strong>Scoring.</strong> {data.scoring}. {["shared_projected_components_v1", "shared_projected_components_v2"].includes(data.actual_basis) ? "Predictions and regular-season actuals include only the shared projected components listed above. These component scores differ from full fantasy totals." : "Refer to the response's actual basis above."}</li>
-                            <li><strong>Our models.</strong> {modelLine}MAE/RMSE/R² are on weekly shared-component point totals. {data.served_model ? `The verdict compares the best expert with the model that Upcoming projections uses first for that position (${COMPARISON_POSITIONS.map((pos) => `${pos}: ${SOURCE_LABELS[data.served_model[pos]] || data.served_model[pos] || "—"}`).join(", ")}). If that model has no graded forecasts, the row identifies the next eligible model. ` : "This snapshot predates the served-model verdict, so its rows carry no verdict. "}{data.uncertainty_meta?.winner_rule || "A row names a winner only when the 95% interval for the served model minus the best expert excludes zero under both MAE and RMSE. Otherwise it reads “≈ tie”."}{data.uncertainty_meta ? ` Intervals resample whole players (${data.uncertainty_meta.replicates} paired draws).` : ""} Season-leader and expert-reference tables carry no verdict because their rows are selected on outcomes or on a graded expert’s own forecasts.</li>
-                            <li><strong>Metrics.</strong> MAE rewards median-like forecasts on these right-skewed points; RMSE rewards accurate expected points, which is what published projections estimate. Bias is shown for context and never ranked.</li>
+                            <li><strong>Our models.</strong> {modelLine}RMSE/MAE/R² are on weekly shared-component point totals. {data.served_model ? `The verdict compares the best expert with the model that Upcoming projections uses first for that position (${COMPARISON_POSITIONS.map((pos) => `${pos}: ${SOURCE_LABELS[data.served_model[pos]] || data.served_model[pos] || "—"}`).join(", ")}). If that model has no graded forecasts, the row identifies the next eligible model. ` : "This snapshot predates the served-model verdict, so its rows carry no verdict. "}{data.uncertainty_meta?.winner_rule || "A row names a winner only when the 95% interval for the served model minus the best expert excludes zero under both RMSE and MAE. Otherwise it reads “≈ tie”."}{data.uncertainty_meta ? ` Intervals resample whole players (${data.uncertainty_meta.replicates} paired draws).` : ""} Season-leader and expert-reference tables carry no verdict because their rows are selected on outcomes or on a graded expert’s own forecasts.</li>
+                            <li><strong>Metrics.</strong> RMSE rewards accurate expected points, which is what published projections estimate. MAE rewards median-like forecasts on these right-skewed points. Bias is shown for context and never ranked.</li>
                             {data.information_set_note && <li><strong>Backtest inputs.</strong> {data.information_set_note}</li>}
                             <li><strong>NFL.com.</strong> {nflNote}</li>
                             <li><strong>RotoWire.</strong> {rwNote}</li>

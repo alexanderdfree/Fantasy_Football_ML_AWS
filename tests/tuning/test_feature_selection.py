@@ -297,6 +297,7 @@ def test_extract_variant_seed_metric_skips_bad_cells():
     assert mae == {"v1": {42: 4.5}}
     rmse = fg.extract_variant_seed_metric(results, "RB", "Ridge", "rmse")
     assert rmse == {"v1": {42: 6.5, 43: 6.6}}
+    assert fg.extract_variant_seed_metric(results, "RB", "Ridge") == rmse
 
 
 # --------------------------------------------------------------------------- #
@@ -381,6 +382,31 @@ def test_suggested_cut_excludes_group_that_helps_one_model_hurts_another():
         },
     }
     assert fs.suggested_cut(eff, ["g"]) == []  # MIXED -> not suggested
+
+
+def test_rmse_decides_group_ranking_and_cut_when_mae_disagrees():
+    names = ["a", "b", "c"]
+    row_drops = dict(fg.design_for_groups(names))
+    results = _synthetic_results("RB", names, row_drops)
+    eff = fs.position_effects(results, "RB", names, row_drops)
+    for model in eff.values():
+        mae = model["mae"]
+        mae["a"], mae["b"] = mae["b"], mae["a"]
+    assert fs.suggested_cut(eff, names) == ["b", "c"]
+    md = fs.render_report_md("RB", "spec", "run1", [42, 123, 7], eff, names)
+    assert md.index("Ridge RMSE") < md.index("Ridge MAE")
+    assert md.index("| `b` | DROP-CAND") < md.index("| `a` | KEEP")
+
+
+def test_mae_only_reports_remain_labeled_and_never_mix_metrics_across_models():
+    group = {"g": {"mean_effect": -0.10, "std_effect": 0.0, "n_seeds": 3}}
+    eff = {"Ridge": {"mae": group}}
+    md = fs.render_report_md("RB", "spec", "run1", [42, 123, 7], eff, ["g"])
+    assert "verdicts use MAE" in md
+    assert fs.suggested_cut(eff, ["g"]) == ["g"]
+    eff["LightGBM"] = {"rmse": group}
+    assert fs._verdict(eff, "g", noise=fs.NOISE_FLOOR) == "n/a"
+    assert fs.suggested_cut(eff, ["g"]) == []
 
 
 def test_render_report_has_mae_and_rmse_and_sections():

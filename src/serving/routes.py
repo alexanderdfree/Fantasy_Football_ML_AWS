@@ -348,23 +348,28 @@ def api_predictions_breakdown():
 def api_weekly_accuracy():
     scoring = _scoring()
     results, _ = core._get_data(scoring)
-    actual = results[_actual_col(scoring)].values
-    # Group only the error columns. A missing prediction is excluded from
-    # that model's weekly mean and an all-missing group serializes as null.
-    errors = pd.DataFrame(
-        {
-            f"{model}_mae": np.abs(actual - results[_pred_col(model, scoring)].values)
-            for model in _MODEL_PRED_PREFIXES
-        }
+    # Aggregate squared player errors before taking the root. Missing forecasts
+    # are excluded per model and all-missing groups stay null for both metrics.
+    columns = {_pred_col(model, scoring): model for model in _MODEL_PRED_PREFIXES}
+    errors = (
+        results.reindex(columns=list(columns))
+        .rename(columns=columns)
+        .astype(float)
+        .sub(results[_actual_col(scoring)], axis="index")
+        .replace([np.inf, -np.inf], np.nan)
     )
-    weekly = errors.groupby(results["week"].values).mean().round(3)
+    weeks = results["week"]
+    weekly = pd.concat(
+        [
+            errors.pow(2).groupby(weeks).mean().pow(0.5).add_suffix("_rmse"),
+            errors.abs().groupby(weeks).mean().add_suffix("_mae"),
+        ],
+        axis=1,
+    ).round(3)
     return jsonify(
         {
             "weeks": [int(w) for w in weekly.index],
-            **{
-                key: [None if pd.isna(value) else float(value) for value in values]
-                for key, values in weekly.items()
-            },
+            **{key: [_safe_num(value) for value in values] for key, values in weekly.items()},
             "scoring": scoring,
         }
     )
@@ -387,6 +392,9 @@ def api_season_accuracy():
 def api_timeline():
     """Matched weekly per-model records plus the committed release changelog."""
     scoring = _scoring()
+    metric = request.args.get("metric", timeline.DEFAULT_METRIC)
+    if metric not in timeline.METRICS:
+        return jsonify({"error": f"Invalid metric: {metric}"}), 400
     group = request.args.get("group", "offense")
     if group not in timeline.TIMELINE_GROUPS:
         return jsonify({"error": f"Invalid comparison group: {group}"}), 400
@@ -396,7 +404,7 @@ def api_timeline():
             season = int(season)
         except ValueError:
             return jsonify({"error": f"Invalid season: {season}"}), 400
-    payload = timeline.compute_timeline(scoring, group, season)
+    payload = timeline.compute_timeline(scoring, group, season, metric)
     payload["releases"] = timeline.load_release_changelog()
     return jsonify(payload)
 
@@ -411,13 +419,24 @@ def api_position_details():
         info = dict(POSITION_INFO[pos])
         pos_details = dict(details.get(pos, {}))
         # Swap target_metrics["total"] for the format-specific cached row.
-        # Per-target raw-stat MAE is format-invariant and is left untouched.
+        # Raw-stat errors are format-invariant. A legacy snapshot may have
+        # recorded only MAE, so expose missing RMSEs explicitly on a copy.
         target_metrics = dict(pos_details.get("target_metrics", {}))
         total_by_format = target_metrics.pop("total_by_format", {}) or {}
-        if total_by_format:
-            target_metrics["total"] = total_by_format.get(scoring, target_metrics.get("total", {}))
+        if total_by_format or "total" in target_metrics:
+            fallback = target_metrics.get("total", {}) if scoring == "ppr" else {}
+            target_metrics["total"] = total_by_format.get(scoring, fallback)
         if target_metrics:
-            pos_details["target_metrics"] = target_metrics
+            pos_details["target_metrics"] = {
+                key: {
+                    **row,
+                    **{
+                        f"{model}_rmse": _safe_num(row.get(f"{model}_rmse"))
+                        for model in _MODEL_PRED_PREFIXES
+                    },
+                }
+                for key, row in target_metrics.items()
+            }
         info.update(pos_details)
         result[pos] = info
     return jsonify(result)
@@ -608,7 +627,7 @@ def api_model_architecture():
                 "loss": "MultiTargetLoss: per-head MSE (yards/points; all K heads; DST's common counts), Poisson NLL (skill-position TD/INT/fumble counts + DST's four rare counts) or hurdle NegBin (RB/WR/TE receptions on the attention NN; dense NN falls back to Huber) + optional BCE on TD gate",
                 "gradient_clip": "clip_grad_norm_(max_norm=1.0)",
                 "feature_scaling": "Training-fitted feature scaling, bounded to [-4, 4]",
-                "early_stopping": "Best loss-weighted val MAE state restored when training stops (patience or epoch budget)",
+                "early_stopping": "By default, restore the checkpoint with the lowest validation RMSE on full-PPR fantasy points when training stops.",
                 "checkpoint": "Best state_dict kept in memory, saved as .pt",
             },
             "positions": positions,

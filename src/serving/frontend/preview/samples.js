@@ -32,7 +32,6 @@
     const sources = [...models, "espn"];
     const example = past.ppr.filter((row) => row.position === "QB");
     const average = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
-    const errors = keyed(sources, (model) => example.map((row) => row[model + "_pred"] - row.actual));
     function measure(rows, model) {
         const mean = average(rows.map((row) => row.actual));
         const variance = average(rows.map((row) => (row.actual - mean) ** 2));
@@ -50,6 +49,14 @@
         }));
     }
     const metrics = keyed(sources, (model) => measure(example, model));
+    const weeklyErrors = weeks.map((week) => {
+        const rows = past.ppr.filter((row) => row.week === week);
+        const scores = keyed(sources, (model) => measure(rows, model));
+        return { rmse: keyed(sources, (m) => scores[m].rmse), mae: keyed(sources, (m) => scores[m].mae) };
+    });
+    const errorFields = (value) => Object.fromEntries(models.flatMap((m) =>
+        ["rmse", "mae"].map((metric) => [`${m}_${metric}`, value(m, metric)])));
+
     const targets = { QB: "passing_yards", RB: "rushing_yards", WR: "receiving_yards",
         TE: "receiving_yards", K: "extra_points", DST: "sacks" };
     const comparison = keyed(positions, () => metrics);
@@ -90,21 +97,21 @@
         };
     }
 
-    function timeline(group) {
+    function timeline(group, metric) {
         const selected = group === "k" ? ["K"] : group === "dst" ? ["DST"] : positions.slice(0, 4);
         const coverage = (n) => ({ n, actual_n: n, cohort_n: n, source_n: keyed(sources, () => n) });
         const weekly = weeks.map((week, i) => {
-            const mae = keyed(sources, (m) => Math.abs(errors[m][i]));
-            return { week, ...coverage(selected.length), mae, edges: keyed(models, (m) => mae.espn - mae[m]) };
+            const scores = weeklyErrors[i][metric];
+            return { week, ...coverage(selected.length), ...weeklyErrors[i], edges: keyed(models, (m) => scores.espn - scores[m]) };
         });
         return {
-            schema_version: 2, releases, positions: selected, experts: ["espn"], sources,
+            schema_version: 2, metric, releases, positions: selected, experts: ["espn"], sources,
             model_labels: { ...labels, espn: "ESPN" }, scoring_components: {}, excluded_sources: {},
             weekly,
             summary: {
                 ...coverage(selected.length * weeks.length), evaluated_weeks: weeks.length, total_weeks: weeks.length,
                 models: keyed(models, (m) => ({
-                    mae: metrics[m].mae, beat_experts: weekly.filter((w) => w.edges[m] > 0).length, evaluated_weeks: weeks.length,
+                    rmse: metrics[m].rmse, mae: metrics[m].mae, beat_experts: weekly.filter((w) => w.edges[m] > 0).length, evaluated_weeks: weeks.length,
                 })),
             },
         };
@@ -118,13 +125,13 @@
         },
         "/api/predictions/breakdown": { unavailable: true, components: [] },
         "/api/weekly_accuracy": {
-            weeks, ...keyed(models.map((m) => m + "_mae"), (_, i) => errors[models[i]].map(Math.abs)),
+            weeks, ...errorFields((m, metric) => weeklyErrors.map((week) => week[metric][m])),
         },
         "/api/position_details": keyed(positions, (position) => ({
             label: position, n_features: 2, n_samples_test: weeks.length,
             specific_features: ["prior_games", "home_game"],
             targets: [{ key: targets[position], label: targets[position].replaceAll("_", " ") }],
-            target_metrics: { total: keyed(models.map((m) => m + "_mae"), (_, i) => metrics[models[i]].mae) },
+            target_metrics: { total: errorFields((m, metric) => metrics[m][metric]) },
             architecture: { backbone: [32], head_hidden: 8 },
         })),
         "/api/model_architecture": { positions: keyed(positions, (position) => ({
@@ -147,7 +154,7 @@
         let body = reports[pathname];
         if (pathname === "/api/metrics") body = modelMetrics(past[searchParams.get("scoring") || "ppr"]);
         if (pathname === "/api/season_accuracy") body = seasonTracker(searchParams.get("scoring") || "ppr");
-        if (pathname === "/api/timeline") body = timeline(searchParams.get("group"));
+        if (pathname === "/api/timeline") body = timeline(searchParams.get("group"), searchParams.get("metric") || "rmse");
         if (pathname.startsWith("/api/player/")) {
             const rows = past[searchParams.get("scoring") || "ppr"];
             const weekly = rows.filter((row) => row.player_id === pathname.split("/").pop());

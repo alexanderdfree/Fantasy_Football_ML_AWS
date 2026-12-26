@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Overall MAE / RMSE / R² tile for one model.
+/// Overall RMSE / MAE / R² tile for one model.
 struct MetricCard: View {
     let model: PredictionModel
     let overall: MetricBlock?
@@ -16,8 +16,8 @@ struct MetricCard: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
-                row("MAE", overall?.mae)
                 row("RMSE", overall?.rmse)
+                row("MAE", overall?.mae)
                 row("R²", overall?.r2)
             }
         }

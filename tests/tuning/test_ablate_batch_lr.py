@@ -121,9 +121,9 @@ def test_build_jobs_adds_one_seed_ridge_preflight(monkeypatch):
 def test_extract_run_payload_records_metrics_and_timings():
     result = {
         "attn_nn_metrics": {
-            "total": {"mae": 5.25},
-            "passing_yards": {"mae": 20.0},
-            "passing_tds": {"mae": 0.4},
+            "total": {"mae": 5.25, "rmse": 6.5},
+            "passing_yards": {"mae": 20.0, "rmse": 28.0},
+            "passing_tds": {"mae": 0.4, "rmse": 0.5},
         },
         "ridge_metrics": {"total": {"mae": 6.0}},
         "attn_history": {
@@ -140,6 +140,8 @@ def test_extract_run_payload_records_metrics_and_timings():
         metadata={"variant_label": "x"},
     )
 
+    assert payload["metrics"]["attn_fp_rmse"] == 6.5
+    assert payload["metrics"]["attn_target_rmse"] == {"passing_yards": 28.0, "passing_tds": 0.5}
     assert payload["metrics"]["attn_fp_mae"] == 5.25
     assert payload["metrics"]["attn_target_mae"] == {
         "passing_yards": 20.0,
@@ -165,6 +167,21 @@ def _result(position, seed, variant, mae, train_sec, *, run_kind="experiment", r
     )
 
 
+def test_summarize_results_uses_rmse_for_eligibility(capsys):
+    baseline = _result("QB", 42, "baseline", 5.0, 100.0)
+    faster = _result("QB", 42, "b2_lrsqrt", 4.9, 80.0)
+    baseline.metrics["attn_fp_rmse"] = 6.2
+    faster.metrics["attn_fp_rmse"] = 6.4
+    variants = ["baseline", "b2_lrsqrt"]
+    summary = abl.summarize_results([baseline, faster], variants=variants)
+    faster_stats = summary["QB"]["variants"]["b2_lrsqrt"]
+    assert faster_stats["attn_fp_mae"]["mean"] == pytest.approx(4.9)
+    assert faster_stats["delta_vs_baseline"]["mean"] == pytest.approx(0.2)
+    assert faster_stats["eligible"] is False
+    abl.print_summary(summary, variants)
+    assert "attn FP RMSE" in capsys.readouterr().out
+
+
 def test_summarize_results_marks_fast_accurate_variant_eligible():
     results = [
         _result("QB", 42, "baseline", 5.00, 100.0),
@@ -181,6 +198,7 @@ def test_summarize_results_marks_fast_accurate_variant_eligible():
         sentinels={"QB": {"ok": True, "max_spread": 0.0, "n": 2}},
     )
 
+    assert summary["QB"]["primary_metric"] == "mae"
     assert summary["QB"]["sentinel"]["ok"] is True
     assert summary["QB"]["variants"]["b2_lrsqrt"]["delta_vs_baseline"]["mean"] == pytest.approx(
         -0.01

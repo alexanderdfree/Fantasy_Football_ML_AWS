@@ -72,7 +72,7 @@ struct HistoryView: View {
     @State private var store = EndpointStore<BenchmarkHistory>()
     @State private var groupByModel = false
     @State private var detailed = false
-    @State private var metric: MetricKind = .mae
+    @State private var metric: MetricKind = .defaultError
 
     var body: some View {
         LoadStateView(state: store.state, retry: { Task { await store.load(.benchmarkHistory) } }) { history in
@@ -105,8 +105,7 @@ struct HistoryView: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: FFSpacing.sm) {
             Picker("Metric", selection: $metric) {
-                Text("MAE").tag(MetricKind.mae)
-                Text("RMSE").tag(MetricKind.rmse)
+                ForEach(MetricKind.errors) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
             Toggle("Group by model", isOn: $groupByModel).font(.caption).tint(FFColor.accent)
@@ -135,7 +134,9 @@ struct HistoryRunCard: View {
     @State private var expanded = false
 
     private var hasDetail: Bool {
-        PredictionModel.allCases.contains { row.pills(for: $0).contains { $0.perTarget != nil } }
+        PredictionModel.allCases.contains { model in
+            row.pills(for: model).contains { $0.perTargetMap(metric)?.isEmpty == false }
+        }
     }
 
     var body: some View {
@@ -151,6 +152,9 @@ struct HistoryRunCard: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(FFColor.accent)
                     if expanded { detailBlocks }
+                } else if detailed {
+                    Text("Per-target \(metric.label) unavailable for this run.")
+                        .font(.caption2).foregroundStyle(FFColor.textMuted)
                 }
             }
         }
@@ -225,7 +229,8 @@ struct HistoryRunCard: View {
     private var detailBlocks: some View {
         VStack(alignment: .leading, spacing: FFSpacing.md) {
             ForEach(Position.allCases) { pos in
-                if let targets = targetKeys(for: pos) {
+                let targets = row.targetKeys(for: pos, metric: metric)
+                if !targets.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         PositionBadge(position: pos.rawValue)
                         Grid(alignment: .leading, horizontalSpacing: FFSpacing.sm, verticalSpacing: 4) {
@@ -240,7 +245,7 @@ struct HistoryRunCard: View {
                                     Text(history.targetLabels[tkey] ?? tkey).font(.caption2).foregroundStyle(FFColor.textPrimary)
                                     ForEach(PredictionModel.allCases) { m in
                                         let value = row.pills(for: m).first { $0.position == pos.rawValue }?.perTargetMap(metric)?[tkey]
-                                        Text(Fmt.targetMae(value, targetKey: tkey, unit: history.targetUnits[tkey], scoring: scoring))
+                                        Text(Fmt.targetError(value, targetKey: tkey, unit: history.targetUnits[tkey], scoring: scoring))
                                             .font(.caption2).monospacedDigit().foregroundStyle(FFColor.textSecondary)
                                             .gridColumnAlignment(.trailing)
                                     }
@@ -251,15 +256,6 @@ struct HistoryRunCard: View {
                 }
             }
         }
-    }
-
-    private func targetKeys(for pos: Position) -> [String]? {
-        for model in PredictionModel.allCases {
-            if let pt = row.pills(for: model).first(where: { $0.position == pos.rawValue })?.perTarget {
-                return pt.keys.sorted()
-            }
-        }
-        return nil
     }
 
     private func isBest(_ value: Double?, _ best: Double?) -> Bool {

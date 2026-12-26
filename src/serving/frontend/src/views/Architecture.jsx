@@ -159,7 +159,7 @@ export function ArchitectureView() {
                 <li><strong>Scaling:</strong> <code>StandardScaler</code> fit on train, applied and clipped to <code>[-4, 4]</code>.</li>
                 <li><strong>Gradient clipping:</strong> <code>clip_grad_norm_(max_norm=1.0)</code> each step.</li>
                 <li><strong>Schedulers:</strong> <code>CosineAnnealingWarmRestarts</code>, <code>OneCycleLR</code>, or <code>ReduceLROnPlateau</code> (per-position).</li>
-                <li><strong>Early stopping:</strong> tracks the loss-weighted validation MAE (<code>val_mae_weighted</code>); the best <code>state_dict</code> is restored when training stops, whether patience expires or the epoch budget runs out.</li>
+                <li><strong>Early stopping</strong> uses validation RMSE in Full PPR points by default. The network learns raw stats and restores the best checkpoint when training ends. Older runs may have used loss-weighted validation MAE.</li>
                 <li><strong>Data split:</strong> Train 2013–2023, Val 2024, Test 2025 (2012 loaded for prior-season context only; Kickers: 2015+ only, post-PAT rule change).</li>
                 <li><strong>Artifacts:</strong> <code>{"{pos}_multihead_nn.pt"}</code>, <code>{"{pos}_attention_nn.pt"}</code>, <code>nn_scaler.pkl</code>, Ridge/LightGBM models — tarred and uploaded to S3.</li>
             </ul>

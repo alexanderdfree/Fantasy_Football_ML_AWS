@@ -131,11 +131,11 @@ export function ModelGuideView({ activateView }) {
                         <PageLink view="comparison" activateView={activateView}>Models vs experts</PageLink> scores only shared stats on matching player-weeks, so those totals can differ from full fantasy scores.</p>
                 </details>
                 <details>
-                    <summary>How do I read Err, MAE, RMSE and R²?</summary>
+                    <summary>How do I read Err, RMSE, MAE and R²?</summary>
                     <p>In <PageLink view="predictions" activateView={activateView}>Past results</PageLink>, Err is the forecast minus the actual score.
                         A projection of 11 against 9 actual points gives +2. A negative number means the forecast was too low.</p>
-                    <p>In <PageLink view="model-performance" activateView={activateView}>Model accuracy</PageLink>, MAE is the average size of a miss.
-                        RMSE gives larger misses more weight. Lower is better for both. R² measures improvement over always predicting the average.
+                    <p>In <PageLink view="model-performance" activateView={activateView}>Model accuracy</PageLink>, the default metric is RMSE (root mean squared error).
+                        It gives larger misses more weight. MAE (mean absolute error) is the average size of a miss. Lower is better for both. R² measures improvement over always predicting the average.
                         Higher is better, and a negative value means the average did better.</p>
                 </details>
             </section>

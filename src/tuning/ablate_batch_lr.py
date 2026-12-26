@@ -3,7 +3,7 @@
 The driving question is whether attention training can get faster by increasing
 batch size without repeating the historical accuracy regression. This harness
 holds architecture/loss/features fixed, varies only attention batch size and
-the coupled LR/scheduler scale, and reports paired multi-seed MAE deltas plus
+the coupled LR/scheduler scale, and reports paired multi-seed RMSE deltas plus
 attention training time.
 
 Examples:
@@ -39,7 +39,7 @@ ABLATION_NAME = "batch_lr_attention"
 BASELINE = "baseline"
 SENTINEL_VARIANTS = ("baseline", "b2_lrsqrt")
 MAX_BATCH_SIZE = 1024
-MAE_TOLERANCE = 0.02
+FP_ERROR_TOLERANCE = 0.02
 MIN_SPEEDUP_FOR_RECOMMENDATION = 0.10
 
 
@@ -141,6 +141,10 @@ def _extract_run_payload(
     ridge = result.get("ridge_metrics") or {}
 
     metrics = {
+        "attn_fp_rmse": float(attn["total"]["rmse"]),
+        "attn_target_rmse": {
+            target: float(attn[target]["rmse"]) for target in targets if target in attn
+        },
         "attn_fp_mae": float(attn["total"]["mae"]),
         "attn_target_mae": {
             target: float(attn[target]["mae"]) for target in targets if target in attn
@@ -280,22 +284,37 @@ def summarize_results(
     summary: dict[str, Any] = {}
     for position in positions:
         baseline_time = _median_timing(experiment_results, position, BASELINE, "attn_nn_train_sec")
+        # A pre-RMSE archive can still be summarized using its original metric.
+        has_rmse = all(
+            "attn_fp_rmse" in r.metrics
+            for r in experiment_results
+            if r.position == position and r.error is None
+        )
+        metrics = ("rmse", "mae") if has_rmse else ("mae",)
+        metric = metrics[0]
+        metric_key = f"attn_fp_{metric}"
         pos_summary = {
+            "primary_metric": metric,
             "sentinel": (sentinels or {}).get(position),
             "variants": {},
             "recommendation": None,
         }
         eligible: list[tuple[str, float]] = []
         for variant in variants:
-            mae_vals = _variant_metric_values(experiment_results, position, variant, "attn_fp_mae")
+            values = {
+                f"attn_fp_{key}": _variant_metric_values(
+                    experiment_results, position, variant, f"attn_fp_{key}"
+                )
+                for key in metrics
+            }
             deltas = (
-                [0.0 for _ in mae_vals]
+                [0.0] * len(values[metric_key])
                 if variant == BASELINE
                 else paired_deltas(
                     experiment_results,
                     variant=variant,
                     baseline_variant=BASELINE,
-                    metric_key="attn_fp_mae",
+                    metric_key=metric_key,
                     position=position,
                 )
             )
@@ -313,10 +332,14 @@ def summarize_results(
             )
             is_eligible = bool(
                 variant == BASELINE
-                or (mean_delta is not None and mean_delta <= MAE_TOLERANCE and not_clearly_worse)
+                or (
+                    mean_delta is not None
+                    and mean_delta <= FP_ERROR_TOLERANCE
+                    and not_clearly_worse
+                )
             )
             rec = {
-                "attn_fp_mae": mean_std(mae_vals),
+                **{key: mean_std(vals) for key, vals in values.items()},
                 "delta_vs_baseline": delta_stats,
                 "attn_nn_train_sec_median": train_time,
                 "speedup_vs_baseline": speedup,
@@ -354,6 +377,8 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
     print("\nBatch/LR attention ablation summary")
     print("=" * 96)
     for position, pos_summary in summary.items():
+        metric = pos_summary.get("primary_metric", "mae")
+        metric_key = f"attn_fp_{metric}"
         sentinel = pos_summary.get("sentinel")
         if sentinel:
             print(
@@ -362,7 +387,7 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
         else:
             print(f"\n{position}")
         print(
-            f"{'variant':<12} {'attn FP MAE':>18} {'delta':>18} "
+            f"{'variant':<12} {'attn FP ' + metric.upper():>18} {'delta':>18} "
             f"{'attn train s':>14} {'speedup':>10} {'eligible':>10}"
         )
         print("-" * 90)
@@ -378,7 +403,7 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
                 else "n/a"
             )
             print(
-                f"{variant:<12} {_fmt_stat(rec['attn_fp_mae']):>18} "
+                f"{variant:<12} {_fmt_stat(rec[metric_key]):>18} "
                 f"{_fmt_stat(rec['delta_vs_baseline']):>18} {time_text:>14} "
                 f"{speedup_text:>10} {str(rec['eligible']):>10}"
             )

@@ -27,7 +27,7 @@ def _frame():
     return frame
 
 
-def _run_diagnostic(frame, monkeypatch):
+def _run_diagnostic(frame, monkeypatch, *args):
     from src.rb import analyze_errors as cli
 
     captured = {}
@@ -35,14 +35,14 @@ def _run_diagnostic(frame, monkeypatch):
 
     def strata(df, targets):
         for name in cli.STRATA_COLS:
-            df[name] = "all"
+            df[name] = np.arange(len(df)) % 2
 
     def inspect(df, models, targets, strata):
         captured["actual_total"] = df[targets["total"]].copy()
         captured["metrics"] = analyze(df, models, targets, strata)
         return captured["metrics"]
 
-    monkeypatch.setattr(sys, "argv", ["analyze_errors", "--no-plots"])
+    monkeypatch.setattr(sys, "argv", ["analyze_errors", "--no-plots", *args])
     monkeypatch.setattr(cli, "run", lambda: {"test_df": frame})
     monkeypatch.setattr(cli, "add_stratification_columns", strata)
     monkeypatch.setattr(cli, "run_stratified_analysis", inspect)
@@ -59,8 +59,21 @@ def test_perfect_predictions_ignore_unprojected_passing_points(monkeypatch):
     result = _run_diagnostic(frame, monkeypatch)
     np.testing.assert_allclose(result["actual_total"], frame["pred_nn_total"])
     for by_model in result["metrics"].values():
+        assert by_model["NN"]["total"]["rmse"].eq(0).all()
         assert by_model["NN"]["total"]["mae"].eq(0).all()
     pd.testing.assert_frame_equal(frame, original)
+
+
+@pytest.mark.parametrize(
+    ("args", "metric", "delta"), [((), "RMSE", "-2.828"), (("--metric", "mae"), "MAE", "-2.000")]
+)
+def test_comparison_uses_selected_metric(monkeypatch, capsys, args, metric, delta):
+    frame = pd.concat([_frame(), _frame()], ignore_index=True)
+    frame["pred_ridge_total"] = frame["pred_nn_total"] + [0.0, 0.0, 4.0, 4.0]
+    _run_diagnostic(frame, monkeypatch, *args)
+    out = capsys.readouterr().out
+    assert f"Model Comparison by Stratum (Total {metric})" in out
+    assert delta in out
 
 
 def test_ordinary_totals_are_unchanged(monkeypatch):

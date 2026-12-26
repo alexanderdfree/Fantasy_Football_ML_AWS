@@ -42,11 +42,23 @@ def test_metrics_retain_error_sign_empty_and_invalid_input_behavior():
         metrics.per_model_metrics(frame)
 
 
+def test_best_model_prefers_rmse_even_when_mae_disagrees():
+    frame = sample()
+    frame["pred_ridge_total"] = [10.0, 20.0, 35.0]
+    frame["pred_nn_total"] = [12.0, 22.0, 32.0]
+    models = {"Ridge": "pred_ridge_total", "NN": "pred_nn_total"}
+    assert metrics.best_model(frame, models) == ("NN", 2.0)
+    assert metrics.best_model(frame, models, metric="mae") == ("Ridge", pytest.approx(5 / 3))
+    with pytest.raises(ValueError, match="metric"):
+        metrics.best_model(frame, models, metric="r2")
+
+
 def test_bucket_and_bias_helpers_keep_selection_and_centering():
     table = metrics.bucket_model_table(sample(), "bucket").set_index("bucket")
     assert table.loc["high", "n"] == 2
     assert table.loc["high", "bias"] == -0.5
     assert table.loc["low", "mae"] == 1
+    assert table.loc["low", "drmse"] == pytest.approx(1 - np.sqrt(2))
     centered = metrics.bias_corrected_mae(sample(), "fantasy_points", "pred_ridge_total", "bucket")
     assert centered.to_dict() == {"high": 1.5, "low": 0.0}
 
