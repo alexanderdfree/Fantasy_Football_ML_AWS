@@ -7,7 +7,7 @@ import { fetchJSON } from "../api.js";
 import { formatTargetMae } from "../lib/format.js";
 import { modelColors } from "../lib/chartTheme.js";
 import { useChart } from "../hooks/useChart.js";
-import { PillGroup, PosBadge, ApproachBanner } from "../components/common.jsx";
+import { PillGroup, PosBadge } from "../components/common.jsx";
 
 const POSITION_OPTIONS = ["QB", "RB", "WR", "TE", "K", "DST"].map((v) => ({ value: v, label: v }));
 
@@ -236,10 +236,6 @@ export function ModelPerformanceView({ scoring, search, theme, onPlayer, activat
 
     return (
         <section id="view-model-performance" className="view active">
-            <ApproachBanner icon="layers" title="Position-Specific Modeling">
-                Each position has a dedicated multi-target model that predicts raw NFL stats (yards, TDs, receptions, etc.); a shared aggregator converts predictions to fantasy points. Features and architecture are tuned per position.
-            </ApproachBanner>
-
             <div className="section-header">Overall Accuracy (All Positions)</div>
             <div className="metrics-grid">
                 {state === "error"
@@ -281,7 +277,7 @@ export function ModelPerformanceView({ scoring, search, theme, onPlayer, activat
                 </div>
             </div>
 
-            <div className="section-header">Weekly Prediction Accuracy</div>
+            <div className="section-header">Weekly error by model · full fantasy points</div>
             <div className="chart-box wide">
                 <WeeklyChart weekly={weekly} theme={theme} />
             </div>

@@ -82,6 +82,11 @@ front:
 
 ## Changelog
 
+- 2026-12-25 · Group dashboard pages by task in a desktop sidebar and mobile
+  menu. Keep existing hash links, including Wiki anchors. The former timeline
+  now shows weekly accuracy, with release notes at `#releases` using the same
+  response. The new `#model-guide` explains the four forecast columns and
+  demonstrates scoring without loading player data.
 - 2026-09-18 · Remove the Season Leaders filtered-slice stat readout (Avg Actual
   / Most Accurate / Comparison rows / Best MAE) at the owner's request, with its
   client-side grading helper (`sliceAccuracy`) and tests; the per-row

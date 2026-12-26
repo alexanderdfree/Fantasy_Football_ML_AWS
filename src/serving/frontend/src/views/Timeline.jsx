@@ -84,25 +84,39 @@ function EdgeValue({ value }) {
 
 // Every filter participates in the cache key; responses never relabel old data.
 const timelineCache = new Map();
+const pendingTimelines = new Map();
 
-export function TimelineView({ scoring, theme }) {
-    const [group, setGroup] = useState("offense");
-    const [season, setSeason] = useState("");
-    const query = `/api/timeline?${new URLSearchParams({ scoring, group, ...(season ? { season } : {}) })}`;
+function loadTimeline(query) {
+    if (!pendingTimelines.has(query)) {
+        const request = fetchJSON(query)
+            .then((data) => {
+                if (data.schema_version !== 2) throw new Error("Data is updating. Reload this page to try again.");
+                timelineCache.set(query, data);
+                return data;
+            })
+            .finally(() => pendingTimelines.delete(query));
+        pendingTimelines.set(query, request);
+    }
+    return pendingTimelines.get(query);
+}
+
+function useTimeline(scoring, { group = "offense", season = "", releasesOnly = false } = {}) {
+    const requested = `/api/timeline?${new URLSearchParams({ scoring, group, ...(season ? { season } : {}) })}`;
+    // The same changelog travels with every response. For release notes only,
+    // reuse any loaded or pending timeline before asking for a new evaluation.
+    const query = releasesOnly
+        ? timelineCache.keys().next().value ?? pendingTimelines.keys().next().value ?? requested
+        : requested;
     const [response, setResponse] = useState(null);
     const payload = response?.query === query ? response.data : timelineCache.get(query);
     const error = response?.query === query ? response.error : null;
-    const [family, setFamily] = useState("ALL");
-    const [sort, setSort] = useState({ key: "week", order: "desc" });
 
     useEffect(() => {
         const cached = timelineCache.get(query);
         if (cached) { setResponse({ query, data: cached }); return undefined; }
         let cancelled = false;
-        fetchJSON(query)
+        loadTimeline(query)
             .then((data) => {
-                if (data.schema_version !== 2) throw new Error("Timeline data is updating. Reload this page to try again.");
-                timelineCache.set(query, data);
                 if (!cancelled) setResponse({ query, data });
             })
             .catch((e) => {
@@ -112,21 +126,23 @@ export function TimelineView({ scoring, theme }) {
         return () => { cancelled = true; };
     }, [query]);
 
+    return { payload, error };
+}
+
+export function TimelineView({ scoring, theme }) {
+    const [group, setGroup] = useState("offense");
+    const [season, setSeason] = useState("");
+    const { payload, error } = useTimeline(scoring, { group, season });
+    const [sort, setSort] = useState({ key: "week", order: "desc" });
+
     const labels = (payload && payload.model_labels) || FAMILY_LABELS;
     const weekly = (payload && payload.weekly) || [];
-    const releases = (payload && payload.releases) || [];
     const summary = (payload && payload.summary) || null;
     const sources = payload?.sources || [];
     const expertLabels = (payload?.experts || []).map((key) => labels[key] || key);
     const expertNames = expertLabels.length > 1
         ? `${expertLabels.slice(0, -1).join(", ")} and ${expertLabels[expertLabels.length - 1]}`
         : expertLabels.join("");
-
-    const families = useMemo(
-        () => ["ALL", ...Array.from(new Set(releases.map((r) => r.family)))],
-        [releases],
-    );
-    const shownReleases = family === "ALL" ? releases : releases.filter((r) => r.family === family);
 
     const onSort = (k) => setSort((s) => (
         s.key === k ? { key: k, order: s.order === "desc" ? "asc" : "desc" } : { key: k, order: "desc" }
@@ -147,24 +163,8 @@ export function TimelineView({ scoring, theme }) {
 
     return (
         <section id="view-timeline" className="view active">
-            <div className="callout secondary">
-                <span className="callout-icon">
-                    <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M3 3v5h5" /><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8" /><path d="M12 7v5l3 2" />
-                    </svg>
-                </span>
-                <div>
-                    <div className="callout-title">Changelog &amp; Timeline</div>
-                    <div className="callout-desc">
-                        Retrospective evaluation of the current forecasts on completed regular-season games.
-                        Every source is graded on the same player-weeks and projected stats.
-                        Each model keeps its own record across the season.
-                    </div>
-                </div>
-            </div>
-
             <div className="release-controls">
-                <div className="pill-group" aria-label="Timeline comparison group">
+                <div className="pill-group" role="group" aria-label="Weekly accuracy comparison group">
                     {(payload?.groups || GROUPS).map((option) => (
                         <button key={option.id} type="button" aria-pressed={group === option.id}
                             className={`pill${group === option.id ? " active" : ""}`}
@@ -172,14 +172,14 @@ export function TimelineView({ scoring, theme }) {
                     ))}
                 </div>
                 <label>Season {" "}
-                    <select aria-label="Timeline season" value={season} onChange={(e) => setSeason(e.target.value)}>
+                    <select aria-label="Weekly accuracy season" value={season} onChange={(e) => setSeason(e.target.value)}>
                         <option value="">Latest</option>
                         {(payload?.seasons || (season ? [Number(season)] : [])).map((year) => <option key={year} value={year}>{year}</option>)}
                     </select>
                 </label>
             </div>
-            {error && <p className="error-message">Failed to load timeline: {error}</p>}
-            {!error && !payload && <p className="arch-loading">Loading timeline…</p>}
+            {error && <p className="error-message">Could not load weekly accuracy. {error}</p>}
+            {!error && !payload && <p className="arch-loading">Loading weekly accuracy…</p>}
 
             {payload && summary && (
                 <>
@@ -210,7 +210,7 @@ export function TimelineView({ scoring, theme }) {
                     <details className="results-info">
                         <summary>Scoring and coverage</summary>
                         <p>Common rows / eligible rows: {summary.n} / {summary.cohort_n}. Matching observed stats: {summary.actual_n}.</p>
-                        <p>Forecast coverage with matching actuals: {sources.map((source) => `${labels[source] || source} ${summary.source_n[source]}`).join(" · ")}. These required sources are the same displayed sources as the Comparison tab, so both surfaces grade one common player-week set.</p>
+                        <p>Forecast coverage with matching actuals: {sources.map((source) => `${labels[source] || source} ${summary.source_n[source]}`).join(" · ")}. As on Models vs experts, all sources are graded on the same player-weeks and projected stats.</p>
                         {Object.entries(payload.scoring_components).map(([position, components]) => (
                             <p key={position}>{position}: {components.map((name) => name.replaceAll("_", " ")).join(", ")}.</p>
                         ))}
@@ -224,67 +224,7 @@ export function TimelineView({ scoring, theme }) {
                         <div className="chart-box"><TimelineChart weekly={weekly} sources={sources} labels={labels} theme={theme} edges /></div>
                     </div>
 
-                    {releases.length > 0 && (
-                        <>
-                            <div className="section-header">Model Release Changelog</div>
-                            <div className="release-controls">
-                                <div className="pill-group">
-                                    {families.map((f) => (
-                                        <button
-                                            key={f}
-                                            type="button"
-                                            className={`pill${family === f ? " active" : ""}`}
-                                            onClick={() => setFamily(f)}
-                                        >
-                                            {FAMILY_LABELS[f] || labels[f] || f}
-                                        </button>
-                                    ))}
-                                </div>
-                            </div>
-                            <div className="release-list">
-                                {shownReleases.map((r) => {
-                                    const gain = r.prev_mae != null ? +(r.prev_mae - r.mae).toFixed(2) : null;
-                                    return (
-                                        <div className="release-item" key={r.version}>
-                                            <div className="release-rail">
-                                                <span className="release-dot" style={{ background: familyColor(r.family) }} />
-                                                <span className="release-line" />
-                                            </div>
-                                            <div className="release-card">
-                                                <div className="release-head">
-                                                    <span className="meta-badge">{r.version}</span>
-                                                    <span className="release-title">{r.title}</span>
-                                                    <span className="release-model">{r.model}</span>
-                                                    <span className="release-date">{r.date}</span>
-                                                </div>
-                                                <p className="release-summary">{r.summary}</p>
-                                                <div className="release-metrics">
-                                                    <div className="release-metric">
-                                                        <span className="release-metric-label">MAE</span>
-                                                        <span className="release-metric-value">{fmt(r.mae, 2)}</span>
-                                                    </div>
-                                                    <div className="release-metric">
-                                                        <span className="release-metric-label">R²</span>
-                                                        <span className="release-metric-value">{r.r2 != null ? Number(r.r2).toFixed(3) : "--"}</span>
-                                                    </div>
-                                                    <div className="release-metric">
-                                                        <span className="release-metric-label">vs Prev</span>
-                                                        <span className="release-metric-value">
-                                                            {gain == null
-                                                                ? <span className="delta-neutral">baseline</span>
-                                                                : <EdgeValue value={gain} />}
-                                                        </span>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        </>
-                    )}
-
-                    <div className="section-header">Weekly Benchmark Log</div>
+                    <div className="section-header">Forecast errors by week</div>
                     <div className="results-info">
                         Common rows / eligible rows · lower MAE is better · expand a week’s coverage for missing data
                     </div>
@@ -316,6 +256,81 @@ export function TimelineView({ scoring, theme }) {
                                 ))}
                             </tbody>
                         </table>
+                    </div>
+                </>
+            )}
+        </section>
+    );
+}
+
+export function ReleaseNotesView({ scoring = "ppr" }) {
+    const { payload, error } = useTimeline(scoring, { releasesOnly: true });
+    const [family, setFamily] = useState("ALL");
+    const releases = payload?.releases || [];
+    const families = ["ALL", ...new Set(releases.map((r) => r.family))];
+    const shownReleases = family === "ALL" ? releases : releases.filter((r) => r.family === family);
+
+    return (
+        <section id="view-releases" className="view active">
+            {error && <p className="error-message">Could not load release notes. {error}</p>}
+            {!error && !payload && <p className="arch-loading">Loading release notes…</p>}
+            {payload && !releases.length && <p className="results-info">No model releases have been published yet.</p>}
+            {releases.length > 0 && (
+                <>
+                    <div className="release-controls">
+                        <div className="pill-group" role="group" aria-label="Model family">
+                            {families.map((f) => (
+                                <button
+                                    key={f}
+                                    type="button"
+                                    aria-pressed={family === f}
+                                    className={`pill${family === f ? " active" : ""}`}
+                                    onClick={() => setFamily(f)}
+                                >
+                                    {FAMILY_LABELS[f] || payload.model_labels?.[f] || f}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                    <div className="release-list">
+                        {shownReleases.map((r) => {
+                            const gain = r.prev_mae != null ? +(r.prev_mae - r.mae).toFixed(2) : null;
+                            return (
+                                <div className="release-item" key={r.version}>
+                                    <div className="release-rail">
+                                        <span className="release-dot" style={{ background: familyColor(r.family) }} />
+                                        <span className="release-line" />
+                                    </div>
+                                    <div className="release-card">
+                                        <div className="release-head">
+                                            <span className="meta-badge">{r.version}</span>
+                                            <span className="release-title">{r.title}</span>
+                                            <span className="release-model">{r.model}</span>
+                                            <span className="release-date">{r.date}</span>
+                                        </div>
+                                        <p className="release-summary">{r.summary}</p>
+                                        <div className="release-metrics">
+                                            <div className="release-metric">
+                                                <span className="release-metric-label">MAE</span>
+                                                <span className="release-metric-value">{fmt(r.mae, 2)}</span>
+                                            </div>
+                                            <div className="release-metric">
+                                                <span className="release-metric-label">R²</span>
+                                                <span className="release-metric-value">{r.r2 != null ? Number(r.r2).toFixed(3) : "--"}</span>
+                                            </div>
+                                            <div className="release-metric">
+                                                <span className="release-metric-label">MAE gain</span>
+                                                <span className="release-metric-value">
+                                                    {gain == null
+                                                        ? <span className="delta-neutral">baseline</span>
+                                                        : <EdgeValue value={gain} />}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })}
                     </div>
                 </>
             )}
