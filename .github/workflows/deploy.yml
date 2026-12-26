@@ -142,6 +142,8 @@ jobs:
         # log config). Explicitly compose the capacity/platform, readiness probe
         # and artifact-only policy owned by the repository. Copying only CPU and
         # memory would retain a live /health override of the image's /ready probe.
+        env:
+          FF_SERVING_TASK_SIZE: ${{ vars.FF_SERVING_TASK_SIZE }}
         run: |
           current_task=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
             --query 'services[0].taskDefinition' --output text)
@@ -150,7 +152,8 @@ jobs:
           aws ecs describe-task-definition --task-definition "$current_task" \
             --query 'taskDefinition' --output json > task-definition.json
           python -m src.artifacts.deployment --live task-definition.json \
-            --desired infra/aws/task-definition.json --output task-definition.json
+            --desired infra/aws/task-definition.json --output task-definition.json \
+            --task-size="$FF_SERVING_TASK_SIZE"
 
       - name: Update image and GitHub links in task definition
         id: render-task-def

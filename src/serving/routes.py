@@ -137,13 +137,15 @@ def api_predictions():
 @app.route("/api/snapshot")
 def api_snapshot():
     """Serve verified bytes from the request's captured generation without inference."""
-    payload, generation = core._snapshot_response_bytes()
+    payload, generation, etag = core._snapshot_response_bytes()
     if payload is None:
         return jsonify({"error": "snapshot not available"}), 404
     from flask import Response
 
     response = Response(payload, mimetype="application/json")
-    response.set_etag(hashlib.sha256(payload).hexdigest())
+    # Disk-backed responses already verified this exact payload. Locally
+    # generated in-memory responses have no manifest, so compute their ETag.
+    response.set_etag(etag or hashlib.sha256(payload).hexdigest())
     response.headers["Cache-Control"] = "no-cache"
     if generation is not None:
         response.headers["X-FFP-Snapshot-Generation"] = generation

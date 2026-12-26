@@ -111,7 +111,9 @@ def advance(s3, ecs, selected):
 def test_refresh_advances_only_data_pin_preserving_deployed_image(snapshots):
     s3, first, second, recipe, _ = snapshots
     ecs = Ecs(first, recipe)
+    ecs.task.update(cpu="1024", memory="2048")
     assert advance(s3, ecs, second)["advanced"] is True
+    assert (ecs.registered["cpu"], ecs.registered["memory"]) == ("1024", "2048")
     assert ecs.registered["containerDefinitions"][0]["image"] == "registry/app:new-image"
     env = {
         item["name"]: item["value"]

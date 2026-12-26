@@ -128,6 +128,11 @@ Identity sources are part of the release rather than a per-run network lookup.
   cache, identity matching and retry rules. The reference builder reads its
   providers directly. The release waiter reads literal producer membership
   from the image revision without executing that revision’s code.
+- 2026-12-26 · Reuse season-level play-by-play projections only within one
+  [refresh](../../src/data/build.py). Retain each consumer's
+  source capture and schema. Validate all changed files before installing
+  them by atomic rename, using a destination-side temporary copy on EXDEV.
+  Publish the seal after installation.
 
 - **2026-09-10** — Add a staged-publication option for scheduled maintenance: seal and verify immutable candidates before a separate compatible cache/data activation (ADR-0028). Default CI publication behavior is retained.
 

@@ -84,6 +84,7 @@ class ServingState:
     wiki_cache: dict = field(default_factory=dict)
     snapshots: SnapshotRepository = field(default_factory=SnapshotRepository)
     allow_runtime_inference: bool = True
+    defer_snapshot_publication: bool = False
 
     def publish(self):
         with self.cache_lock:

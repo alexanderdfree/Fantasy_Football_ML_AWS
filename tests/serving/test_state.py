@@ -1,5 +1,6 @@
 """Application ownership, immutable request generations, and artifact-only serving."""
 
+import hashlib
 import io
 import json
 import threading
@@ -573,8 +574,36 @@ def test_snapshot_response_uses_verified_bytes_without_reopening_the_file(tmp_pa
     app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
     response = app.test_client().get("/api/snapshot")
     assert response.get_json() == {"source_generation": "verified"}
+    assert response.get_etag() == (hashlib.sha256(response.data).hexdigest(), False)
     assert response.headers["X-FFP-Snapshot-Generation"] == generation
     assert swapped == [True]
+
+
+def test_snapshot_etag_hashes_once_and_conditional_requests_still_verify(tmp_path, monkeypatch):
+    generation = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    client = create_app(config={"ALLOW_RUNTIME_INFERENCE": False}).test_client()
+    directory = tmp_path / "generations" / generation
+    body = (directory / "snapshot.json").read_bytes()
+    digest = hashlib.sha256(body).hexdigest()
+    sha256 = hashlib.sha256
+    hashes = []
+
+    def track_sha256(payload=b"", *args, **kwargs):
+        if payload == body:
+            hashes.append(True)
+        return sha256(payload, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "sha256", track_sha256)
+    response = client.get("/api/snapshot")
+    assert response.data == body
+    assert response.get_etag() == (digest, False)
+    assert len(hashes) == 1
+    headers = {"If-None-Match": response.headers["ETag"]}
+    assert client.get("/api/snapshot", headers=headers).status_code == 304
+    assert len(hashes) == 2
+    (directory / "metrics.json").write_bytes(b"damaged")
+    assert client.get("/api/snapshot", headers=headers).status_code == 404
 
 
 def test_mid_request_revocation_rejects_body_and_retains_contract_headers(tmp_path, monkeypatch):

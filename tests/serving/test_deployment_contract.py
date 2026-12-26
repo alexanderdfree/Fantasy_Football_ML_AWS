@@ -1,10 +1,13 @@
 """The serving role consumes published artifacts; publishers use separate roles."""
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
+from src.artifacts import deployment
 from src.artifacts.deployment import render_task_definition
 
 pytestmark = pytest.mark.unit
@@ -73,3 +76,50 @@ def test_deployment_carries_readiness_and_preserves_live_secrets_and_arns():
         "FF_ALLOW_RUNTIME_INFERENCE": "0",
     }
     assert container["healthCheck"]["command"][1] == "old-health"
+
+
+@pytest.mark.parametrize(
+    "choice,cpu,memory",
+    [
+        ("", "2048", "8192"),
+        ("2vCPU-8GiB", "2048", "8192"),
+        ("1vCPU-4GiB", "1024", "4096"),
+        ("1vCPU-2GiB", "1024", "2048"),
+        ("0.5vCPU-2GiB", "512", "2048"),
+    ],
+)
+def test_code_deploy_selects_only_known_sizes(tmp_path, monkeypatch, choice, cpu, memory):
+    desired = ROOT / "infra/aws/task-definition.json"
+    live = tmp_path / "task.json"
+    live.write_text(json.dumps(dict(json.loads(desired.read_text()), cpu="512", memory="3072")))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "render",
+            "--live",
+            str(live),
+            "--desired",
+            str(desired),
+            "--output",
+            str(live),
+            f"--task-size={choice}",
+        ],
+    )
+    deployment.main()
+    result = json.loads(live.read_text())
+    assert (result["cpu"], result["memory"]) == (cpu, memory)
+    assert "desiredCount" not in result
+    assert result["runtimePlatform"]["cpuArchitecture"] == "ARM64"
+
+
+def test_deploy_rejects_unknown_size_and_never_interpolates_vars_into_shell():
+    desired = json.loads((ROOT / "infra/aws/task-definition.json").read_text())
+    with pytest.raises(ValueError, match="Unknown serving task size"):
+        render_task_definition(desired, desired, task_size="1vCPU-1GiB")
+    steps = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())["jobs"]["deploy"][
+        "steps"
+    ]
+    render = next(step for step in steps if step.get("name") == "Pull current task definition")
+    assert render["env"]["FF_SERVING_TASK_SIZE"] == "${{ vars.FF_SERVING_TASK_SIZE }}"
+    assert '--task-size="$FF_SERVING_TASK_SIZE"' in render["run"]

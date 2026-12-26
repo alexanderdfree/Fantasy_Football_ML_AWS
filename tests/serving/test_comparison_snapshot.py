@@ -293,28 +293,26 @@ def test_final_cache_commit_is_required_before_remote_publication(tmp_path, monk
 
     monkeypatch.setattr(serving_snapshot, "publish_local", publish_local)
 
-    def construct_initial_generation():
+    def load_predictions():
         cache = _cache()
-        cache["results"] = pd.concat(
+        results = pd.concat(
             [cache["results"].assign(position=position) for position in serving_snapshot.POSITIONS],
             ignore_index=True,
         )
-        cache.update(prediction_inputs_fingerprint="f" * 64, positions_loaded=set())
-        state.current_state().cache.update(cache)
-        core._persist_cache_to_disk()
+        state.current_state().cache.update(results=results, positions_loaded=set())
 
-    monkeypatch.setattr(core, "_ensure_metrics", construct_initial_generation)
+    # Exercise the real metrics/persistence path. The comparison must be ready
+    # before any browser JSON, parquet or detached reader snapshot is built.
+    monkeypatch.setattr(core, "_ensure_all_positions_loaded", load_predictions)
+    monkeypatch.setattr(state.ServingState, "publish", _forbidden)
     if failure is not None:
         with pytest.raises(RuntimeError, match="Required serving cache persistence failed"):
             build_serving_cache.main([])
-        assert len(committed) == 1
-        assert (
-            json.loads((committed[0] / "metrics.json").read_text())["comparison_snapshot"] is None
-        )
+        assert not committed
         assert s3.objects["models/predictions_cache/current.json"] == previous_pointer
     else:
         assert build_serving_cache.main([]) == 0
-        assert len(committed) == 2
+        assert len(committed) == 1
         pointer = json.loads(s3.objects["models/predictions_cache/current.json"])
         base = pointer["manifest"].rsplit("/", 1)[0]
         payload = json.loads(s3.objects[f"{base}/metrics.json"])
