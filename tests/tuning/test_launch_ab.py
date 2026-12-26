@@ -248,7 +248,7 @@ def test_submit_ab_job_shape(data_prefix):
     assert env["FF_DEVICE"] == "cuda"
     assert env["FF_TRAIN_GIT_SHA"] == "abc1234"
     assert env["FF_CUDA_GRAPH"] == "0"
-    # S3 data bootstrap for _ensure_data_from_s3 inside the container.
+    # S3 data bootstrap for ensure_data_from_s3 inside the container.
     assert env["S3_BUCKET"] == "test-bucket"
     assert env["S3_DATA_PREFIX"] == (data_prefix or "data")
 

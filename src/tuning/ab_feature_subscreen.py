@@ -34,7 +34,7 @@ from __future__ import annotations
 import os
 
 from src.tuning.ab_harness import ab_main
-from src.tuning.feature_groups import build_drop_variants, main_effects, subfamily_groups
+from src.tuning.feature_groups import build_drop_variants, subfamily_groups
 
 SUBSCREEN_POSITION = os.environ.get("FF_SUBSCREEN_POSITION", "RB").upper()
 SUBSCREEN_FAMILY = os.environ.get("FF_SUBSCREEN_FAMILY", "rolling")
@@ -53,13 +53,6 @@ VARIANTS, ROW_DROPS = build_drop_variants(_GROUP_COLS)
 BASELINE = "baseline"
 # Disambiguates artifacts/run-ids per (position, family) since the spec is reused.
 AB_NAME = f"subscreen_{SUBSCREEN_POSITION}_{SUBSCREEN_FAMILY}"
-
-
-def feature_main_effects(
-    variant_seed_value: dict[str, dict[int, float]],
-) -> dict[str, dict[str, float]]:
-    """High-minus-low main effect per sub-group (MAE or RMSE values)."""
-    return main_effects(variant_seed_value, ROW_DROPS, SCREENED_FAMILIES)
 
 
 if __name__ == "__main__":

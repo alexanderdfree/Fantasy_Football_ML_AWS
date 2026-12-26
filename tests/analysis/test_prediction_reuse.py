@@ -1,4 +1,4 @@
-from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -7,7 +7,7 @@ import pytest
 from src.analysis.prediction_reuse import predict_reusing
 from src.prediction.frames import PositionPredictions
 from src.shared.aggregate_targets import predictions_to_fantasy_points
-from src.shared.registry import INFERENCE_REGISTRY
+from src.shared.registry import get_inference_spec
 
 pytestmark = pytest.mark.unit
 
@@ -35,11 +35,10 @@ def local_cache(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
 def test_prediction_hit_rescores_raw_values_without_inference(position, local_cache, monkeypatch):
-    monkeypatch.setattr("src.prediction.bundle.bundled_families", lambda directory: ("ridge",))
     model_dir = local_cache
     model_file = model_dir / "weights"
     model_file.write_text("generation-one")
-    spec = {**INFERENCE_REGISTRY[position], "model_dir": str(model_dir)}
+    spec = {**get_inference_spec(position), "model_dir": str(model_dir)}
     raw = {target: np.array([1.0, 2.0, 3.0]) for target in spec["targets"]}
     frame = pd.DataFrame(raw)
     frame["fantasy_points"] = predictions_to_fantasy_points(position, raw)
@@ -53,7 +52,7 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, local_ca
             {"ridge": {"ppr": np.zeros(3)}},
             {},
             {"n_features": 1},
-            {"ridge": "bundle"},
+            {"ridge": SimpleNamespace(bundle_id="bundle")},
         )
 
     monkeypatch.setattr("src.prediction.frames.predict_position", predict)
@@ -61,6 +60,7 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, local_ca
     assert not first.frame.attrs["reuse"]["cache_hit"]
     second = predict_reusing(position, frame, frame, frame, spec)
     assert calls == [1]
+    assert second.bundle_ids == first.bundle_ids == {"ridge": "bundle"}
     assert second.frame.attrs["reuse"]["cache_hit"]
     for scoring in ("ppr", "half_ppr", "standard"):
         np.testing.assert_array_equal(
@@ -88,7 +88,7 @@ def test_legacy_hit_matches_fresh_scoring_with_obsolete_adjustment(
         return frame["signal"] + 100
 
     spec = dict(
-        INFERENCE_REGISTRY[position],
+        get_inference_spec(position),
         model_dir=str(local_cache),
         compute_adjustment_fn=old_adjustment,
     )

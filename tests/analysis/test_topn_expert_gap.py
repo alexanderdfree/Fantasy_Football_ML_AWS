@@ -132,8 +132,8 @@ def test_season_selection_overlap_lists_hits_misses_and_false_positives():
 
 
 def test_expert_source_frame_uses_exact_keys_and_skip_rules():
-    experts = {src.name: src for src in mod._build_experts(None, None)}
-    assert "DST" in experts["nflcom"].skipped
+    experts = {src.name: src for src in mod._build_experts()}
+    assert "nflcom" not in experts
     assert "K" in experts["sleeper"].skipped
 
     def _project(raw, pos, scoring_format):

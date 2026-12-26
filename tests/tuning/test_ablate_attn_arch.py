@@ -1,23 +1,10 @@
-"""Unit tests for src/tuning/ablate_attn_arch.py.
-
-Cover loadability, the variant→cfg-key mapping, the config-build surface, and the
-decision-table sentinel — without invoking the real pipeline ``run`` (a
-multi-minute training run, out of scope for unit tests).
-
-The most important guard here is ``test_flag_keys_are_read_by_the_factory``: a
-variant that toggles a cfg key the attention factory does not read is a silent
-no-op (the key falls through to its OFF default with no error) — exactly the
-failure mode this project warns about — so we assert every key the variants touch
-still appears in ``neural_net.py``'s factory.
-"""
+"""Exercise actual model arguments, paired metrics and eager ablation reports."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-import src.shared.neural_net as nn_mod
+from src.shared.position_config import attention_kwargs
 from src.tuning import ablate_attn_arch as aaa
 from src.tuning.ablation_runner import AblationJob, AblationResult
 
@@ -29,87 +16,36 @@ pytestmark = pytest.mark.unit
 # ---------------------------------------------------------------------------
 
 
-def test_module_imports_cleanly():
-    for attr in (
-        "VARIANTS",
-        "FLAG_VARIANTS",
-        "KNOWN_FLAG_KEYS",
-        "BASELINE",
-        "DEFAULT_VARIANTS",
-        "main",
-        "print_summary",
-        "_execute_attn_arch_job",
-        "_extract_run_payload",
-        "_make_cfg",
-        "_build_jobs",
-    ):
-        assert hasattr(aaa, attr)
+@pytest.mark.parametrize("nested", [False, True])
+def test_variants_reach_the_attention_constructor(nested):
+    from src.shared.registry import get_config
+    from src.training.contracts import resolve_recipe
 
-
-def test_variants_cover_the_seven_prs_plus_baseline_and_alibi_split():
-    """Baseline + one variant per PR, with ALiBi split into stacked/replacing PE.
-
-    Adding or removing a variant requires updating this test — it is the
-    inventory of what the ablation claims to cover.
-    """
-    assert aaa.BASELINE == "baseline"
-    assert set(aaa.VARIANTS) == {
-        "baseline",
-        "temp",
-        "seqdrop",
-        "swiglu",
-        "entropy",
-        "alibi",
-        "alibi_only",
-        "selfattn",
-        "condq",
+    position = "K" if nested else "QB"
+    base = {**get_config(position), "attn_positional_encoding": True}
+    baseline = attention_kwargs(
+        resolve_recipe(position, base, require_runtime=False), nested=nested
+    )
+    expected = {
+        "baseline": {},
+        "temp": {"learn_attn_temperature": True},
+        "seqdrop": {"history_dropout": 0.1},
+        "swiglu": {"use_swiglu_encoder": True},
+        "entropy": {"attn_entropy_coeff": 0.01},
+        "alibi": {"use_alibi_bias": True},
+        "alibi_only": {"use_alibi_bias": True, "use_positional_encoding": False},
+        "selfattn": {"self_attn_layers": 1},
+        "condq": {"condition_queries_on_static": True},
     }
-    assert aaa.BASELINE not in aaa.FLAG_VARIANTS
-    assert set(aaa.FLAG_VARIANTS) == set(aaa.VARIANTS) - {"baseline"}
-
-
-def test_default_variants_is_baseline_plus_all_flags():
-    assert aaa.DEFAULT_VARIANTS[0] == aaa.BASELINE
-    assert set(aaa.DEFAULT_VARIANTS) == set(aaa.VARIANTS)
-
-
-def test_baseline_override_is_empty():
-    """The baseline must be the all-OFF production reference (no overrides)."""
-    assert aaa.VARIANTS[aaa.BASELINE][1] == {}
-
-
-def test_variant_overrides_match_documented_flags():
-    """Lock the exact cfg key each variant toggles, including types (a float flag
-    set to ``True`` would be a different experiment)."""
-    o = {k: v[1] for k, v in aaa.VARIANTS.items()}
-    assert o["temp"] == {"attn_learn_temperature": True}
-    assert o["seqdrop"] == {"attn_history_dropout": 0.1}
-    assert isinstance(o["seqdrop"]["attn_history_dropout"], float)
-    assert o["swiglu"] == {"attn_use_swiglu_encoder": True}
-    assert o["entropy"] == {"attn_entropy_coeff": 0.01}
-    assert isinstance(o["entropy"]["attn_entropy_coeff"], float)
-    assert o["alibi"] == {"attn_use_alibi_bias": True}
-    # alibi_only must disable the production positional encoding so ALiBi replaces
-    # it rather than stacking on top.
-    assert o["alibi_only"] == {"attn_use_alibi_bias": True, "attn_positional_encoding": False}
-    assert o["selfattn"] == {"attn_self_layers": 1}
-    assert isinstance(o["selfattn"]["attn_self_layers"], int)
-    assert o["condq"] == {"attn_condition_queries_on_static": True}
-
-
-def test_every_override_key_is_declared_known():
-    """No variant may touch a key outside KNOWN_FLAG_KEYS (typo guard)."""
-    for v in aaa.FLAG_VARIANTS:
-        assert set(aaa.VARIANTS[v][1]) <= aaa.KNOWN_FLAG_KEYS, v
-
-
-def test_flag_keys_are_read_by_the_factory():
-    """Every KNOWN_FLAG_KEYS entry must still be consumed by the attention factory
-    as ``cfg.get("<key>"...)``. If a flag is renamed/dropped in neural_net.py this
-    fails loudly instead of silently producing a no-op variant."""
-    source = Path(nn_mod.__file__).read_text()
-    for key in aaa.KNOWN_FLAG_KEYS:
-        assert f'cfg.get("{key}"' in source, key
+    assert list(aaa.VARIANTS) == list(expected)
+    for name, (_, overrides) in aaa.VARIANTS.items():
+        cfg = aaa._make_cfg(base, overrides)
+        actual = attention_kwargs(
+            resolve_recipe(position, cfg, require_runtime=False), nested=nested
+        )
+        assert actual == {**baseline, **expected[name]}, name
+        for key, value in expected[name].items():
+            assert type(actual[key]) is type(value)
 
 
 # ---------------------------------------------------------------------------
@@ -205,12 +141,7 @@ def test_extract_run_payload_maps_all_fields():
 # ---------------------------------------------------------------------------
 
 
-def test_build_jobs_produces_correct_job_count_and_shape(monkeypatch):
-    monkeypatch.setattr(
-        aaa,
-        "get_config",
-        lambda pos: {"targets": ["rushing_yards"], "train_lightgbm": True},
-    )
+def test_build_jobs_produces_correct_job_count_and_shape():
     jobs = aaa._build_jobs(
         position="RB",
         seeds=[42, 43, 44],
@@ -225,17 +156,6 @@ def test_build_jobs_produces_correct_job_count_and_shape(monkeypatch):
     # Every (seed, variant) pair appears exactly once.
     pairs = [(j.seed, j.variant) for j in jobs]
     assert len(set(pairs)) == 9
-
-
-def test_build_jobs_label_matches_variants_dict(monkeypatch):
-    monkeypatch.setattr(
-        aaa,
-        "get_config",
-        lambda pos: {"targets": ["rushing_yards"], "train_lightgbm": True},
-    )
-    jobs = aaa._build_jobs(position="RB", seeds=[42], variants=["alibi"])
-    job = jobs[0]
-    assert job.label == aaa.VARIANTS["alibi"][0]
 
 
 # ---------------------------------------------------------------------------
@@ -391,44 +311,3 @@ def test_print_summary_tolerates_missing_rmse(capsys):
     out = capsys.readouterr().out
     assert "FP MAE" in out
     assert "FP RMSE" not in out  # skipped gracefully
-
-
-# ---------------------------------------------------------------------------
-# CLI dry-run
-# ---------------------------------------------------------------------------
-
-
-def test_cli_dry_run_does_not_train(monkeypatch, capsys):
-    monkeypatch.setattr(
-        aaa,
-        "get_config",
-        lambda pos: {"targets": ["rushing_yards"], "train_lightgbm": True},
-    )
-
-    def fail_run_grid(*args, **kwargs):
-        raise AssertionError("dry-run should not execute jobs")
-
-    monkeypatch.setattr(aaa, "run_grid", fail_run_grid)
-
-    aaa.main(["--dry-run", "--position", "RB", "--seeds", "42,43"])
-    out = capsys.readouterr().out
-
-    # 2 seeds × len(DEFAULT_VARIANTS) variants
-    expected_jobs = 2 * len(aaa.DEFAULT_VARIANTS)
-    assert f"Planned ablation jobs: {expected_jobs}" in out
-    assert "Experiment workers:" in out
-    assert "RB" in out
-
-
-def test_cli_dry_run_variant_subset(monkeypatch, capsys):
-    monkeypatch.setattr(
-        aaa,
-        "get_config",
-        lambda pos: {"targets": ["rushing_yards"], "train_lightgbm": True},
-    )
-    monkeypatch.setattr(aaa, "run_grid", lambda *a, **kw: (_ for _ in ()).throw(AssertionError()))
-
-    aaa.main(["--dry-run", "--position", "RB", "--seeds", "42", "--variants", "alibi,seqdrop"])
-    out = capsys.readouterr().out
-    # baseline is prepended automatically when absent: 1 seed × 3 variants = 3
-    assert "Planned ablation jobs: 3" in out

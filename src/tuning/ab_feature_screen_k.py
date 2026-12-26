@@ -26,7 +26,7 @@ Run (local authoring smoke only — training runs on the Batch CPU/GPU fleet)::
 from __future__ import annotations
 
 from src.tuning.ab_harness import ab_main
-from src.tuning.feature_groups import build_drop_variants, main_effects, special_family_columns
+from src.tuning.feature_groups import build_drop_variants, special_family_columns
 
 POSITIONS = ["K"]
 SEEDS = [42, 123, 7]  # eager 3-seed default (K can't stack); bump with --seeds
@@ -38,13 +38,6 @@ SCREENED_FAMILIES: list[str] = list(_GROUP_COLS)
 # all-drop PB arm would leave 0 features — skip it.
 VARIANTS, ROW_DROPS = build_drop_variants(_GROUP_COLS, full_feature_set=True)
 BASELINE = "baseline"
-
-
-def feature_main_effects(
-    variant_seed_value: dict[str, dict[int, float]],
-) -> dict[str, dict[str, float]]:
-    """High-minus-low main effect per K group (MAE or RMSE values)."""
-    return main_effects(variant_seed_value, ROW_DROPS, SCREENED_FAMILIES)
 
 
 if __name__ == "__main__":

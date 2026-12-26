@@ -22,6 +22,7 @@ from src.tuning import ab_feature_screen as F
 from src.tuning import ab_harness as H
 from src.tuning import ab_knob_doe as K
 from src.tuning.attn_knob_experiments import ATTN_KNOBS, KNOB_NAMES, plackett_burman_design
+from src.tuning.feature_groups import main_effects
 
 pytestmark = pytest.mark.unit
 
@@ -148,7 +149,7 @@ def test_feature_main_effects_recovers_single_planted_effect():
         mae = 1.0 + (0.1 if target in drop else 0.0)
         variant_seed_mae[f"pb{idx:02d}"] = {42: mae, 43: mae}
 
-    effects = F.feature_main_effects(variant_seed_mae)
+    effects = main_effects(variant_seed_mae, F.ROW_DROPS, F.SCREENED_FAMILIES)
     assert effects[target]["mean_effect"] == pytest.approx(0.1)
     assert effects[target]["std_effect"] == pytest.approx(0.0)  # identical seeds
     # the orthogonal PB columns leave every other family's contrast at zero

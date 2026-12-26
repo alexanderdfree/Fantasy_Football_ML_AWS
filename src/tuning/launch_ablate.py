@@ -12,7 +12,7 @@ eagerly, then delete the dead code" Tier-4 prior in #1055).
 
 Shape (mirrors launch_ab / ADR-0020): each per-position job rides the
 ``--mode=tune`` env dispatch (``FF_TUNE_ABLATE_MOD`` routes ``tune_nn.main`` into
-[ablate_batch.py](ablate_batch.py) — no ``src/batch/`` edit, no retrain trigger,
+[ab_batch.py](ab_batch.py) — no ``src/batch/`` edit, no retrain trigger,
 and the env channel is the only way to run *branch* code on Batch) and runs its
 variant × seed cells sequentially in-container with per-cell S3 checkpointing, so
 a Spot reclaim resumes instead of restarting. This launcher then collects the
@@ -48,11 +48,8 @@ or ``benchmark_history/``.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
-import time
-import uuid
 from datetime import UTC, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -60,26 +57,23 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from src.batch.launch import (  # noqa: E402
     AWS_REGION,
     JOB_QUEUE,
-    RETRY_STRATEGY,
     WAIT_TIMEOUT_SECONDS,
-    data_release_environment,
     launch_bucket,
     pin_data_release,
     submit_positions,
 )
 from src.scripts.resolve_training_image import resolve_definition  # noqa: E402
-from src.tuning.ablate_batch import (  # noqa: E402
-    DEFAULT_S3_PREFIX,
+from src.tuning.ab_batch import (
+    ABLATE_PREFIX,
+    ABLATE_RUN_ID,
+    ABLATE_SEEDS,
+    ABLATE_VARIANTS,
+    DEFAULT_ABLATE_PREFIX,
     ENV_MOD,
-    ENV_RUN_ID,
-    ENV_S3_PREFIX,
-    ENV_SEEDS,
-    ENV_VARIANTS,
-    cell_key,
-    cell_result_key,
     load_ablation_module,
     selected_variants,
 )
+from src.tuning.ab_harness import Cell
 from src.tuning.ablation_runner import AblationResult  # noqa: E402
 
 # Reuse launch_ab's job-definition cloning + manifest plumbing verbatim — the
@@ -90,8 +84,10 @@ from src.tuning.launch_ab import (  # noqa: E402
     _git_head_sha,
     _run_prefix,
     check_image_exists,
+    fetch_cells,
     load_run_manifest,
     resolve_job_definition,
+    submit_experiment,
     write_run_manifest,
 )
 from src.tuning.launch_tune import wait_for_positions
@@ -116,52 +112,26 @@ def submit_ablate_job(
     batch_client=None,
 ) -> tuple[str, str]:
     """Submit one per-position eager-ablation job. Returns (position, job_id)."""
-    import boto3
-
-    bucket = launch_bucket()
-    batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
-    environment = [
-        {"name": "S3_BUCKET", "value": bucket},
-        {"name": "S3_DATA_PREFIX", "value": "data"},
-        {"name": "FF_DEVICE", "value": "cuda"},
-        {"name": ENV_MOD, "value": mod_dotted},
-        {"name": ENV_RUN_ID, "value": run_id},
-        {"name": ENV_S3_PREFIX, "value": s3_prefix},
-        {"name": ENV_SEEDS, "value": ",".join(str(s) for s in seeds)},
-        # Stamped into each cell's provenance so the report records which image
-        # actually ran (mirrors launch_ab / launch.py's FF_TRAIN_GIT_SHA).
-        {"name": "FF_TRAIN_GIT_SHA", "value": image_sha},
-        # Cells log per-epoch NN lines; 20x decimation keeps CloudWatch sane.
-        {"name": "LOG_EVERY", "value": "20"},
-        # AMP stays at the production default (FP16 on the L4); only the graph
-        # knob below diverges, so the eager A/B keeps the production dtype.
-        {"name": "FF_AMP_DTYPE", "value": "auto"},
-        {"name": "FF_COMPILE", "value": "0"},
-    ]
-    environment.extend(data_release_environment())
+    options = {
+        ENV_MOD: mod_dotted,
+        ABLATE_RUN_ID: run_id,
+        ABLATE_PREFIX: s3_prefix,
+        ABLATE_SEEDS: ",".join(map(str, seeds)),
+        "FF_AMP_DTYPE": "auto",
+        "FF_COMPILE": "0",
+    }
     if only:
-        environment.append({"name": ENV_VARIANTS, "value": ",".join(only)})
-    if cuda_graph != "auto":
-        # auto = forward nothing (container autodetects ON for sm_80+, the
-        # production graphed path). "false" forwards the force-off override for
-        # an eager, bit-comparable A/B (the default for this launcher).
-        environment.append({"name": "FF_CUDA_GRAPH", "value": "1" if cuda_graph == "true" else "0"})
-
-    response = batch.submit_job(
-        jobName=f"ff-ablate-{position.lower()}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
-        jobQueue=JOB_QUEUE,
-        jobDefinition=job_definition,
-        retryStrategy=RETRY_STRATEGY,
-        timeout={"attemptDurationSeconds": int(attempt_timeout)},
-        containerOverrides={
-            # train.py's --mode=tune path; tune_nn.main dispatches on the env.
-            "command": ["--position", position, "--mode", "tune"],
-            "environment": environment,
-        },
+        options[ABLATE_VARIANTS] = ",".join(only)
+    return submit_experiment(
+        position,
+        "ablate",
+        options,
+        job_definition,
+        image_sha,
+        cuda_graph,
+        attempt_timeout,
+        batch_client,
     )
-    job_id = response["jobId"]
-    print(f"[{position}] Submitted eager-ablation job {job_id} (definition: {job_definition})")
-    return position, job_id
 
 
 def collect_results(
@@ -177,39 +147,25 @@ def collect_results(
     """Download every expected cell JSON into a per-position AblationResult list;
     a missing one becomes an error result so the report surfaces the gap instead
     of silently shrinking the grid."""
-    by_pos: dict[str, list[AblationResult]] = {}
-    for pos in positions:
-        rows: list[AblationResult] = []
-        for variant in variants:
-            for seed in seeds:
-                key = cell_result_key(s3_prefix, run_id, cell_key(pos, variant, seed))
-                try:
-                    obj = s3_client.get_object(Bucket=bucket, Key=key)
-                    d = json.loads(obj["Body"].read())
-                    rows.append(
-                        AblationResult(
-                            position=d["position"],
-                            seed=d["seed"],
-                            variant=d["variant"],
-                            metrics=d.get("metrics") or {},
-                            timings=d.get("timings") or {},
-                            metadata=d.get("metadata") or {},
-                            error=d.get("error"),
-                        )
-                    )
-                except Exception as e:  # noqa: BLE001 — record the gap, keep collecting
-                    rows.append(
-                        AblationResult(
-                            position=pos,
-                            seed=seed,
-                            variant=variant,
-                            metrics={},
-                            timings={},
-                            metadata={},
-                            error=f"no result at s3://{bucket}/{key} ({type(e).__name__})",
-                        )
-                    )
-        by_pos[pos] = rows
+    cells = [
+        Cell(pos, variant, seed) for pos in positions for variant in variants for seed in seeds
+    ]
+    rows = fetch_cells(
+        cells, bucket=bucket, s3_prefix=s3_prefix, run_id=run_id, s3_client=s3_client
+    )
+    by_pos = {pos: [] for pos in positions}
+    for cell, row in zip(cells, rows, strict=True):
+        by_pos[cell.position].append(
+            AblationResult(
+                cell.position,
+                cell.seed,
+                cell.variant,
+                row.get("metrics") or {},
+                row.get("timings") or {},
+                row.get("metadata") or {},
+                row.get("error"),
+            )
+        )
     return by_pos
 
 
@@ -279,7 +235,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "branch, dispatch batch-image.yml on that branch first.",
     )
     p.add_argument("--run-id", default=None, help="Run namespace (default: {mod}-{utc}-{sha7})")
-    p.add_argument("--s3-prefix", default=DEFAULT_S3_PREFIX, help=f"(default: {DEFAULT_S3_PREFIX})")
+    p.add_argument(
+        "--s3-prefix", default=DEFAULT_ABLATE_PREFIX, help=f"(default: {DEFAULT_ABLATE_PREFIX})"
+    )
     p.add_argument(
         "--cuda-graph",
         choices=["auto", "true", "false"],
@@ -343,8 +301,6 @@ def main() -> None:
                 args.only = manifest.get("only") or args.only
 
     module = load_ablation_module(args.mod)
-    if not hasattr(module, "print_summary"):
-        raise SystemExit(f"--mod {args.mod} has no print_summary; cannot aggregate on the launcher")
     positions = [p.upper() for p in args.positions]
     variants = selected_variants(module, args.only)
     seeds = list(args.seeds)

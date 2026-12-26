@@ -38,9 +38,7 @@ Examples:
 
 from __future__ import annotations
 
-import argparse
 import copy
-import sys
 from typing import Any
 
 from src.analysis.cohort_analysis import SMALL_N, SUBGROUP_SPECS
@@ -49,28 +47,23 @@ from src.shared.registry import get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
+    ablation_parser,
+    build_jobs,
+    finish_experiment,
     fmt_mean_std,
-    format_dry_run_table,
-    parse_seed_list,
-    resolve_max_workers,
-    run_grid,
-    select_variants,
-    write_history,
+    run_experiment,
 )
 
 ABLATION_NAME = "injury_features"
-DEFAULT_LOG_DIR = "logs/ablations/injury_features"
 
 # Default to the skill positions: largest returning subgroups and the designation
 # features live in their `contextual` category. Extend to K/DST only if A shows
 # an effect (per the plan).
 DEFAULT_POSITIONS = ("QB", "RB", "WR", "TE")
-DEFAULT_SEEDS = (42,)
 
 # Variant keys: "with" = baseline (production cfg), "without" = injury features dropped.
 VARIANT_WITH = "with"
 VARIANT_WITHOUT = "without"
-DEFAULT_VARIANTS = (VARIANT_WITH, VARIANT_WITHOUT)
 VARIANTS: dict[str, str] = {
     VARIANT_WITH: "with injury/return features (baseline)",
     VARIANT_WITHOUT: "WITHOUT injury/return features",
@@ -187,13 +180,7 @@ def _execute_injury_job(job: AblationJob) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _build_jobs(
-    *,
-    positions: list[str],
-    seeds: list[int],
-    variants: list[str],
-) -> list[AblationJob]:
-    jobs: list[AblationJob] = []
+def _print_drops(positions):
     for position in positions:
         base_cfg = get_config(position)
         drop_cfg = _drop_injury_features(base_cfg)
@@ -214,22 +201,6 @@ def _build_jobs(
                 f" — ablation is a NO-OP for {position}.",
                 flush=True,
             )
-
-        for seed in seeds:
-            for variant in variants:
-                jobs.append(
-                    AblationJob(
-                        context_aware=True,
-                        position=position,
-                        seed=seed,
-                        variant=variant,
-                        label=VARIANTS[variant],
-                        run_fn=_execute_injury_job,
-                        base_cfg=base_cfg,
-                        metadata={"run_kind": "experiment"},
-                    )
-                )
-    return jobs
 
 
 # ---------------------------------------------------------------------------
@@ -408,105 +379,25 @@ def _print_cross_summary(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument(
-        "--positions",
-        nargs="+",
-        type=str.upper,
+    parser = ablation_parser(
+        __doc__,
+        VARIANTS,
+        log_dir=f"logs/ablations/{ABLATION_NAME}",
+        positions=DEFAULT_POSITIONS,
         choices=DEFAULT_POSITIONS,
-        default=list(DEFAULT_POSITIONS),
-        help="Positions to run (default: QB RB WR TE)",
-    )
-    parser.add_argument(
-        "--seeds",
-        default=",".join(str(s) for s in DEFAULT_SEEDS),
-        help="Comma-separated seeds (default: 42)",
-    )
-    parser.add_argument(
-        "--variants",
-        default=None,
-        help="Comma-separated variants (with,without) or 'all' (default: both)",
-    )
-    parser.add_argument(
-        "--max-workers",
-        default="auto",
-        help=(
-            "Process workers. Use an integer or 'auto' "
-            "(default: local many-core CUDA -> 6, otherwise 1)."
-        ),
-    )
-    parser.add_argument(
-        "--log-dir",
-        default=DEFAULT_LOG_DIR,
-        help=f"Directory for per-job logs (default: {DEFAULT_LOG_DIR})",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Print the plan without training")
-    parser.add_argument(
-        "--no-history",
-        action="store_true",
-        help="skip writing results to benchmark_history/ablations/",
+        required_baseline=VARIANT_WITH,
     )
     args = parser.parse_args(argv)
-
-    try:
-        positions = args.positions
-        seeds = parse_seed_list(args.seeds)
-        variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if VARIANT_WITH not in variants:
-        parser.error(
-            f"'{VARIANT_WITH}' (baseline) must be included so paired deltas can be computed"
-        )
-
-    jobs = _build_jobs(positions=positions, seeds=seeds, variants=variants)
-
-    try:
-        max_workers = resolve_max_workers(args.max_workers, job_count=len(jobs))
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if args.dry_run:
-        print(format_dry_run_table(jobs))
-        print(f"\nExperiment workers: {max_workers} ({args.max_workers})")
-        print(f"Job logs: {args.log_dir}")
+    _print_drops(args.positions)
+    jobs = build_jobs(args.positions, args.seeds, args.variants, _execute_injury_job)
+    results = run_experiment(parser, args, jobs)
+    if results is None:
         return
-
-    print(f"\nRunning injury-feature ablation jobs ({len(jobs)} total)...")
-    results = run_grid(jobs, max_workers=max_workers, log_dir=args.log_dir, progress=True)
-
-    # Print per-position decision tables.
-    for pos in positions:
-        _print_position_table(pos, results, seeds)
-
-    # Print cross-position summary.
-    _print_cross_summary(results, positions, seeds)
-
-    if not args.no_history:
-        write_history(
-            ABLATION_NAME,
-            results,
-            metadata={
-                "positions": positions,
-                "seeds": seeds,
-                "variants": variants,
-                "max_workers": max_workers,
-                "log_dir": args.log_dir,
-            },
-        )
-
-    errors = [r for r in results if r.error]
-    if errors:
-        for r in errors:
-            print(
-                f"ERROR {r.position} seed={r.seed} variant={r.variant}: {r.error}",
-                file=sys.stderr,
-            )
-        raise SystemExit(1)
+    for pos in args.positions:
+        _print_position_table(pos, results, args.seeds)
+    _print_cross_summary(results, args.positions, args.seeds)
+    finish_experiment(ABLATION_NAME, args, results)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

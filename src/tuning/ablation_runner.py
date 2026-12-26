@@ -1,27 +1,25 @@
-"""Eager-job and report compatibility helpers for offline tuning ablations.
+"""Local eager ablations share one CLI, grid executor and history format.
 
-This module is intentionally small and lives under ``src/tuning`` so ablation
-scripts keep their per-target tables while sharing ``_execution.run_tasks``
-with ``ab_harness``. ``max_workers=1`` is available when an ablation needs clean
-per-job timing; local CUDA sweeps can use ``resolve_max_workers("auto", ...)`` to
-fan out small NN jobs across the single GPU while keeping worker processes
-isolated.
+Each experiment supplies a worker and its own decision table. Batch also uses
+the same job and result types and runs one position's jobs sequentially.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import statistics
+import sys
 import traceback
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
-from src.shared.benchmark_utils import append_to_history, get_git_hash, utc_now_iso
+from src.shared.registry import ALL_POSITIONS, get_config
 from src.tuning._execution import isolated_outputs, run_tasks
+from src.tuning.history import append_ablation_run
 
-HISTORY_DIR = os.path.join("benchmark_history", "ablations")
 _THREAD_CAP_VARS = (
     "OPENBLAS_NUM_THREADS",
     "OMP_NUM_THREADS",
@@ -38,7 +36,6 @@ class AblationJob:
     position: str
     seed: int
     variant: str
-    label: str
     run_fn: Callable[[AblationJob], dict[str, Any] | AblationResult]
     base_cfg: dict[str, Any]
     metadata: dict[str, Any]
@@ -67,26 +64,89 @@ def parse_seed_list(raw: str) -> list[int]:
     return seeds
 
 
-def select_variants(
-    raw: str | None,
-    available: dict[str, Any],
-    default: tuple[str, ...] | list[str],
-) -> list[str]:
-    """Parse and validate a comma-separated variant list."""
+def ablation_parser(
+    description: str,
+    variants: dict,
+    *,
+    log_dir: str | None,
+    positions=ALL_POSITIONS,
+    choices=ALL_POSITIONS,
+    seeds="42",
+    required_baseline: str | None = None,
+) -> argparse.ArgumentParser:
+    """Parse shared options before the experiment builds or dispatches jobs."""
+    parser = argparse.ArgumentParser(
+        description=description, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    if positions is not None:
+        parser.add_argument(
+            "--positions",
+            nargs="+",
+            type=str.upper,
+            choices=choices,
+            default=list(positions),
+            help=f"Default: {' '.join(positions)}",
+        )
 
-    if raw is None or not raw.strip():
-        selected = list(default)
-    elif raw.strip().lower() == "all":
-        selected = list(available)
-    else:
-        selected = [part.strip() for part in raw.split(",") if part.strip()]
+    def selection(raw):
+        names = (
+            list(variants)
+            if not raw.strip() or raw.strip().lower() == "all"
+            else [name.strip() for name in raw.split(",") if name.strip()]
+        )
+        unknown = [name for name in names if name not in variants]
+        if unknown or not names:
+            raise argparse.ArgumentTypeError(f"choose from {list(variants)}, got {names}")
+        if required_baseline and required_baseline not in names:
+            raise argparse.ArgumentTypeError(
+                f"include baseline {required_baseline!r} for paired deltas"
+            )
+        return names
 
-    unknown = [variant for variant in selected if variant not in available]
-    if unknown:
-        raise ValueError(f"unknown variant(s): {unknown}; choose from {sorted(available)}")
-    if not selected:
-        raise ValueError("at least one variant is required")
-    return selected
+    parser.add_argument(
+        "--seeds",
+        type=parse_seed_list,
+        default=seeds,
+        help=f"Comma-separated seeds (default: {seeds})",
+    )
+    parser.add_argument(
+        "--variants",
+        type=selection,
+        default="all",
+        help=f"Comma-separated subset of {list(variants)} or all",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print the plan without training")
+    parser.add_argument(
+        "--no-history", action="store_true", help="Skip benchmark_history/ablations/"
+    )
+    parser.add_argument(
+        "--max-workers", default="auto", help="Worker count or auto. Use 1 for clean timings."
+    )
+    parser.add_argument(
+        "--log-dir", default=log_dir, help=f"Per-job log directory (default: {log_dir})"
+    )
+    return parser
+
+
+def build_jobs(positions, seeds, variants, run_fn, **metadata) -> list[AblationJob]:
+    """Keep production configs separate from the experiment's run metadata."""
+    jobs = []
+    for position in positions:
+        cfg = get_config(position)
+        for seed in seeds:
+            for variant in variants:
+                jobs.append(
+                    AblationJob(
+                        position,
+                        seed,
+                        variant,
+                        run_fn,
+                        cfg,
+                        {"run_kind": "experiment", **metadata},
+                        context_aware=True,
+                    )
+                )
+    return jobs
 
 
 def mean_std(values: list[float]) -> dict[str, float | int | None]:
@@ -345,29 +405,62 @@ def run_grid(
     )
 
 
-def result_to_dict(result: AblationResult) -> dict[str, Any]:
-    return asdict(result)
-
-
-def write_history(
-    name: str,
-    results: list[AblationResult],
+def run_experiment(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    jobs: list[AblationJob],
     *,
-    metadata: dict[str, Any] | None = None,
-    history_dir: str = HISTORY_DIR,
-) -> str:
-    """Write ablation results to ``benchmark_history/ablations``."""
+    preflight: list[AblationJob] | None = None,
+    prime_cache: Callable | None = None,
+) -> list[AblationResult] | None:
+    """Resolve concurrency once for the plan, execution and history."""
+    try:
+        workers = resolve_max_workers(args.max_workers, job_count=len(jobs))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.dry_run:
+        print(format_dry_run_table((preflight or []) + jobs))
+        print(f"\nExperiment workers: {workers} ({args.max_workers})")
+        if args.log_dir:
+            print(f"Job logs: {args.log_dir}")
+        return None
 
-    now = utc_now_iso()
-    git_hash = get_git_hash()
-    entry = {
-        "run_id": f"{now}_{git_hash}_{name}",
-        "timestamp": now,
-        "git_hash": git_hash,
-        "kind": "ablation",
-        "name": name,
-        "results": [result_to_dict(result) for result in results],
-    }
-    if metadata:
-        entry.update(metadata)
-    return append_to_history(history_dir, entry)
+    args.max_workers = workers
+    results = []
+    if preflight:
+        print("\nRunning Ridge sentinel preflight serially...")
+        results = run_grid(preflight, max_workers=1, log_dir=args.log_dir, progress=True)
+    if workers > 1 and prime_cache:
+        for position in args.positions:
+            prime_cache(position, log_dir=args.log_dir)
+    results.extend(run_grid(jobs, max_workers=workers, log_dir=args.log_dir, progress=True))
+    return results
+
+
+def finish_experiment(
+    name: str, args: argparse.Namespace, results: list[AblationResult], **metadata
+):
+    """Record successes and errors, then propagate any cell failure to the CLI."""
+    if not args.no_history:
+        entry = {
+            "results": [asdict(result) for result in results],
+            "seeds": args.seeds,
+            "max_workers": args.max_workers,
+            **metadata,
+        }
+        if args.log_dir:
+            entry["log_dir"] = args.log_dir
+        if hasattr(args, "position"):
+            entry.update(position=args.position, variants_run=args.variants)
+        else:
+            entry.update(positions=args.positions, variants=args.variants)
+        append_ablation_run(name, entry)
+
+    failures = [result for result in results if result.error]
+    for result in failures:
+        print(
+            f"ERROR {result.position} seed={result.seed} variant={result.variant}: {result.error}",
+            file=sys.stderr,
+        )
+    if failures:
+        raise SystemExit(1)

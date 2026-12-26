@@ -1,54 +1,14 @@
-"""Head-to-head: our model vs NFL.com, Sleeper/RotoWire, FFToday and ESPN.
+"""Pairwise research diagnostics for the attention NN against RotoWire, ESPN and FFToday.
 
-Where :mod:`src.analysis.analysis_nflcom_baseline` scores NFL.com *against
-actuals* (so you eyeball it next to the model's benchmark numbers), this script
-puts the **model and each expert on the same player-weeks** and adjudicates the
-gap properly, per expert:
+For each source, compute error and ranking metrics on the same regular-season
+player-weeks as the model. The paired bootstrap resamples players. Companion
+tests report Diebold-Mariano and Wilcoxon statistics. This is a research
+comparison, distinct from the served-model verdict in ADR-0024. NFL.com
+reproduces RotoWire at uncontrolled capture times and is display-only.
 
-  - Restricts both forecasters to the *intersection* of player-weeks where each
-    has a projection (same-sample), scoring both against the single ground-truth
-    ``fantasy_points`` column — so the errors are genuinely paired.
-  - Reports **MAE and RMSE** for each side. We headline MAE (fantasy scores are
-    heavy-tailed, so errors are closer to Laplacian than Gaussian) but report
-    RMSE too — RMSE *favors* the expert's implicit squared-error objective, so
-    winning on it is the stronger claim.
-  - Reports **ranking** quality (top-K hit-rate + Spearman) — fantasy is a
-    selection problem, and ranking metrics are loss-agnostic, which sidesteps the
-    "you trained on Huber, they on MSE" objection entirely.
-  - Attaches a **paired significance test**: a player-clustered bootstrap CI on
-    ΔMAE / ΔRMSE (primary) plus a Diebold-Mariano test (named companion), so a
-    0.1-pt gap over one season isn't mistaken for a real edge.
-
-Loss ≠ metric: the model trains with Huber, the experts are squared-error-oriented,
-but the comparison happens entirely on held-out errors under shared metrics, so
-the training-loss mismatch is irrelevant here. See the methodology memo for the
-Gneiting (2011) / Taggart (2022) basis.
-
-Experts:
-  - **ESPN**: QB/RB/WR/TE/K/DST raw-stat projections, rescored with our rules.
-    History starts in 2018; incomplete 2023 Week 1 is excluded. Historical
-    kickoff-snapshot provenance remains unverified.
-  - **FFToday**: QB/RB/WR/TE; archive back to 2010.
-  - **NFL.com** (hvpkod archive): QB/RB/WR/TE/K. DST skipped (no projections); K
-    is totals-only (standard-scoring, not PPR-decomposable).
-  - **Sleeper (RotoWire)**: QB/RB/WR/TE + DST (K out of scope). A single provider, not a
-    consensus. PROVENANCE CAVEAT — Sleeper's historical projections may be
-    backfilled; sanity-check RotoWire's MAE against NFL.com's (a plausible expert
-    lands ~5-6 MAE at QB; an implausibly low number signals look-ahead).
-
-Outputs:
-  analysis_output/expert_comparison.json  -- per-(expert, position) head-to-head + significance
-  stdout                                  -- one pretty-printed table per expert
-
-Operator usage:
-  python -m src.analysis.analysis_expert_comparison                  # default = TEST_SEASONS, PPR, all positions
-  python -m src.analysis.analysis_expert_comparison --positions QB RB
-  python -m src.analysis.analysis_expert_comparison --scoring-format half_ppr --n-boot 2000
-
-Note: the default model loader runs each position's full training pipeline
-(``src.{pos}.run_pipeline.run()``) once per position to obtain held-out
-predictions (reused across experts), so a full run trains every requested
-position (minutes). ``--positions`` subsets the work.
+Run with python -m src.analysis.analysis_expert_comparison --positions QB RB.
+The default loader evaluates one pipeline per position and shares the results
+across experts. Output goes to analysis_output/expert_comparison.json.
 """
 
 from __future__ import annotations
@@ -63,16 +23,9 @@ from datetime import UTC, datetime
 import numpy as np
 import pandas as pd
 
-# Reuse the NFL.com projection helpers + serializer from the baseline script
-# (same package). These are the single source of truth for turning NFL.com's raw
-# projections into our PPR fantasy-point scale and for which positions are
-# skipped / totals-only.
-from src.analysis.analysis_nflcom_baseline import (
-    _SKIPPED_POSITIONS,
-    _TOTALS_ONLY_POSITIONS,
-    _json_default,
-)
+from src.analysis.comparison_frames import normalize_keys
 from src.analysis.fftoday_loader import load_fftoday_with_gsis_id
+from src.analysis.reused_run import run_position
 from src.analysis.significance import (
     diebold_mariano_test,
     paired_bootstrap_metric_ci,
@@ -85,24 +38,18 @@ from src.data.espn_projections import (
 from src.data.expert_sources import (
     load_sleeper_with_gsis_id,
     project_expert_comparison,
-    score_offensive_projections,
 )
-from src.data.nflcom_loader import load_nflcom_with_gsis_id
 from src.evaluation.metrics import compute_metrics
-from src.shared.aggregate_targets import (
-    DST_TARGETS,
-    predictions_to_fantasy_points,
-)
 from src.shared.comparison_scoring import (
     ACTUAL_BASIS,
+    EXCLUDED_SOURCES,
     comparison_actuals,
     comparison_model_totals,
     scoring_components,
 )
 from src.shared.evaluation import compute_ranking_metrics
+from src.shared.evaluation_cohorts import KEYS as _KEY_COLS
 from src.shared.evaluation_cohorts import regular_season_rows
-from src.shared.expert_eligibility import NFLCOM_ELIGIBILITY_NOTE, filter_eligible_forecasts
-from src.shared.registry import get_runner
 
 EVAL_SEASONS_DEFAULT: tuple[int, ...] = tuple(TEST_SEASONS) if TEST_SEASONS else (2025,)
 TARGET_POSITIONS_DEFAULT: tuple[str, ...] = ("QB", "RB", "WR", "TE", "K", "DST")
@@ -111,11 +58,8 @@ OUTPUT_DIR_DEFAULT = "analysis_output"
 N_BOOT_DEFAULT = 1000
 SEED_DEFAULT = 0
 
-# Production model column, in preference order. The attention NN is the shipped
-# model for all six positions; pred_nn_total is the fallback when attention is
-# disabled (e.g. a CONFIG_TINY run).
+# This diagnostic specifically compares the attention NN, with a base NN fallback.
 _MODEL_PRED_COLS: tuple[str, ...] = ("pred_attn_nn_total", "pred_nn_total")
-_KEY_COLS = ["player_id", "season", "week"]
 _EXPERT_PRED_COL = "expert_pred_total"
 
 _SLEEPER_NOTE = (
@@ -144,74 +88,49 @@ class ExpertSource:
 
     ``load(seasons) -> raw DataFrame``; ``project(raw, pos, scoring_format) ->
     [player_id, season, week, expert_pred_total]``. ``skipped`` lists positions the
-    source can't cover; ``totals_only`` lists positions it covers only as a single
-    points total (not re-aggregatable to arbitrary scoring).
+    source cannot cover.
     """
 
     name: str
     label: str
     load: Callable[[Sequence[int]], pd.DataFrame]
-    project: Callable[[pd.DataFrame, str, str], pd.DataFrame]
+    project: Callable[[pd.DataFrame, str, str], pd.DataFrame] = project_expert_comparison
     skipped: frozenset[str] = field(default_factory=frozenset)
-    totals_only: frozenset[str] = field(default_factory=frozenset)
     note: str = ""
 
 
-def _empty_expert_frame() -> pd.DataFrame:
-    return pd.DataFrame(columns=[*_KEY_COLS, _EXPERT_PRED_COL])
+def _json_default(o):
+    """Strict serializer for ``json.dump`` — handles numpy scalars + arrays."""
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, np.generic):
+        return o.item()
+    raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable: {o!r}")
 
 
-def _project_nflcom_expert(raw_df: pd.DataFrame, pos: str, scoring_format: str) -> pd.DataFrame:
-    """Grade eligible NFL.com forecasts on shared components."""
-    return project_expert_comparison(raw_df, pos, scoring_format, source="nflcom")
+def lookahead_seasons(actual: pd.Series, projection: pd.Series, season: pd.Series) -> set[int]:
+    """Flag copied results and seasons without measurable residual variation.
 
-
-def _project_sleeper_to_ppr(raw_df: pd.DataFrame, pos: str, scoring_format: str) -> pd.DataFrame:
-    """Aggregate Sleeper's raw-stat projections to PPR fantasy points.
-
-    Mirrors ``_project_nflcom_to_ppr`` but reads the Sleeper frame and emits the
-    standard ``expert_pred_total`` column. Offense preserves every scoring stat;
-    DST uses ``DST_TARGETS`` and the model's tier-based DST aggregator.
+    A partial backfill can leave the residual standard deviation looking normal.
+    In the historical archive at least 40% of backfilled rows were within half a
+    point of the actual score, compared with at most 18% for genuine forecasts.
     """
-    pos_df = raw_df[(raw_df["position"] == pos) & raw_df["player_id"].notna()].copy()
-    if pos_df.empty:
-        return _empty_expert_frame()
-    out = pos_df[_KEY_COLS].reset_index(drop=True).copy()
-    if pos == "DST":
-        pred_dict = {t: pos_df[t].to_numpy() for t in DST_TARGETS}
-        out[_EXPERT_PRED_COL] = predictions_to_fantasy_points(pos, pred_dict, scoring_format)
-    else:
-        out[_EXPERT_PRED_COL] = score_offensive_projections(pos_df, scoring_format)
-    return out
-
-
-def _project_espn_expert(raw_df: pd.DataFrame, pos: str, scoring_format: str) -> pd.DataFrame:
-    return project_expert_comparison(raw_df, pos, scoring_format, source="espn")
-
-
-def _project_sleeper_comparison(raw_df, pos, scoring_format):
-    return project_expert_comparison(raw_df, pos, scoring_format, source="rotowire")
+    residual = actual.astype(float) - projection.astype(float)
+    near_exact = (residual.abs() < 0.5).groupby(season).mean()
+    spread = residual.groupby(season).std()
+    flagged = (near_exact > 0.30) | ~np.isfinite(spread) | spread.eq(0)
+    return set(map(int, spread.index[flagged]))
 
 
 def _build_experts(
-    nflcom_loader, sleeper_loader, fftoday_loader=None, espn_loader=None
+    sleeper_loader=None, fftoday_loader=None, espn_loader=None
 ) -> list[ExpertSource]:
-    """Construct the default expert list, honoring injected loaders (tests)."""
+    """Internal comparison sources. NFL.com remains display-only."""
     return [
-        ExpertSource(
-            name="nflcom",
-            label="NFL.com",
-            load=nflcom_loader or load_nflcom_with_gsis_id,
-            project=_project_nflcom_expert,
-            skipped=frozenset(_SKIPPED_POSITIONS),
-            totals_only=frozenset(_TOTALS_ONLY_POSITIONS),
-            note=NFLCOM_ELIGIBILITY_NOTE,
-        ),
         ExpertSource(
             name="sleeper",
             label="Sleeper (RotoWire)",
             load=sleeper_loader or load_sleeper_with_gsis_id,
-            project=_project_sleeper_comparison,
             skipped=frozenset({"K"}),  # offense + DST; K is totals-only (out of scope)
             note=_SLEEPER_NOTE,
         ),
@@ -219,7 +138,6 @@ def _build_experts(
             name="fftoday",
             label="FFToday",
             load=fftoday_loader or load_fftoday_with_gsis_id,
-            project=_project_sleeper_comparison,  # same normalized raw-component schema
             skipped=frozenset({"K", "DST"}),  # offense-only archive
             note=_FFTODAY_NOTE,
         ),
@@ -227,7 +145,6 @@ def _build_experts(
             name="espn",
             label="ESPN",
             load=espn_loader or load_espn_with_gsis_id,
-            project=_project_espn_expert,
             note=ESPN_NOTE,
         ),
     ]
@@ -236,7 +153,23 @@ def _build_experts(
 # ---------- Model-prediction sourcing ----------------------------------------
 
 
-def _default_model_preds(
+def load_experts(experts, eval_seasons):
+    """Load each archive once. Report unavailable sources without suppressing others."""
+    expert_raws: dict[str, pd.DataFrame | None] = {}
+    for src in experts:
+        print(f"\nLoading {src.label} projections for seasons {list(eval_seasons)}...")
+        try:
+            expert_raws[src.name] = src.load(list(eval_seasons))
+        except (RuntimeError, OSError, ValueError, KeyError) as e:
+            print(
+                f"  WARN: {src.label} load failed ({type(e).__name__}: {e}); skipping this expert"
+            )
+            expert_raws[src.name] = None
+
+    return expert_raws
+
+
+def fresh_model_predictions(
     pos: str, eval_seasons: Sequence[int], scoring_format: str
 ) -> pd.DataFrame:
     """Run the position's pipeline and return its held-out ``test_df``.
@@ -245,7 +178,7 @@ def _default_model_preds(
     is honored downstream by filtering the join, so passing a season the pipeline
     didn't test on simply yields an empty overlap (surfaced as a skip).
     """
-    result = get_runner(pos)()
+    result = run_position(pos, fresh=True)
     test_df = result.get("test_df")
     if test_df is None:
         raise KeyError(f"{pos} run() result has no 'test_df'")
@@ -285,6 +218,8 @@ def _compare_one_position(
     ``expert_df`` is already projected to ``[player_id, season, week,
     expert_pred_total]`` by the source's ``project`` callable.
     """
+    if reason := EXCLUDED_SOURCES.get(pos, {}).get(expert_name.lower()):
+        return {"position": pos, "expert_name": expert_name, "skipped": True, "reason": reason}
     eval_set = {int(s) for s in eval_seasons}
     model_df = comparison_model_totals(regular_season_rows(model_df), pos, scoring_format)
 
@@ -308,11 +243,8 @@ def _compare_one_position(
 
     model = model_df[list(needed)].copy()
     model["fantasy_points"] = comparison_actuals(model_df, pos, scoring_format)
-    model = model.dropna(subset=_KEY_COLS)
-    model = model[model["season"].astype(int).isin(eval_set)]
-    model["player_id"] = model["player_id"].astype(str)
-    model["season"] = model["season"].astype(int)
-    model["week"] = model["week"].astype(int)
+    model = normalize_keys(model)
+    model = model[model["season"].isin(eval_set)]
 
     if expert_df is None or expert_df.empty:
         return {
@@ -321,13 +253,7 @@ def _compare_one_position(
             "skipped": True,
             "reason": f"no {expert_name} projections for {pos}",
         }
-    expert = filter_eligible_forecasts(expert_df, expert_name, pos)
-    expert = expert[[*_KEY_COLS, _EXPERT_PRED_COL]].dropna(subset=_KEY_COLS).copy()
-    expert["player_id"] = expert["player_id"].astype(str)
-    expert["season"] = expert["season"].astype(int)
-    expert["week"] = expert["week"].astype(int)
-    expert = expert[expert["season"].isin(eval_set)]
-
+    expert = normalize_keys(expert_df[[*_KEY_COLS, _EXPERT_PRED_COL]])
     joined = model.merge(expert, on=_KEY_COLS, how="inner", validate="one_to_one")
     compared = ["fantasy_points", model_col, _EXPERT_PRED_COL]
     joined[compared] = joined[compared].apply(pd.to_numeric, errors="coerce")
@@ -435,14 +361,13 @@ def _print_expert_table(
             print(f"{pos:<5}{'(skipped)':>10}  {b.get('reason', '')}")
             continue
         ci = f"[{b['delta_mae']['ci_lo']:.2f},{b['delta_mae']['ci_hi']:.2f}]"
-        flag = " *K totals-only" if b.get("totals_only") else ""
         print(
             f"{pos:<5}{b['n_matched']:>6d}"
             f"{_fmt(b['model']['mae'])}{_fmt(b['expert']['mae'])}"
             f"{_fmt(b['delta_mae']['value'])}{ci:>18}"
             f"{_fmt(b['dm_mae']['p_value'])}"
             f"{_fmt(b['model']['top_k_hit_rate'], 7)}{_fmt(b['expert']['top_k_hit_rate'], 7)}"
-            f"{_fmt(b['model']['spearman'], 7)}{_fmt(b['expert']['spearman'], 7)}{flag}"
+            f"{_fmt(b['model']['spearman'], 7)}{_fmt(b['expert']['spearman'], 7)}"
         )
     print("=" * 100)
 
@@ -470,35 +395,17 @@ def main(
     n_boot: int = N_BOOT_DEFAULT,
     seed: int = SEED_DEFAULT,
     model_preds_loader=None,
-    nflcom_loader=None,
     sleeper_loader=None,
     fftoday_loader=None,
     espn_loader=None,
 ) -> dict:
-    """Run the model-vs-experts comparison, print + write JSON, return the result.
-
-    ``model_preds_loader(pos, eval_seasons, scoring_format) -> DataFrame``,
-    ``nflcom_loader(seasons) -> DataFrame`` and ``sleeper_loader(seasons) ->
-    DataFrame`` are injectable for tests; production callers leave them defaulted.
-    """
+    """Run the model-vs-experts comparison, print + write JSON, return the result."""
     eval_seasons = tuple(int(s) for s in eval_seasons)
     if model_preds_loader is None:
-        model_preds_loader = _default_model_preds
-    experts = _build_experts(nflcom_loader, sleeper_loader, fftoday_loader, espn_loader)
+        model_preds_loader = fresh_model_predictions
+    experts = _build_experts(sleeper_loader, fftoday_loader, espn_loader)
 
-    # Load each expert's raw projections once (network/data-source boundary —
-    # defensive: a failed expert is skipped, not fatal to the others).
-    expert_raws: dict[str, pd.DataFrame | None] = {}
-    for src in experts:
-        print(f"\nLoading {src.label} projections for seasons {list(eval_seasons)}...")
-        try:
-            expert_raws[src.name] = src.load(list(eval_seasons))
-        except (RuntimeError, OSError, ValueError, KeyError) as e:
-            print(
-                f"  WARN: {src.label} load failed ({type(e).__name__}: {e}); skipping this expert"
-            )
-            expert_raws[src.name] = None
-
+    expert_raws = load_experts(experts, eval_seasons)
     experts_out: dict[str, dict] = {
         src.name: {"label": src.label, "note": src.note, "positions": {}} for src in experts
     }
@@ -529,7 +436,6 @@ def main(
             block = _compare_one_position(
                 pos, model_df, expert_df, src.name, eval_seasons, scoring_format, n_boot, seed
             )
-            block["totals_only"] = pos in src.totals_only
             out_positions[pos] = block
 
     result = {
@@ -553,7 +459,7 @@ def main(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Head-to-head: our model vs NFL.com, Sleeper, FFToday and ESPN — MAE/RMSE + ranking + paired significance"
+        description="Head-to-head: our model vs RotoWire, FFToday and ESPN — MAE/RMSE + ranking + paired significance"
     )
     parser.add_argument(
         "--seasons",
@@ -575,7 +481,7 @@ def _parse_args() -> argparse.Namespace:
         choices=list(TARGET_POSITIONS_DEFAULT),
         metavar="POS",
         help="Positions to evaluate (default: all). Per expert, unsupported positions are skipped "
-        "(NFL.com: no DST; Sleeper: no K; FFToday: offense only; ESPN: all six).",
+        "(RotoWire: no K; FFToday: offense only; ESPN: all six).",
     )
     parser.add_argument("--output-dir", default=OUTPUT_DIR_DEFAULT)
     parser.add_argument("--n-boot", type=int, default=N_BOOT_DEFAULT, help="Bootstrap replicates")

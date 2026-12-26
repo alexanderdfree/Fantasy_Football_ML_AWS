@@ -37,10 +37,12 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
+from src.analysis.comparison_frames import comparison_actuals, normalize_keys
 from src.config import TEST_SEASONS
 from src.evaluation.metrics import compute_metrics
-from src.shared.comparison_scoring import comparison_actuals
+from src.shared.comparison_scoring import scoring_components
 from src.shared.comparison_truth import restore_comparison_actuals
+from src.shared.evaluation_cohorts import KEYS, regular_season_rows, seasonal_top_mask
 
 # pred_*_total column -> display label, in report order.
 MODEL_LABELS: dict[str, str] = {
@@ -63,102 +65,72 @@ def _present_pred_cols(df: pd.DataFrame) -> list[str]:
     return [c for c in MODEL_LABELS if c in df.columns]
 
 
-def _id_col(df: pd.DataFrame) -> str:
-    """The row key: ``player_id`` for offense, ``team`` for DST (the pipeline uses
-    ``player_id`` = team abbrev for DST, but fall back to ``team`` defensively)."""
-    return "player_id" if "player_id" in df.columns else "team"
-
-
 def _quartile_bands(actual: pd.Series) -> pd.Series:
     """Equal-frequency quartiles of actual FP, rank-based so ties never collapse a bin."""
     return pd.qcut(actual.rank(method="first"), 4, labels=list(_BANDS))
 
 
-def position_metrics(test_df: pd.DataFrame, top_n: int = 30) -> dict:
-    """Per-model regular / top-N / Q1-Q4 metrics from a pipeline ``test_df``.
-
-    ``test_df`` needs ``fantasy_points``, an id column (``player_id`` or ``team``),
-    and one or more ``pred_*_total`` columns. Top-N players are ranked by
-    season-total actual FP, then *all* their weekly rows are scored. Returns
-    ``{label: {"regular": {mae,rmse,r2,n}, "topN": {r2,rmse,n}, "bands": {Q1: {rmse,mae,n}, ...}}}``.
-    """
-    y = test_df["fantasy_points"].to_numpy(float)
-    idc = _id_col(test_df)
-    season_total = test_df.groupby(idc)["fantasy_points"].sum().sort_values(ascending=False)
-    top_ids = set(season_total.head(top_n).index)
-    m_top = test_df[idc].isin(top_ids).to_numpy()
-    bands = _quartile_bands(test_df["fantasy_points"])
-    out: dict = {}
-    for col in _present_pred_cols(test_df):
-        p = test_df[col].to_numpy(float)
-        reg = compute_metrics(y, p)
-        reg["n"] = int(len(y))
-        top = compute_metrics(y[m_top], p[m_top])
-        band = {}
-        for b in _BANDS:
-            bm = (bands == b).to_numpy()
-            bmet = compute_metrics(y[bm], p[bm])
-            band[b] = {"rmse": bmet["rmse"], "mae": bmet["mae"], "n": int(bm.sum())}
-        out[MODEL_LABELS[col]] = {
-            "regular": reg,
-            "topN": {"r2": top["r2"], "rmse": top["rmse"], "n": int(m_top.sum())},
-            "bands": band,
+def _metrics(df, columns, *, bands=None):
+    """Use the preselected seasonal cohort even when archive coverage is sparse."""
+    actual = df["fantasy_points"].to_numpy(float)
+    selected = df["selected"].to_numpy(bool)
+    results = {}
+    for col in columns:
+        predictions = df[col].to_numpy(float)
+        overall = compute_metrics(actual, predictions)
+        overall["n"] = len(actual)
+        top = (
+            compute_metrics(actual[selected], predictions[selected])
+            if selected.any()
+            else {"r2": np.nan, "rmse": np.nan}
+        )
+        block = {
+            "regular": overall,
+            "topN": {"r2": top["r2"], "rmse": top["rmse"], "n": int(selected.sum())},
         }
-    return out
+        if bands is not None:
+            block["bands"] = {}
+            for label in _BANDS:
+                mask = bands.eq(label).to_numpy()
+                metrics = compute_metrics(actual[mask], predictions[mask])
+                block["bands"][label] = {
+                    "rmse": metrics["rmse"],
+                    "mae": metrics["mae"],
+                    "n": int(mask.sum()),
+                }
+        results[MODEL_LABELS.get(col, "RotoWire")] = block
+    return results
+
+
+def position_metrics(test_df: pd.DataFrame, top_n: int = 30) -> dict:
+    """Ordinary fantasy scoring plus per-season leaders and actual-score quartiles."""
+    frame = regular_season_rows(test_df)
+    frame["selected"] = seasonal_top_mask(frame, top_n)
+    return _metrics(
+        frame, _present_pred_cols(frame), bands=_quartile_bands(frame["fantasy_points"])
+    )
 
 
 def rotowire_matched_metrics(
     test_df: pd.DataFrame, expert_df: pd.DataFrame, top_n: int = 30, *, position: str | None = None
 ) -> dict:
-    """Inner-join ``expert_df`` onto ``test_df`` and score every model + RotoWire on
-    the matched rows.
-
-    ``expert_df`` is ``[player_id, season, week, expert_pred_total]`` (the
-    ``_project_sleeper_comparison`` output; for DST ``player_id`` is the team
-    abbrev, matching the pipeline's DST key). Actuals are the shared projected
-    components (``comparison_actuals``), never the full fantasy total. Returns
-    ``{label_or_'RotoWire': {"regular": {...}, "topN": {...}}, "_n_matched": int}``;
-    ``_n_matched == 0`` (and no model keys) when nothing overlaps.
-    """
-    idc = _id_col(test_df)
-    m = test_df.copy()
-    if position is None and "position" in m and m["position"].nunique() == 1:
-        position = m["position"].iloc[0]
+    """Shared projected-component scoring on the exact same regular-season rows."""
+    if position is None and "position" in test_df and test_df["position"].nunique() == 1:
+        position = test_df["position"].iloc[0]
     if position is None:
         return {"_n_matched": 0, "_unavailable": "comparison_position_missing"}
-    m["fantasy_points"] = comparison_actuals(m, position)
-    if not m["fantasy_points"].notna().any():
+    models = comparison_actuals(test_df, position)
+    if models.empty:
         return {"_n_matched": 0, "_unavailable": "shared_actual_components_missing"}
-    m["_k"] = m[idc].astype(str)
-    m["season"] = m["season"].astype(int)
-    m["week"] = m["week"].astype(int)
-    e = expert_df.copy()
-    e["_k"] = e["player_id"].astype(str)
-    e["season"] = e["season"].astype(int)
-    e["week"] = e["week"].astype(int)
-    joined = m.merge(
-        e[["_k", "season", "week", _EXPERT_COL]], on=["_k", "season", "week"], how="inner"
+    models["selected"] = seasonal_top_mask(models, top_n)
+    joined = models.merge(
+        normalize_keys(expert_df[[*KEYS, _EXPERT_COL]]), on=KEYS, validate="one_to_one"
     )
-    columns = ["fantasy_points", *_present_pred_cols(joined), _EXPERT_COL]
+    columns = [*_present_pred_cols(joined), _EXPERT_COL]
     joined = joined.loc[np.isfinite(joined[columns].to_numpy(dtype=float)).all(axis=1)]
     if joined.empty:
         return {"_n_matched": 0}
-    y = joined["fantasy_points"].to_numpy(float)
-    season_total = joined.groupby("_k")["fantasy_points"].sum().sort_values(ascending=False)
-    top_ids = set(season_total.head(top_n).index)
-    m_top = joined["_k"].isin(top_ids).to_numpy()
-    out: dict = {"_n_matched": int(len(joined))}
-    for col in _present_pred_cols(joined) + [_EXPERT_COL]:
-        label = MODEL_LABELS.get(col, "RotoWire")
-        p = joined[col].to_numpy(float)
-        reg = compute_metrics(y, p)
-        reg["n"] = int(len(y))
-        top = compute_metrics(y[m_top], p[m_top])
-        out[label] = {
-            "regular": reg,
-            "topN": {"r2": top["r2"], "rmse": top["rmse"], "n": int(m_top.sum())},
-        }
-    return out
+    return {"_n_matched": len(joined), **_metrics(joined, columns)}
 
 
 # ---------- report formatting (pure) ----------------------------------------
@@ -231,7 +203,7 @@ def run_position(pos: str, seed: int = 42, cache_dir: str | None = None) -> pd.D
 
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
-        cached = os.path.join(cache_dir, f"tdf_{pos}_seed{seed}_shared_v1.parquet")
+        cached = os.path.join(cache_dir, f"tdf_{pos}_seed{seed}_shared_v2.parquet")
         if os.path.exists(cached):
             return pd.read_parquet(cached)
     runner = importlib.import_module(f"src.{pos.lower()}.run_pipeline")
@@ -245,7 +217,16 @@ def run_position(pos: str, seed: int = 42, cache_dir: str | None = None) -> pd.D
     # Feature merges can discard the certified truth's pandas attrs; rebuild
     # them from the source-availability columns before slimming the frame.
     restore_comparison_actuals(df)
-    slim = df[[c for c in _KEEP_BASE if c in df.columns] + _present_pred_cols(df)].copy()
+    keep = [*_KEEP_BASE, "season_type", "game_type", *_present_pred_cols(df)]
+    # DST model totals include a points-allowed tier. Rescore their shared
+    # components later without changing ordinary model-only metrics.
+    if pos == "DST":
+        keep.extend(
+            f"{col[:-5]}{target}"
+            for col in _present_pred_cols(df)
+            for target in scoring_components(pos)
+        )
+    slim = df[[c for c in keep if c in df]].copy()
     if cache_dir:
         slim.to_parquet(cached, index=False)
     return slim
@@ -253,12 +234,11 @@ def run_position(pos: str, seed: int = 42, cache_dir: str | None = None) -> pd.D
 
 def load_rotowire(seasons: Sequence[int], pos: str, scoring_format: str = "ppr") -> pd.DataFrame:
     """RotoWire projection for ``pos`` -> ``[player_id, season, week, expert_pred_total]``."""
-    from src.analysis.analysis_expert_comparison import _project_sleeper_comparison
-    from src.data.expert_sources import load_sleeper_with_gsis_id
+    from src.data.expert_sources import load_sleeper_with_gsis_id, project_expert_comparison
 
     raw = load_sleeper_with_gsis_id(list(seasons))
     # Grade the expert on the same projected components as the comparison truth.
-    return _project_sleeper_comparison(raw, pos, scoring_format)
+    return project_expert_comparison(raw, pos, scoring_format, source="rotowire")
 
 
 def main(argv: Sequence[str] | None = None) -> str:

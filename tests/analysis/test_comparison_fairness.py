@@ -111,23 +111,6 @@ def test_shared_frames_keep_zero_predictions_and_exclude_nan_and_inf():
     assert list(a.player_id) == list(b.player_id) == ["p00"]
 
 
-def test_offline_expert_summary_ignores_unavailable_placeholder_forecasts():
-    from src.analysis.build_comparison_summary import _expert_subsets
-
-    keys = {"season": 2025, "week": 1}
-    actuals = pd.DataFrame({"player_id": ["a", "b"], "actual_pts": [10.0, 20.0], **keys})
-    projection = pd.DataFrame(
-        {"player_id": ["a", "b"], "expert_pred_total": [12.0, np.nan], **keys}
-    )
-    blocks = _expert_subsets(actuals, projection, "expert_pred_total", {"top12": {"a", "b"}})
-    assert blocks["all"]["mae"] == 2.0 and blocks["top12"]["mae"] == 2.0
-    unavailable = projection.assign(expert_pred_total=np.nan)
-    assert _expert_subsets(actuals, unavailable, "expert_pred_total", {"top12": {"a"}}) == {
-        "all": None,
-        "top12": None,
-    }
-
-
 def test_disjoint_sources_make_all_metrics_unavailable():
     frame = _rows(3).assign(pred_total=[0.0, np.nan, np.nan])
     other = frame.assign(pred_total=[np.nan, 1.0, 2.0])
@@ -197,8 +180,8 @@ def test_offline_preprojected_totals_cannot_bypass_backfill_rule():
     result = _compare_one_position(
         "WR", current, _projections(current), "nflcom", [2024], "ppr", 20, 42
     )
-    assert result["expert"]["mae"] == 0
-    rows, _, _, coverage = _report(old, _projections(old), [_expert("nflcom")])
+    assert result["skipped"] and "RotoWire" in result["reason"]
+    rows, _, _, coverage = _report(current, _projections(current), [_expert("nflcom")])
     assert not any(r["source"] == "nflcom" for r in rows)
     assert next(c for c in coverage if c["source"] == "nflcom")["skipped"]
 
@@ -218,7 +201,7 @@ def test_dst_expert_comparison_preserves_normal_forecasts_and_cache_rounding(app
         yards_allowed=[349.9999, 350.0],
         points_allowed=[0.0, 44.0],
     )
-    sources = _build_experts(None, None)
+    sources = _build_experts()
     for source in sources:
         if source.name in {"sleeper", "espn"}:
             assert source.project(raw, "DST", "ppr").expert_pred_total.tolist() == [3.0, 2.0]

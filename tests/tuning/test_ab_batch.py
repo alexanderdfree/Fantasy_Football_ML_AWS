@@ -58,7 +58,7 @@ def batch_env(monkeypatch):
     monkeypatch.delenv("FF_AB_S3_PREFIX", raising=False)
     # Keep the entry hermetic: no S3 data pull, no real pipeline, fixed
     # provenance (the real one imports torch via cuda_graph_enabled).
-    monkeypatch.setattr("src.tuning.tune_nn._ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr("src.tuning._execution.ensure_data_from_s3", lambda: None)
     monkeypatch.setattr(ab_batch, "_provenance", lambda: {"git_sha": "abc"})
 
 
@@ -176,13 +176,14 @@ def test_run_batch_entry_requires_env(monkeypatch):
         ab_batch.run_batch_entry("TE")
 
 
-def test_tune_nn_main_dispatches_on_ab_spec_env(monkeypatch):
+@pytest.mark.parametrize("flag", ["FF_TUNE_AB_SPEC", "FF_TUNE_ABLATE_MOD"])
+def test_tune_nn_main_dispatches_on_ab_spec_env(monkeypatch, flag):
     """The Batch route: FF_TUNE_AB_SPEC in the job env makes tune_nn.main
     divert into run_batch_entry before any Optuna work (the #1142 env-flag
     pattern; the container command is train.py's fixed --mode=tune argv)."""
     from src.tuning import tune_nn
 
-    monkeypatch.setenv("FF_TUNE_AB_SPEC", SPEC)
+    monkeypatch.setenv(flag, SPEC)
     monkeypatch.delenv("FF_TUNE_ENSEMBLE_AB", raising=False)
     called = []
     monkeypatch.setattr("src.tuning.ab_batch.run_batch_entry", lambda pos: called.append(pos))
@@ -241,3 +242,42 @@ def test_run_batch_entry_stacked_uploads_per_seed_and_group_resume(batch_env, mo
     }
     body = json.loads(s3.put_object.call_args_list[0].kwargs["Body"])
     assert body["stacked"] is True and body["provenance"] == {"git_sha": "abc"}
+
+
+def test_eager_ablation_rejects_two_grid_local_experiment():
+    with pytest.raises(SystemExit, match="not Batch-runnable"):
+        ab_batch.load_ablation_module("src.tuning.ablate_batch_lr")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_eager_attention_checkpoint_and_resume(batch_env, monkeypatch, fail):
+    from src.tuning.ablation_runner import AblationResult
+
+    monkeypatch.delenv("FF_TUNE_AB_SPEC")
+    monkeypatch.setenv("FF_TUNE_ABLATE_MOD", "src.tuning.ablate_attn_arch")
+    monkeypatch.setenv("FF_ABLATE_RUN_ID", "experiment")
+    monkeypatch.setenv("FF_ABLATE_SEEDS", "42,123")
+    monkeypatch.setenv("FF_ABLATE_VARIANTS", "selfattn")
+    monkeypatch.delenv("FF_ABLATE_S3_PREFIX", raising=False)
+    prefix = "ablation_runs/experiment/cells/RB-"
+    s3 = _fake_s3(existing_keys=[prefix + "baseline-42.json"])
+    monkeypatch.setattr("boto3.client", lambda *a, **k: s3)
+
+    def run(job, log_path, data_dir):
+        error = "failed" if fail and job.seed == 42 else None
+        return AblationResult(job.position, job.seed, job.variant, {"mae": 2.0}, {}, {}, error)
+
+    monkeypatch.setattr("src.tuning.ablation_runner._run_job", run)
+    if fail:
+        with pytest.raises(SystemExit, match="1 cell"):
+            ab_batch.run_batch_entry("RB")
+    else:
+        ab_batch.run_batch_entry("RB")
+    uploaded = {c.kwargs["Key"]: json.loads(c.kwargs["Body"]) for c in s3.put_object.call_args_list}
+    assert set(uploaded) == {
+        prefix + x + ".json" for x in ("selfattn-42", "baseline-123", "selfattn-123")
+    }
+    row = uploaded[prefix + "selfattn-42.json"]
+    assert row["provenance"] == {"git_sha": "abc"}
+    assert "elapsed_sec" in row and "ok" not in row
+    assert bool(row["error"]) is fail

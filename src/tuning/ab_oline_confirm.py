@@ -13,8 +13,8 @@ single 2025 season — the two limitations the screen's gate flagged.
 Structure (ab_rolling_origin_rotowire.py pattern): origins × the E2 toggle are
 ab-harness variants. Each variant's frame_injector re-slices the full featured
 frame to origin T (rolling_origin_folds) and, for the `_e2` arms, additionally
-injects the E2 continuity features (reusing ab_oline_continuity._inject_oline)
-with the whitelist mutator (._mut_whitelist). The harness's artifact isolation
+injects the E2 continuity features (reusing the continuity screen)
+with its static feature list. The harness's artifact isolation
 keeps the rolling-origin retrains from clobbering served {pos}/outputs. metric_fn
 reports attn_nn / lgbm / rotowire optimal-lineup regret + hit@12 + Spearman on the
 single shared RotoWire-covered slate (identical rows per arm → comparable regret
@@ -44,17 +44,15 @@ import numpy as np
 import pandas as pd
 
 # Launcher-safe module imports only (os/numpy/pandas/ab_harness + the launcher-safe
-# ab_oline_continuity helpers). The heavy frame builders (read_featured_frame,
-# rolling_origin_folds, _inject_oline) are imported inside the injector closure /
-# metric_fn, which run only in the Batch container. Pinned by test_ab_oline_confirm.
+# ab_oline_continuity helpers). Data imports are deferred until a worker runs the injector or metric.
 from src.tuning.ab_harness import Variant, ab_main
-from src.tuning.ab_oline_continuity import _mut_whitelist
+from src.tuning.ab_oline_continuity import FEATURE_COLS, _inject_oline
+from src.tuning.team_week import LINEUP_N, add_static_features, lineup_regret
 
 POSITIONS = ["QB", "RB", "TE"]  # where the E2 screen moved a head (WR flat, dropped)
 SEEDS = [42]  # the 4 rolling origins provide the replication, not seeds
 SUPPORTS_STACKED = False  # Preserve eager per-origin model fits and metrics.
 _ORIGINS = (2022, 2023, 2024, 2025)
-_LINEUP_N = {"QB": 12, "RB": 24, "WR": 30, "TE": 12}
 _MIN_TRAIN = 2013
 _ROTOWIRE_SLATE = "rotowire_slate_ppr_2018_2025.parquet"  # under CACHE_DIR (data/raw), S3-synced
 
@@ -71,8 +69,6 @@ def _make_injector(test_season: int, with_e2: bool):
             full, test_seasons=[test_season], min_train_season=_MIN_TRAIN
         )[0]
         if with_e2:
-            from src.tuning.ab_oline_continuity import _inject_oline
-
             tr, va, te = _inject_oline(tr, va, te)
         return tr, va, te
 
@@ -82,17 +78,6 @@ def _make_injector(test_season: int, with_e2: bool):
 # --------------------------------------------------------------------------- #
 # Metric — attn/lgbm/rotowire regret on the shared RotoWire-covered slate
 # --------------------------------------------------------------------------- #
-def _regret(df: pd.DataFrame, col: str, n: int) -> float:
-    regrets = []
-    for _, gg in df.groupby(["season", "week"]):
-        if len(gg) < n:
-            continue
-        opt = gg.nlargest(n, "fantasy_points")["fantasy_points"].sum()
-        got = gg.nlargest(n, col)["fantasy_points"].sum()
-        regrets.append(opt - got)
-    return float(np.mean(regrets)) if regrets else float("nan")
-
-
 def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
     from src.config import CACHE_DIR
     from src.shared.evaluation import compute_ranking_metrics
@@ -105,7 +90,7 @@ def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
     if df.empty or df["season"].nunique() != 1:
         raise ValueError("O-line confirmation requires one nonempty regular-season origin")
     season = int(df["season"].iloc[0])
-    n = _LINEUP_N[position]
+    n = LINEUP_N[position]
 
     rw = pd.read_parquet(f"{raw_data_dir(CACHE_DIR)}/{_ROTOWIRE_SLATE}")
     rw = rw[(rw["position"] == position) & (rw["season"] == season)][
@@ -130,7 +115,7 @@ def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
     for name, col in cands.items():
         rank = compute_ranking_metrics(slate, pred_col=col, top_k=12) if len(slate) else {}
         out[name] = {
-            "regret": _regret(slate, col, n),
+            "regret": lineup_regret(slate, col, n),
             "hit12": rank.get("season_avg_hit_rate", float("nan")),
             "spearman": rank.get("season_avg_spearman", float("nan")),
             "slate_n": float(len(slate)),
@@ -143,31 +128,16 @@ def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
 # --------------------------------------------------------------------------- #
 # Variants: 4 origins × {base, e2}
 # --------------------------------------------------------------------------- #
-def _build_variants() -> list[Variant]:
-    variants: list[Variant] = []
-    for t in _ORIGINS:
-        variants.append(
-            Variant(
-                f"origin{t}_base",
-                frame_injector=_make_injector(t, with_e2=False),
-                expect_ridge_identical=None,
-                label=f"rolling origin {t}: baseline",
-            )
-        )
-    for t in _ORIGINS:
-        variants.append(
-            Variant(
-                f"origin{t}_e2",
-                cfg_mutator=_mut_whitelist,
-                frame_injector=_make_injector(t, with_e2=True),
-                expect_ridge_identical=None,
-                label=f"rolling origin {t}: + O-line continuity",
-            )
-        )
-    return variants
-
-
-VARIANTS = _build_variants()
+VARIANTS = [
+    Variant(
+        f"origin{season}_{arm}",
+        cfg_mutator=add_static_features(FEATURE_COLS) if arm == "e2" else None,
+        frame_injector=_make_injector(season, with_e2=arm == "e2"),
+        label=f"rolling origin {season}: {label}",
+    )
+    for arm, label in (("base", "baseline"), ("e2", "+ O-line continuity"))
+    for season in _ORIGINS
+]
 BASELINE = "origin2025_base"  # production split; pairwise e2-vs-base done per origin in aggregation
 
 

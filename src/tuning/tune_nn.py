@@ -99,7 +99,6 @@ import optuna
 from optuna.pruners import HyperbandPruner
 from optuna.samplers import TPESampler
 
-from src.config import SPLITS_DIR
 from src.shared.core_pool import ENV_ADDR as _CORE_POOL_ADDR_ENV
 from src.shared.core_pool import ENV_POS as _CORE_POOL_POS_ENV
 from src.shared.core_pool import lease_cores as _lease_cores
@@ -115,6 +114,7 @@ from src.shared.utils import cuda_graph_full_enabled as _cuda_graph_full_enabled
 # Attention game-history-branch search space (``--scope history``). Dependency-
 # free (re only); safe to import at module top.
 from src.tuning import attn_history_space as _attn_hist
+from src.tuning._execution import ensure_data_from_s3
 from src.tuning.history import append_tuning_run
 from src.tuning.tune_nn_storage import (
     OBJECTIVE_METRIC,
@@ -140,52 +140,6 @@ from src.tuning.tune_nn_storage import (
 
 _DEFAULT_SCOPE = "full"
 _HISTORY_SCOPE = "history"
-
-
-def _ensure_data_from_s3() -> None:
-    """Bootstrap data/splits/ + data/raw/ from S3 when ``S3_BUCKET`` is set
-    and the local files are missing. Mirrors ``src/tuning/tune_lgbm.py::
-    _ensure_data_from_s3`` so the Batch container needs no extra plumbing —
-    just set ``S3_BUCKET`` and (optionally) ``S3_DATA_PREFIX`` in the job
-    environment, same convention as the training path.
-
-    No-op locally without ``S3_BUCKET``; the local CLI form expects the
-    parquets already on disk (either via the worktree data symlink described in
-    agent-guides/environment.md or a real local pull).
-    """
-    bucket = os.environ.get("S3_BUCKET")
-    if not bucket:
-        return
-    prefix = os.environ.get("S3_DATA_PREFIX", "data")
-
-    # Local import — boto3 is only needed for the S3 path, which is gated on
-    # S3_BUCKET. Lets ``--print-best`` and the local CLI run on machines
-    # without boto3 or full src/batch/train deps.
-    from src.batch.train import download_data, sync_raw_data
-
-    if os.environ.get("FF_DATA_RELEASE") != "legacy":
-        # A populated cache is not evidence of matching provenance. Hydrate
-        # the sealed raw+split release together, checking every local checksum.
-        download_data(bucket, prefix, SPLITS_DIR)
-        return
-
-    splits_needed = not all(
-        os.path.exists(os.path.join(SPLITS_DIR, f))
-        for f in ("train.parquet", "val.parquet", "test.parquet")
-    )
-    if splits_needed:
-        print(f"[tune_nn] Downloading splits from s3://{bucket}/{prefix}/ to {SPLITS_DIR}/")
-        download_data(bucket, prefix, SPLITS_DIR)
-    else:
-        print(f"[tune_nn] Splits already present at {SPLITS_DIR}/")
-
-    if not os.path.isdir("data/raw") or not any(
-        f.endswith(".parquet") for f in os.listdir("data/raw")
-    ):
-        print(f"[tune_nn] Syncing data/raw/ from s3://{bucket}/data/raw/")
-        sync_raw_data(bucket)
-    else:
-        print("[tune_nn] data/raw/ already populated")
 
 
 # 15 trials per position is a laptop-friendly default; bump to 30 on Batch
@@ -276,8 +230,6 @@ _HISTORY_REQUIRED_KEYS: frozenset[str] = frozenset(
         "attn_history_stats",
     }
 )
-# History scope samples no scheduler/sizing knobs, so allowed == required.
-_HISTORY_ALLOWED_KEYS: frozenset[str] = _HISTORY_REQUIRED_KEYS
 
 
 # ---------------------------------------------------------------------------
@@ -624,7 +576,7 @@ def _validate_overrides(overrides: dict, scope: str = _DEFAULT_SCOPE) -> None:
     """
     history = scope == _HISTORY_SCOPE
     required_keys = _HISTORY_REQUIRED_KEYS if history else _BASE_TUNED_OVERRIDE_KEYS
-    allowed_keys = _HISTORY_ALLOWED_KEYS if history else _TUNED_OVERRIDE_KEYS
+    allowed_keys = _HISTORY_REQUIRED_KEYS if history else _TUNED_OVERRIDE_KEYS
 
     errors: list[str] = []
 
@@ -857,67 +809,21 @@ def _make_objective(
     stacked_epochs: int = 30,
     scope: str = _DEFAULT_SCOPE,
 ):
-    """Return the Optuna objective for ``pos``.
+    """Optimize validation PPR RMSE under the eager or stacked training regime.
 
-    Each trial:
-      1. Samples cfg overrides via ``_sample_overrides``.
-      2. Builds an ``epoch_callback`` that reports per-epoch validation RMSE to the
-         trial (for HyperbandPruner) and accumulates the trajectory for the
-         final objective value.
-      3. Runs the position's ``run()`` with the overridden cfg. The pipeline
-         calls our callback once per epoch during attention NN training —
-         see ``src/shared/pipeline.py::_run_nn_training`` (gated on attention
-         trainer kinds so the regular NN's phase doesn't bleed into our
-         trajectory).
-      4. Returns ``min(captured_validation_rmses)``.
-
-    ``optuna.TrialPruned`` raised inside the callback propagates up through
-    ``trainer.train()`` and out of ``run()``; Optuna's ``study.optimize``
-    treats it as a pruned trial, not a failure.
-
-    ``stacked_n >= 2`` switches each trial to the vmap seed-ensemble path
-    (owner-sanctioned opt-in, 2026-06-11): capture ``stacked_n`` seeds of the
-    trial config, train them as ONE stacked ensemble for ``stacked_epochs``
-    fixed epochs (the ensemble regime — the caller applies
-    ``apply_ensemble_env`` process-wide), and report the across-member MEAN
-    validation RMSE per epoch. The objective becomes seed-averaged (the
-    "single-seed NN validation RMSE is noise" fix) at ~1.5–2× single-seed trial
-    cost; results live in ``_ens{N}x{E}``-suffixed study namespaces because
-    the objective semantics differ from the eager early-stop path.
+    Eager trials report one seed's per-epoch trajectory. Stacked trials report
+    the mean across members at each epoch under a fixed epoch budget. Keep the
+    two regimes in separate studies, with the same validation and pruning rules.
     """
     runner = get_runner(pos)
-
-    if stacked_n >= 2:
-        return _make_stacked_objective(pos, base_cfg, seed, stacked_n, stacked_epochs, scope=scope)
 
     def objective(trial: optuna.Trial) -> float:
         overrides = _sample_overrides(trial, scope, pos)
         _validate_overrides(overrides, scope)
-        # Deep-copy so per-trial mutations (overrides + epoch_callback
-        # installation + K's runner-side `attn_history_builder_fn`
-        # injection) don't leak across trials. Assumes cfg values are
-        # deepcopy-safe; today every position's cfg holds primitives,
-        # dicts of primitives, and module-level callables — all of which
-        # round-trip through deepcopy. A future cfg that captures a lambda
-        # or a closure-with-state would break this; switch to a manual
-        # shallow-copy + per-key strategy at that point.
         cfg = copy.deepcopy(base_cfg)
         cfg.update(overrides)
+        cfg.update(_attention_scheduler_overrides(overrides))
         cfg["nn_selection_metric"] = OBJECTIVE_METRIC
-        _apply_attention_scheduler_overrides(cfg, overrides)
-
-        # The objective only reads result["attn_history"]["val_fantasy_rmse_ppr"] (below),
-        # so Ridge / LightGBM / base NN are wasted compute per
-        # trial. Disabling them drops trial wall-clock substantially and frees
-        # the CPU branch, which is what makes n_jobs > 1 in study.optimize
-        # viable on the 4 vCPU Batch GPU hosts. Attention NN is independent of
-        # the other branches (it builds its own scaler; no stacking).
-        cfg["train_ridge"] = False
-        cfg["train_lightgbm"] = False
-        cfg["train_base_nn"] = False
-        # Post-deepcopy on purpose (see _TRIAL_DATA_MEMO).
-        cfg["trial_data_memo"] = _TRIAL_DATA_MEMO
-
         captured: list[float] = []
 
         def epoch_callback(epoch: int, validation_rmse: float) -> None:
@@ -926,143 +832,42 @@ def _make_objective(
             if trial.should_prune():
                 raise optuna.TrialPruned()
 
-        cfg["epoch_callback"] = epoch_callback
-
         with _lease_cores("tune_nn_trial", default=None):
-            result = runner(seed=seed, config=cfg)
+            if stacked_n >= 2:
+                from src.tuning.ab_ensemble_seeds import capture_seeds, train_stacked
 
-        # Belt + suspenders: prefer the captured trajectory (always present
-        # for attention trainers), fall back to the result dict's
-        # attn_history (also val-only) if the callback never fired — would
-        # only happen if cfg["train_attention_nn"] is False, which we don't
-        # support.
-        if captured:
-            return float(min(captured))
-        attn_history = result.get("attn_history") or {}
-        val_losses = attn_history.get("val_fantasy_rmse_ppr") or []
-        if not val_losses:
-            raise RuntimeError(
-                f"{pos}: no validation RMSE trajectory captured for trial {trial.number}. "
-                f"Is train_attention_nn enabled in the position's CONFIG?"
-            )
-        return float(min(val_losses))
-
-    return objective
-
-
-def _make_stacked_objective(
-    pos: str,
-    base_cfg: dict,
-    seed: int,
-    stacked_n: int,
-    stacked_epochs: int,
-    scope: str = _DEFAULT_SCOPE,
-):
-    """The vmap seed-ensemble trial body (see ``_make_objective``'s docstring).
-
-    Per trial: capture ``stacked_n`` seed constructions of the sampled config
-    through the REAL pipeline (non-attention branches disabled, the worker's
-    trial-data memo shared), train them as one stacked ensemble, and report
-    the across-member MEAN PPR fantasy-point validation RMSE per epoch via
-    ``train_stacked(epoch_callback=...)``. ``optuna.TrialPruned`` raised in
-    the callback propagates out of ``train_stacked``. Objective value =
-    ``min`` over the seed-averaged trajectory.
-    """
-
-    def objective(trial: optuna.Trial) -> float:
-        from src.tuning.ab_ensemble_seeds import capture_seeds, train_stacked
-
-        overrides = _sample_overrides(trial, scope, pos)
-        _validate_overrides(overrides, scope)
-        cfg = copy.deepcopy(base_cfg)
-        cfg.update(overrides)
-        cfg["nn_selection_metric"] = OBJECTIVE_METRIC
-        _apply_attention_scheduler_overrides(cfg, overrides)
-
-        captured: list[float] = []
-
-        def epoch_callback(epoch: int, mean_validation_rmse: float) -> None:
-            captured.append(float(mean_validation_rmse))
-            trial.report(float(mean_validation_rmse), epoch)
-            if trial.should_prune():
-                raise optuna.TrialPruned()
-
-        seeds = [seed + k for k in range(stacked_n)]
-        with _lease_cores("tune_nn_trial", default=None):
-            captures, _ = capture_seeds(pos, seeds, base_cfg=cfg, memo=_TRIAL_DATA_MEMO)
-            device = captures[0]["trainer"].device
-            train_stacked(captures, cfg, device, stacked_epochs, epoch_callback=epoch_callback)
+                seeds = list(range(seed, seed + stacked_n))
+                captures, _ = capture_seeds(pos, seeds, base_cfg=cfg, memo=_TRIAL_DATA_MEMO)
+                device = captures[0]["trainer"].device
+                train_stacked(captures, cfg, device, stacked_epochs, epoch_callback=epoch_callback)
+            else:
+                cfg.update(
+                    train_ridge=False,
+                    train_lightgbm=False,
+                    train_base_nn=False,
+                    trial_data_memo=_TRIAL_DATA_MEMO,
+                    epoch_callback=epoch_callback,
+                )
+                result = runner(seed=seed, config=cfg)
+                if not captured:
+                    history = result.get("attn_history") or {}
+                    captured.extend(history.get("val_fantasy_rmse_ppr") or [])
         if not captured:
             raise RuntimeError(
-                f"{pos}: stacked trial {trial.number} captured no val trajectory "
-                f"(stacked_epochs={stacked_epochs})"
+                f"{pos}: no validation RMSE trajectory captured for trial {trial.number}"
             )
         return float(min(captured))
 
     return objective
 
 
-# ---------------------------------------------------------------------------
-# Config file output
-# ---------------------------------------------------------------------------
-
-# Map Optuna param names to the constants you'd hand-paste into
-# src/{pos}/config.py. Names mirror what `build_pipeline_config` reads from
-# `POSITION_CONFIG`.
-_PARAM_TO_CONST = {
-    "attn_d_model": "ATTN_D_MODEL",
-    "attn_n_heads": "ATTN_N_HEADS",
-    "attn_encoder_hidden_dim": "ATTN_ENCODER_HIDDEN_DIM",
-    "attn_dropout": "ATTN_DROPOUT",
-    "attn_lr": "ATTN_LR",
-    "attn_batch_size": "ATTN_BATCH_SIZE",
-    # Game-history-branch axes (--scope history only): emitted when present so a
-    # tuned winner pastes straight into POSITION_CONFIG. Absent from full-scope
-    # best_params, so _format_config_lines skips them there.
-    "attn_max_seq_len": "ATTN_MAX_SEQ_LEN",
-    "attn_history_stats": "ATTN_HISTORY_STATS",
-    # The tuner objective trains ATTENTION only, so every sampled scheduler param
-    # (type + shape + LR scale) must be pasted into the attention-specific config
-    # fields (ATTN_*), never the shared SCHEDULER_*/COSINE_*/ONECYCLE_* fields the
-    # regular NN path also reads — else pasting tuned attention values silently
-    # re-schedules the regular NN (#792, completing PR #743's partial namespacing).
-    "scheduler_type": "ATTN_SCHEDULER_TYPE",
-    "cosine_t0": "ATTN_COSINE_T0",
-    "cosine_t_mult": "ATTN_COSINE_T_MULT",
-    "cosine_eta_min": "ATTN_COSINE_ETA_MIN",
-    "onecycle_max_lr": "ATTN_ONECYCLE_MAX_LR",
-    "onecycle_pct_start": "ATTN_ONECYCLE_PCT_START",
-    "nn_backbone_layers": "NN_BACKBONE_LAYERS",
-    "nn_head_hidden": "NN_HEAD_HIDDEN",
-    "nn_dropout": "NN_DROPOUT",
-    "nn_lr": "NN_LR",
-    "nn_weight_decay": "NN_WEIGHT_DECAY",
-    "nn_batch_size": "NN_BATCH_SIZE",
-}
-
-
-def _apply_attention_scheduler_overrides(cfg: dict, overrides: dict) -> None:
-    """Route ALL sampled scheduler params to attention-specific keys.
-
-    The tuner objective trains attention only, so every sampled scheduler param
-    (type + shape + LR scale) must land on the ``attn_*`` cfg keys the attention
-    trainer reads (via ``_scheduler_value(..., "attn_")``), never the shared keys
-    the regular NN path also reads. ``tune_nn`` samples the historical unprefixed
-    Optuna param names for study compatibility; mirror them onto the attention
-    keys here so the trial evaluates the same namespaced config that
-    ``_PARAM_TO_CONST`` later emits (#792).
-    """
-    sched_type = overrides.get("scheduler_type")
-    if sched_type is not None:
-        cfg["attn_scheduler_type"] = sched_type
-    if sched_type == "cosine_warm_restarts":
-        for k in ("cosine_t0", "cosine_t_mult", "cosine_eta_min"):
-            if k in overrides:
-                cfg[f"attn_{k}"] = overrides[k]
-    elif sched_type == "onecycle":
-        for k in ("onecycle_max_lr", "onecycle_pct_start"):
-            if k in overrides:
-                cfg[f"attn_{k}"] = overrides[k]
+def _attention_scheduler_overrides(params: dict) -> dict:
+    """Map historical study keys to the attention-only scheduler settings."""
+    scheduler = params.get("scheduler_type")
+    if not scheduler:
+        return {}
+    keys = ("scheduler_type", *_SCHEDULER_PARAM_KEYS[scheduler])
+    return {f"attn_{key}": params[key] for key in keys if key in params}
 
 
 def _format_value(val) -> str:
@@ -1080,27 +885,16 @@ def _format_value(val) -> str:
 
 
 def _format_config_lines(pos: str, best_params: dict) -> str:
-    """Render best params as ``PositionConfig`` kwargs ready to paste into the
-    ``POSITION_CONFIG = PositionConfig(...)`` call in ``src/{pos}/config.py``.
-
-    The old UPPER_CASE module-level constants were retired by the PositionConfig
-    migration (#826), so emit the snake_case kwargs the config object reads —
-    the kwarg name is the constant suffix lowercased, which keeps scheduler
-    params attention-namespaced (``attn_scheduler_type``, not ``scheduler_type``).
-    """
+    """Paste the same attention scheduler evaluated by the tuner into PositionConfig."""
     lines = [
         f"# Tuned attention-NN params for {pos} — paste into the",
         f"# POSITION_CONFIG = PositionConfig(...) call in src/{pos.lower()}/config.py:",
-        "# (attn_encoder_hidden_dim=0 means single-layer encoder, not zero-width hidden.)",
+        "# An attn_encoder_hidden_dim of 0 selects a single-layer encoder.",
     ]
-    for param, const_suffix in _PARAM_TO_CONST.items():
-        if param not in best_params:
-            continue
-        val = best_params[param]
-        if param == "nn_backbone_layers":
-            # Stored as a tuple from suggest_categorical; render as a list.
-            val = list(val)
-        lines.append(f"    {const_suffix.lower()}={_format_value(val)},")
+    keys = (_BASE_TUNED_OVERRIDE_KEYS | _HISTORY_REQUIRED_KEYS) - {"scheduler_type"}
+    params = {name: value for name, value in best_params.items() if name in keys}
+    params.update(_attention_scheduler_overrides(best_params))
+    lines.extend(f"    {name}={_format_value(params[name])}," for name in sorted(params))
     return "\n".join(lines)
 
 
@@ -1509,7 +1303,7 @@ def _run_mps_optimize(
 # ---------------------------------------------------------------------------
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Tune attention-NN hyperparameters via Optuna, per position."
     )
@@ -1644,7 +1438,7 @@ def main():
             "src/tuning/tune_lgbm.py and src/batch/train.py)."
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     positions = [p.upper() for p in args.positions]
     scope = args.scope
@@ -1683,24 +1477,10 @@ def main():
         run_compare_batch_entry(positions[0])
         return
 
-    # Same env-flag route for the shared A/B harness: FF_TUNE_AB_SPEC=<dotted
-    # spec module> (set by src/tuning/launch_ab.py) runs this position's
-    # variant x seed cells with per-cell S3 checkpointing instead of Optuna.
-    # See src/tuning/ab_batch.py for the env contract.
-    if os.environ.get("FF_TUNE_AB_SPEC", "").strip():
-        from src.tuning.ab_batch import run_batch_entry as ab_run_batch_entry
+    if any(os.environ.get(key, "").strip() for key in ("FF_TUNE_AB_SPEC", "FF_TUNE_ABLATE_MOD")):
+        from src.tuning.ab_batch import run_batch_entry
 
-        ab_run_batch_entry(positions[0])
-        return
-
-    # Same env-flag route for the eager ablation_runner family: FF_TUNE_ABLATE_MOD=
-    # <dotted ablation module> (set by src/tuning/launch_ablate.py) runs this
-    # position's variant x seed cells eagerly (one full pipeline per cell) with
-    # per-cell S3 checkpointing. See src/tuning/ablate_batch.py for the env contract.
-    if os.environ.get("FF_TUNE_ABLATE_MOD", "").strip():
-        from src.tuning.ablate_batch import run_batch_entry as ablate_run_batch_entry
-
-        ablate_run_batch_entry(positions[0])
+        run_batch_entry(positions[0])
         return
 
     # GPU-gated default: 24 on CUDA, eager off-CUDA (resolver handles an explicit
@@ -1748,7 +1528,7 @@ def main():
     )
 
     if not args.print_best:
-        _ensure_data_from_s3()
+        ensure_data_from_s3()
 
     all_results: dict[str, dict] = {}
 

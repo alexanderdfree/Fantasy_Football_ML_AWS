@@ -17,7 +17,7 @@ markdown profile covering:
 
 All heavy lifting (NaN→0 imputation, target derivation) is *reported on* in the
 note-mode this file adopts — no production data is written. ``fumbles_lost`` is
-derived from its three source columns to match ``src/{pos}/targets.py``.
+derived from its three source columns to match ``src/shared/position_data.py``.
 
 K is incidentally present in the splits (14/0/543 rows across train/val/test)
 and is excluded from this profile; K trains from its own PBP loader.
@@ -56,7 +56,7 @@ FANTASY_COLS = [
 ]
 FUMBLE_PARTS = ["sack_fumbles_lost", "rushing_fumbles_lost", "receiving_fumbles_lost"]
 
-# Per-position raw-stat targets (src/{pos}/targets.py). fumbles_lost is DERIVED.
+# Per-position raw-stat targets (src/shared/position_data.py). fumbles_lost is DERIVED.
 TARGETS = {
     "QB": [
         "passing_yards",
@@ -196,7 +196,7 @@ def build_profile() -> str:
     L.append("# Training Data Profile — QB/RB/WR/TE unified splits\n")
     L.append(
         "Source: `data/splits/{train,val,test}.parquet`. Read-only. "
-        "`fumbles_lost` derived (sum of three `*_fumbles_lost` parts) per `src/{pos}/targets.py`. "
+        "`fumbles_lost` derived (sum of three `*_fumbles_lost` parts) per `src/shared/position_data.py`. "
         "K rows are incidental and excluded; DST uses a separate team-week loader.\n"
     )
 

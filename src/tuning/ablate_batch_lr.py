@@ -14,38 +14,27 @@ Examples:
 
 from __future__ import annotations
 
-import argparse
 import copy
 import math
 import os
 import statistics
-import sys
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from typing import Any
 
-from src.shared.registry import ALL_POSITIONS, get_config, get_runner
+from src.shared.registry import get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
-    format_dry_run_table,
+    ablation_parser,
+    build_jobs,
+    finish_experiment,
     mean_std,
     paired_deltas,
-    parse_seed_list,
-    resolve_max_workers,
-    run_grid,
-    select_variants,
-    write_history,
+    run_experiment,
 )
 
 ABLATION_NAME = "batch_lr_attention"
-DEFAULT_LOG_DIR = os.path.join("logs", "ablations", ABLATION_NAME)
-# 3 seeds by default (AGENTS.md "Default to 3 seeds for FP-MAE A/Bs"): 8 was too
-# slow for a full six-position × five-variant sweep. Bump via --seeds (e.g.
-# 42,43,44,45,46) when a variant's MAE delta lands inside the seed band and the
-# decision hinges on it.
-DEFAULT_SEEDS = (42, 43, 44)
-DEFAULT_VARIANTS = ("baseline", "b2_lr1", "b2_lrsqrt", "b2_lrlin", "b4_lrsqrt")
 BASELINE = "baseline"
 SENTINEL_VARIANTS = ("baseline", "b2_lrsqrt")
 MAX_BATCH_SIZE = 1024
@@ -55,18 +44,17 @@ MIN_SPEEDUP_FOR_RECOMMENDATION = 0.10
 
 @dataclass(frozen=True)
 class BatchLrVariant:
-    key: str
     label: str
     batch_multiplier: int
     lr_scale: float
 
 
 VARIANTS: dict[str, BatchLrVariant] = {
-    "baseline": BatchLrVariant("baseline", "production batch/LR", 1, 1.0),
-    "b2_lr1": BatchLrVariant("b2_lr1", "2x batch, LR unchanged", 2, 1.0),
-    "b2_lrsqrt": BatchLrVariant("b2_lrsqrt", "2x batch, LR sqrt-scaled", 2, math.sqrt(2.0)),
-    "b2_lrlin": BatchLrVariant("b2_lrlin", "2x batch, LR linearly scaled", 2, 2.0),
-    "b4_lrsqrt": BatchLrVariant("b4_lrsqrt", "4x batch, LR sqrt-scaled", 4, 2.0),
+    "baseline": BatchLrVariant("production batch/LR", 1, 1.0),
+    "b2_lr1": BatchLrVariant("2x batch, LR unchanged", 2, 1.0),
+    "b2_lrsqrt": BatchLrVariant("2x batch, LR sqrt-scaled", 2, math.sqrt(2.0)),
+    "b2_lrlin": BatchLrVariant("2x batch, LR linearly scaled", 2, 2.0),
+    "b4_lrsqrt": BatchLrVariant("4x batch, LR sqrt-scaled", 4, 2.0),
 }
 
 
@@ -130,18 +118,6 @@ def _make_cfg(
     return cfg, metadata
 
 
-def _safe_min(values: list[float]) -> float | None:
-    return float(min(values)) if values else None
-
-
-def _safe_max(values: list[float]) -> float | None:
-    return float(max(values)) if values else None
-
-
-def _safe_sum(values: list[float]) -> float | None:
-    return float(sum(values)) if values else None
-
-
 def _safe_median(values: list[float]) -> float | None:
     return float(statistics.median(values)) if values else None
 
@@ -168,7 +144,7 @@ def _extract_run_payload(
         "attn_target_mae": {
             target: float(attn[target]["mae"]) for target in targets if target in attn
         },
-        "min_attn_val_loss": _safe_min(val_losses),
+        "min_attn_val_loss": min(val_losses, default=None),
         "epochs": len(val_losses) or len(epoch_secs),
         "ridge_fp_mae": (
             float(ridge["total"]["mae"]) if isinstance(ridge.get("total"), dict) else None
@@ -181,8 +157,8 @@ def _extract_run_payload(
             else None
         ),
         "epoch_sec_median": _safe_median(epoch_secs),
-        "epoch_sec_sum": _safe_sum(epoch_secs),
-        "peak_mem_gb_max": _safe_max(peak_mem),
+        "epoch_sec_sum": sum(epoch_secs) if epoch_secs else None,
+        "peak_mem_gb_max": max(peak_mem, default=None),
     }
     return {"metrics": metrics, "timings": timings, "metadata": metadata}
 
@@ -225,43 +201,17 @@ def _build_jobs(
     variants: list[str],
     ridge_sentinel_preflight: bool,
 ) -> tuple[list[AblationJob], list[AblationJob]]:
-    preflight: list[AblationJob] = []
-    experiment: list[AblationJob] = []
-
-    for position in positions:
-        base_cfg = get_config(position)
-        if ridge_sentinel_preflight:
-            for variant_key in SENTINEL_VARIANTS:
-                variant = VARIANTS[variant_key]
-                preflight.append(
-                    AblationJob(
-                        context_aware=True,
-                        position=position,
-                        seed=seeds[0],
-                        variant=variant_key,
-                        label=variant.label,
-                        run_fn=_execute_batch_lr_job,
-                        base_cfg=base_cfg,
-                        metadata={"run_kind": "sentinel_preflight", "ridge_sentinel": True},
-                    )
-                )
-
-        for seed in seeds:
-            for variant_key in variants:
-                variant = VARIANTS[variant_key]
-                experiment.append(
-                    AblationJob(
-                        context_aware=True,
-                        position=position,
-                        seed=seed,
-                        variant=variant_key,
-                        label=variant.label,
-                        run_fn=_execute_batch_lr_job,
-                        base_cfg=base_cfg,
-                        metadata={"run_kind": "experiment", "ridge_sentinel": False},
-                    )
-                )
-
+    preflight = []
+    if ridge_sentinel_preflight:
+        preflight = build_jobs(
+            positions,
+            seeds[:1],
+            SENTINEL_VARIANTS,
+            _execute_batch_lr_job,
+            run_kind="sentinel_preflight",
+            ridge_sentinel=True,
+        )
+    experiment = build_jobs(positions, seeds, variants, _execute_batch_lr_job, ridge_sentinel=False)
     return preflight, experiment
 
 
@@ -435,41 +385,12 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument(
-        "--positions",
-        nargs="+",
-        type=str.upper,
-        choices=ALL_POSITIONS,
-        default=ALL_POSITIONS,
-        help="Positions to run (default: all six)",
-    )
-    parser.add_argument(
-        "--seeds",
-        default=",".join(str(seed) for seed in DEFAULT_SEEDS),
-        help="Comma-separated seeds (default: 42,43,44; add more for borderline deltas)",
-    )
-    parser.add_argument(
-        "--variants",
-        default=",".join(DEFAULT_VARIANTS),
-        help="Comma-separated variants, or 'all'",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Print the plan without training")
-    parser.add_argument("--no-history", action="store_true", help="Do not write history JSON")
-    parser.add_argument(
-        "--max-workers",
-        default="auto",
-        help=(
-            "Process workers for experiment jobs. Use an integer or 'auto' "
-            "(default: local many-core CUDA -> 6, otherwise 1; pass 1 for clean timing)."
-        ),
-    )
-    parser.add_argument(
-        "--log-dir",
-        default=DEFAULT_LOG_DIR,
-        help=f"Directory for per-job logs (default: {DEFAULT_LOG_DIR})",
+    parser = ablation_parser(
+        __doc__,
+        VARIANTS,
+        log_dir=f"logs/ablations/{ABLATION_NAME}",
+        seeds="42,43,44",
+        required_baseline=BASELINE,
     )
     parser.add_argument(
         "--ridge-sentinel-preflight",
@@ -477,74 +398,29 @@ def main(argv: list[str] | None = None) -> None:
         help="Run one Ridge-enabled baseline/b2_lrsqrt preflight per position",
     )
     args = parser.parse_args(argv)
-
-    try:
-        positions = args.positions
-        seeds = parse_seed_list(args.seeds)
-        variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
-    except ValueError as exc:
-        parser.error(str(exc))
-    if BASELINE not in variants:
-        parser.error("baseline must be included so paired deltas can be computed")
-
-    preflight_jobs, experiment_jobs = _build_jobs(
-        positions=positions,
-        seeds=seeds,
-        variants=variants,
+    preflight, jobs = _build_jobs(
+        positions=args.positions,
+        seeds=args.seeds,
+        variants=args.variants,
         ridge_sentinel_preflight=args.ridge_sentinel_preflight,
     )
-    all_jobs = preflight_jobs + experiment_jobs
-    try:
-        max_workers = resolve_max_workers(args.max_workers, job_count=len(experiment_jobs))
-    except ValueError as exc:
-        parser.error(str(exc))
-    if args.dry_run:
-        print(format_dry_run_table(all_jobs))
-        print(f"\nExperiment workers: {max_workers} ({args.max_workers})")
-        print(f"Job logs: {args.log_dir}")
-        return
-
-    results: list[AblationResult] = []
-    if preflight_jobs:
-        print("\nRunning Ridge sentinel preflight serially...")
-        results.extend(run_grid(preflight_jobs, max_workers=1, log_dir=args.log_dir, progress=True))
-
-    if max_workers > 1:
-        for position in positions:
-            _prime_feature_cache(position, log_dir=args.log_dir)
-
-    print("\nRunning batch/LR experiment jobs...")
-    results.extend(
-        run_grid(experiment_jobs, max_workers=max_workers, log_dir=args.log_dir, progress=True)
+    results = run_experiment(
+        parser, args, jobs, preflight=preflight, prime_cache=_prime_feature_cache
     )
-
-    sentinels = ridge_sentinel_by_position(results)
-    summary = summarize_results(results, variants=variants, sentinels=sentinels)
-    print_summary(summary, variants)
-
-    if not args.no_history:
-        write_history(
-            ABLATION_NAME,
-            results,
-            metadata={
-                "positions": positions,
-                "seeds": seeds,
-                "variants": variants,
-                "max_workers": max_workers,
-                "log_dir": args.log_dir,
-                "ridge_sentinel_preflight": bool(args.ridge_sentinel_preflight),
-                "summary": summary,
-            },
-        )
-
-    errors = [result for result in results if result.error]
-    if errors:
-        for result in errors:
-            print(
-                f"ERROR {result.position} seed={result.seed} variant={result.variant}: {result.error}"
-            )
-        raise SystemExit(1)
+    if results is None:
+        return
+    summary = summarize_results(
+        results, variants=args.variants, sentinels=ridge_sentinel_by_position(results)
+    )
+    print_summary(summary, args.variants)
+    finish_experiment(
+        ABLATION_NAME,
+        args,
+        results,
+        ridge_sentinel_preflight=args.ridge_sentinel_preflight,
+        summary=summary,
+    )
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

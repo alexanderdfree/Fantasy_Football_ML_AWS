@@ -40,7 +40,7 @@ from __future__ import annotations
 import os
 
 from src.tuning.ab_harness import ab_main
-from src.tuning.feature_groups import build_confirm_variants, main_effects
+from src.tuning.feature_groups import build_confirm_variants
 
 CONFIRM_POSITION = os.environ.get("FF_CONFIRM_POSITION", "RB").upper()
 _DROP_RAW = os.environ.get("FF_CONFIRM_DROP_COLS", "")
@@ -59,13 +59,6 @@ BASELINE = "baseline"
 SCREENED_FAMILIES: list[str] = ["confirmed_drop"]
 # Disambiguates artifacts/run-ids per position since the spec is reused.
 AB_NAME = f"confirm_{CONFIRM_POSITION}"
-
-
-def feature_main_effects(
-    variant_seed_value: dict[str, dict[int, float]],
-) -> dict[str, dict[str, float]]:
-    """Combined drop-set main effect (MAE or RMSE values) on the production config."""
-    return main_effects(variant_seed_value, ROW_DROPS, SCREENED_FAMILIES)
 
 
 if __name__ == "__main__":

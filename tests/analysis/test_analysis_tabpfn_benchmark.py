@@ -132,3 +132,14 @@ def test_resumable_cache_is_seed_specific(monkeypatch, tmp_path, position):
     assert first["pred_tabpfn_total"].eq(7).all()
     assert second["pred_tabpfn_total"].eq(13).all()
     pd.testing.assert_frame_equal(first, resumed)
+
+
+def test_missing_expert_does_not_promote_the_runner_up():
+    frame = _synth_test_df(n_players=2, n_weeks=1).assign(
+        receiving_yards=[100, 200], fantasy_points=[10, 20]
+    )
+    expert = frame.iloc[[0]][["player_id", "season", "week"]].assign(expert_pred_total=10)
+    result = mod.rotowire_matched_metrics(frame, expert, top_n=1)
+    assert result["_n_matched"] == 1
+    assert result["RotoWire"]["topN"]["n"] == 0
+    assert np.isnan(result["TabPFN"]["topN"]["rmse"])

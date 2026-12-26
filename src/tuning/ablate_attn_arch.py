@@ -1,62 +1,13 @@
-"""Ablation: the seven default-OFF attention-architecture extensions (PRs #109–121).
+"""Eager attention architecture ablation with a per-target decision table.
 
-On 2026-04-23 a coordinated 7-PR series landed opt-in attention extensions into
-``src/shared/neural_net.py``. Each ships behind a config flag that defaults OFF
-(zero-init / no-op so the baseline is byte-identical when disabled) with full
-unit tests — but **no position config enables any of them**, so none has ever
-been run through the real pipeline or benchmarked. They are tested scaffolding,
-not evaluated features. This script settles "which are actually worth turning
-on" empirically, the way every other model change in this project is judged:
-the real position pipeline at production config, multi-seed, with a Ridge
-data-identity sentinel and a mean±std decision table.
+The reference is the position's unmodified attention config. The condq arm is
+therefore inert where query conditioning is already enabled. Other arms apply
+only the overrides in VARIANTS. Keep Ridge as a data-identity sentinel and
+disable LightGBM to avoid repeating an unrelated fit. See ADR-0004 for the
+original measurements and which flags remain disabled.
 
-The seven flags (each is read by the attention factory in neural_net.py via
-``cfg.get(...)`` at both the flat ``:1225-1242`` and nested-K ``:1278-1291`` call
-sites — so toggling one cfg key is sufficient to run it; no plumbing change):
-
-    PR #109  attn_learn_temperature             per-target learned softmax temp
-    PR #112  attn_history_dropout               drop whole games from history
-    PR #115  attn_use_swiglu_encoder            SwiGLU game encoder (only bites
-                                                when attn_encoder_hidden_dim > 0)
-    PR #116  attn_entropy_coeff                 attention entropy regulariser
-    PR #117  attn_use_alibi_bias                ALiBi time-decay positional bias
-    PR #120  attn_self_layers                   Pre-LN self-attention block
-    PR #121  attn_condition_queries_on_static   opponent/context-conditioned query
-
-Prior (from theory + this project's stop-rules — confirm against the table, do
-not pre-judge):
-  * Tier 1 (domain-motivated): alibi — recency dominates fantasy output; a
-    monotonic games-ago decay is a strong, parameter-free prior. It overlaps the
-    default-ON positional encoding, so it is tested both stacked on PE (``alibi``)
-    and replacing PE (``alibi_only``).
-  * Tier 2 (cheap regularisers, small-N positions benefit most): seqdrop, temp,
-    swiglu.
-  * Tier 3 (needs tuning / redundancy check): entropy (coeff needs a sweep;
-    better as a tune_nn axis), condq (likely redundant with the opp-defense
-    attention branch).
-  * Tier 4 (skeptical — collides with the "larger regressed on 15K-sample
-    positions" stop-rule): selfattn. Expect a regression; one run to confirm,
-    then delete as dead code.
-
-Method:
-  * Baseline = all extensions OFF (production attention) — the never-benchmarked
-    reference; always run so every flag gets a paired per-seed delta.
-  * Each variant deep-copies the production config and toggles exactly one flag
-    (``alibi_only`` also turns PE off). NN stays at PRODUCTION values — no
-    epoch/data shrink; a reduced proxy can flip the sign of a small effect.
-  * LightGBM is disabled (``train_lightgbm=False``) — it is attention-free, so
-    dropping it saves wall-clock without touching the measured quantity. Ridge
-    and the base NN stay ON (disabling them makes run_pipeline bail to a minimal
-    result that drops the metrics we read).
-  * Ridge is attention-free → its FP MAE MUST be identical across variants for a
-    given seed. That equality is the data-identity sentinel; a mismatch means the
-    runs did not see the same data/seed and the deltas are meaningless.
-
-STACKED PORT: for the GPU-default N=24 stacked-seed regime use the ab_harness spec
-``src.tuning.ab_attn_arch`` (``python -m src.tuning.launch_ab --spec src.tuning.ab_attn_arch``).
-This eager script stays for the per-target attention-MAE decision table and the ``entropy`` arm,
-both dropped from the stacked port (per-target arrays aren't surfaced under stacking, and
-``attn_entropy_coeff`` is a vmap side-channel reject).
+The stacked ab_attn_arch spec omits entropy and self-attention because they
+are incompatible with vmap. Compare arms in the same execution regime.
 
 Usage:
     python -m src.tuning.ablate_attn_arch                          # RB, seed 42, all flags
@@ -69,28 +20,22 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import copy
 import statistics
-import sys
 from typing import Any
 
 from src.shared.registry import get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
+    ablation_parser,
+    build_jobs,
+    finish_experiment,
     fmt_mean_std,
-    format_dry_run_table,
-    parse_seed_list,
-    resolve_max_workers,
-    run_grid,
-    select_variants,
-    write_history,
+    run_experiment,
 )
 
 ABLATION_NAME = "attn_arch"
-DEFAULT_LOG_DIR = f"logs/ablations/{ABLATION_NAME}"
-DEFAULT_POSITION = "RB"
 
 # A mean Δ FP MAE smaller than this (or within seed noise) counts as "no
 # meaningful difference" — ~0.5% of a typical ~4 pt/game baseline.
@@ -98,16 +43,15 @@ FLAT_NOISE_THRESHOLD = 0.02
 
 BASELINE = "baseline"
 
-# variant key -> (human label, {cfg key: value} override applied on top of the
-# production config). The baseline override is empty — it is the all-OFF
-# reference. Floats use a real value (a flag like attn_history_dropout is a
-# probability/coeff, not a bool); attn_self_layers is an int count.
 VARIANTS: dict[str, tuple[str, dict]] = {
-    BASELINE: ("All extensions OFF (production attention)", {}),
+    BASELINE: ("Production attention", {}),
     "temp": ("#109 per-target learned softmax temperature", {"attn_learn_temperature": True}),
     "seqdrop": ("#112 game-history sequence dropout (p=0.1)", {"attn_history_dropout": 0.1}),
     "swiglu": ("#115 SwiGLU game encoder", {"attn_use_swiglu_encoder": True}),
-    "entropy": ("#116 attention entropy regulariser (coeff=0.01)", {"attn_entropy_coeff": 0.01}),
+    "entropy": (
+        "#116 attention entropy regulariser (coeff=0.01)",
+        {"experimental_options": {"attn_entropy_coeff": 0.01}},
+    ),
     "alibi": (
         "#117 ALiBi time-decay bias (stacked on positional enc.)",
         {"attn_use_alibi_bias": True},
@@ -116,26 +60,11 @@ VARIANTS: dict[str, tuple[str, dict]] = {
         "#117 ALiBi replacing positional encoding",
         {"attn_use_alibi_bias": True, "attn_positional_encoding": False},
     ),
-    "selfattn": ("#120 Pre-LN self-attention block (1 layer)", {"attn_self_layers": 1}),
+    "selfattn": (
+        "#120 Pre-LN self-attention block (1 layer)",
+        {"experimental_options": {"attn_self_layers": 1}},
+    ),
     "condq": ("#121 context-conditioned queries", {"attn_condition_queries_on_static": True}),
-}
-FLAG_VARIANTS = [k for k in VARIANTS if k != BASELINE]
-
-# Default variant set for --variants "all" and dry-run: baseline + all flags.
-DEFAULT_VARIANTS = [BASELINE] + FLAG_VARIANTS
-
-# Every cfg key any variant is allowed to touch. Guards against a typo silently
-# producing a no-op variant (the failure mode the project explicitly warns about
-# — an unread cfg key falls through to its OFF default with no error).
-KNOWN_FLAG_KEYS = {
-    "attn_learn_temperature",
-    "attn_history_dropout",
-    "attn_use_swiglu_encoder",
-    "attn_entropy_coeff",
-    "attn_use_alibi_bias",
-    "attn_positional_encoding",
-    "attn_self_layers",
-    "attn_condition_queries_on_static",
 }
 
 
@@ -197,52 +126,25 @@ def _build_jobs(
     seeds: list[int],
     variants: list[str],
 ) -> list[AblationJob]:
-    base_cfg = get_config(position)
-    jobs: list[AblationJob] = []
-    for seed in seeds:
-        for variant_key in variants:
-            label, _ = VARIANTS[variant_key]
-            jobs.append(
-                AblationJob(
-                    context_aware=True,
-                    position=position,
-                    seed=seed,
-                    variant=variant_key,
-                    label=label,
-                    run_fn=_execute_attn_arch_job,
-                    base_cfg=base_cfg,
-                    metadata={"run_kind": "experiment"},
-                )
-            )
-    return jobs
-
-
-# ---------------------------------------------------------------------------
-# Summary / verdict helpers — these operate on raw dicts (as before) so
-# they are callable from tests without constructing AblationResult objects.
-# ---------------------------------------------------------------------------
+    return build_jobs([position], seeds, variants, _execute_attn_arch_job)
 
 
 def _vals(by: dict, variant: str, seeds: list[int], key: str) -> list[float]:
     # ``key in metrics`` guard so an optional metric (e.g. ``attn_fp_rmse``, absent
     # from pre-RMSE-capture result JSONs) is tolerated rather than raising.
-    return [
-        by[(variant, s)]["metrics"][key]
-        for s in seeds
-        if (variant, s) in by and key in by[(variant, s)]["metrics"]
-    ]
+    return [by[(variant, s)][key] for s in seeds if (variant, s) in by and key in by[(variant, s)]]
 
 
 def _paired_deltas(by: dict, variant: str, seeds: list[int], key: str) -> list[float]:
     """Per-seed (variant - baseline) for seeds where both ran — a paired delta
     (same seed, same data) has far less variance than comparing the two means."""
     return [
-        by[(variant, s)]["metrics"][key] - by[(BASELINE, s)]["metrics"][key]
+        by[(variant, s)][key] - by[(BASELINE, s)][key]
         for s in seeds
         if (variant, s) in by
         and (BASELINE, s) in by
-        and key in by[(variant, s)]["metrics"]
-        and key in by[(BASELINE, s)]["metrics"]
+        and key in by[(variant, s)]
+        and key in by[(BASELINE, s)]
     ]
 
 
@@ -250,50 +152,28 @@ def print_summary(
     results: list[AblationResult], targets: list[str], variants_run: list[str]
 ) -> bool:
     """Print the decision table. Returns the data-identity sentinel result."""
-    # Build a lookup: (variant, seed) -> flat metrics dict (preserving the old dict shape
-    # for the helper functions above).
-    rows = [
-        {"variant": r.variant, "seed": r.seed, "metrics": r.metrics}
-        for r in results
-        if r.error is None
-    ]
-    seeds = sorted({r["seed"] for r in rows})
-    by = {(r["variant"], r["seed"]): r for r in rows}
+    by = {(r.variant, r.seed): r.metrics for r in results if r.error is None}
+    seeds = sorted({seed for _, seed in by})
     flags = [v for v in variants_run if v != BASELINE]
     have_baseline = bool(seeds) and all((BASELINE, s) in by for s in seeds)
 
     print(f"\n{'=' * 90}")
-    print("Attention-architecture ablation — seven default-OFF extensions (PRs #109–121)")
+    print("Attention architecture ablation")
     print(f"seeds: {seeds}   variants: {variants_run}")
     print(f"{'=' * 90}")
 
-    # --- Headline: attention-NN FP MAE per variant + paired Δ vs baseline ---
-    print("\nAttention NN — FP MAE (mean±std across seeds), Δ vs baseline (paired):")
-    print(f"  {'variant':<12}{'FP MAE':>16}{'Δ vs baseline':>20}  label")
-    print("  " + "-" * 86)
-    for v in variants_run:
-        abs_str = fmt_mean_std(_vals(by, v, seeds, "attn_fp_mae"))
-        if v == BASELINE:
-            delta_str = "—"
-        else:
-            delta_str = fmt_mean_std(_paired_deltas(by, v, seeds, "attn_fp_mae"))
-        print(f"  {v:<12}{abs_str:>16}{delta_str:>20}  {VARIANTS[v][0]}")
-
-    # --- Headline: attention-NN FP RMSE per variant + paired Δ vs baseline ---
-    # A flag can be MAE-flat but trim the large-error (boom/bust) tail, which only
-    # RMSE surfaces (e.g. condq). Show both. Guarded so older MAE-only result JSONs
-    # (pre-RMSE-capture) still print without the RMSE row.
-    if any("attn_fp_rmse" in r["metrics"] for r in rows):
-        print("\nAttention NN — FP RMSE (mean±std across seeds), Δ vs baseline (paired):")
-        print(f"  {'variant':<12}{'FP RMSE':>16}{'Δ vs baseline':>20}  label")
+    # Older archived runs may only have MAE.
+    for metric in ("MAE", "RMSE"):
+        key = f"attn_fp_{metric.lower()}"
+        if metric == "RMSE" and not any(key in metrics for metrics in by.values()):
+            continue
+        print(f"\nAttention NN — FP {metric} (mean±std across seeds), Δ vs baseline (paired):")
+        print(f"  {'variant':<12}{'FP ' + metric:>16}{'Δ vs baseline':>20}  label")
         print("  " + "-" * 86)
         for v in variants_run:
-            abs_str = fmt_mean_std(_vals(by, v, seeds, "attn_fp_rmse"))
-            if v == BASELINE:
-                delta_str = "—"
-            else:
-                delta_str = fmt_mean_std(_paired_deltas(by, v, seeds, "attn_fp_rmse"))
-            print(f"  {v:<12}{abs_str:>16}{delta_str:>20}  {VARIANTS[v][0]}")
+            absolute = fmt_mean_std(_vals(by, v, seeds, key))
+            delta = "—" if v == BASELINE else fmt_mean_std(_paired_deltas(by, v, seeds, key))
+            print(f"  {v:<12}{absolute:>16}{delta:>20}  {VARIANTS[v][0]}")
 
     # --- Base MLP NN (attention-free) — should also be ~flat across variants ---
     print("\nBase NN — FP MAE (mean±std):  ", end="")
@@ -305,7 +185,7 @@ def print_summary(
     print("\nData-identity sentinel (Ridge FP MAE — must be identical across variants):")
     sentinel_ok = bool(seeds)
     for s in seeds:
-        vals = [by[(v, s)]["metrics"]["ridge_fp_mae"] for v in variants_run if (v, s) in by]
+        vals = [by[(v, s)]["ridge_fp_mae"] for v in variants_run if (v, s) in by]
         if len(vals) < 2:
             continue
         spread = max(vals) - min(vals)
@@ -321,14 +201,14 @@ def print_summary(
             parts = []
             for t in targets:
                 vv = [
-                    by[(v, s)]["metrics"]["attn_targets"][t]
+                    by[(v, s)]["attn_targets"][t]
                     for s in seeds
-                    if (v, s) in by and t in by[(v, s)]["metrics"]["attn_targets"]
+                    if (v, s) in by and t in by[(v, s)]["attn_targets"]
                 ]
                 bb = [
-                    by[(BASELINE, s)]["metrics"]["attn_targets"][t]
+                    by[(BASELINE, s)]["attn_targets"][t]
                     for s in seeds
-                    if (BASELINE, s) in by and t in by[(BASELINE, s)]["metrics"]["attn_targets"]
+                    if (BASELINE, s) in by and t in by[(BASELINE, s)]["attn_targets"]
                 ]
                 if vv and bb:
                     parts.append(f"{t}={statistics.mean(vv) - statistics.mean(bb):+.4f}")
@@ -397,96 +277,22 @@ def _verdict(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    parser = ablation_parser(
+        __doc__, VARIANTS, log_dir=f"logs/ablations/{ABLATION_NAME}", positions=None
     )
     parser.add_argument(
-        "--position", default=DEFAULT_POSITION, help="Position to ablate (default: RB)"
-    )
-    parser.add_argument(
-        "--seeds",
-        default="42",
-        help="Comma-separated seeds (default: 42; ≥8 advised for a verdict)",
-    )
-    parser.add_argument(
-        "--variants",
-        default=None,
-        help=(
-            "Comma-separated subset of variants (baseline always included), or 'all'. "
-            f"Choices: {sorted(VARIANTS)}. Default: all."
-        ),
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Print the plan without training")
-    parser.add_argument(
-        "--no-history",
-        action="store_true",
-        help="Skip writing results to benchmark_history/ablations/",
-    )
-    parser.add_argument(
-        "--max-workers",
-        default="auto",
-        help=(
-            "Process workers. Use an integer or 'auto' "
-            "(default: local many-core CUDA -> 6, otherwise 1; pass 1 for clean timing)."
-        ),
-    )
-    parser.add_argument(
-        "--log-dir",
-        default=DEFAULT_LOG_DIR,
-        help=f"Directory for per-job logs (default: {DEFAULT_LOG_DIR})",
+        "--position", default="RB", type=str.upper, help="Position to ablate (default: RB)"
     )
     args = parser.parse_args(argv)
-
-    try:
-        seeds = parse_seed_list(args.seeds)
-        variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if BASELINE not in variants:
-        # Ensure baseline is always present for paired deltas.
-        variants = [BASELINE] + [v for v in variants if v != BASELINE]
-
-    position = args.position.upper()
-    jobs = _build_jobs(position=position, seeds=seeds, variants=variants)
-
-    try:
-        max_workers = resolve_max_workers(args.max_workers, job_count=len(jobs))
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if args.dry_run:
-        print(format_dry_run_table(jobs))
-        print(f"\nExperiment workers: {max_workers} ({args.max_workers})")
-        print(f"Job logs: {args.log_dir}")
+    if BASELINE not in args.variants:
+        args.variants.insert(0, BASELINE)
+    jobs = _build_jobs(position=args.position, seeds=args.seeds, variants=args.variants)
+    results = run_experiment(parser, args, jobs)
+    if results is None:
         return
-
-    results = run_grid(jobs, max_workers=max_workers, log_dir=args.log_dir, progress=True)
-
-    # Targets come from the position's base config (same across variants).
-    base_cfg = get_config(position)
-    targets = base_cfg["targets"]
-    print_summary(results, targets, variants)
-
-    if not args.no_history:
-        write_history(
-            ABLATION_NAME,
-            results,
-            metadata={
-                "position": position,
-                "seeds": seeds,
-                "variants_run": variants,
-                "max_workers": max_workers,
-                "log_dir": args.log_dir,
-            },
-        )
-
-    errors = [r for r in results if r.error]
-    if errors:
-        for r in errors:
-            print(f"ERROR {r.position} seed={r.seed} variant={r.variant}: {r.error}")
-        raise SystemExit(1)
+    print_summary(results, get_config(args.position)["targets"], args.variants)
+    finish_experiment(ABLATION_NAME, args, results)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

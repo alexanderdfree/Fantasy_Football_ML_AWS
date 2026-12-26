@@ -2,8 +2,7 @@
 
 No training here (that's the GPU-fleet run). Coverage: spec resolution (the ``entropy`` and
 ``selfattn`` arms are DROPPED for the stacked port — both are vmap-incompatible; attention-only ⇒
-``expect_ridge_identical=True``) and the flag mutators (touch only ``KNOWN_FLAG_KEYS`` — guards the
-typo'd-no-op footgun).
+``expect_ridge_identical=True``) and the flag mutators shared with the eager variants.
 
 ``selfattn`` is dropped because ``nn.MultiheadAttention``'s fused-SDPA ``attn_bias`` does not
 compose with the stacked ensemble's extra ``torch.func.vmap`` "members" batch dim — every real-GPU
@@ -45,17 +44,10 @@ def test_attn_arch_spec_resolves_without_dropped_arms():
         assert v.expect_ridge_identical is True
 
 
-def test_attn_arch_mutators_touch_only_known_flag_keys():
-    """A typo'd cfg key silently falls through to its OFF default (a no-op variant) — the failure
-    mode the legacy ``KNOWN_FLAG_KEYS`` set guards. Every mutator must change exactly known keys."""
-    from src.tuning.ablate_attn_arch import KNOWN_FLAG_KEYS
+def test_stacked_mutators_match_eager_overrides():
+    from src.tuning.ablate_attn_arch import VARIANTS
 
     spec = H.resolve_spec("src.tuning.ab_attn_arch")
-    base = {"sentinel": 0}
     for name in _FLAGS:
-        out = spec.variants[name].cfg_mutator(dict(base))
-        touched = set(out) - set(base)
-        assert touched, f"{name} mutator is a no-op"
-        assert touched <= KNOWN_FLAG_KEYS, (
-            f"{name} touches unknown keys {touched - KNOWN_FLAG_KEYS}"
-        )
+        out = spec.variants[name].cfg_mutator({"sentinel": 0})
+        assert out == {"sentinel": 0, **VARIANTS[name][1]}

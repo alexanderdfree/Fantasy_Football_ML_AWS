@@ -17,10 +17,6 @@ pytestmark = pytest.mark.unit
         ("scripts.resolve_training_image", ["batch", "--sha", "a" * 40]),
         ("scripts.resolve_training_image", ["batch", "--split"]),
         ("scripts.seed_s3_models", []),
-        (
-            "analysis.audit_development_report",
-            ["--plan", "plan.json", "--cache-dir", "cache", "--output", "report.json"],
-        ),
     ],
 )
 def test_missing_bucket_fails_before_aws_access(module, args, monkeypatch, capsys):

@@ -12,10 +12,34 @@ from multiprocessing.connection import wait
 from pathlib import Path
 from typing import TypeVar
 
+from src.config import SPLITS_DIR
 from src.training.context import RunContext, use_context
 
 Task = TypeVar("Task")
 Result = TypeVar("Result")
+
+
+def ensure_data_from_s3() -> None:
+    """Hydrate the pinned release before a tuner or Batch experiment runs."""
+    bucket = os.environ.get("S3_BUCKET")
+    if not bucket:
+        return
+
+    # Local inspection and dry runs do not need boto3.
+    from src.batch.train import download_data, sync_raw_data
+
+    prefix = os.environ.get("S3_DATA_PREFIX", "data")
+    if os.environ.get("FF_DATA_RELEASE") != "legacy":
+        # Validate even populated caches against the sealed release manifest.
+        download_data(bucket, prefix, SPLITS_DIR)
+        return
+
+    if not all(
+        (Path(SPLITS_DIR) / f"{part}.parquet").exists() for part in ("train", "val", "test")
+    ):
+        download_data(bucket, prefix, SPLITS_DIR)
+    if not any(Path("data/raw").glob("*.parquet")):
+        sync_raw_data(bucket)
 
 
 @contextmanager

@@ -25,8 +25,7 @@ SPECS = [
 ]
 
 
-@pytest.mark.parametrize("name", SPECS)
-def test_spec_metadata_needs_only_workflow_launch_dependencies(name):
+def test_spec_metadata_needs_only_workflow_launch_dependencies():
     code = """
 import importlib.abc, sys
 class InstalledLaunchDeps(importlib.abc.MetaPathFinder):
@@ -38,11 +37,12 @@ class InstalledLaunchDeps(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError(f'{fullname} is not installed by ab-batch.yml')
 sys.meta_path.insert(0, InstalledLaunchDeps())
 from src.tuning.launch_ab import resolve_spec
-spec = resolve_spec(sys.argv[1])
-assert spec.variants and spec.positions and spec.seeds
+for name in sys.argv[1:]:
+    spec = resolve_spec(f"src.tuning.{name}")
+    assert spec.variants and spec.positions and spec.seeds, name
 """
     result = subprocess.run(
-        [sys.executable, "-c", code, f"src.tuning.{name}"],
+        [sys.executable, "-c", code, *SPECS],
         cwd=ROOT,
         text=True,
         capture_output=True,

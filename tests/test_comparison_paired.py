@@ -227,12 +227,7 @@ def test_available_reference_cannot_hide_an_empty_comparison():
     assert all(value is None for value in subsets["weekly_reference_top24"]["WR"].values())
 
 
-def test_route_ignores_poisoned_static_expert_metrics(app_module, monkeypatch):
-    monkeypatch.setattr(
-        comparison,
-        "_load_comparison_experts",
-        lambda: {"subsets": {"all": {"WR": {"rotowire": {"mae": 0}, "nflcom": {"mae": 0}}}}},
-    )
+def test_route_reports_shared_component_scores_from_cached_rows(app_module, monkeypatch):
     monkeypatch.setattr(comparison, "load_reference", lambda: None)
     current_cache().update(results=records(), loaded=True)
     monkeypatch.setattr("src.serving.state.core._ensure_metrics", lambda: None)
@@ -245,7 +240,7 @@ def test_route_ignores_poisoned_static_expert_metrics(app_module, monkeypatch):
 
 
 def test_offline_actual_scoring_excludes_wr_rushing_and_qb_receiving():
-    from src.analysis.analysis_nflcom_baseline import _aggregate_actuals_to_ppr
+    from src.shared.comparison_scoring import score_actual_components
 
     wr = pd.DataFrame(
         {"receiving_yards": [50], "receptions": [5], "rushing_yards": [10], "rushing_tds": [1]}
@@ -253,8 +248,10 @@ def test_offline_actual_scoring_excludes_wr_rushing_and_qb_receiving():
     qb = pd.DataFrame(
         {"passing_yards": [250], "receiving_yards": [10], "receptions": [1], "receiving_tds": [1]}
     )
-    assert _aggregate_actuals_to_ppr(wr, "WR", "ppr")[0] == 10
-    assert _aggregate_actuals_to_ppr(qb, "QB", "ppr")[0] == 10
+    wr = wr.assign(receiving_tds=0, fumbles_lost=0)
+    qb = qb.assign(passing_tds=0, rushing_yards=0, rushing_tds=0, interceptions=0, fumbles_lost=0)
+    assert score_actual_components(wr, "WR", "ppr")[0] == 10
+    assert score_actual_components(qb, "QB", "ppr")[0] == 10
 
 
 def test_unprojected_actual_stats_cannot_change_any_comparison_or_cohort():

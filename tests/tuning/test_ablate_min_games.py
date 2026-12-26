@@ -23,48 +23,9 @@ from src.tuning import ablate_min_games as amg
 pytestmark = pytest.mark.unit
 
 
-# ---------------------------------------------------------------------------
-# Module surface
-# ---------------------------------------------------------------------------
-
-
-def test_module_imports_cleanly():
-    for attr in (
-        "main",
-        "VARIANTS",
-        "DEFAULT_VARIANTS",
-        "DEFAULT_POSITIONS",
-        "ABLATION_NAME",
-        "_execute_min_games_job",
-        "_build_jobs",
-        "print_position_summary",
-        "_subgroup_mae",
-        "_bucket_masks",
-        "_aggregate_seeds",
-        "_pred_total_cols",
-        "_make_cfg",
-        "_results_to_seed_runs",
-    ):
-        assert hasattr(amg, attr), f"missing {attr}"
-
-
-# ---------------------------------------------------------------------------
-# Variant registry
-# ---------------------------------------------------------------------------
-
-
 def test_variants_keys_and_thresholds():
     """VARIANTS maps thr<N> keys to the expected integer thresholds."""
     assert amg.VARIANTS == {"thr1": 1, "thr3": 3, "thr6": 6, "thr8": 8}
-
-
-def test_default_variants_are_subset_of_variants():
-    assert set(amg.DEFAULT_VARIANTS) <= set(amg.VARIANTS)
-
-
-def test_default_positions_are_uppercase():
-    for pos in amg.DEFAULT_POSITIONS:
-        assert pos == pos.upper(), f"expected uppercase position, got {pos!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -227,61 +188,17 @@ def test_aggregate_seeds_mean_std():
 # ---------------------------------------------------------------------------
 
 
-def test_results_to_seed_runs_basic():
-    """_results_to_seed_runs extracts the per-seed bucket dicts for one (pos, variant)."""
+def test_results_to_seed_runs_selects_only_successful_matching_rows():
     from src.tuning.ablation_runner import AblationResult
 
-    buckets = {"ALL": {"n": 5, "pred_ridge_total": 2.0}, "would_filter(<6)": {"n": 2}}
-    pred_cols = ["pred_ridge_total"]
+    metrics = {"buckets": {"ALL": {"n": 5}}, "pred_cols": ["pred_ridge_total"]}
     results = [
-        AblationResult(
-            position="RB",
-            seed=42,
-            variant="thr1",
-            metrics={"buckets": buckets, "pred_cols": pred_cols},
-            timings={},
-            metadata={"run_kind": "experiment"},
-        ),
-        AblationResult(
-            position="RB",
-            seed=43,
-            variant="thr6",  # different variant — must not appear
-            metrics={"buckets": buckets, "pred_cols": pred_cols},
-            timings={},
-            metadata={"run_kind": "experiment"},
-        ),
-        AblationResult(
-            position="WR",
-            seed=42,
-            variant="thr1",  # different position — must not appear
-            metrics={"buckets": buckets, "pred_cols": pred_cols},
-            timings={},
-            metadata={"run_kind": "experiment"},
-        ),
+        AblationResult("RB", 42, "thr1", metrics, {}, {}),
+        AblationResult("RB", 43, "thr6", {}, {}, {}),
+        AblationResult("WR", 42, "thr1", {}, {}, {}),
+        AblationResult("RB", 43, "thr1", {}, {}, {}, "failed"),
     ]
-    runs = amg._results_to_seed_runs(results, "RB", "thr1")
-    assert len(runs) == 1
-    assert runs[0]["pred_cols"] == pred_cols
-    assert runs[0]["buckets"] == buckets
-
-
-def test_results_to_seed_runs_skips_errors():
-    """Results with error set must not appear in seed_runs."""
-    from src.tuning.ablation_runner import AblationResult
-
-    results = [
-        AblationResult(
-            position="RB",
-            seed=42,
-            variant="thr1",
-            metrics={},
-            timings={},
-            metadata={},
-            error="something went wrong",
-        ),
-    ]
-    runs = amg._results_to_seed_runs(results, "RB", "thr1")
-    assert runs == []
+    assert amg._results_to_seed_runs(results, "RB", "thr1") == [metrics]
 
 
 # ---------------------------------------------------------------------------

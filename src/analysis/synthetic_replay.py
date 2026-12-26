@@ -45,7 +45,7 @@ from src.prediction.bundle import MODEL_FAMILIES, bundled_families, digest, file
 from src.prediction.frames import SCORING_FORMATS
 from src.prediction.predictor import PredictionInputs, Predictor
 from src.shared.artifact_integrity import compute_feature_cols_hash
-from src.shared.registry import INFERENCE_REGISTRY
+from src.shared.registry import get_inference_spec
 from src.training.context import raw_data_dir
 
 REPLAY_SCHEMA_VERSION = 1
@@ -436,7 +436,7 @@ def replay_cohort(
     opponent_weekly_file_sha256: str | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     position = cohort.recipe["position"]
-    spec = INFERENCE_REGISTRY[position]
+    spec = get_inference_spec(position)
     readiness = cohort.manifest["model_input_readiness"]
     predictors, inputs, raw, totals, identities = {}, {}, {}, {}, {}
     excluded = dict(excluded or {})
@@ -574,7 +574,7 @@ def main(argv: list[str] | None = None) -> int:
             summary = sync_models_from_s3()
             sync = {"requested": True, "summary": json.loads(json.dumps(summary, default=str))}
         model_dir = resolve_model_dir(
-            position, INFERENCE_REGISTRY[position], str(args.model_dir) if args.model_dir else None
+            position, get_inference_spec(position), str(args.model_dir) if args.model_dir else None
         )
         families, excluded = requested_families(args.families, model_dir)
         source = pd.read_parquet(args.source) if args.source is not None else None

@@ -1,11 +1,44 @@
-"""Row preparation for offline expert comparisons; no fetching or model fitting."""
+"""Shared forecast joins and row preparation for offline expert comparisons."""
 
 import numpy as np
 import pandas as pd
 
+from src.data.espn_projections import load_espn_with_gsis_id
+from src.data.expert_sources import load_sleeper_with_gsis_id, project_expert_comparison
 from src.shared.comparison_scoring import comparison_actuals as comparison_truth
 from src.shared.comparison_scoring import comparison_model_totals
 from src.shared.evaluation_cohorts import KEYS, regular_season_rows
+
+
+def normalize_keys(df):
+    return df.dropna(subset=KEYS).astype({"player_id": str, "season": int, "week": int})
+
+
+def attach_offense_experts(df, scoring_format="ppr"):
+    """Attach both independent forecasts by player-week and position, preserving seeds."""
+    out = normalize_keys(df)
+    seasons = sorted(out["season"].unique().tolist())
+    for source, loader in (
+        ("rotowire", load_sleeper_with_gsis_id),
+        ("espn", load_espn_with_gsis_id),
+    ):
+        column = f"pred_{source}_total"
+        if not seasons:
+            out[column] = np.nan
+            continue
+        raw = loader(seasons)
+        frames = [
+            project_expert_comparison(raw, pos, scoring_format, source=source).assign(position=pos)
+            for pos in out.position.unique()
+        ]
+        forecasts = normalize_keys(pd.concat(frames, ignore_index=True))
+        out = out.merge(
+            forecasts.rename(columns={"expert_pred_total": column}),
+            on=["position", *KEYS],
+            how="left",
+            validate="many_to_one",
+        )
+    return out
 
 
 def comparison_actuals(frame: pd.DataFrame, position: str, scoring="ppr") -> pd.DataFrame:
@@ -13,10 +46,7 @@ def comparison_actuals(frame: pd.DataFrame, position: str, scoring="ppr") -> pd.
     out = comparison_model_totals(regular_season_rows(frame), position, scoring)
     if "position" in out:
         out = out.loc[out["position"].eq(position)].copy()
-    out = out.dropna(subset=KEYS)
-    out["player_id"] = out["player_id"].astype(str)
-    for col in ("season", "week"):
-        out[col] = out[col].astype(int)
+    out = normalize_keys(out)
     if out.duplicated(KEYS).any():
         raise ValueError("Duplicate actual player-weeks in expert comparison")
     out["fantasy_points"] = comparison_truth(out, position, scoring)
@@ -62,24 +92,6 @@ def prior_component_means(frames, position: str) -> pd.Series:
 
 def position_frames(position: str, offense_frames):
     """Supply native K/DST components for artifact evaluation and prior tiers."""
-    if position == "K":
-        from src.k.data import load_data, season_split
-        from src.k.features import compute_features
-        from src.k.targets import compute_targets
+    from src.shared.position_data import load_position_frames
 
-        frame = compute_targets(load_data())
-        compute_features(frame)
-        return season_split(frame)
-    if position == "DST":
-        from src.config import TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
-        from src.dst.data import build_data
-        from src.dst.features import compute_features
-        from src.dst.targets import compute_targets
-
-        frame = compute_targets(build_data())
-        compute_features(frame)
-        return tuple(
-            frame.loc[frame.season.isin(seasons)].copy()
-            for seasons in (TRAIN_SEASONS, VAL_SEASONS, TEST_SEASONS)
-        )
-    return offense_frames
+    return load_position_frames(position) if position in {"K", "DST"} else offense_frames
