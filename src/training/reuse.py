@@ -26,11 +26,9 @@ def fresh_requested():
 
 def _replay(payload, directory, recipe, context, manifest, lookup_seconds):
     from src.prediction.predictor import Predictor
-    from src.shared.evaluation import (
-        build_gate_info,
-        compute_target_metrics,
-    )
+    from src.shared.evaluation import build_gate_info
     from src.shared.pipeline import (
+        _recipe_metrics,
         _report_predictions,
         _reporting_baseline,
         _reporting_cohorts,
@@ -49,9 +47,7 @@ def _replay(payload, directory, recipe, context, manifest, lookup_seconds):
             if family == "attn_nn"
             else None
         )
-        metrics = compute_target_metrics(
-            prepared.y_test, predictions, recipe["targets"], gate_info=gate_info
-        )
+        metrics = _recipe_metrics(recipe, prepared.y_test, predictions, gate_info=gate_info)
         outputs[family] = predictions, metrics
     values.update(
         _report_predictions(

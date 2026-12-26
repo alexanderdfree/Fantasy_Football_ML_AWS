@@ -893,11 +893,11 @@ class LightGBMMultiTarget:
             # calls predict() without the kwarg). Sets aren't JSON-serializable.
             "non_negative_targets": sorted(self.non_negative_targets),
         }
-        if self.selected_iterations:
-            # Joint-prefix artifacts only: a per-target (legacy) fit keeps the
-            # exact meta layout main wrote, and ``load`` defaults the absent
-            # keys back to the per-target contract.
+        # Raw RMSE uses head-local early stopping without joint prefixes.
+        # Preserve the existing metadata layout for legacy fits and fixed refits.
+        if self.selection_metric != "per_target" or self.selected_iterations:
             meta["selection_metric"] = self.selection_metric
+        if self.selected_iterations:
             meta["selected_iterations"] = self.selected_iterations
             meta["selection_info"] = self.selection_info
         if self._feature_names is not None:

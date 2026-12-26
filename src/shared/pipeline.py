@@ -710,6 +710,17 @@ def build_train_matrix(
     return prepared.X_train, prepared.y_train, list(prepared.feature_columns)
 
 
+def _recipe_metrics(cfg, truth, predictions, *, gate_info=None):
+    """Score raw heads and use the weekly backtest's aggregator for totals."""
+    return compute_target_metrics(
+        truth,
+        predictions,
+        cfg["targets"],
+        gate_info=gate_info,
+        aggregate_fn=cfg.get("aggregate_fn"),
+    )
+
+
 def _train_nn(prepared, cfg, seed, *, validation=False):
     """Fit the dense NN and score either the CV validation fold or the holdout."""
     if not validation:
@@ -741,7 +752,7 @@ def _train_nn(prepared, cfg, seed, *, validation=False):
         return model, scaler, None, None, history
     preds = model.predict_numpy(scaled[-1], device)
     truth = prepared.y_val if validation else prepared.y_test
-    return model, scaler, preds, compute_target_metrics(truth, preds, targets), history
+    return model, scaler, preds, _recipe_metrics(cfg, truth, preds), history
 
 
 def _splits_stat_key() -> tuple:
@@ -911,7 +922,7 @@ def _train_attention_holdout(
         games, mask, *opponent = test
         predictions = model.predict_numpy(x_test, games, mask, device, *opponent)
     gates = build_gate_info(predictions, cfg.get("gated_targets") or [])
-    metrics = compute_target_metrics(prepared.y_test, predictions, targets, gate_info=gates)
+    metrics = _recipe_metrics(cfg, prepared.y_test, predictions, gate_info=gates)
     return model, scaler, predictions, metrics, history, columns
 
 
@@ -1120,13 +1131,18 @@ def _reporting_cohorts(position, report_frame, *, prior_frames):
     """Keep pre-fill availability visible in every mergeable cohort record."""
     regular = regular_season_rows(report_frame)
     available = regular["actual_projected_total"].notna()
+    # A reduced recipe can still have all raw actual columns. Do not let
+    # comparison_actuals reconstruct a broader total than the forecast.
+    metadata = report_frame.attrs.get(ACTUAL_METADATA) or {}
+    complete = set(scoring_components(position)).issubset(metadata.get("targets") or ())
     # Compute transitions and pregame membership on the original chronology.
     # Dropping a missing label first can turn a continuing starter into a
     # newly promoted one or promote the next player into an elite cohort.
-    cohorts = build_cohorts(
-        position, regular if available.any() else regular.iloc[:0], prior_frames=prior_frames
-    )
+    eligible = regular if complete and available.any() else regular.iloc[:0]
+    cohorts = build_cohorts(position, eligible, prior_frames=prior_frames)
     for cohort in cohorts.values():
+        if not complete:
+            cohort["reason"] = "shared_forecast_components_missing"
         cohort["evaluation_rows_total"] = int(len(regular))
         cohort["actual_rows_unavailable"] = int((~available).sum())
     return cohorts
@@ -1354,7 +1370,7 @@ def _fit_holdout(
 
     def score(model, **kwargs):
         preds = model.predict(prepared.X_test, **kwargs)
-        return preds, compute_target_metrics(prepared.y_test, preds, targets)
+        return preds, _recipe_metrics(cfg, prepared.y_test, preds)
 
     def fit_cpu():
         ridge = lgbm = alphas = None
@@ -1535,9 +1551,7 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         source = LinearFoldSource(position, cfg, fold_train_df, _prepare_position_data)
         alphas, _ = _select_ridge(fold, cfg, source)
         ridge = _fit_ridge(fold, cfg, alphas)
-        fold_metrics["ridge"].append(
-            compute_target_metrics(fold.y_val, ridge.predict(fold.X_val), targets)
-        )
+        fold_metrics["ridge"].append(_recipe_metrics(cfg, fold.y_val, ridge.predict(fold.X_val)))
         _, _, _, metrics, _ = _train_nn(fold, cfg, seed, validation=True)
         fold_metrics["nn"].append(metrics)
         if "lgbm" in fold_metrics:
@@ -1545,7 +1559,7 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             preds = lgbm.predict(
                 fold.X_val, non_negative_targets=cfg.get("nn_non_negative_targets")
             )
-            fold_metrics["lgbm"].append(compute_target_metrics(fold.y_val, preds, targets))
+            fold_metrics["lgbm"].append(_recipe_metrics(cfg, fold.y_val, preds))
 
     print(f"\n{pos} Cross-Validation Results ({len(folds)} folds)")
     cv_metrics = {family: {} for family in fold_metrics}

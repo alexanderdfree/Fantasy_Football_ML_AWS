@@ -287,6 +287,28 @@ def test_legacy_ridge_metric_uses_the_independent_search_and_records_nothing(mon
         )
 
 
+@pytest.mark.parametrize("metric", ["raw_rmse", "per_target"])
+def test_lightgbm_selector_roundtrips_without_joint_prefixes(tmp_path, metric):
+    # Head-local early stopping leaves the wrapper's prefix map empty. The
+    # selector belongs to the wrapper, so this metadata check requires no fit.
+    targets = ["passing_yards"]
+    model = LightGBMMultiTarget(targets, selection_metric=metric)
+    model.save(tmp_path)
+    meta = json.loads((tmp_path / "lightgbm" / "meta.json").read_text())
+    if metric == "raw_rmse":
+        assert meta["selection_metric"] == metric
+        assert meta["params"]["metric"] == "rmse"
+    else:
+        assert "selection_metric" not in meta
+    assert "selected_iterations" not in meta
+    assert "selection_info" not in meta
+    loaded = LightGBMMultiTarget(targets, selection_metric="per_target")
+    loaded.load(tmp_path)
+    assert loaded.selection_metric == metric
+    assert loaded.selected_iterations == {}
+    assert loaded.selection_info is None
+
+
 def test_legacy_lightgbm_selection_keeps_per_target_early_stopping_layout(tmp_path):
     rng = np.random.default_rng(3)
     X = rng.normal(size=(48, 3))

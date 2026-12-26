@@ -1,6 +1,7 @@
 """Generic position evaluation utilities."""
 
 import warnings
+from collections.abc import Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -78,14 +79,15 @@ def compute_target_metrics(
     target_names: list[str],
     gate_info: dict | None = None,
     scoring_format: str = "ppr",
+    *,
+    aggregate_fn: Callable | None = None,
 ) -> dict:
     """Compute per-target and total metrics.
 
     Each entry gains a ``"unit"`` field (``"yds"``, ``"TDs"``, ``"pts"``, etc.)
-    pulled from ``TARGET_UNITS``. The ``"total"`` entry is computed on
-    fantasy-points aggregation via the per-position aggregator when the
-    position is recognized; otherwise it falls back to the plain sum of
-    per-target values.
+    pulled from ``TARGET_UNITS``. A supplied ``aggregate_fn`` scores just
+    the configured heads, including reduced recipes, on both sides. Standalone
+    callers without it use position inference or a plain sum for unknown sets.
 
     ``scoring_format`` selects the fantasy scoring weights used to aggregate
     the recognized-position ``"total"`` (e.g. ``"ppr"``, ``"half_ppr"``,
@@ -106,7 +108,11 @@ def compute_target_metrics(
     results = {}
 
     position = infer_position(target_names)
-    if position is not None:
+    if aggregate_fn is not None:
+        true_pts = aggregate_fn({t: y_true_dict[t] for t in target_names})
+        pred_pts = aggregate_fn({t: y_pred_dict[t] for t in target_names})
+        results["total"] = compute_metrics(true_pts, pred_pts)
+    elif position is not None:
         true_pts = predictions_to_fantasy_points(position, y_true_dict, scoring_format)
         pred_pts = predictions_to_fantasy_points(position, y_pred_dict, scoring_format)
         # MAE of the aggregated points is sourced from the shared

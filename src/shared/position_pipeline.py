@@ -169,6 +169,16 @@ _OPTIONAL_FIELDS = (
 )
 
 
+def resolve_selection_metrics(cfg: dict[str, Any], pos: str) -> None:
+    """Bind selection to the final position and heads, including runtime overrides."""
+    for family in ("ridge", "nn", "lgbm"):
+        key = f"{family}_selection_metric"
+        try:
+            cfg[key] = selection_metric_for(family, cfg["targets"], cfg.get(key), position=pos)
+        except ValueError as exc:
+            raise PipelineConfigError(str(exc)) from exc
+
+
 def build_pipeline_config(
     pos: str, position_config: PositionConfig, **overrides: Any
 ) -> dict[str, Any]:
@@ -180,7 +190,7 @@ def build_pipeline_config(
         if value is not None:
             cfg[key] = value
     cfg.update(build_position_callables(pos))
-    cfg["aggregate_fn"] = aggregate_fn_for(pos)
+    cfg["aggregate_fn"] = aggregate_fn_for(pos, targets=overrides.get("targets", pc.targets))
     cfg["min_games_per_season"] = (
         MIN_GAMES_PER_SEASON if pc.min_games_per_season is None else pc.min_games_per_season
     )
@@ -252,11 +262,6 @@ def build_pipeline_config(
     cfg.update(overrides)
     # Resolve only after overrides so replacing the target list cannot
     # silently force an incomplete raw-stat recipe through a PPR formula.
-    for family in ("ridge", "nn", "lgbm"):
-        key = f"{family}_selection_metric"
-        try:
-            cfg[key] = selection_metric_for(family, cfg["targets"], cfg[key], position=pos)
-        except ValueError as exc:
-            raise PipelineConfigError(str(exc)) from exc
+    resolve_selection_metrics(cfg, pos)
     validate_pipeline_config(cfg, context=pos)
     return cfg

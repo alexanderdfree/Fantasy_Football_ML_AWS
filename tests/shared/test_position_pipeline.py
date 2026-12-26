@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from src.shared.position_config import PositionConfig
@@ -158,3 +159,26 @@ def test_rb_receiving_subset_is_not_a_complete_rb_even_though_it_matches_wr():
     model = _build_lgbm(targets, reduced, seed=42, n_jobs=1)
     assert model._params["metric"] == "rmse"
     assert model._params["objective"] == "huber"
+    for family in ("ridge", "nn", "lgbm"):
+        key = f"{family}_selection_metric"
+        with pytest.raises(PipelineConfigError, match=key):
+            resolve_recipe("RB", {**reduced, key: "fantasy_rmse_ppr"})
+
+
+@pytest.mark.parametrize(
+    "position,inputs,total",
+    [
+        ("K", {"pat_points": 4, "fg_misses": 2, "xp_misses": 1}, 1),
+        ("DST", {"def_sacks": 3, "def_ints": 1}, 5),
+        ("DST", {"yards_allowed": 200}, 2),
+        ("DST", {"points_allowed": 0}, 10),
+    ],
+)
+def test_reduced_special_teams_score_only_requested_heads(position, inputs, total):
+    cfg = build_pipeline_config(position, position_config(position), targets=list(inputs))
+    recipe = resolve_recipe(position, cfg, require_runtime=False)
+    values = {name: np.array([val]) for name, val in inputs.items()}
+    np.testing.assert_array_equal(recipe["aggregate_fn"](values), [total])
+    values.pop(next(iter(values)))
+    with pytest.raises(KeyError):
+        recipe["aggregate_fn"](values)
