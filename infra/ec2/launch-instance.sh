@@ -165,12 +165,17 @@ fi
 log "AMI: $AMI_ID"
 
 # --- 8. Launch (skip if an instance with Name=ff-training already exists) ---
-# An overlapping bootstrap may have launched a trainer during provisioning.
-EXISTING_ID=$(find_existing_trainer)
 if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
   log "Instance already exists: $EXISTING_ID — not launching a second one."
   INSTANCE_ID="$EXISTING_ID"
 else
+  # A trainer first seen during provisioning did not pass our bucket check.
+  # Its installed wrapper may differ even if the shared role now matches.
+  NEW_ID=$(find_existing_trainer)
+  if [ "$NEW_ID" != "None" ] && [ -n "$NEW_ID" ]; then
+    log "ERROR: A trainer appeared during setup. Verify its wrapper and bucket before retrying."
+    exit 1
+  fi
   log "Launching $INSTANCE_TYPE..."
   USER_DATA_FILE="$(mktemp)"
   render_artifact_template "$SCRIPT_DIR/user-data.sh" > "$USER_DATA_FILE"

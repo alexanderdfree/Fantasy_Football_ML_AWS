@@ -227,7 +227,8 @@ else:
     assert trace.read_text().splitlines()[-1] == ("s3 cp" if proceed else "iam get-role-policy")
 
 
-def test_ec2_bootstrap_rechecks_for_a_trainer_after_provisioning(tmp_path):
+@pytest.mark.parametrize("initial_host", [False, True])
+def test_ec2_bootstrap_never_launches_when_either_lookup_finds_a_trainer(tmp_path, initial_host):
     trace = tmp_path / "calls"
     path = _stub_aws(
         tmp_path,
@@ -237,7 +238,13 @@ trace = pathlib.Path(os.environ["TRACE"])
 with trace.open("a") as fh:
     print(op, file=fh)
 if op == "ec2 describe-instances":
-    print("existing-host" if "s3 cp" in trace.read_text() else "None")
+    after_upload = "s3 cp" in trace.read_text()
+    if os.environ["INITIAL_HOST"] == "True":
+        print("None" if after_upload else "existing-host")
+    else:
+        print("unverified-host" if after_upload else "None")
+elif op == "iam get-role-policy":
+    print("arn:aws:s3:::test-artifacts")
 elif op == "ec2 run-instances":
     sys.exit(71)
 else:
@@ -246,14 +253,27 @@ else:
     )
     result = subprocess.run(
         ["bash", str(_ROOT / "infra/ec2/launch-instance.sh")],
-        env={**os.environ, "PATH": path, "TRACE": str(trace), "S3_BUCKET": "test-artifacts"},
+        env={
+            **os.environ,
+            "PATH": path,
+            "TRACE": str(trace),
+            "S3_BUCKET": "test-artifacts",
+            "INITIAL_HOST": str(initial_host),
+        },
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        check=True,
     )
-    assert "Instance already exists: existing-host" in result.stdout
-    assert "ec2 run-instances" not in trace.read_text().splitlines()
+    calls = trace.read_text().splitlines()
+    assert "ec2 run-instances" not in calls
+    if initial_host:
+        assert result.returncode == 0
+        assert "Instance already exists: existing-host" in result.stdout
+        assert calls.count("ec2 describe-instances") == 1
+    else:
+        assert result.returncode == 1
+        assert "A trainer appeared during setup" in result.stdout
+        assert calls.count("ec2 describe-instances") == 2
 
 
 def test_ec2_user_data_uses_the_configured_artifact_bucket():
