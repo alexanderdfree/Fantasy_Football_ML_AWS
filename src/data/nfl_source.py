@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import cache
+from pathlib import Path
 
 import nflreadpy as _nflreadpy
 import pandas as pd
@@ -251,43 +253,51 @@ def _load_pbp_with_retry(seasons: list[int]) -> pl.DataFrame:
     return _nflreadpy.load_pbp(seasons)
 
 
-_training_pbp = ContextVar("training_pbp", default=None)
+_refresh_pbp = ContextVar("refresh_pbp", default=None)
 
 
 @contextmanager
-def _share_training_pbp():
-    """Keep just the training columns from each season for one producer run.
+def reuse_refresh_pbp(seasons: list[int]):
+    """Share one season download across the refresh's three PBP projections.
 
-    The red-zone, D/ST and kicker stages request different projections of the
-    same download. Keep reuse *inside* snapshot_source so each request still
-    captures and replays its own exact columns, including missing-column cases.
-    The loader threads inherit this build's cache through copy_context().
+    Raw and D/ST loader threads inherit this scope through copy_context(). Only
+    the union of the fields needed by these consumers lives on scratch disk,
+    with at most one parquet per configured season. Each actual provider request
+    still passes through snapshot_source, including replay and missing-data checks.
     """
     from src.data.dst_scoring import PBP_COLUMNS
 
-    columns = frozenset((*PBP_REDZONE_COLS, *PBP_COLUMNS, *PBP_KICKER_COLS))
+    columns = frozenset((*PBP_REDZONE_COLS, *PBP_KICKER_COLS, *PBP_COLUMNS))
+    locks = {year: threading.Lock() for year in seasons}
+    with tempfile.TemporaryDirectory(prefix="ff-refresh-pbp-") as scratch:
 
-    @cache
-    def load_season(season: int) -> pl.DataFrame:
-        frame = _load_pbp_with_retry([season])
-        return frame.select([c for c in frame.columns if c in columns])
+        def load(years, cols):
+            if len(years) != 1 or years[0] not in locks or not columns.issuperset(cols):
+                return _load_pbp_with_retry(years)
+            year = years[0]
+            path = Path(scratch) / f"{year}.parquet"
+            with locks[year]:
+                if path.exists():
+                    return pl.read_parquet(path)
+                source = _load_pbp_with_retry(years)
+                frame = source.select([name for name in source.columns if name in columns])
+                staging = path.with_suffix(".tmp")
+                frame.write_parquet(staging)
+                staging.replace(path)
+                return frame
 
-    token = _training_pbp.set((columns, load_season))
-    try:
-        yield
-    finally:
-        _training_pbp.reset(token)
-        load_season.cache_clear()
+        token = _refresh_pbp.set(load)
+        try:
+            yield
+        finally:
+            _refresh_pbp.reset(token)
 
 
 @snapshot_source
 def pbp_data(seasons: list[int], cols: tuple[str, ...]) -> pd.DataFrame:
     years = _native_int_seasons(seasons)
-    shared = _training_pbp.get()
-    if shared is not None and len(years) == 1 and shared[0].issuperset(cols):
-        df = shared[1](years[0])
-    else:
-        df = _load_pbp_with_retry(years)
+    load = _refresh_pbp.get()
+    df = _load_pbp_with_retry(years) if load is None else load(years, cols)
     available = [c for c in cols if c in df.columns]
     return _to_pandas(df.select(available))
 

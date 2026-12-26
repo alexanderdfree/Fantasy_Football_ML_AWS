@@ -129,6 +129,12 @@ Identity sources are part of the release rather than a per-run network lookup.
   providers directly. The release waiter reads literal producer membership
   from the image revision without executing that revision’s code.
 
+- 2026-12-26 · Bound the [refresh](../../src/data/build.py) cache with
+  temporary projected Parquet files and serialize concurrent downloads of
+  the same season. Other seasons can load in parallel. Check all changed files before installing
+  them by atomic rename, using a destination-side temporary copy on EXDEV.
+  Publish the seal after installation.
+
 - **2026-09-10** — Add a staged-publication option for scheduled maintenance: seal and verify immutable candidates before a separate compatible cache/data activation (ADR-0028). Default CI publication behavior is retained.
 
 - **2026-09-10** — Seal, verify, publish, pin, and gate coherent raw/split releases;

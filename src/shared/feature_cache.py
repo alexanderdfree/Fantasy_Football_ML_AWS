@@ -207,18 +207,19 @@ def _recipe_fingerprint(position: str, cfg: dict) -> dict:
         source = inspect.getsourcefile(callback if inspect.isfunction(callback) else type(callback))
         if source is not None:
             paths.add(Path(source))
-    # Only the cached preparation function belongs to this recipe, not the
+    # Only the cached preparation functions belong to this recipe, not the
     # unrelated training/serialization implementation in the same large file.
     pipeline = _SOURCE_ROOT / "src/shared/pipeline.py"
     tree = ast.parse(pipeline.read_text())
-    prepare = next(
-        n
+    prepare = [
+        ast.dump(n)
         for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "_prepare_position_data_uncached"
-    )
+        if isinstance(n, ast.FunctionDef)
+        and n.name in {"_prepare_position_data_uncached", "_assemble_prepared_data"}
+    ]
     return {
         "files": {str(path): _file_fingerprint(path) for path in sorted(paths)},
-        "prepare": hashlib.sha256(ast.dump(prepare).encode()).hexdigest(),
+        "prepare": hashlib.sha256(json.dumps(prepare).encode()).hexdigest(),
         "pandas": pd.__version__,
         "numpy": np.__version__,
     }

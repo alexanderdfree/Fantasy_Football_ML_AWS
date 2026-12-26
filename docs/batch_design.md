@@ -301,11 +301,11 @@ required a new numerical baseline. For current versions, check the
 
 [ADR-0022](adr/0022-warm-prepulled-ami-cold-start.md) describes baking the
 training image layers into a custom GPU AMI. The intent is to reuse the
-large layers after boot. Check the actual launch template and measure a
-fresh host's pull window before claiming any savings. The
-[Batch runbook](../infra/batch/README.md) covers the builder, opt-in
-attachment and explicit rollback. Leaving `FF_BATCH_AMI_ID` unset preserves
-the current launch-template setting.
+large layers after boot. Use the [warm AMI controller](../infra/batch/WARM_AMI.md)
+to compare paired fresh hosts, verify all six positions and retain a rollback
+receipt. A faster pull alone cannot qualify an AMI. Measure execution,
+pipeline and total time independently. The setup script rejects the retired
+`FF_BATCH_AMI_ID` override.
 
 ### 2b. Explicit COPYs in Dockerfile.train
 

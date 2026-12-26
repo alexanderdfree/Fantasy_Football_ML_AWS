@@ -9,6 +9,7 @@ installing any file. Older unversioned data is an explicit operator opt-in only.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -556,6 +557,28 @@ def _quarantine_unlisted_raw(raw: Path, files: dict, prior_raw: set[str], select
         os.replace(path, quarantine / path.name)
 
 
+def _install_verified_file(staged: Path, destination: Path) -> None:
+    """Move verified bytes once, retaining the private mode of a local mkstemp."""
+    staged.chmod(0o600)
+    try:
+        os.replace(staged, destination)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+
+    # Bind mounts can cross filesystems even when stat reports the same device.
+    # Never copy directly over a live file, including on a failed transfer.
+    fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".release-")
+    os.close(fd)
+    try:
+        shutil.copyfile(staged, temporary)
+        os.replace(temporary, destination)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    staged.unlink()
+
+
 def download_release(
     s3, bucket: str, *, raw_dir="data/raw", splits_dir="data/splits", prefix="data", release_id=None
 ) -> dict:
@@ -606,15 +629,7 @@ def download_release(
             part, leaf = name.split("/", 1)
             destination = roots[part] / leaf
             destination.parent.mkdir(parents=True, exist_ok=True)
-            # Cross-filesystem safe, and compatible with mounted directories.
-            fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".release-")
-            os.close(fd)
-            try:
-                shutil.copyfile(staged, temporary)
-                os.replace(temporary, destination)
-            finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
+            _install_verified_file(staged, destination)
         _atomic_json(roots["splits"] / SEAL_NAME, manifest)
         _atomic_json(
             roots["raw"] / ".release.json",

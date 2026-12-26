@@ -1,0 +1,142 @@
+name: Warm training AMI
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Build, measure, check freshness, activate or recover an AMI
+        type: choice
+        options: [build, canary, check, activate, rollback, cleanup]
+        default: check
+      evidence_uri:
+        description: Prior evidence key under experiments/warm-ami/control/ (unused for build)
+        default: ""
+      image_uri:
+        description: Image to bake; blank resolves current training image (build only)
+        default: ""
+      data_release:
+        description: Optional compatible immutable data release for canary
+        default: ""
+      image_sha:
+        description: Full application commit for a freshness check or canary on a compatible bake
+        default: ""
+      template_revision:
+        description: Optional active GPU definition revision for branch canaries without a production mapping
+        default: ""
+      smoke:
+        description: One RB cold/warm pair on the selected GPU family, ineligible for activation
+        type: boolean
+        default: false
+      smoke_instance:
+        description: GPU family for the one-pair smoke (full canary always tests both)
+        type: choice
+        options: [g6.xlarge, g5.xlarge]
+        default: g6.xlarge
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-ami-${{ (inputs.action == 'activate' || inputs.action == 'rollback') && 'rollout' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  warm-ami:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      FF_CUDA_GRAPH: ${{ vars.FF_BATCH_CUDA_GRAPH }}
+      FF_CUDA_GRAPH_FULL: ${{ vars.FF_BATCH_CUDA_GRAPH_FULL }}
+      FF_FEATURE_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATURE_CACHE_DISABLE }}
+      FF_FEATHER_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATHER_CACHE_DISABLE }}
+      ACTION: ${{ inputs.action }}
+      INPUT_URI: ${{ inputs.evidence_uri }}
+      IMAGE_URI: ${{ inputs.image_uri }}
+      IMAGE_SHA: ${{ inputs.image_sha }}
+      TEMPLATE_REVISION: ${{ inputs.template_revision }}
+      DATA_RELEASE: ${{ inputs.data_release }}
+      SMOKE: ${{ inputs.smoke }}
+      SMOKE_INSTANCE: ${{ inputs.smoke_instance }}
+      CONTROL_PREFIX: experiments/warm-ami/control/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements*.txt
+      - name: Install operator dependencies
+        run: uv pip install --system --index-strategy unsafe-best-match -r requirements-dev.txt
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          mask-aws-account-id: true
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Resolve operator inputs
+        run: |
+          [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
+          if [[ -n "$IMAGE_SHA" ]]; then
+            [[ "$IMAGE_SHA" =~ ^[0-9a-f]{40}$ && ( "$ACTION" = canary || "$ACTION" = check ) ]]
+          fi
+          if [[ -n "$TEMPLATE_REVISION" ]]; then
+            [[ "$ACTION" = canary && "$TEMPLATE_REVISION" =~ ^[1-9][0-9]*$ ]]
+          fi
+          mkdir -p "$RUNNER_TEMP/warm-ami"
+          if [ "$ACTION" != build ]; then
+            python - <<'PY'
+          import os
+          import re
+          if not re.fullmatch(r'experiments/warm-ami/control/[0-9]+-[0-9]+/[a-z-]+\.json', os.environ['INPUT_URI']):
+              raise SystemExit('Select a prior warm-AMI controller JSON artifact')
+          PY
+            aws s3 cp "s3://$S3_BUCKET/$INPUT_URI" "$RUNNER_TEMP/warm-ami/input.json" --only-show-errors
+          fi
+      - name: Execute selected operation
+        id: operator
+        run: |
+          # Receipts and cloud diagnostics contain private fleet coordinates.
+          # Only the operation status and the recovery prefix belong in Actions.
+          exec >"$RUNNER_TEMP/warm-ami/operator.log" 2>&1
+          if [ "$ACTION" = build ]; then
+            if [ -z "$IMAGE_URI" ]; then
+              IMAGE_URI=$(python -c 'import boto3; from src.scripts.resolve_training_image import resolve_ec2; print(resolve_ec2(boto3.client("ecr"))["image_uri"])')
+            fi
+            # Pulling needs CPU, disk and ECR access; the canary verifies GPUs.
+            FF_WARM_AMI_BUILDER_TYPE=m7a.large \
+            FF_WARM_AMI_MANIFEST="$RUNNER_TEMP/warm-ami/manifest.json" \
+              bash infra/batch/build-warm-ami.sh "$IMAGE_URI"
+          else
+            flags=()
+            if [[ -n "$IMAGE_SHA" ]]; then flags+=(--image-sha "$IMAGE_SHA"); fi
+            if [ "$ACTION" = canary ]; then
+              flags+=(--output "$RUNNER_TEMP/warm-ami/canary.json")
+              if [[ -n "$TEMPLATE_REVISION" ]]; then flags+=(--template-revision "$TEMPLATE_REVISION"); fi
+              if [ "$SMOKE" = true ]; then flags+=(--smoke --smoke-instance "$SMOKE_INSTANCE"); fi
+              if [ -n "$DATA_RELEASE" ]; then flags+=(--data-release "$DATA_RELEASE"); fi
+            elif [ "$ACTION" = activate ] || [ "$ACTION" = rollback ]; then
+              flags+=(--output "$RUNNER_TEMP/warm-ami/$ACTION.json")
+            fi
+            python infra/batch/warm_ami.py "$ACTION" \
+              --input "$RUNNER_TEMP/warm-ami/input.json" --region "$AWS_REGION" \
+              --bucket "$S3_BUCKET" --checkpoint-prefix "$CONTROL_PREFIX" "${flags[@]}"
+          fi
+      - name: Preserve evidence
+        if: always()
+        env:
+          OUTCOME: ${{ steps.operator.outcome }}
+        run: |
+          if [ -d "$RUNNER_TEMP/warm-ami" ]; then
+            aws s3 sync "$RUNNER_TEMP/warm-ami/" \
+              "s3://$S3_BUCKET/$CONTROL_PREFIX/" --only-show-errors
+            printf 'Operation %s finished with %s. Private evidence prefix is %s/.\n' \
+              "$ACTION" "$OUTCOME" "$CONTROL_PREFIX" >> "$GITHUB_STEP_SUMMARY"
+          fi

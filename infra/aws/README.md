@@ -117,6 +117,46 @@ verify the pins through that workflow before relying on subsequent rollouts.
   [maintenance cutover settings](../maintenance/README.md#production-cutover)
   before deciding which publisher owns a refresh.
 
+## Compare serving task sizes
+
+The [two-zone Fargate Spot trial](../../todo/validation/aws-resources-2026-12-26.md#serving)
+compares warm reads, refreshes and worker replacement separately. Account for
+the first serialization on each worker and generation when sizing a task.
+
+The default remains 2 vCPU and 8 GiB per task. Compare smaller candidates with
+the [offline capacity diagnostic](../../src/analysis/serving_capacity.py)
+before a production change. Use a local Linux Docker engine with cgroup v2
+and `memory.peak`, preferably native ARM64, and a locally built serving image.
+Supply two directories containing `current.json` and `generations/` from
+different verified, production-sized serving generations of the **same**
+data release. The diagnostic stages private copies and never mounts the inputs.
+
+```bash
+docker build -t fantasy-serving:capacity .
+python -m src.analysis.serving_capacity --image fantasy-serving:capacity \
+  --cache "$FIRST_CACHE" --refresh-cache "$SECOND_CACHE" --clients 4 \
+  --requests-per-path 100 > /tmp/serving-capacity.jsonl
+```
+
+The diagnostic runs one fresh two-worker task at a time. The client has its
+own CPU and memory budget and shares the task's isolated loopback network.
+Each JSON line identifies the image, generations and size. Compare memory
+peaks, throughput and per-route p95/p99 under concurrent reads, a snapshot
+change and a graceful worker reload. The report separates Docker startup
+through worker creation from the client's readiness and warm probes. A
+transition wave overlaps refresh, then the second half of measured requests
+must return the new snapshot. Failed checks exit nonzero. The test
+exercises local hydration and excludes S3 transfers, ALB and Fargate startup.
+Validate each candidate against representative peak traffic and real refreshes
+in an isolated environment before promoting it.
+
+To select a tested size, set repository variable `FF_SERVING_TASK_SIZE` to
+`1vCPU-4GiB`, `1vCPU-2GiB` or `0.5vCPU-2GiB` and run the normal code deployment.
+Invalid values fail before task registration. Clear the variable and redeploy
+to return to the template, or select `2vCPU-8GiB`. Size selection preserves
+the service's replica count. Data-only advances inherit the running size and
+rollbacks restore the prior task revision. Bootstrap uses the template.
+
 ## Cost control
 
 [teardown.sh](teardown.sh) takes the service offline. It removes the service,

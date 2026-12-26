@@ -13,9 +13,114 @@ from src.shared.feature_build import (
     FEATURE_CLIP,
     apply_bounded_flag_scaling,
     build_position_features,
+    compute_receiver_features,
     fill_nans_with_train_means,
+    rolling_agg,
     scale_and_clip,
+    team_game_hhi,
 )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("agg", "minimum"), [("sum", 1), ("mean", 1), ("count", 1), ("std", 2)])
+@pytest.mark.parametrize("keys", ["player_id", ["player_id", "season", "stint_id"]])
+@pytest.mark.parametrize(("shift", "fill"), [(1, None), (2, 0), (0, None)])
+def test_grouped_windows_exact_even_with_interleaved_keys_and_duplicate_index(
+    agg, minimum, keys, shift, fill
+):
+    rng = np.random.default_rng(12)
+    df = pd.DataFrame(
+        {
+            "player_id": pd.Categorical(
+                (["B", "A", "C", "A"] * 10) + [None], categories=list("ABCD")
+            ),
+            "season": np.repeat([2024, 2025], [32, 9]),
+            "stint_id": np.repeat([1, 2, 1], [20, 12, 9]),
+            "signal": rng.normal(size=41),
+        },
+        index=pd.Index(rng.permutation(41) % 17, name="game"),
+    )
+    df.iloc[[2, 9], -1] = np.nan
+    expected = df.groupby(keys, observed=True)["signal"].transform(
+        lambda x: getattr(x.shift(shift).rolling(3, min_periods=minimum), agg)()
+    )
+    if fill is not None:
+        expected = expected.fillna(fill)
+    actual = rolling_agg(
+        df, "signal", keys, 3, agg=agg, shift=shift, min_periods=minimum, fill=fill
+    )
+    pd.testing.assert_series_equal(actual, expected, check_exact=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("keys", [[], [None, None]])
+@pytest.mark.parametrize("fill", [None, 0])
+def test_grouped_windows_preserve_rows_when_every_key_is_missing(keys, fill):
+    df = pd.DataFrame(
+        {"team": keys, "stat": np.ones(len(keys))}, index=pd.Index([7] * len(keys), name="game")
+    )
+    expected = pd.Series(np.nan if fill is None else float(fill), index=df.index, name="stat")
+    pd.testing.assert_series_equal(rolling_agg(df, "stat", "team", 3, fill=fill), expected)
+
+
+@pytest.mark.unit
+def test_team_game_hhi_preserves_per_roster_float_summation_and_missing_keys():
+    rng = np.random.default_rng(125)
+    df = pd.DataFrame(
+        {
+            "recent_team": np.repeat(["A", "B", "C", "D", "E", None], [4, 11, 10, 3, 1, 1]),
+            "season": 2025,
+            "week": 2,
+            "share": rng.random(30),
+        }
+    )
+    df.loc[[0, 28], "share"] = np.nan
+    df = df.sample(frac=1, random_state=42)
+    df.index = df.index % 8
+    keys = ["recent_team", "season", "week"]
+    expected = df.groupby(keys)["share"].transform(lambda x: (x**2).sum())
+    pd.testing.assert_series_equal(team_game_hhi(df, "share"), expected, check_exact=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("position", ["WR", "TE"])
+def test_receiver_hhi_tracks_current_game_but_rolling_share_uses_prior_targets(position):
+    frame = pd.DataFrame(
+        {
+            "player_id": ["A", "B", "B", "A"],
+            "recent_team": "NYJ",
+            "season": 2025,
+            "week": [2, 1, 2, 1],
+            "targets": [0, 1, 0, 3],
+        }
+    )
+    for column in (
+        "receptions",
+        "receiving_yards",
+        "receiving_air_yards",
+        "receiving_yards_after_catch",
+        "receiving_epa",
+        "receiving_first_downs",
+        "receiving_tds",
+        "carries",
+        "redzone_targets",
+        "redzone_target_share",
+    ):
+        frame[column] = 0.0
+
+    # The game-history boundary rejects unknown players before rolling.
+    # The lower-level aggregation helper still preserves all input rows.
+    with pytest.raises(ValueError, match="Invalid player_id in game history"):
+        compute_receiver_features(frame.assign(player_id=None), position)
+
+    compute_receiver_features(frame, position)
+
+    # Week 1 concentration is (3/4)^2 + (1/4)^2 for both players. Week 2
+    # has no targets, but its forecast inputs retain the earlier shares.
+    assert frame["game_target_hhi"].to_dict() == {0: 0, 1: 0.625, 2: 0, 3: 0.625}
+    share = f"team_{position.lower()}_target_share_L3"
+    assert frame.loc[[0, 2], share].tolist() == [0.75, 0.25]
+
 
 # ---------------------------------------------------------------------------
 # scale_and_clip

@@ -79,14 +79,17 @@ def test_manual_batch_pins_actual_current_revision_when_latest_changes(monkeypat
     assert {"name": "FF_TRAIN_GIT_SHA", "value": SHA_A} in call["containerOverrides"]["environment"]
 
 
-def test_split_cpu_pin_matches_resolved_image_not_latest_cpu_revision():
+@pytest.mark.parametrize("cpu_repo", [REPO, REPO + "-cpu"])
+def test_split_cpu_pin_matches_resolved_image_not_latest_cpu_revision(cpu_repo):
     batch, s3 = Mock(), Mock()
     batch.get_paginator.return_value.paginate.return_value = [{"jobDefinitions": [definition(14)]}]
     s3.get_object.return_value = {"Body": io.BytesIO(b"8")}
-    batch.describe_job_definitions.return_value = {
-        "jobDefinitions": [definition(8, name="ff-training-cpu-job")]
-    }
-    resolved = resolve_batch(batch, s3, "bucket", split=True)
+    cpu = definition(8, name="ff-training-cpu-job")
+    cpu["containerProperties"]["image"] = f"{cpu_repo}:{SHA_A}"
+    batch.describe_job_definitions.return_value = {"jobDefinitions": [cpu]}
+    resolved = resolve_batch(batch, s3, "bucket", split=True, include_definition=True)
+    assert resolved["image"] == f"{REPO}:{SHA_A}"
+    assert resolved["cpu_image"] == f"{cpu_repo}:{SHA_A}"
     assert resolved["cpu_revision"] == "8"
     s3.get_object.assert_called_once_with(Bucket="bucket", Key=f"job-def-revisions/cpu/{SHA_A}.txt")
     batch.describe_job_definitions.assert_called_once_with(jobDefinitions=["ff-training-cpu-job:8"])

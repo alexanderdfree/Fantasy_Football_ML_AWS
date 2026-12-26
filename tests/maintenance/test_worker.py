@@ -117,6 +117,27 @@ def test_worker_rejects_a_differently_baked_image(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    ("override", "reason"),
+    [
+        ({"sha256": "0" * 64}, "checksum mismatch"),
+        ({"bytes": 2}, "size mismatch"),
+        ({"smoke_passed": False}, "Unapproved model"),
+    ],
+)
+def test_hydration_checks_pinned_bytes_before_extracting(tmp_path, monkeypatch, override, reason):
+    from src.artifacts import model_sync
+
+    s3 = S3()
+    pins = models(s3)
+    for pin in pins.values():
+        pin["artifact"].update(override)
+        s3.objects[pin["artifact"]["key"]] = b"bad"
+    monkeypatch.setattr(model_sync, "_extract_tarball", lambda *a: pytest.fail("invalid bundle"))
+    with pytest.raises(ValueError, match=reason):
+        worker.hydrate_models(s3, "bucket", pins, tmp_path)
+
+
 def test_shadow_source_check_does_not_refresh_production_health(monkeypatch, tmp_path):
     from src.maintenance import readiness, sources
 

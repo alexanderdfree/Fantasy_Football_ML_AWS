@@ -103,27 +103,36 @@ jobs:
           if bash scripts/docs-only.sh "${commit_args[@]}"; then
             shards='[]'
           else
-            if grep -qE '^src/batch/(Dockerfile\.train(\.dockerignore)?|requirements\.txt)$' <<< "$files"; then
+            if grep -qE '^(src/batch/(Dockerfile\.train(\.dockerignore)?|requirements(-[a-z-]+)?\.txt)|infra/batch/training-ecr\.sh|requirements\.txt|\.github/workflows/(batch-image|refresh-splits)\.yml)$' <<< "$files"; then
               echo "training_image=true" >> "$GITHUB_OUTPUT"
             fi
             shards=$(python3 -m src.scripts.scope_positions --mode test <<< "$files")
           fi
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
 
-  # Exercise the CUDA wheel's imports on native Linux before a dependency
+  # Exercise both training wheels' imports on native Linux before a dependency
   # upgrade reaches the publishing workflow. No registry push or GPU needed.
   training-image:
     needs: detect
     if: github.event_name == 'pull_request' && needs.detect.outputs.training_image == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [cpu, gpu]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Build the training image and run its import smoke test
+        env:
+          TRAIN_DEVICE: ${{ matrix.device }}
         run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
           docker buildx build --platform linux/amd64 --output=type=cacheonly \
+            --provenance=false --build-arg TRAIN_DEVICE="$TRAIN_DEVICE" \
             --build-arg TRAIN_GIT_SHA="$(git rev-parse HEAD)" \
             --file src/batch/Dockerfile.train .
 

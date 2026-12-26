@@ -116,10 +116,13 @@ def on_starting(server):
         print(f"[upcoming_week] artifact sync setup failed: {e!r}")
 
     def _snapshot_downloads():
+        from src.artifacts.serving_snapshot import SnapshotPoll
+
+        poll = SnapshotPoll()
         stop = threading.Event()
         while not stop.wait(30):
             try:
-                sync_predictions_cache_from_s3()
+                sync_predictions_cache_from_s3(poll=poll)
             except Exception as exc:
                 print(f"[snapshot] download failed; retaining current generation: {exc!r}")
 

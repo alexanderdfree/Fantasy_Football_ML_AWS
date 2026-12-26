@@ -9,6 +9,7 @@ from src.shared.feature_build import (
     rolling_agg,
     safe_divide,
     sort_player_games,
+    team_game_hhi,
 )
 from src.shared.position_data import compute_team_rb_totals
 
@@ -138,12 +139,8 @@ def _compute_features(df: pd.DataFrame) -> None:
         _targets, _team_targets, out=np.zeros_like(_targets, dtype=float), where=_team_targets > 0
     )
 
-    df["game_carry_hhi"] = df.groupby(["recent_team", "season", "week"])[
-        "game_carry_share"
-    ].transform(lambda x: (x**2).sum())
-    df["game_target_hhi"] = df.groupby(["recent_team", "season", "week"])[
-        "game_target_share"
-    ].transform(lambda x: (x**2).sum())
+    df["game_carry_hhi"] = team_game_hhi(df, "game_carry_share")
+    df["game_target_hhi"] = team_game_hhi(df, "game_target_share")
 
     # Stint-aware HHI rollings (#1425): same trade rationale as the share
     # rollings above — the player×season grouping PR #1385 left here would

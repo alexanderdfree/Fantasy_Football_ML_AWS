@@ -176,6 +176,22 @@ def test_receipt_probes_have_bucket_permission_to_distinguish_absence_from_denia
         assert "Condition" not in listing  # GetObject does not supply a ListObjects prefix.
 
 
+def test_maintenance_image_keeps_cpu_runtime_without_development_tools():
+    manifest = "requirements-maintenance.txt"
+    dockerfile = (ROOT / "infra/maintenance/Dockerfile").read_text()
+    ignore = (ROOT / "infra/maintenance/Dockerfile.dockerignore").read_text().splitlines()
+    assert f"COPY requirements.txt {manifest}" in dockerfile
+    assert f"-r {manifest}" in dockerfile and f"!{manifest}" in ignore
+    assert "requirements-dev.txt" not in dockerfile
+    requirements = (ROOT / manifest).read_text().splitlines()
+    cpu = (ROOT / "src/batch/requirements-torch-cpu.txt").read_text().splitlines()
+    assert "-r requirements.txt" in requirements
+    assert [line for line in requirements if line.startswith(("torch==", "--extra-index-url"))] == [
+        line for line in cpu if line.startswith(("torch==", "--extra-index-url"))
+    ]
+    assert not any(line.startswith(("pytest", "ruff", "optuna")) for line in requirements)
+
+
 def test_lambda_zip_imports_in_an_isolated_process_without_ml_dependencies(tmp_path):
     output = tmp_path / "control.zip"
     package.package("a" * 40, output, root=ROOT)

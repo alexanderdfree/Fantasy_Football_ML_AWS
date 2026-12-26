@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic, time_ns
 
 from src.artifacts.model_sync import POSITIONS, load_manifest_snapshot
 from src.artifacts.storage import (
@@ -251,7 +253,15 @@ def active_directory(directory) -> Path:
 
 
 def read_generation(directory, generation=None, *, expected_dataset_id=None):
-    """Capture and verify bytes once. Callers must deserialize these exact bytes."""
+    """Capture and verify bytes once; callers must deserialize these exact bytes."""
+    selected, files, _ = read_generation_with_etag(
+        directory, generation, expected_dataset_id=expected_dataset_id
+    )
+    return selected, files
+
+
+def read_generation_with_etag(directory, generation=None, *, expected_dataset_id=None):
+    """Return the browser payload digest verified against these exact captured bytes."""
     root = Path(directory)
     selected, manifest = _local_manifest(root, generation)
     if manifest is None:
@@ -264,7 +274,7 @@ def read_generation(directory, generation=None, *, expected_dataset_id=None):
         files[name] = payload
     if is_invalidated(root, selected.name):
         raise ValueError("Serving snapshot generation was invalidated during read")
-    return selected, files
+    return selected, files, manifest["files"]["snapshot.json"]["sha256"]
 
 
 def _install_generation(root, pointer, manifest, files):
@@ -312,8 +322,63 @@ def publish_local(directory, files):
     return _install_generation(directory, _pointer(content_id(manifest), "models"), manifest, files)
 
 
+class SnapshotPoll:
+    """Change detection for one background downloader. Never supply data to readers.
+
+    Readers, deployments, boot and pointer changes still verify every payload.
+    On repeated polls use only a stable, previously checked local inventory.
+    """
+
+    def __init__(self):
+        self._verified = None
+        self._expires = 0.0
+
+    @staticmethod
+    def _inventory(directory):
+        if os.name != "posix":  # Windows ctime can be the creation time.
+            return None
+        # Avoid authorizing a later change in the same filesystem timestamp tick.
+        cutoff = time_ns() - 1_000_000_000
+        identity = []
+        for name in FILES:
+            info = (directory / name).lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_ctime_ns >= cutoff or not info.st_ino:
+                return None
+            identity.append(
+                (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            )
+        return directory, identity
+
+    def check(self, root, generation, expected_dataset_id):
+        directory, manifest = _local_manifest(root, generation)
+        if expected_dataset_id is not None and manifest.get("dataset_id") != expected_dataset_id:
+            raise ValueError("Serving snapshot belongs to a different data release")
+        # The remote manifest has already been checked against the data pin.
+        # The local one must hash to the exact same generation, even on a hit.
+        before = self._inventory(directory)
+        if before is None or before != self._verified or monotonic() >= self._expires:
+            self._verified = None
+            read_generation(root, generation, expected_dataset_id=expected_dataset_id)
+            if before is not None:
+                if before != self._inventory(directory):
+                    raise ValueError("Serving snapshot changed during poll")
+                self._verified = before
+                # A periodic full scan also catches storage damage that does
+                # not alter file metadata. All readers verify on every access.
+                self._expires = monotonic() + 600
+        if is_invalidated(root, generation):
+            raise ValueError("Serving snapshot generation was invalidated during poll")
+
+
 def sync(
-    s3, bucket, directory, prefix="models", *, expected_dataset_id=None, pinned_generation=None
+    s3,
+    bucket,
+    directory,
+    prefix="models",
+    *,
+    expected_dataset_id=None,
+    pinned_generation=None,
+    poll: SnapshotPoll | None = None,
 ):
     """Return None only for pre-generation buckets; other failures retain old data."""
     pointer, etag = _current_pointer(s3, bucket, prefix)
@@ -335,17 +400,18 @@ def sync(
     except (OSError, ValueError):
         installed = None
     if installed == pointer:
-        # Remote metadata still establishes the selected release. Revalidate
-        # local bytes and revocations before reusing them; a directory name
-        # alone is not evidence of a complete or unmodified installation.
-        read_generation(directory, generation, expected_dataset_id=expected_dataset_id)
-    else:
-        base = pointer["manifest"].rsplit("/", 1)[0]
-        files = {
-            name: s3.get_object(Bucket=bucket, Key=f"{base}/{name}")["Body"].read()
-            for name in FILES
-        }
-        _install_generation(directory, pointer, manifest, files)
+        # The background downloader can skip a redundant scan of unchanged
+        # files. Boot and explicit sync always inspect the complete generation.
+        if poll is None:
+            read_generation(directory, generation, expected_dataset_id=expected_dataset_id)
+        else:
+            poll.check(directory, generation, expected_dataset_id)
+        return {"generation": generation, "files": len(FILES)}
+    base = pointer["manifest"].rsplit("/", 1)[0]
+    files = {
+        name: s3.get_object(Bucket=bucket, Key=f"{base}/{name}")["Body"].read() for name in FILES
+    }
+    _install_generation(directory, pointer, manifest, files)
     return {"generation": generation, "files": len(FILES)}
 
 

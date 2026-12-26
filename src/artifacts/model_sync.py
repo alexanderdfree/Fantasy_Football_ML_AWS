@@ -668,7 +668,7 @@ def sync_data_from_s3() -> dict | None:
 _PREDICTIONS_CACHE_DIR_REL = "data/serving_cache"
 
 
-def sync_predictions_cache_from_s3() -> dict | None:
+def sync_predictions_cache_from_s3(*, poll=None) -> dict | None:
     """Install only a verified serving release, retaining the last valid one.
 
     Legacy loose files and cache.tar.gz use incompatible protocols. A deployment
@@ -691,6 +691,7 @@ def sync_predictions_cache_from_s3() -> dict | None:
             prefix,
             expected_dataset_id=os.environ.get("FF_DATA_RELEASE"),
             pinned_generation=os.environ.get("FF_SERVING_SNAPSHOT_GENERATION"),
+            poll=poll,
         )
         return result if result is not None else {"files": 0, "missing_generation": True}
     except Exception as exc:

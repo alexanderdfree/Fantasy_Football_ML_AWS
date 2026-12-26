@@ -9,6 +9,8 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -68,20 +70,40 @@ def hydrate_models(s3, bucket: str, pins: dict, root: Path) -> None:
 
     if set(pins) != set(POSITIONS):
         raise ValueError("A maintenance run must pin all six model positions")
-    for pos in POSITIONS:
+
+    def hydrate(pos: str) -> None:
         pin = pins[pos]
-        response = s3.get_object(Bucket=bucket, Key=pin["artifact"]["key"])
+        artifact = pin["artifact"]
+        if artifact.get("smoke_passed") is False:
+            raise ValueError(f"Unapproved model artifact: {pos}")
+        response = s3.get_object(Bucket=bucket, Key=artifact["key"])
         stream = response["Body"]
         try:
             body = stream.read()
         finally:
             stream.close()
-        if len(body) != pin["artifact"]["bytes"]:
+        if len(body) != artifact["bytes"]:
             raise ValueError(f"Model artifact size mismatch: {pos}")
+        if "sha256" in artifact and hashlib.sha256(body).hexdigest() != artifact["sha256"]:
+            raise ValueError(f"Model artifact checksum mismatch: {pos}")
         directory = root / "src" / pos.lower() / "outputs" / "models"
         _extract_tarball(body, directory)
         (directory.parent / ".manifest-etag").write_text(pin["etag"])
-        record_synced_model_key(root, pos, pin["artifact"]["key"])
+        record_synced_model_key(root, pos, artifact["key"])
+
+    with ThreadPoolExecutor(max_workers=len(POSITIONS)) as pool:
+        list(pool.map(hydrate, POSITIONS))
+
+
+def hydrate_staged_models(s3, bucket: str, pins: dict, root: Path, token) -> None:
+    """Match the builder's approved generations before fetching a weekly candidate."""
+    expected = {(pos, pin["etag"], pin["artifact"]["key"]) for pos, pin in pins.items()}
+    if len(token.model_generations) != len(expected) or set(token.model_generations) != expected:
+        raise ValueError("Staged serving models differ from the pinned maintenance request")
+    # Verify the pinned sizes, digests and manifest paths against the stable
+    # descriptors too. A key match alone does not authenticate those fields.
+    assert_models_current(s3, bucket, pins)
+    hydrate_models(s3, bucket, pins, root)
 
 
 def _record(s3, bucket, run_id, name, body, content_type):
@@ -172,26 +194,34 @@ def prepare_release(s3, bucket, request, *, root=Path("."), run=subprocess.run):
     if any((root / "data" / name).exists() for name in ("raw", "splits")):
         raise ValueError("Historical rebuild requires a clean task filesystem")
     env = os.environ.copy()
-    env.pop("FF_DATA_RELEASE", None)
+    # src.data.build owns provider capture. Inherited release aliases would
+    # select replay before the new producer has fetched its first input.
+    for name in ("FF_DATA_RELEASE", "FF_DATASET_ID", "FF_DATA_FORMAT"):
+        env.pop(name, None)
     env.update(GITHUB_SHA=request["source_sha"], NFLREADPY_CACHE="off")
     run([sys.executable, "-m", "src.data.build"], env=env, check=True)
     # No current/index pointer moves until cache validation and compatible activation.
     selected = publish_release(s3, bucket, promote=False)
-    # build_snapshot materializes the sealed release before calling any loader.
-    hydrate_models(s3, bucket, request["models"], root)
+    # The builder materializes the sealed release and hydrates the six approved
+    # model pins once, before running historical inference.
     staging = root / "maintenance-cache"
     env.update(FF_MODEL_S3_BUCKET=bucket, FF_DATA_RELEASE=selected, FF_DEVICE="cpu")
-    run(
-        [
-            sys.executable,
-            "-m",
-            "src.prediction.build_snapshot",
-            "--stage-directory",
-            str(staging),
-        ],
-        env=env,
-        check=True,
-    )
+    with tempfile.TemporaryDirectory(prefix="weekly-pins-") as directory:
+        pins = Path(directory) / "models.json"
+        pins.write_bytes(canonical_bytes(request["models"]))
+        run(
+            [
+                sys.executable,
+                "-m",
+                "src.prediction.build_snapshot",
+                "--stage-directory",
+                str(staging),
+                "--stage-model-pins",
+                str(pins),
+            ],
+            env=env,
+            check=True,
+        )
     from src.artifacts.serving_snapshot import FILES
 
     cache = {

@@ -158,6 +158,7 @@ jobs:
   train:
     outputs:
       data_release: ${{ steps.build_plan.outputs.dataset_id }}
+      superseded_by: ${{ steps.coalesce.outcome == 'success' && steps.coalesce.outputs.superseded_by || '' }}
     needs: [detect, dedup_check]
     # Gate: (a) detect found something to train; (b) either a manual dispatch
     # (smoke-test break-glass, bypasses BATCH_ACTIVE), or the upstream image
@@ -171,12 +172,10 @@ jobs:
         needs.dedup_check.outputs.skip != 'true'))
     runs-on: ubuntu-latest
     # Budget (GitHub-hosted job hard cap is 360):
-    #   setup + submit            ~2 min
-    #   splits-ready gate         ≤21 min (its 20-min poll + overhead)
-    #   launch.py wait            ≤300 min (FF_WAIT_TIMEOUT=18000 below)
-    #   recovery re-check         ≤10 min (only runs when the wait failed)
-    #   post steps (verify/append/push/marker)  ~5 min
-    #   total ≈ 338, ceiling 350 keeps ~12 min slack.
+    #   setup + submit             ~5 min
+    #   data selection + coalescing + launch.py wait  ≤325 min combined
+    #   recovery re-check          ≤10 min (only runs when the wait failed)
+    #   post steps (verify/append/push/marker) ~10 min
     # The wait was raised from the launch.py default of 180 min after the
     # 2026-06-08/06-10 Spot capacity starvation (runs 27161472255 /
     # 27299375573): jobs sat RUNNABLE ~3h, the wait expired, and the jobs
@@ -270,6 +269,7 @@ jobs:
           SEED: ${{ github.event.inputs.seed || '42' }}
         run: |
           set -euo pipefail
+          echo "selection_start=$(date +%s)" >> "$GITHUB_OUTPUT"
           gpu="ff-training-job${GPU_REVISION:+:$GPU_REVISION}"
           read -ra positions <<< "$POSITIONS"
           args=(--bucket "$S3_BUCKET" --code-sha "$CODE_SHA"
@@ -286,8 +286,29 @@ jobs:
           # intents before writing the plan shared by every split job/retry.
           python -m src.orchestration.build_plan "${args[@]}"
 
+      - name: Check for a covering automatic Batch publication
+        id: coalesce
+        # Only push-driven runs participate. The plan is pinned before checking
+        # for a newer descendant. Failure or timeout preserves normal submission.
+        if: >
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'push' &&
+          vars.FF_BATCH_COALESCE != 'false' && vars.FF_BATCH_COALESCE != '0'
+        timeout-minutes: 12
+        continue-on-error: true
+        env:
+          PLAN_ID: ${{ steps.build_plan.outputs.build_plan_id }}
+          FF_CUDA_GRAPH: ${{ vars.FF_BATCH_CUDA_GRAPH }}
+          FF_CUDA_GRAPH_FULL: ${{ vars.FF_BATCH_CUDA_GRAPH_FULL }}
+          FF_BATCH_SHARED_PREPARED: ${{ vars.FF_BATCH_SHARED_PREPARED }}
+          FF_BATCH_COMPACT_MERGE: ${{ vars.FF_BATCH_COMPACT_MERGE }}
+          FF_FEATURE_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATURE_CACHE_DISABLE }}
+          FF_FEATHER_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATHER_CACHE_DISABLE }}
+        run: python -m src.orchestration.coalesce_batch --bucket "$S3_BUCKET" --plan-id "$PLAN_ID"
+
       - name: Submit Batch jobs and wait
         id: train
+        if: steps.coalesce.outcome != 'success' || steps.coalesce.outputs.superseded_by == ''
         # Don't fail the job here: the recovery step below re-checks the
         # submitted jobs when this step exits non-zero (Spot starvation can
         # outlast any fixed wait — see the timeout-minutes comment), and the
@@ -304,6 +325,7 @@ jobs:
           # exits on its own clean TIMED_OUT path (full log, per-position
           # status) instead of being SIGKILLed mid-poll.
           FF_WAIT_TIMEOUT: "18000"
+          SELECTION_START: ${{ steps.build_plan.outputs.selection_start }}
           # Breadcrumb consumed by the recovery step: launch.py records the
           # submitted job ids + expected positions here so a wait that
           # expired minutes before the jobs reached SUCCEEDED can still be
@@ -322,6 +344,12 @@ jobs:
           # has a durable baseline. Otherwise the ledger is log-only/ephemeral
           # (only the [timing] phase=batch_lifecycle CloudWatch lines survive).
           FF_BATCH_LIFECYCLE_FILE: batch_lifecycle.json
+          # Absent values preserve worker defaults. Sharing and smaller merges
+          # are independent opt-ins pending matched production measurements.
+          FF_BATCH_SHARED_PREPARED: ${{ vars.FF_BATCH_SHARED_PREPARED }}
+          FF_BATCH_COMPACT_MERGE: ${{ vars.FF_BATCH_COMPACT_MERGE }}
+          FF_FEATURE_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATURE_CACHE_DISABLE }}
+          FF_FEATHER_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATHER_CACHE_DISABLE }}
           # Empty when workflow_dispatch (no upstream image build to pin to);
           # launch.py treats empty as "no revision" and falls back to name-only
           # resolution (current behavior).
@@ -352,6 +380,11 @@ jobs:
           BATCH_SPLIT_ACTIVE: ${{ vars.BATCH_SPLIT_ACTIVE }}
           SEED: ${{ github.event.inputs.seed || '42' }}
         run: |
+          # Preserve recovery and publication time after a long data wait.
+          remaining=$((325 * 60 - ($(date +%s) - SELECTION_START)))
+          if (( remaining < FF_WAIT_TIMEOUT )); then
+            export FF_WAIT_TIMEOUT=$remaining
+          fi
           # SEED arrives via env (above) to avoid splicing workflow_dispatch
           # input into the shell at templating time; validate it's an integer.
           case "$SEED" in
@@ -469,18 +502,15 @@ jobs:
         # before/after cold-start win has a durable queue_provision_s baseline
         # to diff against — as shipped the ledger is otherwise log-only and
         # vanishes with the run's CloudWatch logs. if: always() because the
-        # train step exits non-zero on a Spot timeout, yet launch.py still
-        # writes a ledger for every job that reached a terminal state
-        # (SUCCEEDED/FAILED) — so a partial fan-out is still captured. A run
-        # where NO job terminated (pure Spot starvation / all TIMED_OUT) or
-        # where launch.py died before submitting writes nothing, and the
-        # file-existence guard below skips cleanly.
+        # train step exits non-zero on a Spot timeout. Preserve the last
+        # observed attempts even for unfinished jobs. A launcher that exited
+        # before submission or was killed before the ledger write has no file.
         if: always()
         env:
           HEAD_SHA: ${{ steps.build_plan.outputs.git_sha }}
         run: |
           if [ ! -f batch_lifecycle.json ]; then
-            echo "No batch_lifecycle.json — launch.py wrote no ledger (no jobs reached terminal state); skipping."
+            echo "No batch_lifecycle.json was written. Skipping ledger upload."
             exit 0
           fi
           key="batch_lifecycle/${HEAD_SHA}-${GITHUB_RUN_ID}.json"
@@ -554,9 +584,11 @@ jobs:
           (steps.train.outcome == 'success' || steps.recover.outputs.recovered == 'true')
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PLAN_ID: ${{ steps.build_plan.outputs.build_plan_id }}
         run: |
           printf '%s\n' "${GITHUB_RUN_ID}" | aws s3 cp - \
             "s3://${S3_BUCKET}/train-success-markers/${HEAD_SHA}.txt" \
+            --metadata "build-plan-id=$PLAN_ID" \
             --region "$AWS_REGION" \
             --no-cli-pager
 
@@ -576,6 +608,7 @@ jobs:
 
   ecs_rollout:
     needs: train
+    if: needs.train.outputs.superseded_by == ''
     uses: ./.github/workflows/_rollout.yml
     with:
       release_id: ${{ needs.train.outputs.data_release }}

@@ -8,6 +8,8 @@ Environment variables set via job definition / container overrides:
   LOG_EVERY          = 1
   S3_BUCKET            (required for remote operations)
   S3_DATA_PREFIX     = data
+  FF_FEATURE_CACHE_DISABLE, FF_FEATHER_CACHE_DISABLE default to 1 in
+  one-shot Batch training containers. Set either to 0 to retain that cache.
 """
 
 import argparse
@@ -40,6 +42,7 @@ from src.artifacts.model_sync import (
 )
 from src.artifacts.storage import file_digest, list_keys
 from src.batch.job_definition import cpu_branch_environment
+from src.batch.job_resources import batch_execution, record_gpu_samples
 from src.data.release import SPLIT_NAMES
 from src.orchestration.build_plan import provenance, verify_training_plan
 from src.shared.core_pool import ENV_ADDR, ENV_POS, lease_cores, start_coordinator
@@ -117,6 +120,8 @@ def _read_parquet_cached(parquet_path: str) -> "pd.DataFrame":
     etc.) falls through to the parquet parse silently and triggers a
     self-heal rewrite.
     """
+    if os.environ.get("FF_FEATHER_CACHE_DISABLE") == "1":
+        return pd.read_parquet(parquet_path)
     cache_path = parquet_path + ".feather"
     try:
         if os.path.exists(cache_path) and os.path.getmtime(cache_path) > os.path.getmtime(
@@ -1140,6 +1145,12 @@ def main():
         tune_nn.main(tune_args)
         return
 
+    with batch_execution(args) as resource_record:
+        _run_training(args, parser, seeds, resource_record, s3_bucket)
+
+
+def _run_training(args, parser, seeds, resource_record, s3_bucket):
+    pos = args.position
     plan = None
     if not args.dry_run and not args.ablation:
         from src.artifacts.source import image_source_sha, source_key
@@ -1177,6 +1188,22 @@ def main():
             )
         except (RuntimeError, ValueError) as error:
             parser.error(str(error))
+
+    if (
+        plan is not None
+        and args.branch in SPLIT_BRANCHES
+        and os.environ.get("AWS_BATCH_JOB_ID")
+        and os.environ.get("FF_BATCH_SHARED_PREPARED") == "1"
+    ):
+        from src.shared.shared_prepared import enable_handoff
+
+        enable_handoff(
+            plan=plan,
+            bucket=s3_bucket,
+            position=pos,
+            branch=args.branch,
+            split_run_id=args.split_run_id,
+        )
 
     # Print build fingerprint so stale container images are immediately obvious.
     _hash = file_digest(Path(__file__))[:12]
@@ -1289,6 +1316,8 @@ def main():
             result = run_fn(*frames, seed=args.seed, **overrides)
     finally:
         _stop_nvidia_smi_sidecar(gpu_sidecar)
+        if gpu_sidecar is not None:
+            record_gpu_samples(resource_record, gpu_profile_csv)
 
     if result is None:
         raise RuntimeError(
@@ -1326,8 +1355,8 @@ def main():
         phase_seconds[f"pipeline.{phase}"] = secs
     # Record end-to-end elapsed and the per-phase breakdown so the run
     # written under benchmark_history/ by src/batch/benchmark.py --download-only
-    # carries timing. elapsed_sec captures everything from seeding through
-    # artifact preparation, excluding the upload itself.
+    # carries timing. The per-attempt batch_resources record also captures
+    # preflight and upload, which occur outside this persisted interval.
     metrics["elapsed_sec"] = round(time.monotonic() - _t_total, 1)
     metrics["phase_seconds"] = phase_seconds
     # Stamp the GPU the job ran on + whether CUDA-graph capture was active so

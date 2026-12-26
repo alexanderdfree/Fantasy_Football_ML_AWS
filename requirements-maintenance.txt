@@ -1,0 +1,4 @@
+# Generated from pyproject.toml; run python -m src.packaging.dependencies.
+-r requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.16.0+cpu

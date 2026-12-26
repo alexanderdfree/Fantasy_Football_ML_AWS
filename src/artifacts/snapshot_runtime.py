@@ -109,7 +109,7 @@ def _snapshot_bytes():
 
 def _verified_cache_bytes(generation=None, *, fingerprint=None):
     """Read one generation; only explicit runtime inference checks local inputs."""
-    directory, files = serving_snapshot.read_generation(
+    directory, files, etag = serving_snapshot.read_generation_with_etag(
         _PREDICTIONS_CACHE_DIR,
         generation,
         expected_dataset_id=os.environ.get("FF_DATA_RELEASE") if fingerprint is None else None,
@@ -122,7 +122,7 @@ def _verified_cache_bytes(generation=None, *, fingerprint=None):
         raise ValueError("Serving prediction cache schema mismatch")
     if fingerprint is not None and stored.get("sha256") != fingerprint()[0]:
         raise ValueError("Serving prediction cache fingerprint mismatch")
-    return directory, files, stored.get("sha256")
+    return directory, files, stored.get("sha256"), etag
 
 
 def _snapshot_response_bytes(*, fingerprint=None):
@@ -131,20 +131,20 @@ def _snapshot_response_bytes(*, fingerprint=None):
     generation = captured.cache.get("snapshot_generation") if captured is not None else None
     if captured is not None and generation is None:
         # A local in-memory publication need not have a disk representation.
-        return _snapshot_bytes(), None
+        return _snapshot_bytes(), None, None
     try:
-        directory, files, _ = _verified_cache_bytes(generation, fingerprint=fingerprint)
+        directory, files, _, etag = _verified_cache_bytes(generation, fingerprint=fingerprint)
         if serving_snapshot.is_invalidated(_PREDICTIONS_CACHE_DIR, directory.name):
-            return None, None
-        return files[_SNAPSHOT_JSON], directory.name
+            return None, None, None
+        return files[_SNAPSHOT_JSON], directory.name, etag
     except (OSError, ValueError, KeyError, TypeError):
-        return None, None
+        return None, None, None
 
 
 def _try_hydrate_from_disk(*, fingerprint=None, mtimes=None):
     """Parse verified generation bytes and publish one complete owned snapshot."""
     try:
-        directory, files, input_hash = _verified_cache_bytes(fingerprint=fingerprint)
+        directory, files, input_hash, _ = _verified_cache_bytes(fingerprint=fingerprint)
         results = pd.read_parquet(io.BytesIO(files[_PREDICTIONS_PARQUET]))
         metrics_payload = json.loads(files[_METRICS_JSON])
         metrics_by_format = metrics_payload["metrics_by_format"]

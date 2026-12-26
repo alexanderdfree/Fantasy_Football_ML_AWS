@@ -25,6 +25,10 @@
 
 - 2026-12-26 · Grade archived production forecasts by game in the 2026 season tracker · (PR #1684) · → ADR-0018
 
+- 2026-12-26 · Split CPU and CUDA layers, gate warm images on paired execution and pull timings, and add Batch resource controls · (PR #1680) · → ADR-0008, ADR-0019, ADR-0022
+
+- 2026-12-26 · Reuse verified data and model transfers, reduce snapshot rework and support measured task sizing · (PR #1680) · → ADR-0026, ADR-0027, ADR-0028
+
 - 2026-12-25 · Fix mid-week upcoming-week history cutoff (`week < target_week`), add official NFL.com 90-minute gameday inactives with `INA` vacancy parity and `:47` gameday crons, repair ATL/IND roof HTML parsers, resolve Week 16 roster/practice identity gaps, and auto-close `refresh-splits` alert issues on recovery · (PR pending) · → ADR-0018
 
 - 2026-12-25 · Restrict the date-of-birth exception to verified exclusions and disclose missing gameday lists by kickoff window · (follow-up to #1670) · → ADR-0018

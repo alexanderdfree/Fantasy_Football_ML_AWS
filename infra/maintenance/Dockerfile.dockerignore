@@ -1,6 +1,6 @@
 **
 !requirements.txt
-!requirements-dev.txt
+!requirements-maintenance.txt
 !src/
 !src/**
 !.github/

@@ -3,9 +3,11 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -192,7 +194,85 @@ def test_unchanged_sync_revalidates_local_bytes_without_payload_downloads(tmp_pa
     assert s3.reads == [POINTER, pointer["manifest"]] * 2
 
 
-def test_new_generation_fetches_payloads_after_unchanged_sync(tmp_path):
+@pytest.mark.skipif(os.name != "posix", reason="Poll change detection needs POSIX ctime")
+@pytest.mark.parametrize("change", ["rewrite", "replace", "manifest", "revoke"])
+def test_background_poll_reuses_stable_inventory_only(tmp_path, monkeypatch, change):
+    s3 = MemoryS3()
+    pointer = publish(s3, tmp_path, "current")
+    local = tmp_path / "local"
+    poll = snapshots.SnapshotPoll()
+    snapshots.sync(s3, "bucket", local)
+    directory = snapshots.active_directory(local)
+    target = directory / "snapshot.json"
+    original = target.stat()
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def track(path):
+        if path.name in snapshots.FILES:
+            reads.append(path.name)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", track)
+    if change == "rewrite":
+        # Keep the real clock for the same-size, restored-mtime write. An
+        # artificial jump can make two writes in a single filesystem tick
+        # appear to have safely aged beyond the ctime guard on Linux.
+        time.sleep(1.01)
+    else:
+        now = snapshots.time_ns() + 30_000_000_000
+        monkeypatch.setattr(snapshots, "time_ns", lambda: now)
+    monkeypatch.setattr(snapshots, "monotonic", lambda: 0)
+    snapshots.sync(s3, "bucket", local, poll=poll)
+    assert reads == list(snapshots.FILES)
+    reads.clear()
+    assert snapshots.sync(s3, "bucket", local, poll=poll)["generation"] == pointer["generation"]
+    assert not reads
+    # Neither explicit sync nor an actual reader can inherit the poll shortcut.
+    snapshots.sync(s3, "bucket", local)
+    snapshots.read_generation(local)
+    assert reads == list(snapshots.FILES) * 2
+    monkeypatch.setattr(snapshots, "monotonic", lambda: 600)
+    snapshots.sync(s3, "bucket", local, poll=poll)
+    assert reads == list(snapshots.FILES) * 3
+    if change == "revoke":
+        snapshots.invalidate_generation(local, directory.name)
+    elif change == "manifest":
+        (directory / "manifest.json").write_bytes(b"{}")
+    else:
+        if change == "replace":
+            target.rename(directory / "previous")
+        target.write_bytes(b"x" * original.st_size)
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+    with pytest.raises(ValueError, match="invalidated|checksum|incompatible"):
+        snapshots.sync(s3, "bucket", local, poll=poll)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Poll change detection needs POSIX ctime")
+def test_poll_does_not_cache_an_inventory_changed_during_verification(tmp_path, monkeypatch):
+    s3 = MemoryS3()
+    publish(s3, tmp_path, "current")
+    local = tmp_path / "local"
+    snapshots.sync(s3, "bucket", local)
+    directory = snapshots.active_directory(local)
+    poll = snapshots.SnapshotPoll()
+    now = snapshots.time_ns() + 30_000_000_000
+    monkeypatch.setattr(snapshots, "time_ns", lambda: now)
+    read = snapshots.read_generation
+
+    def change_after_read(*args, **kwargs):
+        value = read(*args, **kwargs)
+        (directory / "snapshot.json").write_bytes(b"damaged")
+        return value
+
+    monkeypatch.setattr(snapshots, "read_generation", change_after_read)
+    with pytest.raises(ValueError, match="changed during poll"):
+        snapshots.sync(s3, "bucket", local, poll=poll)
+    with pytest.raises(ValueError, match="checksum"):
+        snapshots.sync(s3, "bucket", local, poll=poll)
+
+
+def test_new_generation_fetches_payloads_after_unchanged_sync(tmp_path, monkeypatch):
     s3 = MemoryS3()
     publish(s3, tmp_path, "old")
     local = tmp_path / "local"

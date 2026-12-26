@@ -326,6 +326,27 @@ def rolling_agg(
     return result
 
 
+def team_game_hhi(df: pd.DataFrame, share: str) -> pd.Series:
+    """Broadcast each team-game's sum of squared shares in original player order.
+
+    GroupBy.sum uses compensated summation, which can change the final bit of
+    these float64 shares. Batch equal-size rosters together so NumPy reduces
+    each contiguous row in exactly the same order as the old per-game Series.sum.
+    """
+    groups = df.groupby(["recent_team", "season", "week"], sort=False, observed=True)
+    codes = groups.ngroup().to_numpy(dtype=np.intp, na_value=-1)
+    valid = np.flatnonzero(codes >= 0)
+    order = valid[np.argsort(codes[valid], kind="stable")]
+    sizes = np.bincount(codes[valid])
+    starts = sizes.cumsum() - sizes
+    squared = df[share].pow(2).fillna(0).to_numpy()
+    result = np.full(len(df), np.nan)
+    for size in np.unique(sizes):
+        rows = order[starts[sizes == size, None] + np.arange(size)]
+        result[rows] = squared[rows].sum(axis=1, keepdims=True)
+    return pd.Series(result, index=df.index, name=share)
+
+
 def fill_nans_with_train_means(
     train_df: pd.DataFrame,
     val_df: pd.DataFrame,
@@ -440,7 +461,7 @@ def compute_receiver_features(df: pd.DataFrame, position: str) -> None:
     df["game_target_share"] = np.divide(
         p_tgt, team_tgt, out=np.zeros_like(p_tgt), where=team_tgt > 0
     )
-    df["game_target_hhi"] = df.groupby(team)["game_target_share"].transform(lambda x: (x**2).sum())
+    df["game_target_hhi"] = team_game_hhi(df, "game_target_share")
     team_w = team_car + 2.0 * team_tgt
     player_w = p_car + 2.0 * p_tgt
     df["game_opportunity_index"] = np.divide(

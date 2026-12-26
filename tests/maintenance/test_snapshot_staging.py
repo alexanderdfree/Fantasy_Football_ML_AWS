@@ -1,13 +1,20 @@
 """The canonical builder can stage its output without publishing production state."""
 
+import hashlib
+import io
 import json
+import tarfile
+from pathlib import Path
 
 import boto3
 import pandas as pd
 import pytest
 
 from src.artifacts import model_sync, serving_snapshot, snapshot_runtime, snapshot_state
+from src.artifacts.storage import canonical_bytes
+from src.data import release
 from src.data.providers import snapshot as providers
+from src.maintenance import control, storage, worker
 from src.orchestration import datasets
 from src.prediction import build_snapshot, comparison_snapshot, historical
 from src.shared import evaluation_cohorts
@@ -74,6 +81,76 @@ def test_staging_runs_the_canonical_builder_without_remote_publication(builder):
     assert build["dataset_id"] == dataset
     assert len(build["model_generations"]) == 6
     assert (target / "predictions.parquet").read_bytes() == b"verified-data"
+
+
+def test_weekly_worker_fetches_each_pinned_archive_once_in_builder(builder, monkeypatch):
+    s3, calls, root, dataset = builder
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        member = tarfile.TarInfo("model.bin")
+        member.size = 3
+        tar.addfile(member, io.BytesIO(b"abc"))
+    body = archive.getvalue()
+    for pin in storage.model_pins(s3, "bucket").values():
+        key = pin["manifest_key"]
+        manifest = json.loads(s3.objects[key])
+        manifest["stable"].update(bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        s3.objects[key] = canonical_bytes(manifest)
+        s3.objects[pin["artifact"]["key"]] = body
+    request = {
+        "source_sha": "f" * 40,
+        "run_id": "a" * 64,
+        "models": storage.model_pins(s3, "bucket"),
+        "cache_pointer": {"etag": None},
+    }
+
+    def run(cmd, *, env, check):
+        assert check
+        if cmd[2] == "src.data.build":
+            assert not {"FF_DATA_RELEASE", "FF_DATASET_ID", "FF_DATA_FORMAT"} & env.keys()
+            calls.append("production")
+            return
+        assert cmd[2] == "src.prediction.build_snapshot"
+        assert env["FF_DATA_RELEASE"] == dataset
+        pins = Path(cmd[cmd.index("--stage-model-pins") + 1])
+        assert json.loads(pins.read_bytes()) == request["models"]
+        assert build_snapshot.main(cmd[3:]) == 0
+
+    monkeypatch.setattr(release, "publish_release", lambda *a, **kw: dataset)
+    monkeypatch.setattr(
+        model_sync, "sync_models_from_s3", lambda: pytest.fail("second model download")
+    )
+    result = worker.prepare_release(s3, "bucket", request, root=root, run=run)
+    assert calls == ["production", "data", "sources"]
+    fetched = [key for key in s3.reads if key.endswith("/model.tar.gz")]
+    assert sorted(fetched) == sorted(pin["artifact"]["key"] for pin in request["models"].values())
+    for pos in model_sync.POSITIONS:
+        model = root / "src" / pos.lower() / "outputs" / "models" / "model.bin"
+        assert model.read_bytes() == b"abc"
+    control.staged_cache(s3, "bucket", {**result, "request": request, "run_id": request["run_id"]})
+
+
+@pytest.mark.parametrize("change", ["etag", "key", "bytes"])
+def test_pins_must_match_the_canonical_generation_before_download(builder, change, monkeypatch):
+    s3, _, root, _ = builder
+    pins = storage.model_pins(s3, "bucket")
+    if change == "etag":
+        pins["RB"]["etag"] = "other"
+    else:
+        pins["RB"]["artifact"][change] = "different"
+    pin_file = root / "pins.json"
+    pin_file.write_bytes(canonical_bytes(pins))
+    monkeypatch.setattr(worker, "hydrate_models", lambda *a: pytest.fail("used stale pins"))
+    with pytest.raises((ValueError, RuntimeError), match="pinned maintenance|changed during"):
+        build_snapshot.main(
+            ["--stage-directory", str(root / "staged"), "--stage-model-pins", str(pin_file)]
+        )
+    assert not (root / "staged").exists()
+
+
+def test_staged_model_overrides_cannot_publish_directly(builder):
+    with pytest.raises(SystemExit):
+        build_snapshot.main(["--stage-model-pins", "pins.json"])
 
 
 def test_default_builder_still_publishes_a_verified_generation(builder):

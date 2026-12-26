@@ -7,7 +7,8 @@
 
 ## Context
 
-Production training runs on AWS Batch GPU Spot hosts (g6/L4, g5/A10G). The
+The June 2026 measurements below motivated this decision; they are not current
+canary results. Production training runs on AWS Batch GPU Spot hosts (g6/L4, g5/A10G). The
 attention NN is launch-bound, but the *production wall-clock* is
 orchestration-bound, not GPU-bound: the ~1-min GPU step sits inside a ~258 s
 cold-start — ~120 s Spot provisioning (a fixed G-family floor) + **~122 s
@@ -34,33 +35,31 @@ Add an **opt-in** warm pre-pulled custom AMI:
 - `infra/batch/build-warm-ami.sh <ecr-image-uri[:tag]>` builds an AMI **from**
   the latest ECS-GPU-optimized AMI (same NVIDIA driver + ECS agent + Docker
   lineage) with the training image's layers pre-pulled into the container store,
-  via SSM Run Command on a short-lived builder instance. `--dry-run` prints the
-  plan. It prints the new AMI id.
-- `FF_BATCH_AMI_ID=<ami> bash infra/batch/setup.sh` attaches the AMI to the
-  **GPU CE only** via a version-pinned `ff-warm-ami-lt` launch template, reusing
-  the existing `DISABLE → update-compute-environment → ENABLE` reconcile. The
-  launch template carries **only** `ImageId` — no UserData — so it sidesteps both
-  the SOCI ECS-agent limitation and the UserData-MIME `CE-INVALID` footgun.
-- **Unset `FF_BATCH_AMI_ID` is the default and is a no-op for this feature**:
-  `setup.sh` adds no `launchTemplate` key and never auto-detaches one, so a plain
-  run is byte-identical to prior behavior.
+  via SSM Run Command on a short-lived CPU builder. `--dry-run` prints the
+  plan. A completed bake emits the new AMI id and manifest.
+- Follow the [operator workflow](../../infra/batch/WARM_AMI.md) for paired
+  measurements and activation. The controller pins a numeric launch-template
+  version for the GPU environment, preserving all other template settings.
+  It records the previous version or stock configuration for rollback.
+- `setup.sh` leaves the launch template alone. It rejects the retired
+  `FF_BATCH_AMI_ID` override before contacting AWS.
 
-A fresh host then boots with the layers cached; the ECS agent's pull finds them
-and skips the ~122 s extract. **Rebuild only when the image's base layers change**
-(torch/CUDA pin or `requirements.txt`) — a stale app-code layer costs only the
-small app-delta pull, so this is a rare manual rebuild, not per-push.
+Rebuild when the recommended source AMI or dependency layers change. A change
+limited to application code can reuse cached dependencies.
 
 ## Consequences
 
-- Up to ~120 s/host off the cold-start; since the six fan-out hosts cold-start in
-  parallel, ~120 s off the *critical path* (~20-25 % of the production wall).
-- Zero metric/accuracy risk: pure infra, no training-path or numerics change. The
-  AMI only adds pre-pulled layers to the same OS/driver/agent lineage.
-- A new operational object (the AMI + `ff-warm-ami-lt` launch template) with a
-  manual rebuild cadence and an explicit `launchTemplate={}` rollback. The AMI is
-  GPU-CE-scoped; the c8a CPU fleet is untouched.
-- Composes with the already-shipped image-shrink (§2d) and ECR pull-through cache
-  (§2c) — it removes the residual pull those leave.
+- A faster image pull can come with slower training on a newly booted host.
+  Require separate paired execution, pipeline and end-to-end timings on each
+  GPU family. The [September smoke evidence](../../todo/validation/warm-ami-2026-09.json)
+  illustrates this risk and remains ineligible for activation.
+- The intended change adds cached layers without changing training code or
+  numerical settings. A new source AMI can still change driver/runtime behavior;
+  require the measured correctness gate before activation.
+- Keep the candidate AMI, numeric template and activation receipt for recovery.
+  Only the GPU environment changes. The c8a CPU fleet is untouched.
+- The controller checks the GPU torch and common dependency layers. CPU-only
+  torch changes leave the GPU recipe unchanged.
 
 ## Rejected Alternatives
 
@@ -70,14 +69,30 @@ small app-delta pull, so this is a rare manual rebuild, not per-push.
 - **`imageId` directly in `computeResources`.** Simpler, but on AWS's deprecation
   path for ECS-on-EC2 and gives no home for version pinning; the launch template
   is the supported, future-proof path and matches the prior-art reconcile.
-- **Always-on warm pool (`minvCpus > 0`).** Keeps a host hot to avoid provision +
-  pull entirely, but pays for idle GPU Spot capacity continuously; the AMI gets
-  most of the win at zero idle cost.
+- **Always-on warm pool (`minvCpus > 0`).** A running host can avoid provisioning
+  and pulling an image. It also incurs idle GPU Spot cost between runs.
 - **Bottlerocket GPU AMI.** Changes OS family (driver baking, agent
   customization, debugging surface); higher risk than baking layers onto the
-  existing AL2 ECS-GPU lineage.
+  existing AL2023 ECS-GPU lineage.
 
 ## Changelog
+
+- 2026-12-26 · Bind bakes to the GPU digest and split dependency manifests.
+  Also require no median increase in first-job execution or pipeline time
+  for either GPU family. The [full Spot trial](../../todo/validation/aws-resources-2026-12-26.md#warm-image)
+  reproduced slower execution on both families despite shorter pulls. Keep
+  stock hosts. The measured candidate is ineligible for activation.
+
+- 2026-12-25 · Make the measured controller the sole activation path, require
+  runtime and artifact evidence for every position, and verify cleanup job
+  ownership before termination (PR #1633).
+
+- 2026-09-24 · Align baking with AL2023, pin source/image inputs, remove builder
+  state, record dependency identity, and add a measured canary/activation/rollback
+  controller. Require three paired cold starts per L4/A10G family, six-position
+  metric parity, 60-second median image-pull savings and no median total-time
+  regression. Pin the selected launch-template version and preserve fleet
+  capacity/network settings. Operational steps: [warm AMI guide](../../infra/batch/WARM_AMI.md).
 
 - 2026-06-22 · Initial decision: opt-in warm pre-pulled GPU AMI
   (`build-warm-ami.sh` + `FF_BATCH_AMI_ID` launch-template wiring in

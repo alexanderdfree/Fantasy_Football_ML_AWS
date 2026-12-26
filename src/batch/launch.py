@@ -23,6 +23,9 @@ Config (other environment variables are optional):
     FF_WAIT_TIMEOUT     (default: 10800, i.e. 3h)
     FF_BATCH_LIFECYCLE_FILE  (optional)   write per-job orchestration-vs-run
                                           timing ledger JSON to this path
+    FF_BATCH_COMPACT_MERGE=1  test 2 vCPU / 3584 MiB on merge jobs only
+    FF_BATCH_SHARED_PREPARED=1  opt into reuse across pinned split branches
+    FF_FEATURE_CACHE_DISABLE / FF_FEATHER_CACHE_DISABLE  override worker defaults
 """
 
 import argparse
@@ -370,6 +373,31 @@ def prepare_submission(
     return binding
 
 
+def _worker_options(branch, *, pinned_split):
+    """Keep tuning, legacy publication and unrelated job shapes independent."""
+    flags = {}
+    resources = {}
+    if branch != "merge":
+        for name in ("FF_FEATURE_CACHE_DISABLE", "FF_FEATHER_CACHE_DISABLE"):
+            value = os.environ.get(name)
+            if value in {"0", "1"}:
+                flags[name] = value
+    if pinned_split and branch in {"nn", "cpu"}:
+        # An unset switch must also disable stale job-definition overrides.
+        flags["FF_BATCH_SHARED_PREPARED"] = (
+            "1" if os.getenv("FF_BATCH_SHARED_PREPARED") == "1" else "0"
+        )
+    if branch == "merge" and os.getenv("FF_BATCH_COMPACT_MERGE") == "1":
+        # Two concurrent merges can fit on one four-core, 8 GiB CPU host.
+        # Retain room for the ECS agent and the model-load/predict smoke test.
+        resources["resourceRequirements"] = [
+            {"type": "VCPU", "value": "2"},
+            {"type": "MEMORY", "value": "3584"},
+        ]
+        flags.update(cpu_branch_environment(2))
+    return flags, resources
+
+
 def submit_job(
     position,
     seed=42,
@@ -397,6 +425,7 @@ def submit_job(
         "FF_MODEL_S3_PREFIX": os.environ.get("FF_MODEL_S3_PREFIX", "").strip(),
     }
     role = "cpu" if _use_cpu(position, branch) else "gpu"
+    pinned_release = False
     if plan_id:
         from src.artifacts.storage import content_id
         from src.orchestration.build_plan import (
@@ -424,7 +453,8 @@ def submit_job(
             FF_TRAIN_IMAGE_ID=definition["image"],
             FF_REQUIRE_BUILD_PLAN="1",
         )
-        if plan_data_format(plan) == DATA_RELEASE_FORMAT:
+        pinned_release = plan_data_format(plan) == DATA_RELEASE_FORMAT
+        if pinned_release:
             environment.update(_release_variables())
     else:
         binding = binding or resolve_launch_binding(
@@ -452,6 +482,8 @@ def submit_job(
         key = (position, branch)
     if branch == "cpu":
         environment.update(cpu_branch_environment(4))
+    flags, resources = _worker_options(branch, pinned_split=pinned_release)
+    environment.update(flags)
 
     label = _job_label(key)
     submit_kwargs = dict(
@@ -462,6 +494,7 @@ def submit_job(
         containerOverrides={
             "command": command,
             "environment": [{"name": k, "value": v} for k, v in environment.items() if v],
+            **resources,
         },
     )
     if depends_on:
@@ -592,33 +625,68 @@ def _job_lifecycle(label, status, created_at, started_at, stopped_at):
     }
 
 
+def _record_image_pulls(lifecycle, task_arns):
+    """Collect final-attempt pull times with one best-effort ECS call per cluster.
+
+    Cluster-qualified task ARNs are supplied by Batch. Leave the field absent
+    for short ARNs, expired tasks or missing permissions. Zero is a cache hit
+    measurement and must remain distinguishable from missing telemetry.
+    """
+    from botocore.config import Config
+
+    clusters = {}
+    for key, arn in task_arns.items():
+        if arn and len(parts := arn.split("/")) == 3:
+            clusters.setdefault(parts[1], {})[arn] = key
+    if not clusters:
+        return
+    config = Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1})
+    for cluster, keys in clusters.items():
+        try:
+            client = boto3.client("ecs", region_name=AWS_REGION, config=config)
+            response = client.describe_tasks(cluster=cluster, tasks=list(keys))
+            for task in response["tasks"]:
+                start, stop = task.get("pullStartedAt"), task.get("pullStoppedAt")
+                if start and stop and stop >= start:
+                    entry = lifecycle[keys[task["taskArn"]]]
+                    entry["image_pull_s"] = round((stop - start).total_seconds(), 3)
+        except Exception as exc:  # best effort, never affect publication
+            print(f"[batch-lifecycle] ECS pull timing unavailable: {type(exc).__name__}")
+
+
 def _emit_batch_lifecycle_ledger(lifecycle):
     """Print the aggregate orchestration-vs-run summary and best-effort write
     the per-job ledger JSON if ``FF_BATCH_LIFECYCLE_FILE`` is set.
 
-    The fan-out runs all jobs concurrently, so the wall-clock of each span is
-    gated by the slowest single job, not the sum — the summary reports the
-    per-span maxima and the orchestration share of the (max-orchestration +
-    max-run) critical path. Never raises: instrumentation must not break the
-    wait loop.
+    Measure the observed span from first submission to last stop. A dependent
+    merge waits for both trainers. Adding unrelated queue and run maxima
+    double-counts that wait and can exceed the entire fan-out.
     """
     if not lifecycle:
         return
-    runs = [v["run_s"] for v in lifecycle.values() if v.get("run_s") is not None]
-    orch = [
-        v["queue_provision_s"] for v in lifecycle.values() if v.get("queue_provision_s") is not None
-    ]
-    if runs and orch:
-        max_orch = max(orch)
-        max_run = max(runs)
-        denom = max_orch + max_run
-        pct = (100.0 * max_orch / denom) if denom > 0 else 0.0
+    for key, row in lifecycle.items():
+        if not isinstance(key, tuple) or key[1:] != ("merge",):
+            continue
+        parents = [lifecycle.get((key[0], b), {}).get("stopped_at_ms") for b in ("cpu", "nn")]
+        start, submitted = row["started_at_ms"], row["created_at_ms"]
+        if None not in (*parents, start, submitted):
+            ready = max(*parents, submitted)
+            row["dependency_wait_s"] = round((ready - submitted) / 1000, 3)
+            row["ready_to_start_s"] = round(max(0, start - ready) / 1000, 3)
+    starts = [v["created_at_ms"] for v in lifecycle.values() if v.get("created_at_ms") is not None]
+    stops = {
+        k: v["stopped_at_ms"] for k, v in lifecycle.items() if v.get("stopped_at_ms") is not None
+    }
+    if len(starts) == len(stops) == len(lifecycle):
+        last = max(stops, key=stops.get)
         print(
             f"[timing] phase=batch_lifecycle_summary jobs={len(lifecycle)} "
-            f"max_queue_provision_s={max_orch:.1f} max_run_s={max_run:.1f} "
-            f"orchestration_pct={pct:.0f}",
+            f"observed_span_s={(stops[last] - min(starts)) / 1000:.1f} "
+            f"last_stop={_job_label(last)}",
             flush=True,
         )
+    else:
+        print(f"[timing] phase=batch_lifecycle_summary jobs={len(lifecycle)} partial=true")
     path = os.environ.get("FF_BATCH_LIFECYCLE_FILE", "").strip()
     if not path:
         return
@@ -633,6 +701,29 @@ def _emit_batch_lifecycle_ledger(lifecycle):
         print(f"[batch-lifecycle] wrote {path}")
     except Exception as e:  # instrumentation must never break the wait loop
         print(f"[batch-lifecycle] could not write {path}: {e!r}")
+
+
+def _observed_job(job):
+    """Retain timing and termination evidence without container environment data."""
+    return {
+        "job_id": job["jobId"],
+        "last_observed_status": job["status"],
+        "created_at_ms": job.get("createdAt"),
+        "started_at_ms": job.get("startedAt"),
+        # Attempt numbers join against batch_resources[_start] logs.
+        # A reclaim or OOM may prevent the final sample from arriving.
+        "attempts": [
+            {
+                "attempt": i,
+                "started_at_ms": attempt.get("startedAt"),
+                "stopped_at_ms": attempt.get("stoppedAt"),
+                "exit_code": (attempt.get("container") or {}).get("exitCode"),
+                "reason": attempt.get("statusReason")
+                or (attempt.get("container") or {}).get("reason"),
+            }
+            for i, attempt in enumerate(job.get("attempts", []), 1)
+        ],
+    }
 
 
 def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
@@ -658,6 +749,7 @@ def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
     remaining = dict(job_ids)  # position -> job_id
     results = {}  # position -> (status, stopped_at_ms)
     lifecycle = {}  # position -> orchestration-vs-run breakdown (instrumentation)
+    task_arns = {}
     last_status = {}  # job_id -> last printed status
     deadline = time.monotonic() + timeout_seconds
 
@@ -666,6 +758,15 @@ def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
             print(f"\nTimeout after {timeout_seconds}s; giving up on {list(remaining.keys())}")
             for pos in remaining:
                 results[pos] = ("TIMED_OUT", None)
+                observed = lifecycle.get(pos, {"job_id": remaining[pos]})
+                lifecycle[pos] = _job_lifecycle(
+                    _job_label(pos),
+                    "TIMED_OUT",
+                    observed.get("created_at_ms"),
+                    observed.get("started_at_ms"),
+                    None,
+                )
+                lifecycle[pos].update(observed)
             break
 
         ids = list(remaining.values())
@@ -682,15 +783,19 @@ def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
                 print(f"[{label}] {status}")
                 last_status[job_id] = status
 
+            lifecycle[pos] = _observed_job(job)
+            task_arns[pos] = (job.get("container") or {}).get("taskArn")
             if status in TERMINAL_STATES:
                 stopped_at = job.get("stoppedAt")  # ms since epoch or None
                 results[pos] = (status, stopped_at)
-                lifecycle[pos] = _job_lifecycle(
-                    label,
-                    status,
-                    job.get("createdAt"),  # ms; job submitted
-                    job.get("startedAt"),  # ms; container RUNNING (post provision+pull)
-                    stopped_at,
+                lifecycle[pos].update(
+                    _job_lifecycle(
+                        label,
+                        status,
+                        job.get("createdAt"),  # ms; job submitted
+                        job.get("startedAt"),  # ms; container RUNNING (post provision+pull)
+                        stopped_at,
+                    )
                 )
                 if status == "FAILED":
                     reason = job.get("statusReason") or ""
@@ -712,6 +817,8 @@ def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
         if remaining:
             time.sleep(POLL_INTERVAL_SECONDS)
 
+    if os.getenv("FF_BATCH_LIFECYCLE_FILE"):
+        _record_image_pulls(lifecycle, task_arns)
     _emit_batch_lifecycle_ledger(lifecycle)
     return results
 
@@ -792,6 +899,16 @@ def _print_plan(positions, seed, *, split: bool = False, split_run_id: str | Non
     if split:
         print("  split:        true")
         print(f"  split run id: {split_run_id}")
+        for branch in ("nn", "cpu", "merge"):
+            flags, resources = _worker_options(
+                branch,
+                pinned_split=bool(
+                    os.environ.get("FF_BUILD_PLAN_ID")
+                    and os.environ.get("FF_DATA_FORMAT") == "data-release-v1"
+                ),
+            )
+            if flags or resources:
+                print(f"  {branch} overrides: {flags} {resources}")
     print("  jobs:")
     for pos in positions:
         if not split:

@@ -2,10 +2,11 @@
 # Root .dockerignore excludes src/batch/ and infra/ to shrink the inference image;
 # training needs src/batch/. After the src/ migration, all Python source lives
 # under src/, so the allowlist collapses to a single !src/** entry plus the
-# top-level requirements.txt and pyproject.toml.
+# dependency manifests and the workflow used to fingerprint data releases.
 **
 !src/**
 !requirements.txt
+!.github/workflows/refresh-splits.yml
 !pyproject.toml
 src/batch/tests/**
 src/**/tests/**

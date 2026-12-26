@@ -86,6 +86,10 @@ deployments; installing/upgrading infrastructure is explicit.
   It captures providers and checks weekly roster granularity before building
   features from the loader's cached inputs. Publication stays separate.
 
+- 2026-12-26 · Use a dedicated CPU maintenance manifest. Hand the exact model
+  pins to the staged snapshot builder so each approved bundle is fetched and
+  validated once. Schedule, lease and publication controls stay unchanged.
+
 - **2026-09-11** — Consolidate with ADR-0027: canonical staged snapshots, v3 model
   manifests, durable deployment recovery, generation-aware rollout and bounded
   control execution. Local integration validation does not replace the AWS

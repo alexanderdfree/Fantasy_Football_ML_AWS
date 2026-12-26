@@ -1,8 +1,10 @@
 """Application ownership, immutable request generations, and artifact-only serving."""
 
+import hashlib
 import io
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -75,6 +77,8 @@ def _write_generation(directory, cache, *, snapshot=None):
             "position_details",
         )
     }
+    if "comparison_snapshot" in cache:
+        payload["comparison_snapshot"] = cache["comparison_snapshot"]
     files = {
         "predictions.parquet": parquet.getvalue(),
         "metrics.json": json.dumps(payload).encode(),
@@ -274,6 +278,34 @@ def test_cold_metrics_request_pins_generation_published_during_request(
         assert response.get_json() == {"value": 2}
         assert response.headers["X-FFP-Snapshot-Generation"] == generation
     assert state.current_snapshot() is None
+
+
+@pytest.mark.parametrize("path", ["/ready", "/health?readiness=1"])
+def test_readiness_reports_the_generation_captured_before_a_refresh(tmp_path, monkeypatch, path):
+    first = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+
+    def hydrate():
+        with app.app_context():
+            core._ensure_metrics()
+
+    hydrate()
+    second = _write_generation(tmp_path, _cache(2))
+
+    @app.before_request
+    def refresh_after_capture():
+        if state.current_snapshot().generation == first:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(hydrate).result()
+            assert state.current_state().snapshots.current().generation == second
+
+    client = app.test_client()
+    for expected in (first, second):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["X-FFP-Snapshot-Generation"] == expected
+        assert response.get_json()["generation"] == expected
 
 
 @pytest.mark.parametrize("artifact", ["absent", "valid", "corrupt", "revoked"])
@@ -573,8 +605,134 @@ def test_snapshot_response_uses_verified_bytes_without_reopening_the_file(tmp_pa
     app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
     response = app.test_client().get("/api/snapshot")
     assert response.get_json() == {"source_generation": "verified"}
+    assert response.get_etag() == (hashlib.sha256(response.data).hexdigest(), False)
     assert response.headers["X-FFP-Snapshot-Generation"] == generation
     assert swapped == [True]
+
+
+def test_snapshot_etag_hashes_once_and_conditional_requests_still_verify(tmp_path, monkeypatch):
+    generation = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    client = create_app(config={"ALLOW_RUNTIME_INFERENCE": False}).test_client()
+    directory = tmp_path / "generations" / generation
+    body = (directory / "snapshot.json").read_bytes()
+    digest = hashlib.sha256(body).hexdigest()
+    sha256 = hashlib.sha256
+    hashes = []
+
+    def track_sha256(payload=b"", *args, **kwargs):
+        if payload == body:
+            hashes.append(True)
+        return sha256(payload, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "sha256", track_sha256)
+    response = client.get("/api/snapshot")
+    assert response.data == body
+    assert response.get_etag() == (digest, False)
+    assert len(hashes) == 1
+    headers = {"If-None-Match": response.headers["ETag"]}
+    assert client.get("/api/snapshot", headers=headers).status_code == 304
+    assert len(hashes) == 2
+    (directory / "metrics.json").write_bytes(b"damaged")
+    assert client.get("/api/snapshot", headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/api/metrics", "/api/teams", "/api/comparison", "/api/predictions?position=ALL"],
+)
+def test_cold_request_pins_background_publication(tmp_path, monkeypatch, path):
+    generation = _write_generation(tmp_path, dict(_cache(1), comparison_snapshot={"value": 1}))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    owner = state.ServingState()
+    app = create_app(serving_state=owner, config={"ALLOW_RUNTIME_INFERENCE": False})
+
+    def prewarm():
+        with app.app_context():
+            core._ensure_metrics()
+            assert state.current_snapshot() is None
+
+    @app.before_request
+    def publish_after_capture():
+        # The initial capture was empty, but the warm-up thread wins the lock
+        # before the route reaches _ensure_metrics.
+        assert state.current_snapshot() is None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(prewarm).result()
+        assert state.current_snapshot() is None
+        assert owner.snapshots.current().generation == generation
+
+    response = app.test_client().get(path)
+    assert response.status_code == 200
+    assert response.headers["X-FFP-Snapshot-Generation"] == generation
+    assert state.current_snapshot() is None
+
+
+def test_warm_advances_after_publication_and_rechecks_revocation(tmp_path, monkeypatch):
+    first = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+    client = app.test_client()
+    assert client.get("/warm").get_json()["fingerprint"] == first[:12]
+    newer = _write_generation(tmp_path, _cache(2))
+    assert client.get("/warm").get_json()["fingerprint"] == newer[:12]
+    assert client.get("/warm").headers["X-FFP-Snapshot-Generation"] == newer
+    serving_snapshot.invalidate_generation(tmp_path, newer)
+    assert client.get("/warm").status_code == 503
+
+
+def test_default_prediction_body_is_private_to_the_captured_generation(tmp_path, monkeypatch):
+    from src.serving import routes
+
+    first = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+    client = app.test_client()
+    calls = []
+    serialize = routes._records_to_player_rows
+
+    def count(*args, **kwargs):
+        calls.append(len(args[0]))
+        return serialize(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "_records_to_player_rows", count)
+    url = "/api/predictions"
+    original = client.get(url)
+    assert original.status_code == 200 and original.get_json()["total"] == 2
+    again = client.get(url + "?position=ALL")
+    assert again.data == original.data and again.content_type == original.content_type
+    assert again.headers["X-FFP-Snapshot-Generation"] == first
+    assert again.headers["X-FFP-Contract-Version"] == "1.0"
+    for sort_key in ("actual", "fantasy_points"):
+        assert client.get(url + "?sort=" + sort_key).data == original.data
+    assert calls == [2]
+    for query in (
+        "position=QB",
+        "search=tight",
+        "week=4",
+        "order=asc",
+        "sort=week",
+        "scoring=standard",
+    ):
+        assert client.get(url + "?" + query).status_code == 200
+    assert calls == [2, 1, 1, 0, 2, 2, 2]
+    assert client.get(url).data == original.data
+    assert len(calls) == 7
+    other = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+    assert other.test_client().get(url).data == original.data
+    assert len(calls) == 8
+    second = _write_generation(tmp_path, _cache(9, degraded=True))
+    with app.app_context():
+        core._ensure_metrics()
+    refreshed = client.get(url)
+    assert refreshed.headers["X-FFP-Snapshot-Generation"] == second
+    assert refreshed.get_json()["players"][0]["actual"] == 9
+    assert refreshed.get_json()["degraded_positions"] == ["TE"]
+    assert len(calls) == 9
+    serving_snapshot.invalidate_generation(tmp_path, second)
+    revoked = client.get(url)
+    assert revoked.status_code == 503
+    assert "players" not in revoked.get_json()
 
 
 def test_mid_request_revocation_rejects_body_and_retains_contract_headers(tmp_path, monkeypatch):

@@ -432,16 +432,14 @@ elif operation == 'list-role-policies':
     assert not any(serving_role in call for call in calls if call[0] == "iam")
 
 
-def test_image_build_registers_both_families_and_pins_each_revision(tmp_path):
-    import yaml
-
+@pytest.mark.parametrize("cpu_enabled", ["true", "false"])
+def test_image_build_registers_both_families_and_pins_each_revision(tmp_path, cpu_enabled):
     from src.batch.job_definition import seed_definition
 
+    workflow = yaml.safe_load((_ROOT / ".github/workflows/batch-image.yml").read_text())
     step = next(
         step
-        for step in yaml.safe_load((_ROOT / ".github/workflows/batch-image.yml").read_text())[
-            "jobs"
-        ]["build-and-push"]["steps"]
+        for step in workflow["jobs"]["register"]["steps"]
         if step.get("name") == "Register new job definition revision"
     )
     current = seed_definition("gpu", "role", "exec", "log", "region")
@@ -456,7 +454,9 @@ def test_image_build_registers_both_families_and_pins_each_revision(tmp_path):
         """import json, sys
 from pathlib import Path
 args = sys.argv[1:]
-if args[:2] == ["batch", "describe-job-definitions"]:
+if args[:2] == ["sts", "get-caller-identity"]:
+    print("123")
+elif args[:2] == ["batch", "describe-job-definitions"]:
     current = json.loads(Path("current.json").read_text())
     current["jobDefinitionName"] = args[args.index("--job-definition-name") + 1]
     print(json.dumps({"jobDefinitions": [current]}))
@@ -471,32 +471,37 @@ else:
 """,
     )
     (tmp_path / "src").symlink_to(_ROOT / "src", target_is_directory=True)
+    sha = "a" * 40
     subprocess.run(
         ["bash", "-e", "-c", step["run"]],
         cwd=tmp_path,
         env=dict(
-            os.environ,
+            {**os.environ, **workflow["env"]},
             PATH=path,
-            AWS_REGION="region",
+            AWS_REGION="us-east-1",
             JOB_DEFINITION="gpu",
             JOB_DEFINITION_CPU="cpu",
-            IMAGE_URI="registry:new",
-            GITHUB_SHA="abc",
-            S3_BUCKET="bucket",
+            CPU_ENABLED=cpu_enabled,
+            GITHUB_SHA=sha,
+            S3_BUCKET="fixture-bucket",
         ),
         check=True,
     )
     assert (tmp_path / "pins").read_text().splitlines() == [
-        "s3://bucket/job-def-revisions/abc.txt 3",
-        "s3://bucket/job-def-revisions/cpu/abc.txt 8",
+        f"s3://fixture-bucket/job-def-revisions/{sha}.txt 3",
+        f"s3://fixture-bucket/job-def-revisions/cpu/{sha}.txt 8",
     ]
     for family in ("cpu", "gpu"):
         result = json.loads((tmp_path / f"{family}.json").read_text())
         assert "revision" not in result
         container = result["containerProperties"]
-        assert container["image"] == "registry:new"
+        cpu_image = family == "cpu" and cpu_enabled == "true"
+        repository = "ff-training-cpu" if cpu_image else "ff-training"
+        assert container["image"] == f"123.dkr.ecr.us-east-1.amazonaws.com/{repository}:{sha}"
         env = {v["name"]: v["value"] for v in container["environment"]}
         assert env["CUSTOM"] == "keep" and env["OMP_NUM_THREADS"] == "1"
-        assert ("resourceRequirements" in container) == (family == "gpu")
         if family == "cpu":
+            assert "resourceRequirements" not in container
             assert env["FF_DEVICE"] == "cpu" and container["memory"] == 7500
+        else:
+            assert container["resourceRequirements"] == [{"type": "GPU", "value": "1"}]

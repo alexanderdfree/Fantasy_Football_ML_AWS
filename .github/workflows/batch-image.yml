@@ -1,7 +1,7 @@
 name: Build & Push Batch Training Image
 
-# Builds src/batch/Dockerfile.train, pushes to ECR, and registers a new revision
-# of the Batch job definition pinned to the new image digest.
+# Builds src/batch/Dockerfile.train, pushes to ECR, and registers GPU and CPU
+# job definition revisions pinned to the same full commit in each repository.
 # Only runs on main when the training image surface actually changes.
 
 on:
@@ -16,10 +16,16 @@ on:
     paths:
       - "src/**"
       - "requirements.txt"
+      - "infra/batch/training-ecr.sh"
       - ".github/workflows/batch-image.yml"
       - "!**/tests/**"
       - "!**/*.md"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      build_cpu_image:
+        description: "Also build the CPU image for testing. Only BATCH_CPU_IMAGE_ACTIVE promotes it."
+        type: boolean
+        default: false
 
 # Default GITHUB_TOKEN to read-only at the workflow level. Mirrors the
 # hardening M4 applied to tests.yml and _detect-positions.yml. Individual
@@ -33,6 +39,7 @@ permissions:
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
   ECR_REPOSITORY: ff-training
+  ECR_REPOSITORY_CPU: ff-training-cpu
   JOB_DEFINITION: ff-training-job
   JOB_DEFINITION_CPU: ff-training-cpu-job
   # Same bucket train-batch.yml uses. The revision-stash step below writes to
@@ -45,6 +52,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.check.outputs.skip }}
+      # Snapshot this once. Changing a repository variable mid-build must
+      # never select a CPU image that wasn't built in this workflow.
+      cpu_enabled: ${{ vars.BATCH_CPU_IMAGE_ACTIVE == 'true' }}
     permissions:
       contents: read
     steps:
@@ -83,6 +93,9 @@ jobs:
   build-and-push:
     needs: check-docs-only
     if: needs.check-docs-only.outputs.skip != 'true'
+    strategy:
+      matrix:
+        device: ${{ fromJSON((needs.check-docs-only.outputs.cpu_enabled == 'true' || inputs.build_cpu_image) && '["gpu","cpu"]' || '["gpu"]') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -109,7 +122,28 @@ jobs:
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47  # v2.2.1
 
+      - name: Verify repository and reuse an existing commit image
+        id: preflight
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          TRAIN_DEVICE: ${{ matrix.device }}
+        run: |
+          set -euo pipefail
+          source infra/batch/training-ecr.sh
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          repo=$ECR_REPOSITORY
+          if [[ "$TRAIN_DEVICE" == cpu ]]; then
+            repo=$ECR_REPOSITORY_CPU
+            check_training_cpu_repository "$AWS_REGION" "$repo"
+          fi
+          existing=$(training_image_digest "$AWS_REGION" "$repo" "$GITHUB_SHA")
+          if [[ -n "$existing" ]]; then
+            verify_existing_training_image "$ECR_REGISTRY/$repo@$existing" "$GITHUB_SHA" "$TRAIN_DEVICE"
+            echo 'reused=true' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Docker Buildx
+        if: steps.preflight.outputs.reused != 'true'
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
@@ -118,21 +152,30 @@ jobs:
       # do not persist uv download-cache mounts across fresh builders.
       - name: Cache BuildKit state
         id: buildx-cache
+        if: steps.preflight.outputs.reused != 'true'
         uses: actions/cache@v6
         with:
           path: /tmp/.buildx-cache
-          key: buildx-training-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/batch/requirements.txt', 'src/batch/Dockerfile.train') }}
+          key: buildx-training-${{ matrix.device }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/batch/requirements-common.txt', format('src/batch/requirements-torch-{0}.txt', matrix.device), 'src/batch/Dockerfile.train', 'src/batch/Dockerfile.train.dockerignore') }}
           restore-keys: |
-            buildx-training-${{ runner.os }}-${{ runner.arch }}-
+            buildx-training-${{ matrix.device }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build & push training image
         id: build
+        if: steps.preflight.outputs.reused != 'true'
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+          TRAIN_DEVICE: ${{ matrix.device }}
           CACHE_HIT: ${{ steps.buildx-cache.outputs.cache-hit }}
         run: |
-          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY"
+          set -euo pipefail
+          IMAGE_TAG=$(git rev-parse HEAD)
+          test "$IMAGE_TAG" = "$GITHUB_SHA"
+          case "$TRAIN_DEVICE" in
+            gpu) IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY" ;;
+            cpu) IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY_CPU" ;;
+            *) exit 1 ;;
+          esac
 
           # Cold-start opt 2c (docs/batch_design.md): when the operator has
           # created the ECR pull-through cache rule for Docker Hub, route the
@@ -140,42 +183,38 @@ jobs:
           # base layers from inside AWS instead of dockerhub. Auto-detect to
           # keep this safe to merge regardless of whether the rule exists
           # yet — first build without the rule just hits dockerhub directly.
-          build_args=()
+          IMAGE_ARGS=(--tag "$IMAGE_URI:$IMAGE_TAG")
           RULE_COUNT=$(aws ecr describe-pull-through-cache-rules \
             --ecr-repository-prefixes dockerhub \
             --region "$AWS_REGION" \
             --query 'length(pullThroughCacheRules)' \
             --output text 2>/dev/null || echo 0)
           if [ "$RULE_COUNT" != "0" ] && [ "$RULE_COUNT" != "None" ]; then
-            build_args+=("--build-arg=PULL_THROUGH_PREFIX=$ECR_REGISTRY/dockerhub/")
+            IMAGE_ARGS+=("--build-arg=PULL_THROUGH_PREFIX=$ECR_REGISTRY/dockerhub/")
             echo "Pull-through cache 'dockerhub' detected; base image routed through ECR."
           else
             echo "Pull-through cache not configured; base image pulls from dockerhub directly."
           fi
 
-          # Diagnostics use :latest. A branch build may only publish its SHA.
-          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            build_args+=(--tag "$IMAGE_URI:latest")
-          fi
+          # Exact-key archives are immutable and will not be saved again.
           if [ "$CACHE_HIT" != "true" ]; then
-            build_args+=(--cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max")
+            IMAGE_ARGS+=(--cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max")
           fi
 
           docker buildx build \
             --platform linux/amd64 \
             --provenance=false \
             --file src/batch/Dockerfile.train \
-            --build-arg TRAIN_GIT_SHA="$(git rev-parse HEAD)" \
+            --build-arg TRAIN_GIT_SHA="$IMAGE_TAG" \
+            --build-arg TRAIN_DEVICE="$TRAIN_DEVICE" \
             --cache-from type=local,src=/tmp/.buildx-cache \
-            --tag "$IMAGE_URI:$IMAGE_TAG" \
-            "${build_args[@]}" \
+            "${IMAGE_ARGS[@]}" \
             --push .
-          echo "image_uri=$IMAGE_URI:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
 
       # Swap caches so actions/cache stores the freshly-written one on
       # post-job save, rather than the (now stale) input cache.
       - name: Move BuildKit cache
-        if: steps.buildx-cache.outputs.cache-hit != 'true'
+        if: steps.preflight.outputs.reused != 'true' && steps.buildx-cache.outputs.cache-hit != 'true'
         run: |
           rm -rf /tmp/.buildx-cache
           mv /tmp/.buildx-cache-new /tmp/.buildx-cache
@@ -187,7 +226,27 @@ jobs:
       # no-op cold-start cost (and pushed soon-deprecated v1 indexes). See
       # todo/fixed-archive.md + docs/batch_design.md §2a.
 
+  # Neither job definition advances if either enabled build or smoke fails.
+  register:
+    needs: [check-docs-only, build-and-push]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+        with:
+          mask-aws-account-id: true
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Register new job definition revision
+        if: vars.BATCH_ACTIVE == 'true'
         # Gated behind BATCH_ACTIVE so Batch can ride on the image path while
         # the active trainer is the 24/7 EC2 instance (docs/ec2_design.md).
         # Flip the repo variable BATCH_ACTIVE=true to re-sync the job definition.
@@ -197,27 +256,71 @@ jobs:
         # would silently become what un-pinned submitters train. The A/B path
         # instead clones its own ff-ab-job definition at submit time
         # (src/tuning/launch_ab.py::resolve_job_definition).
-        if: vars.BATCH_ACTIVE == 'true' && github.ref == 'refs/heads/main'
         env:
-          IMAGE_URI: ${{ steps.build.outputs.image_uri }}
+          CPU_ENABLED: ${{ needs.check-docs-only.outputs.cpu_enabled }}
         run: |
           set -euo pipefail
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ECR_REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
           # Preserve both active revisions for rollback. Training binds
           # each job family to the revision for this exact image commit.
           for family in gpu cpu; do
             if [ "$family" = gpu ]; then
               name=$JOB_DEFINITION
+              repo=$ECR_REPOSITORY
               key="job-def-revisions/$GITHUB_SHA.txt"
             else
               name=$JOB_DEFINITION_CPU
+              repo=$ECR_REPOSITORY
+              if [[ "$CPU_ENABLED" == true ]]; then
+                repo=$ECR_REPOSITORY_CPU
+              fi
               key="job-def-revisions/cpu/$GITHUB_SHA.txt"
             fi
             aws batch describe-job-definitions --job-definition-name "$name" \
               --status ACTIVE --max-results 1 --region "$AWS_REGION" --output json |
-              python3 src/batch/job_definition.py "$family" "$IMAGE_URI" > new.json
+              python3 src/batch/job_definition.py "$family" "$ECR_REGISTRY/$repo:$GITHUB_SHA" > new.json
             revision=$(aws batch register-job-definition --cli-input-json file://new.json \
               --region "$AWS_REGION" --query revision --output text)
             printf '%s' "$revision" | aws s3 cp - "s3://$S3_BUCKET/$key" \
               --region "$AWS_REGION" --no-cli-pager
             echo "Pinned $name revision $revision at s3://$S3_BUCKET/$key"
           done
+
+  # Serialize only the aliases. Every build retains its own job definition
+  # registration and queued promotions must not cancel pending training runs.
+  promote:
+    needs: [check-docs-only, register]
+    if: github.ref == 'refs/heads/main'
+    concurrency:
+      group: batch-training-image-latest
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+        with:
+          mask-aws-account-id: true
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # EC2 follows GPU latest even when Batch registration is disabled.
+      - name: Promote completed training images
+        env:
+          CPU_ENABLED: ${{ needs.check-docs-only.outputs.cpu_enabled }}
+        run: |
+          set -euo pipefail
+          source infra/batch/training-ecr.sh
+          git fetch --no-tags --filter=blob:none origin refs/heads/main
+          repositories=("$ECR_REPOSITORY")
+          if [[ "$CPU_ENABLED" == true ]]; then
+            repositories=("$ECR_REPOSITORY_CPU" "$ECR_REPOSITORY")
+          fi
+          promote_training_images "$AWS_REGION" "$GITHUB_SHA" "${repositories[@]}"

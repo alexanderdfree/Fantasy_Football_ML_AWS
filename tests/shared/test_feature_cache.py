@@ -6,6 +6,7 @@ import os
 import pickle
 import sys
 import threading
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
@@ -143,6 +144,30 @@ class TestCacheKey:
         assert identity("RB") == identity("RB")
         assert identity("QB") != identity("RB")
 
+    @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE"])
+    def test_split_branches_agree_until_a_shared_preparation_source_changes(
+        self, position, monkeypatch
+    ):
+        from src.batch.train import _branch_config
+        from src.training.contracts import resolve_recipe
+
+        cpu = resolve_recipe(position, _branch_config(position, "cpu"))
+        nn = resolve_recipe(position, _branch_config(position, "nn"))
+        expected = feature_cache.preparation_identity(position, cpu)
+        assert feature_cache.preparation_identity(position, nn) == expected
+
+        # Keep the position callbacks unchanged. The implementations of the
+        # grouped windows and scoring helpers live in shared source files.
+        fingerprint = feature_cache._file_fingerprint
+        for module in ("feature_build.py", "aggregate_targets.py"):
+            source = feature_cache._SOURCE_ROOT / "src/shared" / module
+            monkeypatch.setattr(
+                feature_cache,
+                "_file_fingerprint",
+                lambda path, changed=source: "modified" if path == changed else fingerprint(path),
+            )
+            assert feature_cache.preparation_identity(position, nn) != expected
+
     def test_same_inputs_yield_same_key(self):
         df = _toy_df()
         cfg = _toy_cfg()
@@ -202,6 +227,37 @@ class TestCacheKey:
         replacement.__module__ = cfg["filter_fn"].__module__
         cfg["filter_fn"] = replacement
         assert feature_cache.cache_key("RB", df, df, None, cfg) != before
+
+    def test_code_identity_ignores_compiler_metadata_but_keeps_bindings(self):
+        def factory(offset, default):
+            def callback(value=default):
+                return value + offset
+
+            return callback
+
+        fn = factory(1, 2)
+        copied = types.FunctionType(
+            fn.__code__.replace(co_firstlineno=1000),
+            fn.__globals__,
+            argdefs=fn.__defaults__,
+            closure=fn.__closure__,
+        )
+        fingerprint = feature_cache._callable_fingerprint
+        assert fingerprint(fn) == fingerprint(copied)
+        assert fingerprint(fn) != fingerprint(factory(3, 2))
+        assert fingerprint(fn) != fingerprint(factory(1, 3))
+
+    def test_unusual_constants_do_not_collapse_callback_identity(self):
+        def callback():
+            return 2j
+
+        constants = tuple(3j if item == 2j else item for item in callback.__code__.co_consts)
+        other = types.FunctionType(
+            callback.__code__.replace(co_consts=constants), callback.__globals__
+        )
+        assert callback() == 2j and other() == 3j
+        fingerprint = feature_cache._callable_fingerprint
+        assert fingerprint(callback)["code"] != fingerprint(other)["code"]
 
     def test_helper_source_change_invalidates(self, tmp_path, monkeypatch):
         source = tmp_path / "helper.py"

@@ -1,0 +1,3 @@
+# Generated from pyproject.toml; run python -m src.packaging.dependencies.
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.16.0+cu132

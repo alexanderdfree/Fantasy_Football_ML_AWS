@@ -224,6 +224,31 @@ def test_batch_requirements_pins_torch_and_omits_flask():
     assert "gunicorn" not in batch, "src/batch/requirements.txt should not include gunicorn."
 
 
+def test_batch_images_isolate_torch_and_preserve_the_complete_gpu_manifest():
+    batch = BATCH_REQUIREMENTS_TXT.parent
+    common = _parse_requirements(batch / "requirements-common.txt")
+    gpu = _parse_requirements(batch / "requirements-torch-gpu.txt")
+    cpu_file = batch / "requirements-torch-cpu.txt"
+    cpu = _parse_requirements(cpu_file)
+    assert set(cpu) == set(gpu) == {"torch"}
+    assert "torch" not in common
+    assert {**common, **gpu} == _parse_requirements(BATCH_REQUIREMENTS_TXT)
+    assert cpu["torch"] == gpu["torch"].split("+")[0] + "+cpu"
+    assert "https://download.pytorch.org/whl/cpu" in cpu_file.read_text()
+    dockerfile = DOCKERFILE_TRAIN.read_text()
+    torch_layer = dockerfile.index("COPY src/batch/requirements-torch-${TRAIN_DEVICE}.txt")
+    common_layer = dockerfile.index("COPY src/batch/requirements-common.txt")
+    install = "uv pip install --python /opt/venv/bin/python -r"
+    assert 'ENV PATH="/opt/venv/bin:${PATH}"' in dockerfile
+    assert torch_layer < dockerfile.index(f"{install} requirements-torch.txt") < common_layer
+    assert (
+        common_layer
+        < dockerfile.index(f"{install} requirements-common.txt")
+        < dockerfile.index("COPY src/ src/")
+    )
+    assert "torch.version.cuda is None" in dockerfile
+
+
 def test_top_level_requirements_includes_runtime_essentials():
     """Belt-and-suspenders: requirements.txt must carry the packages the
     serving + training paths depend on. A future trim that drops one of

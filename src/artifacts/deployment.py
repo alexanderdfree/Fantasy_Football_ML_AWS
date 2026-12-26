@@ -21,16 +21,29 @@ READ_ONLY = (
     "deregisteredAt",
 )
 
+# The size is an explicit deployment choice. Data-only updates clone the running
+# definition, and rollback restores the prior revision including its size.
+SERVING_TASK_SIZES = {
+    "2vCPU-8GiB": ("2048", "8192"),
+    "1vCPU-4GiB": ("1024", "4096"),
+    "1vCPU-2GiB": ("1024", "2048"),
+    "0.5vCPU-2GiB": ("512", "2048"),
+}
+
 
 def _registration_fields(task):
     """Drop describe-only fields before registering either a code or data rollout."""
     return {name: copy.deepcopy(value) for name, value in task.items() if name not in READ_ONLY}
 
 
-def render_task_definition(live: dict, desired: dict) -> dict:
+def render_task_definition(live: dict, desired: dict, *, task_size: str = "") -> dict:
     result = _registration_fields(live)
     for key in ("cpu", "memory", "runtimePlatform", "networkMode", "requiresCompatibilities"):
         result[key] = copy.deepcopy(desired[key])
+    if task_size:
+        if task_size not in SERVING_TASK_SIZES:
+            raise ValueError(f"Unknown serving task size {task_size!r}")
+        result["cpu"], result["memory"] = SERVING_TASK_SIZES[task_size]
     wanted = application_container(desired)
     target = application_container(result)
     target["healthCheck"] = copy.deepcopy(wanted["healthCheck"])
@@ -392,6 +405,7 @@ def main():
     )
     parser.add_argument("--live", type=Path)
     parser.add_argument("--desired", type=Path)
+    parser.add_argument("--task-size", default="", help="Override the template on code deploy")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--task-definition", type=Path)
     parser.add_argument("--cluster")
@@ -405,7 +419,9 @@ def main():
         if not all((args.live, args.desired, args.output)):
             parser.error("render requires --live, --desired and --output")
         rendered = render_task_definition(
-            json.loads(args.live.read_text()), json.loads(args.desired.read_text())
+            json.loads(args.live.read_text()),
+            json.loads(args.desired.read_text()),
+            task_size=args.task_size,
         )
         args.output.write_text(json.dumps(rendered, indent=2) + "\n")
         return
