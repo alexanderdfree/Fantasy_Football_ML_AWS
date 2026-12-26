@@ -57,8 +57,7 @@ format-aware reliability, and seeded significance runs.
 denominator a threshold is judged against. Comparison claims need the same
 actual-stat basis for every source, with missing coverage visible to the reader.
 
-Not carried from #1565 (already on main via #1566/#1574, or left with the held
-data/model PRs): HTTP-exception and wiki-cache fixes, Sleeper cache selectors,
-timeline/tier/top-N/artifact-eval scoring, K/DST native frames for the
-data-completeness, covariate-shift and ablation diagnostics, and the NFL.com
-joined-cache and roster-lookup identity changes under `src/data/`.
+**Related work**. HTTP-exception and wiki-cache fixes, Sleeper cache selectors
+and timeline/tier/top-N scoring were handled separately. See the
+[remaining audit fixes](runtime-audit-remainder-2026-09.md) for K/DST native
+diagnostics, the artifact CLI and NFL.com roster and joined-cache identity.

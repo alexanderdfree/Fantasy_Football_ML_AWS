@@ -60,11 +60,8 @@ infrastructure, DNS, label, comment or merge mutation is exercised.
 configuration layer, normalization at the path-comparison layer, and the remote
 state (merge result, sealed data) a hook assumes before it mutates the parent.
 
-**Not in this slice** (still on `codex/audit-runtime-correctness`): the
-`launch_ab --only` `action="extend"` parser change and the matching per-variant
-`--only=NAME` argv in `ab-batch.yml` (names starting with `-` and containing
-`=` remain undispatchable from the workflow), the `retune-nn-batch.yml`
-`--batch-cuda-graph` collection namespace (needs `aggregate_results`), and the
-rolling-origin, tuning-namespace, scheduler, LightGBM-objective and
-resource-probe repairs. The `benchmark-batch.yml` `image_sha` and resolver
-hardening shipped separately in #1591.
+**Follow-ups**. The `benchmark-batch.yml` image resolver shipped in #1591.
+The [experiment repairs](runtime-experiment-audit-2026-09.md) in #1614 cover
+the repeatable `launch_ab --only` parser, and #1610 updated retune collection
+to use `--batch-cuda-graph`. The [remaining audit fixes](runtime-audit-remainder-2026-09.md)
+cover `--only=NAME` dispatch for names such as `-opp_def` and `nn_dropout=0`.

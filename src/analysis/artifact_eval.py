@@ -377,25 +377,36 @@ def _main(argv: list[str] | None = None) -> None:
         sync_models_from_s3()
 
     from src.data.split import read_splits
+    from src.shared.position_data import load_position_frames
 
-    train_df, val_df, test_df = read_splits()
+    ordinary_splits = None
     for pos in (p.upper() for p in args.positions):
-        # resolve_model_dir raises loudly when a position has NO artifacts; in a
-        # multi-position sweep that should skip that position, not abort the rest
-        # (e.g. a local run produced only QB/RB/WR/TE). The raise stays the loud
-        # contract for library callers; the CLI logs it and continues.
+        # Check for artifacts before native builders can fetch K/DST inputs.
+        # Missing data for a populated model directory must still fail loudly.
         try:
-            df = build_test_df_from_artifacts(
-                pos, train_df, val_df, test_df, scoring_format=args.scoring_format
-            )
+            model_dir = resolve_model_dir(pos, INFERENCE_REGISTRY[pos])
         except FileNotFoundError as e:
             print(f"[artifact_eval] {pos}: {e} — skipping this position.")
             continue
+        if pos in ("K", "DST"):
+            frames = load_position_frames(pos)
+        else:
+            if ordinary_splits is None:
+                ordinary_splits = read_splits()
+            frames = ordinary_splits
+        df = build_test_df_from_artifacts(
+            pos, *frames, scoring_format=args.scoring_format, model_dir=model_dir
+        )
         pred_cols = sorted(c for c in df.columns if c.startswith("pred_") and c.endswith("_total"))
         print(f"{pos}: {len(df)} test rows | model totals present: {pred_cols}")
         if args.validate:
             validate_reconstruction(
-                pos, df, scoring_format=args.scoring_format, strict=args.strict, verbose=True
+                pos,
+                df,
+                model_dir=model_dir,
+                scoring_format=args.scoring_format,
+                strict=args.strict,
+                verbose=True,
             )
 
 

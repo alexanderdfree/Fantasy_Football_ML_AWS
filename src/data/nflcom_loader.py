@@ -36,7 +36,7 @@ import pandas as pd
 from src.config import CACHE_DIR
 from src.data import nfl_source
 from src.data.cache_io import atomic_write_parquet, cache_signature
-from src.data.identity import normalize_player_name, normalize_team_code
+from src.data.identity import normalize_player_name, normalize_team_code, valid_player_ids
 
 NFLCOM_BASE = "https://raw.githubusercontent.com/hvpkod/NFL-Data/main/NFL-data-Players"
 NFLCOM_POSITIONS: tuple[str, ...] = ("QB", "RB", "WR", "TE", "K")
@@ -329,6 +329,10 @@ def _build_roster_lookup(rosters: pd.DataFrame) -> pd.DataFrame:
     """
     if "player_id" not in rosters.columns:
         raise ValueError("rosters frame must have player_id (gsis_id)")
+    # Filter before astype(str) and deduplication: missing IDs otherwise become
+    # "None"/"nan" strings, pass the blank-id filter below, and can displace a
+    # valid alias for the same (name, season, team, position) roster key.
+    rosters = rosters.loc[valid_player_ids(rosters["player_id"])]
     # Find the right name column.
     name_col = next(
         (c for c in ("player_name", "full_name", "player_display_name") if c in rosters.columns),
@@ -363,6 +367,16 @@ def _build_roster_lookup(rosters: pd.DataFrame) -> pd.DataFrame:
     # snapshot — different team rows after a trade); keep the first.
     lookup = lookup.drop_duplicates(subset=["norm_name", "season", "team", "position"])
     return lookup.reset_index(drop=True)
+
+
+def _joined_identity_cache_is_valid(cached: pd.DataFrame, min_match_rate: float) -> bool:
+    """NFL.com retains every projection, including unmatched rows with null IDs."""
+    if "player_id" not in cached or cached.empty:
+        return False
+    valid = valid_player_ids(cached["player_id"])
+    if (cached["player_id"].notna() & ~valid).any():
+        return False
+    return bool(valid.mean() >= min_match_rate)
 
 
 def _format_unmatched_diagnostic(unmatched: pd.DataFrame, top_n: int = 5) -> str:
@@ -436,12 +450,12 @@ def load_nflcom_with_gsis_id(
     default_rosters = rosters is None
     if not force_refresh and default_rosters:
         cached = _read_complete_cache(cache_path)
-        if cached is not None and "player_id" in cached and len(cached):
-            valid = cached["player_id"].notna() & ~cached["player_id"].astype(str).str.lower().isin(
-                ["nan", "none", "<na>", ""]
-            )
-            if valid.mean() >= min_match_rate:
-                return cached
+        # The filename rounds the requested threshold to a percent. Enforce
+        # its exact value before reuse so a nearby stricter request cannot
+        # inherit a result that would fail the cold-path match-rate check,
+        # and rebuild rather than serve literal-null IDs from a stale cache.
+        if cached is not None and _joined_identity_cache_is_valid(cached, min_match_rate):
+            return cached
 
     proj = load_nflcom_projections(
         seasons, weeks=weeks, cache_dir=cache_dir, force_refresh=force_refresh, reader=reader
