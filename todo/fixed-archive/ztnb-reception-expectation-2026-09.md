@@ -12,9 +12,10 @@ measured regressions below remain historical evidence, not an accuracy claim.
 **File(s):** `src/shared/neural_net.py` (`ztnb2_conditional_mean`, `GatedHead`
 version buffer + legacy-compatible load, corrected forward expectation,
 `load_warm_start_state`), `src/shared/position_config.py`,
-`src/shared/position_pipeline.py`, `src/shared/registry.py`
-(`nn_correct_ztnb_mean`; served `head_losses` / `correct_ztnb_mean` kwargs),
-`src/shared/pipeline.py` (both warm-start sites), `src/scripts/feature_manifest.py`,
+`src/shared/position_pipeline.py` (runtime `nn_correct_ztnb_mean`),
+`src/shared/position_config.py::attention_kwargs` (shared training and
+inference settings), `src/shared/pipeline.py` (the unified attention warm
+start after #1682), `src/scripts/feature_manifest.py`,
 `src/tuning/ab_inheritance_reception.py` (`legacy` vs `expectation_only` arms),
 `tests/shared/test_ztnb_reception_expectation.py`.
 
