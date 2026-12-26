@@ -77,11 +77,11 @@ jobs:
             exit 0
           fi
           range="${MERGE_SHA}^..${MERGE_SHA}"
-          if [ -n "$BEFORE_SHA" ] && ! echo "$BEFORE_SHA" | grep -q '^0000000000000000000000000000000000000000$'; then
+          if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             range="${BEFORE_SHA}..${MERGE_SHA}"
           fi
           for sha in $(git log --format=%H "$range"); do
-            if git log -1 --format=%B "$sha" | awk 'NR==1 || /^\* /' | grep -qF '[docs-only]'; then
+            if git log -1 --format=%B "$sha" | awk 'NR==1 || /^\* /' | grep -F '[docs-only]' >/dev/null; then
               echo "[docs-only] detected in subject line of $sha — skipping image rebuild."
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -100,6 +100,23 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Export only this validation revision and its tracked test fixtures
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/codex/count-integration-20261226
+          mkdir .diagnostic-checkout
+          git archive --format=tar HEAD | tar -x -C .diagnostic-checkout
+          mkdir -p .diagnostic-checkout/.git/refs
+          cp -a .git/objects .diagnostic-checkout/.git/
+          rm -f .diagnostic-checkout/.git/objects/info/alternates
+          git rev-parse HEAD > .diagnostic-checkout/.git/HEAD
+          cp .diagnostic-checkout/.git/HEAD .diagnostic-checkout/.git/shallow
+          git -C .diagnostic-checkout read-tree HEAD
+          git -C .diagnostic-checkout diff --quiet HEAD --
+          test ! -e .diagnostic-checkout/.git/config
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
@@ -152,14 +169,14 @@ jobs:
           # base layers from inside AWS instead of dockerhub. Auto-detect to
           # keep this safe to merge regardless of whether the rule exists
           # yet — first build without the rule just hits dockerhub directly.
-          PULL_THROUGH_ARG=""
+          PULL_THROUGH_ARG=()
           RULE_COUNT=$(aws ecr describe-pull-through-cache-rules \
             --ecr-repository-prefixes dockerhub \
             --region "$AWS_REGION" \
             --query 'length(pullThroughCacheRules)' \
             --output text 2>/dev/null || echo 0)
           if [ "$RULE_COUNT" != "0" ] && [ "$RULE_COUNT" != "None" ]; then
-            PULL_THROUGH_ARG="--build-arg=PULL_THROUGH_PREFIX=$ECR_REGISTRY/dockerhub/"
+            PULL_THROUGH_ARG=("--build-arg=PULL_THROUGH_PREFIX=$ECR_REGISTRY/dockerhub/")
             echo "Pull-through cache 'dockerhub' detected; base image routed through ECR."
           else
             echo "Pull-through cache not configured; base image pulls from dockerhub directly."
@@ -172,16 +189,16 @@ jobs:
           # workflows all resolve :latest, so tagging it from a branch would
           # silently route their next run onto unmerged code. The SHA tag is
           # all the A/B job definition needs.
-          LATEST_TAG_ARG="--tag $IMAGE_URI:latest"
+          LATEST_TAG_ARG=(--tag "$IMAGE_URI:latest")
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            LATEST_TAG_ARG=""
+            LATEST_TAG_ARG=()
             echo "Non-main ref $GITHUB_REF: skipping the :latest tag."
           fi
 
           # Exact-key archives are immutable and will not be saved again.
           CACHE_EXPORT_ARGS=()
           if [ "$CACHE_HIT" != "true" ]; then
-            CACHE_EXPORT_ARGS=(--cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max)
+            CACHE_EXPORT_ARGS=(--cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max")
           fi
 
           docker buildx build \
@@ -189,11 +206,11 @@ jobs:
             --provenance=false \
             --file src/batch/Dockerfile.train \
             --build-arg TRAIN_GIT_SHA="$(git rev-parse HEAD)" \
-            $PULL_THROUGH_ARG \
+            "${PULL_THROUGH_ARG[@]}" \
             --cache-from type=local,src=/tmp/.buildx-cache \
             "${CACHE_EXPORT_ARGS[@]}" \
             --tag "$IMAGE_URI:$IMAGE_TAG" \
-            $LATEST_TAG_ARG \
+            "${LATEST_TAG_ARG[@]}" \
             --push .
           echo "image_uri=$IMAGE_URI:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
 

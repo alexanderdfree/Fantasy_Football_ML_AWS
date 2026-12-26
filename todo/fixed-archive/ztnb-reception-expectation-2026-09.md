@@ -105,7 +105,7 @@ and ordinary TD gates retain their historical diagnostics.
   +0.0027 ± 0.0059, Δbias **+0.1994 ± 0.0834** (3/3); base NN exactly 0.0000
   (no gated head). Archived pregame top-24 (n=432): ΔMAE −0.0080 ± 0.0187,
   ΔRMSE +0.0060 ± 0.0164; inheritor cohort (n=92): ΔMAE +0.0009 ± 0.0054.
-  Source: `s3://__S3_BUCKET__/ab_runs/wr-components-20260911/`
+  Source: `s3://${S3_BUCKET}/ab_runs/wr-components-20260911/`
   (image `40469debf92297780a5523d8f868ccbc4decc733`, inference parity 0.0 in
   every cell).
 - CPU cross-position, eager FP32, 3 seeds, `expectation_only` attention ΔMAE:

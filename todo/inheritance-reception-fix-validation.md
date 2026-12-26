@@ -108,7 +108,7 @@ production recipes. The scaler/math implementations are unchanged.
 GPU WR legacy/combined smoke:
 `inheritance-reception-smoke-1b29796b`, job
 `<batch-job-21>`, isolated under
-`s3://__S3_BUCKET__/ab_runs/inheritance-reception-smoke-1b29796b/`.
+`s3://${S3_BUCKET}/ab_runs/inheritance-reception-smoke-1b29796b/`.
 It uses FP32 with production CUDA-graph autodetection and an immutable compatible
 input release. **GPU results are pending**; queue/submission is not successful
 pipeline evidence. No production artifacts are promoted by the A/B job.
