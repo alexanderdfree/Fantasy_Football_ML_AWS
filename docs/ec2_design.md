@@ -37,7 +37,9 @@ Eligible main push → batch-image.yml → ff-training:<full-source-sha>
              Publish serving snapshot → verify ECS rollout
 ```
 
-## Directory structure (new)
+<a id="directory-structure-new"></a>
+
+## Directory structure
 
 | Component | Responsibility |
 |---|---|
@@ -136,7 +138,9 @@ Check the actual host, usage, retained volumes and current rates before budgetin
 
 See the [EC2 operator runbook](../infra/ec2/README.md#first-time-setup).
 
-## Rollback (now the default direction)
+<a id="rollback-now-the-default-direction"></a>
+
+## Route automatic training back to EC2
 
 Confirm the host, instance ID, SSM access, source image and compatible release.
 Setting `BATCH_ACTIVE=false` routes the next eligible automatic training run to

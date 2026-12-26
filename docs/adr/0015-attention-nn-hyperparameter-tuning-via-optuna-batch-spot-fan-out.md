@@ -36,8 +36,8 @@ and seed handling have since changed.
 
 **Chosen rationale.** Position-level jobs isolate failures and let separate
 studies run concurrently. The original fleet fit six four-vCPU jobs in its
-24-vCPU quota and ran one trial per GPU. Check current capacity before
-launching. Within a job, the Batch defaults now select the backend and size
+24-vCPU quota and ran one trial per GPU. The 2026-05-31 migration moved
+the GPU jobs from T4 to L4. Check current capacity before launching. Within a job, the Batch defaults now select the backend and size
 the worker pool automatically. On supported Linux L4 and A10G hosts this
 uses NVIDIA MPS processes, bounded by available CPUs and container memory.
 The thread backend shares one runtime. See [tune_nn.py](../../src/tuning/tune_nn.py)

@@ -8,12 +8,10 @@
   ([record and recovery](../todo/fixed-archive/worktree-parent-checkout-edits-2026-05.md)).
   Provider guard hooks are described in [CLAUDE.md](../CLAUDE.md) and
   [CODEX.md](../CODEX.md).
-- Codex startup uses [scripts/codex-fresh-worktree.sh](../scripts/codex-fresh-worktree.sh).
-  A `SessionStart` hook can warn but cannot move cwd. The launcher reuses a clean
-  Codex-owned worktree under `${CODEX_HOME:-~/.codex}/worktrees/*/<repo-basename>`
-  or creates `codex/session-<id>` from `origin/main`, links ignored `data/raw` and
-  `data/splits` from the main checkout, and starts Codex with `--cd` there. The
-  basename comes from the main checkout; do not hardcode a historical folder name.
+- For Codex, use the [fresh worktree launcher](providers/codex.md#fresh-worktree-launcher).
+  It derives the checkout name from the main worktree. A session-start hook
+  cannot change the working directory. Check [data links](environment.md)
+  before writing to a new worktree.
 - Fetch `origin/main` and inspect its recent commits at planning time and again
   before a PR; read the whole `git log HEAD..origin/main`, because CI chore
   commits crowd the top. Check open PRs, drafts included, for overlap in shared
@@ -119,10 +117,11 @@
 ## Docs-only exception
 
 `[docs-only]` is a trust-based **commit-subject** opt-in only when every change is
-non-behavioral: comments, docstrings, formatting, `is*` typos or import reorder
-with no metric/runtime impact. A squash title or constituent subject retained as
-a `* ` bullet counts; commit-body prose does not (consumers use a subject-line
-awk filter). The author owns correctness; CI cannot establish it.
+non-behavioral. Eligible examples include documentation, comments, docstrings,
+formatting, typos and import reordering with no impact on metrics or runtime.
+The subject filter reads the squash title and constituent subjects retained
+as `* ` bullets. It ignores ordinary body prose. Verify the entire diff before
+using the tag.
 
 The tag skips the `tests.yml` matrix (`tests-pass` accepts `skipped`),
 `batch-image.yml` build, `_detect-positions.yml` training and provider pre-PR

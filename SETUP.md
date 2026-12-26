@@ -234,11 +234,12 @@ at startup. This upload leaves deployed weights unchanged.
 ### Evaluation inputs
 
 Local, Batch and rolling-origin reports score shared projected components on
-both forecasts and actuals. Check availability for `weekly_depth_starters`
-and prior-season `elite_top24` before interpreting results. Missing components
-or all-zero provider rows cannot supply a score. The secondary
-`weekly_reference_top24` uses archived pregame RotoWire projections for
-offense and DST and ESPN for K. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
+both forecasts and actuals. Inspect [cohort status and sample counts](src/shared/evaluation_cohorts.py)
+before interpreting the prior-season `elite_top24` results. The dashboard
+also reports `weekly_depth_starters`. Missing components and all-zero provider
+placeholders are unavailable. The secondary `weekly_reference_top24` uses
+archived RotoWire projections for offense and DST and ESPN for K. Neither
+this view nor season leaders carry a verdict. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
 
 The data producer already prepares the reference. To inspect a separate
 reference build in an **unpinned scratch checkout**, run the following.

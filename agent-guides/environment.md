@@ -1,6 +1,6 @@
 # Local environment and validation gates
 
-### Environment (macOS / worktree / venv / pytest)
+## Environment (macOS / worktree / venv / pytest)
 
 1. **Select the interpreter.** Follow [Setup](../SETUP.md#install). The
    [pre-PR hook](../.claude/hooks/pre-pr.sh) looks in the current checkout's

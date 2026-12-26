@@ -11,12 +11,32 @@ retained in linked records and apply to their recorded regime.
 
 ## Modeling and features
 
-- **Training models directly on `fantasy_points`** — see [Raw-stat targets](modeling.md#raw-stat-targets-never-fantasy-point-targets); regresses the ~1.9 pt/game double-count fix in [todo/fixed-archive.md](../todo/fixed-archive.md).
-- **Promoting rolling / L3 / L5 / L8 / ewma / trend features into `ATTN_STATIC_FEATURES`** — see [the attention whitelist](modeling.md#attention-static-feature-whitelist-is-separate-per-position); the static branch is deliberately non-temporal. Not a way to "close the gap to LightGBM" — the gap is architecture, not input availability. A 2026-05-20 RB feature plan proposed this in four of five tasks and was rejected.
-- **Routing a role / inheritance / "spot-start" signal through `ATTN_HISTORY_STATS`** — tested-rejected (RB 3-seed, [src/tuning/ab_history_token.py](../src/tuning/ab_history_token.py), 2026-06-07). The history branch already encodes a past spot-start via the existing per-game usage tokens (`snap_pct_raw`, `game_carry_share`, carries, production); a derived inheritance token (an expanding-mean of `snap_pct_raw`) is *averaging an average* and re-encodes signal already there → −0.32 FP / ~3σ worse on the ascension cohort than the static-only arm, MAE flat. The *current-week* value belongs in the **static** path (`INCLUDE_FEATURES` + `ATTN_STATIC_FEATURES`), where it's genuinely new (the upcoming game's vacancy is in no past sequence). See "Attention static-feature whitelist" reach #2.
-- **Adding loss-config knobs (`HUBER_DELTAS`, `LOSS_WEIGHTS`, `head_losses`, `gated_targets`) to [src/tuning/tune_nn.py](../src/tuning/tune_nn.py)'s search space** — see [loss weights](modeling.md#loss-weights-are-tuned-inverse-to-huber-delta). `LOSS_WEIGHTS ≈ 1/HUBER_DELTAS` (2.0/δ in the pre-#870 Huber era) is a coupling, not two independent axes; sampling them independently produces inconsistent pairs and blows up dimensionality past what ~30 trials resolve. Hand-tune via the [src/tuning/ablate_rb_gate.py](../src/tuning/ablate_rb_gate.py) pattern (hardcoded variants, decision table).
-- **Rookie draft-capital / NFL-combine features** — investigated, implemented, reverted 2026-05-29 (see [the rookie-feature record](../todo/fixed-archive/tested-rejected-draft-capital-combine-rookie-cold-start-features-benchmark-f-3be5bb00.md)). Combine testing carries no marginal signal beyond draft position; draft capital (`log(pick)`) *does* have real rookie signal but is **benchmark-flat** — the gain concentrates in LightGBM (best model only for RB) and rookies are ~14% of rows, so it's invisible in overall MAE. Don't re-propose without a tracked rookie-subgroup metric, or scope to RB / LightGBM-only.
-
+- **Keep stat targets separate.** Training on `fantasy_points` would lose the
+  [component contract](modeling.md#raw-stat-targets-never-fantasy-point-targets).
+  The [auxiliary loss incident](../todo/fixed-archive/fixed-total-aux-loss-double-counted-adjustments-5ccf1550.md)
+  double-counted about 1.9 points per game.
+- **Keep windowed history out of attention.** The
+  [static branch](modeling.md#attention-static-feature-whitelist-is-separate-per-position)
+  excludes rolling, L3/L5/L8, EWMA and trend columns. A 2026-05-20 RB plan
+  proposed them in four of five tasks to narrow the gap to LightGBM. The
+  static input contract rules them out.
+- **Use current role information as static context.** The 2026-06-07
+  [RB experiment](../src/tuning/ab_history_token.py) added an expanding
+  `snap_pct_raw` mean to history. Raw snaps, carry share, carries and
+  production already captured past spot starts. Across three seeds the
+  ascension cohort was 0.32 points worse (about 3σ) than the static-only
+  arm, with flat MAE. An upcoming vacancy belongs in the general and
+  attention-static allowlists.
+- **Keep loss settings out of the [Optuna search](../src/tuning/tune_nn.py).**
+  `head_losses`, `gated_targets`, deltas and weights interact. Sampling
+  independently breaks [scale coupling](modeling.md#loss-weights-are-tuned-inverse-to-huber-delta)
+  and expands the space beyond the original 30-trial budget. Compare explicit
+  variants as in [the RB gate ablation](../src/tuning/ablate_rb_gate.py).
+- **Reopen rookie features only with a tracked rookie metric or an RB/LightGBM
+  study.** The [2026-05-29 reversion](../todo/fixed-archive/tested-rejected-draft-capital-combine-rookie-cold-start-features-benchmark-f-3be5bb00.md)
+  followed a flat overall MAE result. Combine results added no measured
+  signal beyond draft position. The `log(pick)` gain concentrated in LightGBM
+  and rookies were about 14% of rows in that experiment.
 - **Dormant attention-architecture extensions:** `attn_learn_temperature`,
   `attn_history_dropout`, `attn_use_swiglu_encoder`, `attn_entropy_coeff`,
   `attn_use_alibi_bias` (including `alibi_only`) and `attn_self_layers` stay
@@ -25,16 +45,15 @@ retained in linked records and apply to their recorded regime.
   `attn_condition_queries_on_static` (`condq`), enabled for RB/WR/TE by owner
   decision; QB/K/DST remain OFF absent a tracked metric. Its RMSE screen wins
   did **not** transfer to the eager FP16 retrain `ac3686f` (RB/TE flat, WR worse).
-  Retention is a forward bet on matchup features
-  (#1210),
-  not a measured production win. Re-screen in the current production regime
-  when those features land; the historical FP16 evidence is not today's FP32
-  regime. Judge tail effects on RMSE and the eager pipeline, not MAE alone.
+  The reason for retaining it was the planned matchup features (#1210).
+  Re-screen when those features land. Compare RMSE and MAE on the eager
+  production pipeline, keeping the historical FP16 evidence separate from
+  FP32 results.
   The `cond_proj` layer changes checkpoint shape. Check the training config,
   recorded [bundle](../src/prediction/bundle.py) constructor arguments and
   legacy [registry](../src/shared/registry.py) paths
-  (`_flat_attn_kwargs_static` and `_nested_attn_kwargs_static`) together. Full per-position results, accepted tradeoffs
-  and rejection evidence are in [ADR-0004](../docs/adr/0004-attention-over-game-history.md#changelog)
+  (`_flat_attn_kwargs_static` and `_nested_attn_kwargs_static`) together.
+  See the per-position results, trade-offs and rejection evidence in [ADR-0004](../docs/adr/0004-attention-over-game-history.md#changelog)
   and [the experiment record](../todo/fixed-archive/tested-attention-architecture-default-off-extensions-prs-109-121-6-rejected-f1bf1cff.md).
 
 ## GPU execution

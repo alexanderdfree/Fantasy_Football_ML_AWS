@@ -1,3 +1,6 @@
+<a id="codexmd-codex-specifics"></a>
+<a id="codexmd---codex-specifics"></a>
+
 # Codex reference
 
 Start with [shared guidance](../../AGENTS.md) and the [Codex entrypoint](../../CODEX.md).
@@ -5,13 +8,15 @@ Use this reference for the repository's launcher, hooks, workflows and sync scri
 
 ## Hooks
 
-The project config uses Codex's discovered model catalog. If a workstation needs a custom `model_catalog_json`, configure it in that workstation's user config, not `.codex/config.toml`: a missing catalog file prevents configuration loading and session startup before hooks run.
+The [project config](../../.codex/config.toml) leaves model choice, reasoning
+effort (including Plan mode), context window and auto-compaction to personal
+defaults and session overrides. It requests `service_tier = "fast"` and
+`fast_mode = true`. Verify the effective tier and installed model catalog
+in the active runtime. Keep workstation-specific `model_catalog_json` settings
+in the user's config. A missing catalog can prevent startup before hooks run.
 
-The repository does not pin a model, normal or Plan-mode reasoning effort, context window, or auto-compaction threshold. Personal defaults and explicit session selections control these settings. Verify the installed catalog when changing models or context limits.
-
-Fast mode is requested with `service_tier = "fast"` and enabled with `[features] fast_mode = true`. The [official configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference) documents that `fast` maps to the `priority` request tier. These defaults apply when new sessions load the trusted repository configuration, subject to higher-precedence launch overrides and the selected model's supported service tiers.
-
-Codex loads project hooks from `.codex/hooks.json` when the project is trusted. Review and trust them with `/hooks` after a hook file changes.
+Review the registered [hooks](../../.codex/hooks.json) with `/hooks` after
+changes. They require project trust.
 
 - `.codex/hooks/session-start.sh` adds project-specific startup context, warns when the session did not start from a clean Codex worktree, and runs a best-effort Codex memory pull from S3 via `scripts/agent-memory-sync.sh codex pull`. It cannot persist shell exports the way Claude's remote `SessionStart` hook writes `CLAUDE_ENV_FILE`, and it cannot move an already-running Codex session into a new worktree, so environment bootstrap remains a SETUP.md/manual step and fresh-worktree startup belongs in `scripts/codex-fresh-worktree.sh`.
 - `.codex/hooks/guard-worktree-path.sh` blocks `apply_patch`/edit-style tool calls that target the main checkout while Codex is running in a worktree.

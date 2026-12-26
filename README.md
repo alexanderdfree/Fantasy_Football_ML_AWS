@@ -131,10 +131,13 @@ performance, so the forecasts being graded cannot select their own sample.
 
 The Comparison tab grades ESPN and RotoWire where eligible. NFL.com offense
 duplicates RotoWire at inconsistent capture times, and its kicker projections
-lack the necessary components. A winning group requires paired, player-clustered
-confidence intervals that exclude zero in the same direction for both MAE and
-RMSE. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md)
-for coverage, ranking and uncertainty rules.
+lack the necessary components. The verdict compares the model used to rank
+players on [Next Week](src/contracts/api.py) with the best expert. Both
+player-clustered 95% intervals for the paired differences in MAE and RMSE
+must exclude zero in the same direction. The best of the four models is
+shown for context. Season leaders and the expert-selected reference have
+no verdict. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md)
+for coverage, fallbacks and uncertainty rules.
 
 ## Repo Layout
 
