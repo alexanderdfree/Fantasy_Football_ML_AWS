@@ -1,21 +1,4 @@
-"""Flask API contract tests for app.py (P0.1).
-
-All tests here are `@pytest.mark.integration` — they cross the Flask boundary
-via `test_client()`.
-
-## Scope note
-
-The reference strategy doc (`swift-roaming-bumblebee.md`) describes a
-`POST /predict_json` endpoint. The current `app.py` does not implement that
-endpoint yet — its public surface is a set of read-only `GET /api/*` routes
-that lazily build cached predictions from on-disk parquet splits and trained
-models. These tests codify the contract of what actually ships today.
-
-The `valid_qb_payload` and `tiny_qb_model` fixtures in `conftest.py` are
-retained for forward-compatibility: when `/predict_json` lands, new test cases
-can consume them without touching the fixtures. A placeholder test records the
-current 404 behavior so regressions on this front are visible.
-"""
+"""Exercise the read-only dashboard API and local static assets with a Flask client."""
 
 from __future__ import annotations
 
@@ -25,7 +8,8 @@ import re
 import numpy as np
 import pytest
 
-import src.serving.core as core
+from src.artifacts.snapshot_state import current_cache
+from src.serving.state import core
 
 pytestmark = pytest.mark.integration
 
@@ -35,18 +19,31 @@ pytestmark = pytest.mark.integration
 # ===========================================================================
 
 
-class TestHealth:
-    def test_health_returns_200_and_ok(self, client):
-        r = client.get("/health")
-        assert r.status_code == 200
-        assert r.is_json
-        assert r.get_json() == {"status": "ok"}
-
-    def test_health_does_not_require_cache(self, client):
-        """/health must succeed even when model cache is empty."""
-        # `client` uses `app_module` which monkeypatches _cache to {}
-        r = client.get("/health")
-        assert r.status_code == 200
+@pytest.mark.parametrize(
+    "loaded, errors, status, expected",
+    [
+        (set(), {}, 200, "ok"),
+        ({"QB", "RB", "WR", "TE", "K", "DST"}, {}, 200, "ok"),
+        ({"QB", "RB", "WR", "TE", "K"}, {"DST_ridge": "missing"}, 200, "degraded"),
+        (set(), dict.fromkeys(("QB", "RB", "WR", "TE", "K", "DST"), "boom"), 503, "unhealthy"),
+    ],
+)
+def test_health(client, loaded, errors, status, expected):
+    """The load balancer must retain cold and partially serving workers."""
+    if loaded:
+        current_cache()["positions_loaded"] = loaded
+    if errors:
+        current_cache()["position_load_errors"] = errors
+    response = client.get("/health")
+    assert response.status_code == status
+    assert response.is_json
+    body = response.get_json()
+    assert body["status"] == expected
+    if errors:
+        assert body["position_load_errors"].keys() == errors.keys()
+        assert set(body.get("positions_loaded", ())) == loaded
+    else:
+        assert body == {"status": "ok"}
 
 
 # ===========================================================================
@@ -239,8 +236,8 @@ class TestAuxiliaryEndpoints:
         """A partial metrics cache should not KeyError when the requested
         scoring format and PPR alias are both absent."""
         monkeypatch.setattr(core, "_ensure_metrics", lambda: None)
-        app_module._cache["results"] = "rows"
-        app_module._cache["metrics_by_format"] = {"half_ppr": {"ok": True}}
+        current_cache()["results"] = "rows"
+        current_cache()["metrics_by_format"] = {"half_ppr": {"ok": True}}
 
         rows, metrics = core._get_data("standard")
         assert rows == "rows"
@@ -406,24 +403,6 @@ class TestHtmlErrorStatus:
 
 
 # ===========================================================================
-# POST /predict_json — not implemented yet; conftest fixtures retain shape
-# ===========================================================================
-
-# The reference strategy doc (swift-roaming-bumblebee) calls for a
-# POST /predict_json endpoint with a `players[]` body and a
-# `predicted_points` response. app.py does not implement that endpoint
-# today — its entire public surface is read-only GET routes.
-#
-# The `tiny_qb_model` and `valid_qb_payload` fixtures in conftest.py are
-# retained as scaffolding so new contract tests can be added without
-# touching fixture plumbing once the endpoint lands. See
-# `TestTinyQBModelFixture` below for a round-trip sanity check on the
-# scaffold itself.
-#
-# HTTP errors for non-API paths are covered by TestHtmlErrorStatus above.
-
-
-# ===========================================================================
 # Graceful degradation — failing model load surfaces as 500 JSON error
 # ===========================================================================
 
@@ -460,7 +439,7 @@ class TestGracefulDegradation:
     def test_joblib_load_failure_bubbles_up_as_json(self, client, app_module, monkeypatch):
         """If joblib.load raises (e.g. corrupted model artifact) during data
         build, the error must bubble up as structured JSON rather than HTML."""
-        from src.serving import core
+        from src.serving.state import core
 
         def _joblib_boom(*args, **kwargs):
             raise OSError("simulated joblib failure")
@@ -614,45 +593,6 @@ class TestScoringFormats:
             # total_by_format should be consumed by the endpoint and not
             # leaked back to clients.
             assert "total_by_format" not in target_metrics
-
-
-# ===========================================================================
-# tiny_qb_model fixture — sanity check the scaffold is usable
-# ===========================================================================
-
-
-class TestTinyQBModelFixture:
-    """The tiny_qb_model fixture is currently scaffolding for the future
-    /predict_json endpoint. Verify it produces a sane on-disk layout now so
-    regressions on the fixture itself are caught early.
-    """
-
-    def test_tiny_model_artifacts_exist(self, tiny_qb_model):
-        assert (tiny_qb_model / "nn_scaler.pkl").exists()
-        assert (tiny_qb_model / "feature_columns.json").exists()
-        for target in (
-            "passing_yards",
-            "rushing_yards",
-            "passing_tds",
-            "rushing_tds",
-            "interceptions",
-            "fumbles_lost",
-        ):
-            assert (tiny_qb_model / target / "ridge_model.pkl").exists()
-            assert (tiny_qb_model / target / "scaler.pkl").exists()
-
-    def test_tiny_model_predicts_finite(self, tiny_qb_model):
-        """Round-trip: load the saved Ridge + scaler and ensure predictions are finite."""
-        import joblib
-
-        scaler = joblib.load(str(tiny_qb_model / "passing_yards" / "scaler.pkl"))
-        ridge = joblib.load(str(tiny_qb_model / "passing_yards" / "ridge_model.pkl"))
-
-        rng = np.random.default_rng(0)
-        X = rng.normal(size=(3, 8)).astype(np.float32)
-        preds = ridge.predict(scaler.transform(X))
-        assert preds.shape == (3,)
-        assert np.isfinite(preds).all()
 
 
 # ===========================================================================

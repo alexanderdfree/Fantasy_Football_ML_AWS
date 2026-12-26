@@ -15,7 +15,7 @@ let wikiIndexCache = null; // fetched once from /api/wiki/index
 let wikiCurrentSlug = null;
 const wikiPageCache = new Map(); // slug → server-sanitized html
 
-export function WikiView({ scoring, search, theme, onPlayer, activateView }) {
+export function WikiView() {
     const [index, setIndex] = useState(() => (
         wikiIndexCache
             ? { status: "ready", items: wikiIndexCache, message: null }

@@ -3,7 +3,7 @@ import SwiftUI
 /// Model Architecture — overview, training loop, and a per-position spec sheet
 /// (config key/values + feature accordions). Ports ARCH_CATEGORY_LABELS.
 struct ArchitectureView: View {
-    @State private var store = ArchitectureStore()
+    @State private var store = EndpointStore<ModelArchitecture>(.modelArchitecture)
 
     private static let categories: [(key: String, label: String)] = [
         ("specific", "Position-specific"),

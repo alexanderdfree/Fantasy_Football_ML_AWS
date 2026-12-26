@@ -32,12 +32,12 @@ def sample():
 
 
 def test_confirm_uses_supplied_splits(monkeypatch):
-    from src.benchmarking import benchmark
+    from src.data import split
 
     def forbidden():
         pytest.fail("must not reload ambient splits")
 
-    monkeypatch.setattr(benchmark, "_load_full_featured_frame", forbidden)
+    monkeypatch.setattr(split, "read_featured_frame", forbidden)
     frame = sample()
     output = confirm._make_injector(2025, False)(
         frame.assign(season=2023), frame.assign(season=2024), frame

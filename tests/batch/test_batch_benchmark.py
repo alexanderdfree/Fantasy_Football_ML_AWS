@@ -11,10 +11,8 @@ the S3-404 fallback inside ``download_metrics``.
 
 from __future__ import annotations
 
-import io
 import json
 import sys
-import tarfile
 from unittest import mock
 
 import pytest
@@ -22,168 +20,73 @@ import pytest
 from src.batch import launch
 
 # --------------------------------------------------------------------------
-# download_metrics — boto3 + tarfile mocked
+# download_metrics exercises the same resolver as local model installation.
 # --------------------------------------------------------------------------
 
 
-def _make_tarfile_with_metrics(tmp_path, payload: dict | None) -> str:
-    """Write a tar.gz containing benchmark_metrics.json (or empty) to tmp_path."""
-    tar_path = tmp_path / "model.tar.gz"
-    with tarfile.open(tar_path, "w:gz") as tar:
-        if payload is not None:
-            buf = io.BytesIO(json.dumps(payload).encode())
-            info = tarfile.TarInfo(name="benchmark_metrics.json")
-            info.size = len(buf.getvalue())
-            tar.addfile(info, buf)
-        else:
-            # Tar with some other file but NOT benchmark_metrics.json
-            buf = io.BytesIO(b"decoy")
-            info = tarfile.TarInfo(name="other.json")
-            info.size = len(buf.getvalue())
-            tar.addfile(info, buf)
-    return str(tar_path)
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "case", ["stable", "missing", "missing_metrics", "download_error", "checksum", "rejected"]
+)
+def test_download_latest_metrics_uses_only_verified_approved_artifacts(monkeypatch, case):
+    from src.artifacts.model_sync import manifest_key
+    from src.batch import benchmark
+    from tests.orchestration.test_datasets import MemoryS3
+    from tests.shared._helpers import make_tarball
+
+    monkeypatch.delenv("FF_LEGACY_RUN_ID", raising=False)
+    monkeypatch.delenv("FF_BUILD_PLAN_ID", raising=False)
+    monkeypatch.setenv("FF_MODEL_S3_PREFIX", "/experiment/models/")
+    s3 = MemoryS3()
+    monkeypatch.setattr(benchmark.boto3, "client", lambda *a, **kw: s3)
+    metrics = {"position": "QB", "mae": 6.2}
+    s3.objects["candidate"] = make_tarball({"benchmark_metrics.json": b'{"mae":0}'})
+    manifest = {"schema_version": 3, "current": {"key": "candidate", "smoke_passed": False}}
+    if case != "rejected":
+        manifest["stable"] = {"key": "approved"}
+    if case == "checksum":
+        manifest["stable"]["sha256"] = "0" * 64
+    if case != "missing":
+        s3.objects[manifest_key("experiment/models", "QB")] = json.dumps(manifest).encode()
+    if case != "download_error":
+        files = {"benchmark_metrics.json": json.dumps(metrics).encode()}
+        s3.objects["approved"] = make_tarball({} if case == "missing_metrics" else files)
+    expected = {"QB": metrics} if case == "stable" else {}
+    assert benchmark.download_metrics(["QB"]) == expected
 
 
-def _fake_manifest(pos: str, current_key: str | None = None, stable_key: str | None = None):
-    """Build a fake manifest with the slots populated for testing."""
-    base_key = current_key or f"models/{pos}/history/2026-05-21T05-00-00Z-abc1234/model.tar.gz"
-    manifest = {
-        "schema_version": 2,
-        "current": {"key": base_key, "sha7": "abc1234", "bytes": 1000, "uploaded_at": "now"},
-    }
-    if stable_key is not None:
-        manifest["stable"] = {
-            "key": stable_key,
-            "sha7": "def5678",
-            "bytes": 999,
-            "uploaded_at": "earlier",
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "invalid", [None, b"{", b"\xff", b"[]", b"{}", b'{"position":"K","mae":1}']
+)
+def test_metrics_validated_before_accepting_approved_generation(monkeypatch, invalid):
+    from src.artifacts.model_sync import manifest_key
+    from src.batch import benchmark
+    from tests.orchestration.test_datasets import MemoryS3
+    from tests.shared._helpers import make_tarball
+
+    monkeypatch.delenv("FF_LEGACY_RUN_ID", raising=False)
+    monkeypatch.delenv("FF_BUILD_PLAN_ID", raising=False)
+    monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
+    s3 = MemoryS3()
+    monkeypatch.setattr(benchmark.boto3, "client", lambda *args, **kwargs: s3)
+    # Both stable archives extract cleanly. Only QB has an approved fallback.
+    for pos in ("QB", "RB"):
+        manifest = {
+            "schema_version": 3,
+            "stable": {"key": "bad"},
+            "current": {"key": "candidate"},
         }
-    return manifest
-
-
-@pytest.mark.unit
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="download_metrics' temp-file reopen raises PermissionError on Windows; the AWS benchmark-download path is Linux-only",
-)
-def test_download_metrics_happy_path(tmp_path, monkeypatch):
-    """No stable slot: manifest's ``current`` resolves → metrics dict."""
-    import src.batch.benchmark as bb
-
-    tar_path = _make_tarfile_with_metrics(tmp_path, {"position": "QB", "mae": 6.2})
-
-    class _FakeS3:
-        def download_file(self, bucket, key, dest):
-            # Confirm the manifest's history key (NOT the legacy mirror) is what
-            # gets requested — the whole point of Layer B is to stop reading
-            # ``models/{POS}/model.tar.gz``.
-            assert key == "models/QB/history/2026-05-21T05-00-00Z-abc1234/model.tar.gz"
-            with open(tar_path, "rb") as src, open(dest, "wb") as dst:
-                dst.write(src.read())
-
-    monkeypatch.setattr(bb.boto3, "client", lambda *a, **k: _FakeS3())
-    monkeypatch.setattr(bb, "load_manifest", lambda s3, bucket, prefix, pos: _fake_manifest(pos))
-
-    result = bb.download_metrics(["QB"])
-    assert result == {"QB": {"position": "QB", "mae": 6.2}}
-
-
-@pytest.mark.unit
-def test_download_metrics_missing_metrics_file(tmp_path, monkeypatch):
-    """Manifest resolves but tar has no benchmark_metrics.json → position omitted."""
-    import src.batch.benchmark as bb
-
-    tar_path = _make_tarfile_with_metrics(tmp_path, None)
-
-    class _FakeS3:
-        def download_file(self, bucket, key, dest):
-            with open(tar_path, "rb") as src, open(dest, "wb") as dst:
-                dst.write(src.read())
-
-    monkeypatch.setattr(bb.boto3, "client", lambda *a, **k: _FakeS3())
-    monkeypatch.setattr(bb, "load_manifest", lambda s3, bucket, prefix, pos: _fake_manifest(pos))
-
-    result = bb.download_metrics(["RB"])
-    assert result == {}  # no metrics → nothing in the dict
-
-
-@pytest.mark.unit
-def test_download_metrics_s3_error_swallowed(monkeypatch):
-    """``current`` download throws and no fallback → position omitted (not raised)."""
-    import src.batch.benchmark as bb
-
-    class _FakeS3:
-        def download_file(self, *a, **k):
-            raise RuntimeError("NoSuchKey")
-
-    monkeypatch.setattr(bb.boto3, "client", lambda *a, **k: _FakeS3())
-    monkeypatch.setattr(bb, "load_manifest", lambda s3, bucket, prefix, pos: _fake_manifest(pos))
-
-    result = bb.download_metrics(["WR"])
-    assert result == {}
-
-
-@pytest.mark.unit
-def test_download_metrics_absent_manifest_returns_none(monkeypatch):
-    """No manifest at all → position omitted with a WARNING (not silently
-    fallen back to the legacy key)."""
-    import src.batch.benchmark as bb
-
-    monkeypatch.setattr(bb.boto3, "client", lambda *a, **k: object())
-    monkeypatch.setattr(bb, "load_manifest", lambda *a, **k: None)
-
-    result = bb.download_metrics(["WR"])
-    assert result == {}
-
-
-@pytest.mark.unit
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="download_metrics' temp-file reopen raises PermissionError on Windows; the AWS benchmark-download path is Linux-only",
-)
-def test_download_metrics_prefers_stable_over_current(tmp_path, monkeypatch):
-    """``stable`` is smoke-tested, so it wins even when ``current`` exists."""
-    import src.batch.benchmark as bb
-
-    tar_path = _make_tarfile_with_metrics(tmp_path, {"position": "TE", "mae": 3.5})
-    current_key = "models/TE/history/2026-05-21T06-00-00Z-new9999/model.tar.gz"
-    stable_key = "models/TE/history/2026-05-21T05-30-00Z-stab777/model.tar.gz"
-
-    class _FakeS3:
-        def download_file(self, bucket, key, dest):
-            assert key == stable_key
-            with open(tar_path, "rb") as src, open(dest, "wb") as dst:
-                dst.write(src.read())
-
-    monkeypatch.setattr(bb.boto3, "client", lambda *a, **k: _FakeS3())
-    monkeypatch.setattr(
-        bb,
-        "load_manifest",
-        lambda *a, **k: _fake_manifest("TE", current_key=current_key, stable_key=stable_key),
-    )
-
-    result = bb.download_metrics(["TE"])
-    assert result == {"TE": {"position": "TE", "mae": 3.5}}
-
-
-@pytest.mark.unit
-def test_download_metrics_reads_model_prefix_at_call_time(monkeypatch):
-    """FF_MODEL_S3_PREFIX is read lazily so tests/operators can override it
-    after module import."""
-    import src.batch.benchmark as bb
-
-    seen: list[str] = []
-
-    monkeypatch.setenv("FF_MODEL_S3_PREFIX", "alt/models/")
-    monkeypatch.setattr(bb.boto3, "client", lambda *a, **k: object())
-
-    def _load_manifest(s3, bucket, prefix, pos):
-        seen.append(prefix)
-        return None
-
-    monkeypatch.setattr(bb, "load_manifest", _load_manifest)
-    assert bb.download_metrics(["QB"]) == {}
-    assert seen == ["alt/models"]
+        if pos == "QB":
+            manifest["previous_stable"] = {"key": "previous"}
+        s3.objects[manifest_key("models", pos)] = json.dumps(manifest).encode()
+    s3.objects["bad"] = make_tarball({} if invalid is None else {"benchmark_metrics.json": invalid})
+    metrics = {"position": "QB", "mae": 6.3}
+    s3.objects["previous"] = make_tarball({"benchmark_metrics.json": json.dumps(metrics).encode()})
+    s3.objects["candidate"] = make_tarball({"benchmark_metrics.json": b'{"mae":0}'})
+    with mock.patch.object(s3, "get_object", wraps=s3.get_object) as requests:
+        assert benchmark.download_metrics(["QB", "RB"]) == {"QB": metrics}
+    assert "candidate" not in {call.kwargs["Key"] for call in requests.call_args_list}
 
 
 # --------------------------------------------------------------------------
@@ -286,7 +189,7 @@ def _main_stubs(tmp_path, monkeypatch, _identified_training):
         launched.append({"pos": pos, "seed": seed})
         return pos, f"job-{pos}"
 
-    def _wait_for_jobs(job_ids):
+    def _wait_for_jobs(job_ids, **kwargs):
         return {p: ("SUCCEEDED", 0) for p in job_ids}
 
     def _upload_data(bucket, **kwargs):
@@ -431,7 +334,9 @@ def test_main_empty_metrics_early_returns(monkeypatch, tmp_path, _identified_tra
     monkeypatch.setattr(bb, "download_metrics", lambda positions: {})
     monkeypatch.setattr(bb, "submit_job", lambda pos, seed, **kw: (pos, "id"))
     monkeypatch.setattr(launch, "upload_data", lambda *_, **__: None)
-    monkeypatch.setattr(bb, "wait_for_jobs", lambda job_ids: {p: ("SUCCEEDED", 0) for p in job_ids})
+    monkeypatch.setattr(
+        bb, "wait_for_jobs", lambda job_ids, **kw: {p: ("SUCCEEDED", 0) for p in job_ids}
+    )
 
     appended: list[dict] = []
     monkeypatch.setattr(
@@ -457,7 +362,7 @@ def test_main_reports_failed_jobs(monkeypatch, tmp_path, capsys, _identified_tra
     monkeypatch.setattr(launch, "upload_data", lambda *_, **__: None)
     monkeypatch.setattr(bb, "submit_job", lambda pos, seed, **kw: (pos, f"j-{pos}"))
 
-    def _wait(job_ids):
+    def _wait(job_ids, **kwargs):
         out = {p: ("SUCCEEDED", 0) for p in job_ids}
         out["QB"] = ("FAILED", 0)
         return out
@@ -486,7 +391,7 @@ def test_main_reports_submit_exception(monkeypatch, tmp_path, capsys, _identifie
 
     waited_for: list[dict] = []
 
-    def _wait(job_ids):
+    def _wait(job_ids, **kwargs):
         waited_for.append(dict(job_ids))
         return {}
 

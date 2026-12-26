@@ -2,7 +2,7 @@
 
 The file wires together summary-row construction, comparison-table
 rendering, git-hash capture, and history append. These tests exercise
-every branch (elasticnet/attention/lgbm/cv variants present or not) on
+every branch (attention/lgbm/cv variants present or not) on
 synthetic pipeline result dicts — no real training required.
 """
 
@@ -15,7 +15,6 @@ from copy import deepcopy
 import pytest
 
 from src.shared.benchmark_utils import (
-    _best_model_mae,
     _json_default,
     _per_target,
     append_to_history,
@@ -195,7 +194,7 @@ def test_json_default_raises_on_unknown_type():
 
 
 # --------------------------------------------------------------------------
-# _per_target + _best_model_mae
+# _per_target
 # --------------------------------------------------------------------------
 
 
@@ -223,29 +222,6 @@ def test_per_target_includes_rmse_when_present():
     }
     out = _per_target(metrics)
     assert out["passing_yards"] == {"mae": 24.568, "rmse": 31.235, "r2": 0.712}
-
-
-@pytest.mark.unit
-def test_best_model_mae_picks_lowest_mae():
-    """Includes every model variant when present; picks the min."""
-    s = {
-        "ridge_mae": 5.0,
-        "nn_mae": 4.5,
-        "elasticnet_mae": 4.8,
-        "attn_nn_mae": 4.3,
-        "lgbm_mae": 4.6,
-    }
-    best, mae = _best_model_mae(s)
-    assert best == "Attn"
-    assert mae == 4.3
-
-
-@pytest.mark.unit
-def test_best_model_mae_subset_optional_models():
-    """Only ridge + nn present → picks min of those two."""
-    best, mae = _best_model_mae({"ridge_mae": 5.0, "nn_mae": 6.0})
-    assert best == "Ridge"
-    assert mae == 5.0
 
 
 # --------------------------------------------------------------------------
@@ -322,20 +298,6 @@ def test_serialized_selection_takes_precedence_over_history_even_when_empty():
 
 
 @pytest.mark.unit
-def test_summarize_includes_elasticnet_when_present():
-    r = _basic_result()
-    r["elasticnet_metrics"] = {
-        "total": {"mae": 4.8, "r2": 0.32},
-        "yards": {"mae": 19.0, "r2": 0.28},
-    }
-    r["elasticnet_ranking"] = {"season_avg_hit_rate": 0.45}
-    s = summarize_pipeline_result("RB", r)
-    assert s["elasticnet_mae"] == 4.8
-    assert "yards" in s["elasticnet_per_target"]
-    assert s["elasticnet_top12"] == 0.45
-
-
-@pytest.mark.unit
 def test_summarize_includes_attention_and_lgbm():
     r = _basic_result()
     r["attn_nn_metrics"] = {
@@ -396,14 +358,8 @@ def test_summarize_omits_rmse_when_metrics_lack_it():
 
 @pytest.mark.unit
 def test_summarize_rmse_covers_all_optional_models():
-    """``_rmse_field`` fires for every optional model block (elasticnet / attn /
-    lgbm), not just ridge + nn."""
+    """Real optional metrics carry RMSE alongside MAE and R-squared."""
     r = _result_with_rmse()
-    r["elasticnet_metrics"] = {
-        "total": {"mae": 4.8, "rmse": 6.1, "r2": 0.32},
-        "yards": {"mae": 19.0, "rmse": 25.0, "r2": 0.28},
-    }
-    r["elasticnet_ranking"] = {"season_avg_hit_rate": 0.45}
     r["attn_nn_metrics"] = {
         "total": {"mae": 4.3, "rmse": 5.6, "r2": 0.4},
         "yards": {"mae": 17.0, "rmse": 22.0, "r2": 0.33},
@@ -415,7 +371,6 @@ def test_summarize_rmse_covers_all_optional_models():
     }
     r["lgbm_ranking"] = {"season_avg_hit_rate": 0.47}
     s = summarize_pipeline_result("WR", r)
-    assert s["elasticnet_rmse"] == 6.1
     assert s["attn_nn_rmse"] == 5.6
     assert s["lgbm_rmse"] == 6.0
 
@@ -472,13 +427,14 @@ def _canned_summary(pos: str, **extras) -> dict:
 
 @pytest.mark.unit
 def test_print_comparison_ridge_only(capsys):
-    """Basic Ridge+NN table (no elasticnet/attn/lgbm/cv)."""
+    """Basic Ridge+NN table (no attn/lgbm/cv)."""
     s = _canned_summary("QB")
     s["elapsed_sec"] = 42
     print_comparison_table([s], header="Smoke", show_time=True)
     out = capsys.readouterr().out
     assert "Smoke" in out
     assert "QB" in out
+    assert next(line for line in out.splitlines() if line.startswith("QB")).split()[-2] == "NN"
     assert "R-squared" in out
     assert "Top-12" in out
     assert "Per-Target MAE" in out
@@ -487,13 +443,9 @@ def test_print_comparison_ridge_only(capsys):
 
 @pytest.mark.unit
 def test_print_comparison_with_all_variants(capsys):
-    """With elasticnet + attention + lgbm + CV, the extra columns + CV block fire."""
+    """With attention + lgbm + CV, the extra columns + CV block fire."""
     s = _canned_summary(
         "WR",
-        elasticnet_mae=4.8,
-        elasticnet_r2=0.33,
-        elasticnet_top12=0.45,
-        elasticnet_per_target={"yards": {"mae": 19.0, "r2": 0.28}},
         attn_nn_mae=4.3,
         attn_nn_r2=0.4,
         attn_nn_top12=0.5,
@@ -510,8 +462,7 @@ def test_print_comparison_with_all_variants(capsys):
     )
     print_comparison_table([s], header="AllModels", show_time=False)
     out = capsys.readouterr().out
-    assert "ENet" in out
-    assert "Attn" in out
+    assert next(line for line in out.splitlines() if line.startswith("WR")).split()[-1] == "Attn"
     assert "LGBM" in out
     assert "Cross-Validation Metrics" in out
 

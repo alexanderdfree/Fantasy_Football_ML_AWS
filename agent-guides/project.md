@@ -23,8 +23,8 @@ path. Check the [model contracts](modeling.md) for per-position exceptions.
 ## Where to edit
 
 [ADR-0027](../docs/adr/0027-versioned-prediction-and-execution-contracts.md)
-describes the module boundaries. Follow compatibility imports to the module
-that owns the implementation.
+describes the module boundaries. Import each implementation directly from
+its owning package.
 
 | Task | Start here |
 |---|---|

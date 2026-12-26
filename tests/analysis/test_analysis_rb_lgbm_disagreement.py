@@ -1,10 +1,4 @@
-"""Smoke + unit tests for src/analysis/analysis_rb_lgbm_disagreement.py.
-
-The script's ``main()`` runs the full RB pipeline (slow, data-dependent) and is
-out of scope for unit tests. These cover the pure helpers against a tiny
-synthetic frame so a future change to the metric/gap logic is caught by CI, and
-assert that importing the module does not fire the pipeline.
-"""
+"""Sparse-history cohorts and RB prediction disagreement."""
 
 from __future__ import annotations
 
@@ -12,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.analysis import analysis_rb_lgbm_disagreement as ad
+from src.analysis import cohort_analysis as ad
 
 pytestmark = pytest.mark.unit
 
@@ -34,27 +28,6 @@ def _synthetic() -> pd.DataFrame:
             "pred_lgbm_rushing_tds": [0.5, 0.5],
         }
     )
-
-
-def test_module_imports_without_running_pipeline():
-    """Importing must not pull the pipeline (``run`` is deferred into main())."""
-    for fn in (
-        "main",
-        "per_model_metrics",
-        "peer_gap",
-        "calibration_table",
-        "gap_decomposition",
-        "add_history_depth",
-        "history_depth_table",
-    ):
-        assert hasattr(ad, fn)
-    assert ad.LGBM == "LightGBM"
-    assert ad.ACTUAL == "fantasy_points"
-    assert set(ad.PEERS) == {"Ridge", "NN", "Attention NN"}
-    assert ad.MODELS[ad.LGBM] == "pred_lgbm_total"
-    # ``run`` is imported lazily inside main(), so it must NOT be bound at module
-    # scope — importing this module therefore cannot pull the pipeline/torch.
-    assert not hasattr(ad, "run")
 
 
 def test_per_model_metrics_mae_and_bias():

@@ -87,8 +87,9 @@ def main(argv=None) -> int:
     import boto3
     import numpy as np
 
-    from src.artifacts import model_sync, serving_snapshot
+    from src.artifacts import model_sync, serving_snapshot, snapshot_runtime
     from src.artifacts import snapshot_state as state
+    from src.contracts.api import MODEL_SOURCES
     from src.data.providers.snapshot import assert_snapshot_sources_complete
     from src.orchestration.datasets import materialize_dataset
     from src.prediction import historical as core
@@ -132,8 +133,8 @@ def main(argv=None) -> int:
         raise RuntimeError("Serving model download did not match the captured approved generations")
     # The builder owns its state and effects. It never constructs a Flask app or
     # changes global S3 environment variables to suppress implicit publication.
-    shutil.rmtree(core._PREDICTIONS_CACHE_DIR, ignore_errors=True)
-    owner = state.ServingState(publish_remote=False)
+    shutil.rmtree(snapshot_runtime._PREDICTIONS_CACHE_DIR, ignore_errors=True)
+    owner = state.ServingState()
     with state.use_state(owner):
         core._ensure_metrics()
         assert_snapshot_sources_complete()
@@ -142,7 +143,7 @@ def main(argv=None) -> int:
             raise RuntimeError("Empty serving prediction snapshot")
         for pos in _ALL_POSITIONS:
             rows = results[results["position"].eq(pos)]
-            columns = [f"{family}_pred_ppr" for family in ("ridge", "nn", "attn_nn", "lgbm")]
+            columns = [f"{family}_pred_ppr" for family in MODEL_SOURCES]
             if (
                 rows.empty
                 or not set(columns).issubset(rows)
@@ -165,7 +166,7 @@ def main(argv=None) -> int:
         completed = core._persist_cache_to_disk(required=True)
         if args.stage_directory:
             stage_cache(
-                core._PREDICTIONS_CACHE_DIR,
+                snapshot_runtime._PREDICTIONS_CACHE_DIR,
                 token,
                 args.stage_directory,
                 generation=completed.name,
@@ -175,7 +176,7 @@ def main(argv=None) -> int:
         published = serving_snapshot.publish(
             s3,
             bucket,
-            Path(core._PREDICTIONS_CACHE_DIR),
+            Path(snapshot_runtime._PREDICTIONS_CACHE_DIR),
             token,
             prefix,
             generation=completed.name,

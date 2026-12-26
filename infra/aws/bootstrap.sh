@@ -50,7 +50,7 @@ log "Checking approved manifest-backed models for all 6 positions..."
   cd "$REPO_ROOT"
   "$PYTHON" -m src.scripts.seed_s3_models --verify-only --bucket "$S3_BUCKET" --region "$REGION"
   # Artifact-only workers require a complete serving generation, not just
-  # weights. Build it with src.scripts.build_serving_cache before bootstrapping.
+  # weights. Build it with src.prediction.build_snapshot before bootstrapping.
   AWS_REGION="$REGION" "$PYTHON" -m src.artifacts.serving_snapshot wait \
     --bucket "$S3_BUCKET" --prefix models --timeout 0
 )

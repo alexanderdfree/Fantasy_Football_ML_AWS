@@ -36,29 +36,36 @@ def test_http_errors_keep_headers_and_use_the_owning_application():
     assert not missing.is_json
 
 
-def test_edit_during_wiki_render_is_visible_on_the_next_request(monkeypatch, tmp_path):
+@pytest.mark.parametrize("during_render", [False, True])
+def test_wiki_cache_tracks_the_version_rendered(monkeypatch, tmp_path, during_render):
+    """Ordinary edits and edits during rendering must both invalidate old HTML."""
     from src.serving import wiki
 
     application = create_app(config={"TESTING": True})
     document = tmp_path / "doc.md"
-    document.write_text("# Original\n", encoding="utf-8")
+    document.write_text("# Original", encoding="utf-8")
     initial = document.stat().st_mtime
     module = tmp_path / "src" / "serving" / "wiki.py"
     module.parent.mkdir(parents=True)
     monkeypatch.setattr(wiki, "__file__", str(module))
     monkeypatch.setattr(wiki, "WIKI_DOCS", {"review": {"name": "Review", "path": "doc.md"}})
     render = wiki.markdown.markdown
-    changed = False
+
+    def edit():
+        document.write_text("# Updated", encoding="utf-8")
+        os.utime(document, (initial + 100, initial + 100))
 
     def edit_while_rendering(text, **kwargs):
-        nonlocal changed
-        if not changed:
-            document.write_text("# Updated\n", encoding="utf-8")
-            os.utime(document, (initial + 100, initial + 100))
-            changed = True
+        if during_render and "Original" in text:
+            edit()
         return render(text, **kwargs)
 
     monkeypatch.setattr(wiki.markdown, "markdown", edit_while_rendering)
     with application.app_context():
         assert "Original" in wiki._render_wiki_doc("review")
-        assert "Updated" in wiki._render_wiki_doc("review")
+        if not during_render:
+            edit()
+        updated = wiki._render_wiki_doc("review")
+        assert "Updated" in updated and "Original" not in updated
+        monkeypatch.setattr(wiki.markdown, "markdown", lambda *_a, **_k: pytest.fail("cache miss"))
+        assert wiki._render_wiki_doc("review") == updated

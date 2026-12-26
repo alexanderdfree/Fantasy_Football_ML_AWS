@@ -21,9 +21,8 @@ Usage:
 Caveat: the sampling window covers the *entire* ``run_pipeline`` call —
 ridge tuning + regular NN + attention NN + lightgbm. ``util_avg`` is a lower
 bound on the attention NN's utilization; ``util_peak`` reflects the busiest
-phase (usually the attention NN). For per-phase resolution, run the WR
-batch-size sweep (:mod:`src.scripts.batch_size_sweep`) which isolates the
-attention NN training and reports per-epoch wall-clock.
+phase (usually the attention NN). For per-phase timing and paired accuracy
+measurements, run :mod:`src.tuning.ablate_batch_lr`.
 """
 
 from __future__ import annotations
@@ -164,7 +163,7 @@ def _download_from_s3(positions: list[str], bucket: str) -> list[tuple[str, str]
     """
     import boto3
 
-    from src.shared.model_sync import load_manifest
+    from src.artifacts.model_sync import load_manifest
 
     s3 = boto3.client("s3")
     s3_prefix = os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/")

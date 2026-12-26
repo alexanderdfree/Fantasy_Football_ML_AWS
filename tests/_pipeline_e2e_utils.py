@@ -1,28 +1,4 @@
-"""Shared helpers for E2E and reproducibility tests at ``tests/``.
-
-Consolidates three pieces of glue that both test files need:
-
-1. ``build_tiny_config(position)`` — assemble a shrunk pipeline config
-   (1 epoch, 2-layer x 8-unit NN, no attention/LightGBM) by feeding the
-   position's ``POSITION_CONFIG`` through ``build_pipeline_config``, then
-   layering ``_TINY_OVERRIDES`` and the per-position ``CONFIG_TINY``
-   (if exposed in ``src/{pos}/config.py``) on top. Resolves the
-   data/features/targets callables via :func:`build_position_callables`
-   so a new position only needs to expose ``POSITION_CONFIG`` plus the
-   standard symbols to get a tiny config for free.
-
-2. ``load_tiny_splits(position)`` — return ``(train, val, test)`` frames
-   sized for a <20s pipeline round-trip. For player-level positions (QB,
-   RB, WR, TE) this slices the pre-engineered parquets to the top-N
-   players by game count. For K and DST it rebuilds the per-position
-   dataset via their loaders and takes a recent slice.
-
-3. ``run_pipeline_in_tmp(position, cfg, splits, tmp_path, seed)`` —
-   pass an explicit RunContext output root, preserving the configured raw-data
-   location and process cwd.
-
-Ensures project root is on ``sys.path`` so tests run from any cwd.
-"""
+"""Load representative splits and run isolated E2E and reproducibility tests."""
 
 from __future__ import annotations
 
@@ -34,13 +10,10 @@ from typing import Any
 
 import pandas as pd
 
-# Make the project root importable before any pipeline imports.
-_PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
-if _PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, _PROJECT_ROOT)
+from src.shared.position import Position
 
-
-ALL_POSITIONS: tuple[str, ...] = ("QB", "RB", "WR", "TE", "K", "DST")
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ALL_POSITIONS = tuple(Position.values())
 
 
 def attach_external_source_columns(df: pd.DataFrame, rng=None) -> pd.DataFrame:
@@ -75,84 +48,7 @@ def attach_external_source_columns(df: pd.DataFrame, rng=None) -> pd.DataFrame:
     return df
 
 
-# ---------------------------------------------------------------------------
-# Shrunk-config assembly
-# ---------------------------------------------------------------------------
-
-# Keys that production-config callers overwrite with shrunken values. These
-# knobs dominate the 20s budget (NN epochs/width, LightGBM/attention toggles).
-_TINY_OVERRIDES: dict[str, Any] = {
-    "nn_backbone_layers": [8, 8],
-    "nn_head_hidden": 4,
-    "nn_dropout": 0.0,
-    "nn_head_hidden_overrides": None,
-    "nn_lr": 1e-3,
-    "nn_weight_decay": 0.0,
-    "nn_epochs": 1,
-    "nn_batch_size": 64,
-    "nn_patience": 1,
-    "nn_log_every": 100,
-    "scheduler_type": "cosine_warm_restarts",
-    "cosine_t0": 1,
-    "cosine_t_mult": 2,
-    "cosine_eta_min": 1e-5,
-    "ridge_cv_folds": 2,
-    "ridge_refine_points": 0,
-    "ridge_pca_components": None,
-    # Kill the heavy side-models — they each add several seconds
-    "train_attention_nn": False,
-    "train_lightgbm": False,
-}
-
-
-def build_tiny_config(position: str) -> dict:
-    """Return a shrunk run_pipeline config for the given position.
-
-    Pipeline:
-
-    1. Start from the position's full CONFIG via
-       :func:`src.shared.position_pipeline.build_pipeline_config` — this is
-       the same code path ``src/{pos}/run_pipeline.py::CONFIG`` exercises,
-       so callables and POSITION_CONFIG-derived fields are all populated.
-    2. Apply ``_TINY_OVERRIDES`` to shrink the heavy NN/scheduler/ridge knobs.
-    3. If the position's config module exposes a ``CONFIG_TINY`` dict, merge
-       it last so its values override the generic overrides (e.g. WR/TE/K's
-       single-alpha ridge grids); otherwise compact the ridge grid to two
-       alphas via the legacy ``_shrink`` behaviour.
-    4. K and DST add an explicit ``compute_adjustment_fn=None`` (historical
-       contract — both positions never wired an adjustment function and the
-       slot is read unconditionally).
-    """
-    from src.shared.position_pipeline import build_pipeline_config
-
-    position = position.upper()
-    if position not in ALL_POSITIONS:
-        raise ValueError(f"Unknown position {position!r}")
-
-    config_mod = importlib.import_module(f"src.{position.lower()}.config")
-    cfg = build_pipeline_config(position, config_mod.POSITION_CONFIG)
-
-    cfg.update(_TINY_OVERRIDES)
-
-    # Compact ridge grid for speed — CONFIG_TINY can re-override below.
-    if "ridge_alpha_grids" in cfg:
-        cfg["ridge_alpha_grids"] = {t: [1.0, 10.0] for t in cfg.get("targets", [])}
-
-    cfg_tiny = getattr(config_mod, "CONFIG_TINY", None)
-    if cfg_tiny is not None:
-        cfg.update(cfg_tiny)
-
-    if position in ("K", "DST"):
-        cfg.setdefault("compute_adjustment_fn", None)
-
-    return cfg
-
-
-# ---------------------------------------------------------------------------
-# Tiny splits (real data, sliced to tiny)
-# ---------------------------------------------------------------------------
-
-_SPLITS_DIR = Path(_PROJECT_ROOT) / "data" / "splits"
+_SPLITS_DIR = _PROJECT_ROOT / "data" / "splits"
 
 
 def _top_n_players(df: pd.DataFrame, n: int) -> pd.Index:

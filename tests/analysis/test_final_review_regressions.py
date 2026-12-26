@@ -8,8 +8,8 @@ import pytest
 
 from src.analysis import analysis_expert_comparison as compare
 from src.analysis import topn_expert_gap as topn
+from src.data import expert_sources as sleeper
 from src.data import nflcom_loader as nfl
-from src.serving import expert_sources as sleeper
 from src.shared.comparison_scoring import comparison_actuals, scoring_components
 from tests.analysis.test_sleeper_loader import _fake_reader
 from tests.test_nflcom_loader import _fixture_reader_qb_only

@@ -80,7 +80,7 @@ def test_run_batch_entry_runs_grid_and_uploads(batch_env, monkeypatch):
         ran.append(cell.key)
         return _ok_result(cell, variant, metric_fn, data_dir=data_dir)
 
-    monkeypatch.setattr(ab_batch, "run_cell", _run)
+    monkeypatch.setattr("src.tuning.ab_harness.run_cell", _run)
     s3 = _fake_s3()
     monkeypatch.setattr("boto3.client", lambda *a, **k: s3)
 
@@ -110,7 +110,7 @@ def test_batch_fixture_restores_cache_default_before_other_diagnostics(monkeypat
     monkeypatch.delenv("FF_FEATURE_CACHE_DISABLE")
     with pytest.MonkeyPatch.context() as scoped:
         batch_env.__wrapped__(scoped)
-        scoped.setattr(ab_batch, "run_cell", _ok_result)
+        scoped.setattr("src.tuning.ab_harness.run_cell", _ok_result)
         scoped.setattr("boto3.client", lambda *a, **k: _fake_s3())
         ab_batch.run_batch_entry("TE")
         assert os.environ["FF_FEATURE_CACHE_DISABLE"] == "1"
@@ -131,7 +131,7 @@ def test_run_batch_entry_resume_skips_completed_cells(batch_env, monkeypatch):
         ran.append(cell.key)
         return _ok_result(cell, variant, metric_fn, data_dir=data_dir)
 
-    monkeypatch.setattr(ab_batch, "run_cell", _run)
+    monkeypatch.setattr("src.tuning.ab_harness.run_cell", _run)
     s3 = _fake_s3(
         existing_keys=[
             "ab_runs/test-run/cells/TE-baseline-42.json",
@@ -155,7 +155,7 @@ def test_run_batch_entry_uploads_failure_and_exits_nonzero(batch_env, monkeypatc
             raise RuntimeError("boom")
         return _ok_result(cell, variant, metric_fn, data_dir=data_dir)
 
-    monkeypatch.setattr(ab_batch, "run_cell", _run)
+    monkeypatch.setattr("src.tuning.ab_harness.run_cell", _run)
     s3 = _fake_s3()
     monkeypatch.setattr("boto3.client", lambda *a, **k: s3)
 

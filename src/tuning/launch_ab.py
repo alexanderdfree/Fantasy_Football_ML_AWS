@@ -51,7 +51,7 @@ import subprocess
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -60,13 +60,12 @@ from src.batch.launch import (  # noqa: E402
     AWS_REGION,
     JOB_DEFINITION,
     JOB_QUEUE,
-    POLL_INTERVAL_SECONDS,
     RETRY_STRATEGY,
     S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     data_release_environment,
     pin_data_release,
-    wait_for_jobs,
+    submit_positions,
 )
 from src.scripts.resolve_training_image import resolve_definition  # noqa: E402
 from src.tuning.ab_batch import (  # noqa: E402
@@ -81,6 +80,7 @@ from src.tuning.ab_batch import (  # noqa: E402
     cell_result_key,
 )
 from src.tuning.ab_harness import aggregate, build_cells, print_report, resolve_spec  # noqa: E402
+from src.tuning.launch_tune import wait_for_positions
 
 # Separate job-definition NAME so branch images never become a revision of the
 # production ff-training-job (bare-name submissions resolve to the latest
@@ -598,39 +598,25 @@ def main() -> None:
     pin_data_release(s3, prefix=args.data_prefix, source_ref=binding["image_sha"])
 
     print(f"Submitting {len(spec.positions)} A/B jobs (run_id={run_id}): {spec.positions}")
-    job_ids: dict[str, str] = {}
-    submit_failures: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(spec.positions)) as pool:
-        futures = {
-            pool.submit(
-                submit_ab_job,
-                position=pos,
-                spec_dotted=spec.dotted,
-                run_id=run_id,
-                s3_prefix=args.s3_prefix,
-                job_definition=job_definition,
-                image_sha=image_sha,
-                seeds=args.seeds,
-                only=args.only,
-                data_prefix=args.data_prefix,
-                cuda_graph=args.cuda_graph,
-                feature_cache=args.feature_cache,
-                stacked=args.stacked_seeds,
-                stacked_epochs=args.stacked_epochs,
-                extra_env=extra_env,
-                attempt_timeout=args.attempt_timeout,
-                batch_client=batch,
-            ): pos
-            for pos in spec.positions
-        }
-        for future in as_completed(futures):
-            pos = futures[future]
-            try:
-                pos, job_id = future.result()
-                job_ids[pos] = job_id
-            except Exception as e:  # noqa: BLE001 — surface per-position submit failures
-                print(f"[{pos}] FAILED to submit: {e}")
-                submit_failures.append(pos)
+    job_ids, submit_failures = submit_positions(
+        spec.positions,
+        submit_ab_job,
+        spec_dotted=spec.dotted,
+        run_id=run_id,
+        s3_prefix=args.s3_prefix,
+        job_definition=job_definition,
+        image_sha=image_sha,
+        seeds=args.seeds,
+        only=args.only,
+        data_prefix=args.data_prefix,
+        cuda_graph=args.cuda_graph,
+        feature_cache=args.feature_cache,
+        stacked=args.stacked_seeds,
+        stacked_epochs=args.stacked_epochs,
+        extra_env=extra_env,
+        attempt_timeout=args.attempt_timeout,
+        batch_client=batch,
+    )
 
     write_run_manifest(
         s3,
@@ -666,17 +652,7 @@ def main() -> None:
             sys.exit(1)
         return
 
-    print(
-        f"\nWaiting for {len(job_ids)} jobs (polling every {POLL_INTERVAL_SECONDS}s, "
-        f"timeout {wait_timeout}s)..."
-    )
-    statuses = wait_for_jobs(job_ids, timeout_seconds=wait_timeout, batch_client=batch)
-    failed = [p for p, (status, _) in statuses.items() if status == "FAILED"]
-    timed_out = [p for p, (status, _) in statuses.items() if status == "TIMED_OUT"]
-    if failed:
-        print(f"\nFailed positions: {failed}")
-    if timed_out:
-        print(f"\nTimed-out positions: {timed_out}")
+    succeeded = wait_for_positions(job_ids, wait_timeout, batch)
 
     # Collect whatever made it to S3 — per-cell checkpointing means a FAILED
     # position can still contribute completed cells, and missing cells show
@@ -689,7 +665,7 @@ def main() -> None:
     )
 
     print("\nAll done.")
-    if failed or timed_out or submit_failures or n_failed_cells:
+    if submit_failures or len(succeeded) != len(spec.positions) or n_failed_cells:
         sys.exit(1)
 
 

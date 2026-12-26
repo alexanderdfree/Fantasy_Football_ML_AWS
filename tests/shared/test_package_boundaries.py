@@ -43,7 +43,7 @@ def test_separated_packages_do_not_import_execution_or_transport_layers():
                 )
                 for module in modules:
                     if module.startswith("src."):
-                        assert module.startswith(f"src.{package}."), (
+                        assert module == f"src.{package}" or module.startswith(f"src.{package}."), (
                             f"{path}: forbidden dependency {module}"
                         )
 

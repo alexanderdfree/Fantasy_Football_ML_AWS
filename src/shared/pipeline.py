@@ -6,6 +6,7 @@ position-specific callables and hyperparameters.
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 
 import matplotlib
@@ -25,7 +26,8 @@ from src.config import (
     TRAIN_SEASONS,
     VAL_SEASONS,
 )
-from src.data.split import expanding_window_folds
+from src.data.split import expanding_window_folds, read_split, read_splits
+from src.evaluation.metrics import CANONICAL_PRED_COLUMNS
 from src.features.engineer import (
     OPP_ATTN_PER_GAME_BUILDERS,
     build_game_history_arrays,
@@ -53,8 +55,6 @@ from src.shared.feature_build import (
     scale_and_clip,
 )
 from src.shared.models import (
-    ElasticNetModel,
-    ElasticNetMultiTarget,
     LightGBMMultiTarget,
     RidgeModel,
     RidgeMultiTarget,
@@ -93,18 +93,6 @@ from src.training.context import (
 )
 from src.training.contracts import PreparedDataset, training_result
 from src.training.effects import save_artifacts, save_figures
-
-
-def _read_split(path: str) -> pd.DataFrame:
-    """Read a split parquet, dropping playoff rows.
-
-    Fantasy leagues end with the regular season, and the schedule lookup used
-    for Vegas/weather features only covers REG games.
-    """
-    df = pd.read_parquet(path)
-    if "season_type" in df.columns:
-        df = df[df["season_type"] == "REG"].copy()
-    return df
 
 
 def _resolve_nn_log_every(cfg):
@@ -530,105 +518,6 @@ def _tune_ridge_alphas_cv(
     return best_alphas
 
 
-# ---------------------------------------------------------------------------
-# ElasticNet hyperparameter tuning helpers
-#
-# Parallel to Ridge's single-alpha-per-target tuning. ElasticNet adds a
-# second axis (l1_ratio) for L1/L2 mixing. The search is nested — for each
-# l1_ratio we run the same coarse-then-fine alpha routine Ridge uses, and
-# pick the (l1_ratio, alpha) pair at the joint minimum. No PCA branch: L1
-# on a rotated basis doesn't zero original features, which defeats the
-# purpose of choosing ElasticNet over Ridge in the first place.
-# ---------------------------------------------------------------------------
-
-
-def _eval_enet_cv(X, y, folds, alpha, l1_ratio):
-    """Evaluate a single ElasticNet (alpha, l1_ratio) across CV folds.
-
-    Returns mean post-clip MAE, matching Ridge's ``_eval_alpha_cv`` so the
-    two linear baselines are tuned on the same objective.
-    """
-    maes = []
-    for train_idx, val_idx in folds:
-        model = ElasticNetModel(alpha=alpha, l1_ratio=l1_ratio)
-        model.fit(X[train_idx], y[train_idx])
-        # Unconditional >=0 clamp — safe because all targets are non-negative raw
-        # stats; see _ridge_cv_mae for the precondition (#351 F13).
-        preds = np.maximum(model.predict(X[val_idx]), 0)
-        maes.append(np.mean(np.abs(preds - y[val_idx])))
-    return np.mean(maes)
-
-
-def _tune_enet_cv(
-    X_train,
-    y_train_dict,
-    split_values,
-    targets,
-    alpha_grids,
-    l1_ratios,
-    n_cv_folds=4,
-    refine_points=5,
-    n_jobs=-1,
-):
-    """Per-target ElasticNet tuning over (alpha, l1_ratio).
-
-    For each target, for each l1_ratio candidate, runs Ridge's two-pass
-    coarse/fine alpha search. The best (alpha, l1_ratio) pair is the joint
-    minimum across all passes. Per-ratio alpha refinement is independent —
-    optimal alpha scales with l1_ratio because L1 and L2 penalize differently.
-
-    Returns ``dict[target, {"alpha": float, "l1_ratio": float}]``.
-    """
-    folds = _build_expanding_cv_folds(split_values, n_cv_folds)
-    best = {}
-
-    for target in targets:
-        y = y_train_dict[target]
-        grid = list(alpha_grids[target])
-        best_mae = float("inf")
-        best_alpha = grid[0]
-        best_l1_ratio = l1_ratios[0]
-
-        for l1_ratio in l1_ratios:
-            # --- Pass 1: coarse alpha search at this l1_ratio ---
-            coarse_maes = Parallel(n_jobs=n_jobs, prefer="threads")(
-                delayed(_eval_enet_cv)(X_train, y, folds, alpha, l1_ratio) for alpha in grid
-            )
-            idx = int(np.argmin(coarse_maes))
-            mae = float(coarse_maes[idx])
-            alpha_here = grid[idx]
-
-            # --- Pass 2: fine refinement around the coarse winner ---
-            if refine_points > 0 and len(grid) >= 2:
-                log_step = np.log10(grid[1]) - np.log10(grid[0])
-                center = np.log10(alpha_here)
-                fine_grid = list(np.logspace(center - log_step, center + log_step, refine_points))
-                fine_maes = Parallel(n_jobs=n_jobs, prefer="threads")(
-                    delayed(_eval_enet_cv)(X_train, y, folds, alpha, l1_ratio)
-                    for alpha in fine_grid
-                )
-                fine_idx = int(np.argmin(fine_maes))
-                if fine_maes[fine_idx] < mae:
-                    mae = float(fine_maes[fine_idx])
-                    alpha_here = fine_grid[fine_idx]
-
-            if mae < best_mae:
-                best_mae = mae
-                best_alpha = alpha_here
-                best_l1_ratio = l1_ratio
-
-        best[target] = {
-            "alpha": round(float(best_alpha), 6),
-            "l1_ratio": round(float(best_l1_ratio), 4),
-        }
-        print(
-            f"  {target}: best alpha={best[target]['alpha']:.4f}, "
-            f"l1_ratio={best[target]['l1_ratio']:.2f} (CV MAE={best_mae:.3f})"
-        )
-
-    return best
-
-
 def _scheduler_value(cfg: dict, key: str, scheduler_prefix: str):
     """Return a scheduler value, preferring an optional prefixed override."""
     if scheduler_prefix:
@@ -758,7 +647,7 @@ def _prepare_position_data_uncached(position, cfg, train_df, val_df, test_df=Non
     )
 
 
-def _prepare_position_data(position, cfg, train_df, val_df, test_df=None):
+def _prepare_position_data(position, cfg, train_df, val_df, test_df=None) -> PreparedDataset:
     """Cached wrapper around ``_prepare_position_data_uncached``.
 
     The cache key is content-hashed on (position, train_df, val_df, test_df,
@@ -787,20 +676,6 @@ def _prepare_position_data(position, cfg, train_df, val_df, test_df=None):
     )
 
 
-def _prepare_train_val(position, cfg, train_df, val_df):
-    """Train+val variant — same prep as _prepare_position_data without test."""
-    (X_train, X_val, _, y_train_dict, y_val_dict, _, pos_train, pos_val, _, feature_cols) = (
-        _prepare_position_data(
-            position,
-            cfg,
-            train_df,
-            val_df,
-            test_df=None,
-        )
-    )
-    return X_train, X_val, y_train_dict, y_val_dict, pos_train, pos_val, feature_cols
-
-
 @runner_context
 def build_train_matrix(
     position: str, cfg: dict, *, context=None
@@ -809,7 +684,7 @@ def build_train_matrix(
 
     Entry point for diagnostics that need the exact ``X_train`` the pipeline
     sees (SHAP, permutation importance, ablation scripts). Delegates to
-    ``_prepare_train_val`` so there's no parallel feature-building logic to
+    ``_prepare_position_data`` so there's no parallel feature-building logic to
     drift — diagnostic scripts that inline their own pipeline setup miss
     target renames and silently use stale data prep.
 
@@ -818,12 +693,10 @@ def build_train_matrix(
     single-purpose.
     """
     split_dir = current_context().splits_dir if current_context() is not None else SPLITS_DIR
-    train_df = _read_split(f"{split_dir}/train.parquet")
-    val_df = _read_split(f"{split_dir}/val.parquet")
-    X_train, _, y_train_dict, _, _, _, feature_cols = _prepare_train_val(
-        position, cfg, train_df, val_df
-    )
-    return X_train, y_train_dict, feature_cols
+    train_df = read_split(f"{split_dir}/train.parquet")
+    val_df = read_split(f"{split_dir}/val.parquet")
+    prepared = _prepare_position_data(position, cfg, train_df, val_df)
+    return prepared.X_train, prepared.y_train, list(prepared.feature_columns)
 
 
 def _train_nn(
@@ -1202,7 +1075,7 @@ def _attn_saved_static_cols(cfg, attn_feature_cols):
     Reusing ``attn_feature_cols`` unconditionally would over-report
     ``n_features`` for the flat path and trip ``assert_scaler_matches`` at
     serving load (serving computes the filtered list before enforcing the
-    scaler/checkpoint hashes — src/serving/core.py).
+    scaler/checkpoint hashes — src/prediction/historical.py).
     """
     if cfg.get("attn_static_from_df", False):
         return attn_feature_cols
@@ -1425,10 +1298,10 @@ def _train_attention_holdout(
             # The raw weekly cache is written unfiltered (src/data/loader.py
             # ``_fetch_weekly``), so it carries postseason rows. Every other
             # signal in this pipeline is REG-only — the "defense" branch below
-            # concats the already-``_read_split``-filtered frames. Drop playoff
+            # concats the already-``read_split``-filtered frames. Drop playoff
             # rows here too so DST's opp-offense per-game aggregates align with
             # the rest of the REG-only worldview instead of mixing in playoff
-            # games (#424). Guarded like ``_read_split`` for frames/tests that
+            # games (#424). Guarded like ``read_split`` for frames/tests that
             # lack the column.
             if "season_type" in opp_source_df.columns:
                 opp_source_df = opp_source_df[opp_source_df["season_type"] == "REG"].copy()
@@ -1542,7 +1415,7 @@ def _train_lightgbm(
     model = _build_lgbm(targets, cfg, seed, n_jobs)
     model.fit(X_train, y_train_dict, X_val, y_val_dict, feature_names=feature_cols)
 
-    # Mirror the NN/Ridge/ElasticNet paths: honor the position's per-head
+    # Mirror the NN/Ridge paths: honor the position's per-head
     # non-negative set so LGBM heads clamp like every other model instead of
     # leaking negative raw-stat predictions into fantasy-point aggregation.
     # ``None`` (a position that never set the knob) preserves the prior
@@ -1596,38 +1469,6 @@ def _train_tabpfn(
     model = _build_tabpfn(targets, cfg, seed)
     model.fit(X_train, y_train_dict, feature_names=feature_cols)
     test_preds = model.predict(X_test, non_negative_targets=cfg.get("nn_non_negative_targets"))
-    metrics = compute_target_metrics(y_test_dict, test_preds, targets)
-    return model, test_preds, metrics
-
-
-def _train_elasticnet(
-    X_train,
-    X_test,
-    y_train_dict,
-    y_test_dict,
-    cfg,
-    targets,
-    best_hparams,
-):
-    """Train an ElasticNet multi-target model.
-
-    ``best_hparams`` is the dict returned by ``_tune_enet_cv`` — per-target
-    ``{"alpha": ..., "l1_ratio": ...}``. Two-stage / classification heads fall
-    through to their existing domain-specific classes; only vanilla targets
-    use ElasticNet. Returns ``(model, test_preds, metrics)``.
-    """
-    alphas = {t: best_hparams[t]["alpha"] for t in best_hparams}
-    l1_ratios = {t: best_hparams[t]["l1_ratio"] for t in best_hparams}
-    model = ElasticNetMultiTarget(
-        target_names=targets,
-        alpha=alphas,
-        l1_ratio=l1_ratios,
-        two_stage_targets=cfg.get("two_stage_targets", {}),
-        classification_targets=cfg.get("classification_targets", {}),
-        non_negative_targets=cfg.get("nn_non_negative_targets"),
-    )
-    model.fit(X_train, y_train_dict)
-    test_preds = model.predict(X_test)
     metrics = compute_target_metrics(y_test_dict, test_preds, targets)
     return model, test_preds, metrics
 
@@ -1706,15 +1547,6 @@ def _reporting_scored(report_frame, position):
     return scored
 
 
-def _reporting_ranking(report_frame, position, pred_col):
-    """Top-K hit rate and Spearman on the reporting basis; unavailable truth never scores."""
-    return compute_ranking_metrics(
-        _reporting_scored(report_frame, position),
-        pred_col=pred_col,
-        true_col="actual_projected_total",
-    )
-
-
 def _reporting_baseline(report_frame):
     """Season-average predictions and errors on the same projected components."""
     truth = report_frame["actual_projected_total"].to_numpy(dtype=float)
@@ -1737,6 +1569,91 @@ def _reporting_cohorts(position, report_frame, *, prior_frames):
         cohort["evaluation_rows_total"] = int(len(regular))
         cohort["actual_rows_unavailable"] = int((~available).sum())
     return cohorts
+
+
+def _report_predictions(
+    position, cfg, frame, outputs, baseline_preds, baseline_metrics, *, cv=False, phase_seconds=None
+):
+    """Evaluate the fitted families once on the common reporting basis.
+
+    Split jobs and tuning can omit the base NN or Ridge. They still need
+    per-family rankings for merged benchmark rows, but skip the full backtest.
+    """
+    targets = cfg["targets"]
+    predictions = {key: preds for key, (preds, _) in outputs.items() if preds is not None}
+    full = "ridge" in predictions and "nn" in predictions
+    result = {
+        "test_df": frame,
+        "per_target_preds": predictions,
+    }
+    for family, (_, scores) in outputs.items():
+        if scores is not None or family in ("ridge", "nn"):
+            result[f"{family}_metrics"] = scores
+
+    aggregate = cfg.get("aggregate_fn")
+    if aggregate is None:
+        if not full:
+            # Reduced fixtures without a scoring function cannot rank players.
+            return result
+        raise ValueError("Pipeline config is missing 'aggregate_fn'; raw stats cannot be summed")
+
+    if full:
+        labels = {
+            "ridge": "Ridge (per-target CV alphas)" if cv else "Ridge Multi-Target",
+            "nn": "Multi-Head NN",
+            "attn_nn": "Attention NN",
+            "lgbm": "LightGBM",
+            "tabpfn": "TabPFN",
+        }
+        comparison = {"Season Average Baseline": baseline_metrics}
+        for family in predictions:
+            comparison[f"{position} {labels[family]}"] = result[f"{family}_metrics"]
+        print_comparison_table(comparison, position=position, target_names=targets)
+
+        frame["pred_ridge_total"] = aggregate(predictions["ridge"])
+        frame["pred_nn_total"] = aggregate(predictions["nn"])
+        frame["pred_baseline"] = baseline_preds
+        if not cv or position == "DST":
+            for target in targets:
+                frame[f"pred_ridge_{target}"] = predictions["ridge"][target]
+                frame[f"pred_nn_{target}"] = predictions["nn"][target]
+
+    for family, preds in predictions.items():
+        if full and family in ("ridge", "nn"):
+            continue
+        frame[f"pred_{family}_total"] = aggregate(preds)
+        # DST comparison scoring reconstructs its total from individual heads.
+        if full or position == "DST":
+            for target in targets:
+                frame[f"pred_{family}_{target}"] = preds[target]
+
+    scored = _reporting_scored(frame, position)
+    # Limit the backtest to models fitted here, even for injected input frames
+    # that already contain prediction columns from another experiment.
+    columns = {f"pred_{family}_total": family for family in predictions}
+    backtest_columns = {"Season Avg": "pred_baseline"}
+    for label, column in CANONICAL_PRED_COLUMNS.items():
+        if column not in columns:
+            continue
+        backtest_columns[label] = column
+        ranking = compute_ranking_metrics(
+            scored, pred_col=column, true_col="actual_projected_total"
+        )
+        result[f"{columns[column]}_ranking"] = ranking
+        print(f"{label} Top-12 Hit Rate: {ranking['season_avg_hit_rate']:.3f}")
+
+    if full:
+        print("\n=== Weekly Backtest ===")
+        with timed("backtest", store=phase_seconds) if phase_seconds is not None else nullcontext():
+            sim_results = run_weekly_simulation(
+                scored,
+                pred_columns=backtest_columns,
+                true_col="actual_projected_total",
+            )
+            for model_name, summary in sim_results["season_summary"].items():
+                print(f"  {model_name}: MAE={summary['mae']:.3f}, R2={summary['r2']:.3f}")
+            result["sim_results"] = sim_results
+    return result
 
 
 @training_entrypoint
@@ -1794,7 +1711,7 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
     # by split identity and the same recipe/side-input identity as the feature
     # cache. Disk-read path only: caller-passed frames are
     # caller-owned (K/DST rebuild their own; the feature-cache LRU covers
-    # their prepared tuple).
+    # the prepared dataset).
     memo = None if feature_cache._disabled() else trial_memo(cfg)
     prepared = None
     frames_from_disk = train_df is None
@@ -1816,9 +1733,7 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
             print(f"  [trial_memo] reusing prepared {position} data")
     if train_df is None:
         print("Loading general splits from disk...")
-        train_df = _read_split(f"{splits_dir}/train.parquet")
-        val_df = _read_split(f"{splits_dir}/val.parquet")
-        test_df = _read_split(f"{splits_dir}/test.parquet")
+        train_df, val_df, test_df = read_splits(splits_dir)
 
     # --- Prepare position data ---
     print(f"Preparing {pos} data...")
@@ -1837,29 +1752,18 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
                     "frames": (train_df, val_df, test_df),
                     "prepared": prepared,
                 }
-        (
-            X_train,
-            X_val,
-            X_test,
-            y_train_dict,
-            y_val_dict,
-            y_test_dict,
-            pos_train,
-            pos_val,
-            pos_test,
-            feature_cols,
-        ) = prepared
+        feature_cols = list(prepared.feature_columns)
 
-    print(f"  Feature matrix shape: {X_train.shape}")
+    print(f"  Feature matrix shape: {prepared.X_train.shape}")
 
     # --- Baseline ---
     print(f"\n=== {pos} Baseline ===")
-    report_test = _reporting_frame(pos_test, cfg, y_test_dict, position=pos)
+    report_test = _reporting_frame(prepared.test, cfg, prepared.y_test, position=pos)
     baseline_preds, baseline_metrics = _reporting_baseline(report_test)
     print(f"  Season Avg Baseline MAE: {baseline_metrics['total']['mae']:.3f}")
 
     # --- Trained-model branches (CPU and GPU run concurrently) ---
-    # Ridge / ElasticNet / LightGBM are CPU-bound (BLAS, scikit-learn, LightGBM's
+    # Ridge and LightGBM are CPU-bound (BLAS, scikit-learn, LightGBM's
     # C++ trainer — all release the GIL); base NN and Attention NN are GPU-bound
     # (PyTorch CUDA kernels release the GIL too). Their outputs are independent
     # and only meet at the ``comparison`` dict below, so we overlap the two
@@ -1887,9 +1791,9 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
             with lease_cores("ridge_cv") as _nj, timed("ridge_tune", store=phase_seconds):
                 best_alphas = (
                     _tune_ridge_alphas_cv(
-                        X_train,
-                        y_train_dict,
-                        pos_train[cv_col].values,
+                        prepared.X_train,
+                        prepared.y_train,
+                        prepared.train[cv_col].values,
                         targets=ridge_tune_targets,
                         alpha_grids=ridge_tune_grids,
                         n_cv_folds=cfg.get("ridge_cv_folds", 4),
@@ -1918,56 +1822,10 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
                     pca_n_components=pca_n,
                     non_negative_targets=ridge_non_neg,
                 )
-                ridge_model.fit(X_train, y_train_dict)
+                ridge_model.fit(prepared.X_train, prepared.y_train)
                 ridge_model.selection_info = ridge_selection or None
-                ridge_test_preds = ridge_model.predict(X_test)
-                ridge_metrics = compute_target_metrics(y_test_dict, ridge_test_preds, targets)
-
-        # --- ElasticNet (optional parallel linear baseline with L1+L2) ---
-        enet_model = None
-        enet_test_preds = None
-        enet_metrics = None
-        if cfg.get("train_elasticnet", False):
-            print(f"\n=== {pos} ElasticNet Multi-Target (CV alpha + l1_ratio) ===")
-            # ElasticNet shares the ridge alpha grid — no position currently
-            # declares a separate ``enet_alpha_grids`` (the field isn't on
-            # ``PositionConfig``). The previous silent fallback masked typos in
-            # any future grid override; require the ridge grid explicitly.
-            enet_tune_grids = {t: cfg["ridge_alpha_grids"][t] for t in ridge_tune_targets}
-            enet_l1_ratios = cfg.get("enet_l1_ratios", [0.3, 0.5, 0.7])
-            with lease_cores("enet_cv") as _nj, timed("elasticnet_tune", store=phase_seconds):
-                enet_best = (
-                    _tune_enet_cv(
-                        X_train,
-                        y_train_dict,
-                        pos_train[cv_col].values,
-                        targets=ridge_tune_targets,
-                        alpha_grids=enet_tune_grids,
-                        l1_ratios=enet_l1_ratios,
-                        n_cv_folds=cfg.get("ridge_cv_folds", 4),
-                        refine_points=cfg.get("ridge_refine_points", 5),
-                        n_jobs=_nj,
-                    )
-                    if ridge_tune_targets
-                    else {}
-                )
-            with timed("elasticnet_fit", store=phase_seconds):
-                enet_model, enet_test_preds, enet_metrics = _train_elasticnet(
-                    X_train,
-                    X_test,
-                    y_train_dict,
-                    y_test_dict,
-                    cfg,
-                    targets,
-                    enet_best,
-                )
-            non_converged = [
-                t for t, info in enet_model.convergence_report().items() if not info["converged"]
-            ]
-            if non_converged:
-                # Surface silent non-convergence — CV-optimal coefficients lose
-                # meaning if the solver didn't actually reach tol.
-                print(f"  WARNING: ElasticNet did not converge for: {non_converged}")
+                ridge_test_preds = ridge_model.predict(prepared.X_test)
+                ridge_metrics = compute_target_metrics(prepared.y_test, ridge_test_preds, targets)
 
         # --- LightGBM Multi-Target (conditional) ---
         lgbm_test_preds = None
@@ -1977,12 +1835,12 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
             print(f"\n=== {pos} LightGBM Multi-Target ===")
             with lease_cores("lgbm", default=None) as _nj, timed("lgbm_train", store=phase_seconds):
                 lgbm_model, lgbm_test_preds, lgbm_metrics = _train_lightgbm(
-                    X_train,
-                    X_val,
-                    X_test,
-                    y_train_dict,
-                    y_val_dict,
-                    y_test_dict,
+                    prepared.X_train,
+                    prepared.X_val,
+                    prepared.X_test,
+                    prepared.y_train,
+                    prepared.y_val,
+                    prepared.y_test,
                     cfg,
                     targets,
                     feature_cols,
@@ -1993,17 +1851,16 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
         # --- TabPFN Multi-Target (conditional; pretrained tabular transformer) ---
         tabpfn_test_preds = None
         tabpfn_metrics = None
-        tabpfn_model = None
         if cfg.get("train_tabpfn", False):
             print(f"\n=== {pos} TabPFN Multi-Target ===")
             with timed("tabpfn_train", store=phase_seconds):
-                tabpfn_model, tabpfn_test_preds, tabpfn_metrics = _train_tabpfn(
-                    X_train,
-                    X_val,
-                    X_test,
-                    y_train_dict,
-                    y_val_dict,
-                    y_test_dict,
+                _, tabpfn_test_preds, tabpfn_metrics = _train_tabpfn(
+                    prepared.X_train,
+                    prepared.X_val,
+                    prepared.X_test,
+                    prepared.y_train,
+                    prepared.y_val,
+                    prepared.y_test,
                     cfg,
                     targets,
                     feature_cols,
@@ -2014,13 +1871,9 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
             "ridge_model": ridge_model,
             "ridge_test_preds": ridge_test_preds,
             "ridge_metrics": ridge_metrics,
-            "enet_model": enet_model,
-            "enet_test_preds": enet_test_preds,
-            "enet_metrics": enet_metrics,
             "lgbm_model": lgbm_model,
             "lgbm_test_preds": lgbm_test_preds,
             "lgbm_metrics": lgbm_metrics,
-            "tabpfn_model": tabpfn_model,
             "tabpfn_test_preds": tabpfn_test_preds,
             "tabpfn_metrics": tabpfn_metrics,
         }
@@ -2036,12 +1889,12 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
             print(f"\n=== {pos} Multi-Head Neural Net ===")
             with timed("nn_train", store=phase_seconds):
                 model, nn_scaler, nn_test_preds, nn_metrics, history = _train_nn(
-                    X_train,
-                    X_val,
-                    X_test,
-                    y_train_dict,
-                    y_val_dict,
-                    y_test_dict,
+                    prepared.X_train,
+                    prepared.X_val,
+                    prepared.X_test,
+                    prepared.y_train,
+                    prepared.y_val,
+                    prepared.y_test,
                     cfg,
                     targets,
                     seed,
@@ -2070,15 +1923,15 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
                     cfg,
                     targets,
                     seed,
-                    X_train,
-                    X_val,
-                    X_test,
-                    y_train_dict,
-                    y_val_dict,
-                    y_test_dict,
-                    pos_train,
-                    pos_val,
-                    pos_test,
+                    prepared.X_train,
+                    prepared.X_val,
+                    prepared.X_test,
+                    prepared.y_train,
+                    prepared.y_val,
+                    prepared.y_test,
+                    prepared.train,
+                    prepared.val,
+                    prepared.test,
                     feature_cols,
                     opp_source_frames=(train_df, val_df, test_df),
                 )
@@ -2108,14 +1961,9 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
     ridge_model = cpu_results["ridge_model"]
     ridge_test_preds = cpu_results["ridge_test_preds"]
     ridge_metrics = cpu_results["ridge_metrics"]
-    enet_model = cpu_results["enet_model"]
-    enet_test_preds = cpu_results["enet_test_preds"]
-    enet_metrics = cpu_results["enet_metrics"]
     lgbm_model = cpu_results["lgbm_model"]
     lgbm_test_preds = cpu_results["lgbm_test_preds"]
     lgbm_metrics = cpu_results["lgbm_metrics"]
-    # tabpfn_model intentionally not unpacked — the pilot reads only the metrics /
-    # preds and skips persisting the (large, train-set-carrying) TabPFN artifact.
     tabpfn_test_preds = cpu_results["tabpfn_test_preds"]
     tabpfn_metrics = cpu_results["tabpfn_metrics"]
     model = gpu_results["model"]
@@ -2130,227 +1978,60 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
     attn_history = gpu_results["attn_history"]
     attn_feature_cols = gpu_results["attn_feature_cols"]
 
-    # Tuning / split-branch short-circuit: Ridge or base NN may be skipped.
-    # Everything below — comparison table, prediction attachment, ranking,
-    # backtest, full-artifact save, figures — requires both ridge_test_preds
-    # and nn_test_preds. Split Batch branch runs opt into saving the partial
-    # model artifacts they did train before returning the minimal result.
-    if ridge_test_preds is None or nn_test_preds is None:
-        bundle_ids = {}
-        artifact_branch = cfg.get("_artifact_branch")
-        if artifact_branch in {"cpu", "nn"}:
-            if artifact_branch == "cpu" and ridge_model is None:
-                raise RuntimeError("CPU split branch did not train Ridge artifacts")
-            if artifact_branch == "nn" and (model is None or nn_scaler is None):
-                raise RuntimeError("NN split branch did not train base NN artifacts")
-            with timed("save_artifacts", store=phase_seconds):
-                bundle_ids = context.emit_artifacts(
-                    lambda: save_artifacts(
-                        output_dir,
-                        pos,
-                        cfg,
-                        prepared,
-                        {
-                            "ridge": ridge_model,
-                            "nn": model,
-                            "attn_nn": attn_model,
-                            "lgbm": lgbm_model,
-                        },
-                        {"nn": nn_scaler, "attn_nn": attn_nn_scaler},
-                        _attn_saved_static_cols(cfg, attn_feature_cols)
-                        if attn_model is not None
-                        else (),
-                    )
-                )
-        result = {
-            "ridge_metrics": ridge_metrics,
-            "nn_metrics": nn_metrics,
-            "ridge_selection": getattr(ridge_model, "selection_info", None),
-            "lgbm_selection": getattr(lgbm_model, "selection_info", None),
-            "history": history,
-            "phase_seconds": phase_seconds,
-        }
-        if attn_nn_metrics is not None:
-            result["attn_nn_metrics"] = attn_nn_metrics
-            result["attn_history"] = attn_history
-        if enet_metrics is not None:
-            result["elasticnet_metrics"] = enet_metrics
-        if lgbm_metrics is not None:
-            result["lgbm_metrics"] = lgbm_metrics
-        if tabpfn_metrics is not None:
-            result["tabpfn_metrics"] = tabpfn_metrics
-        # Ranking metrics for the families this run DID train. The split Batch
-        # branches short-circuit here, and until this attach they returned no
-        # ``*_ranking`` at all — so from the 2026-06-11 BATCH_SPLIT_ACTIVE flip
-        # (ADR-0019) every merged benchmark_history row recorded a silent
-        # ``{model}_top12 = 0`` while MAE/R² stayed real. Guarded on
-        # ``aggregate_fn``: a reduced config without an aggregator (synthetic
-        # test configs) skips ranking and ``summarize_pipeline_result`` then
-        # surfaces top12 as null, not 0.
-        agg_fn = cfg.get("aggregate_fn")
-        ranked_test = report_test.copy()
-        if agg_fn is not None:
-            for ranking_key, pred_col, preds, label in (
-                ("ridge_ranking", "pred_ridge_total", ridge_test_preds, "Ridge"),
-                ("nn_ranking", "pred_nn_total", nn_test_preds, "NN"),
-                ("elasticnet_ranking", "pred_enet_total", enet_test_preds, "ElasticNet"),
-                ("attn_nn_ranking", "pred_attn_nn_total", attn_nn_test_preds, "Attention NN"),
-                ("lgbm_ranking", "pred_lgbm_total", lgbm_test_preds, "LightGBM"),
-                ("tabpfn_ranking", "pred_tabpfn_total", tabpfn_test_preds, "TabPFN"),
-            ):
-                if preds is None:
-                    continue
-                ranked_test[pred_col] = agg_fn(preds)
-                if pos == "DST":
-                    for target in targets:
-                        ranked_test[f"{pred_col[:-5]}{target}"] = preds[target]
-                ranking = _reporting_ranking(ranked_test, pos, pred_col)
-                result[ranking_key] = ranking
-                print(f"{label} Top-12 Hit Rate: {ranking['season_avg_hit_rate']:.3f}")
-        result["cohorts"] = _reporting_cohorts(pos, ranked_test, prior_frames=(pos_train, pos_val))
-        result["test_df"] = ranked_test
-        result["per_target_preds"] = {
-            family: predictions
-            for family, predictions in (
-                ("ridge", ridge_test_preds),
-                ("nn", nn_test_preds),
-                ("elasticnet", enet_test_preds),
-                ("attn_nn", attn_nn_test_preds),
-                ("lgbm", lgbm_test_preds),
-                ("tabpfn", tabpfn_test_preds),
-            )
-            if predictions is not None
-        }
-        return training_result(
-            result,
-            cfg,
-            prepared,
-            {"ridge": ridge_model, "nn": model, "attn_nn": attn_model, "lgbm": lgbm_model},
-            context,
-            bundle_ids,
-        )
-
-    # --- Comparison ---
-    comparison = {
-        "Season Average Baseline": baseline_metrics,
-        f"{pos} Ridge Multi-Target": ridge_metrics,
-        f"{pos} Multi-Head NN": nn_metrics,
-    }
-    if enet_metrics is not None:
-        comparison[f"{pos} ElasticNet"] = enet_metrics
+    models = {"ridge": ridge_model, "nn": model, "attn_nn": attn_model, "lgbm": lgbm_model}
+    result = _report_predictions(
+        pos,
+        cfg,
+        report_test,
+        {
+            "ridge": (ridge_test_preds, ridge_metrics),
+            "nn": (nn_test_preds, nn_metrics),
+            "attn_nn": (attn_nn_test_preds, attn_nn_metrics),
+            "lgbm": (lgbm_test_preds, lgbm_metrics),
+            "tabpfn": (tabpfn_test_preds, tabpfn_metrics),
+        },
+        baseline_preds,
+        baseline_metrics,
+        phase_seconds=phase_seconds,
+    )
+    result.update(
+        ridge_selection=getattr(ridge_model, "selection_info", None),
+        lgbm_selection=getattr(lgbm_model, "selection_info", None),
+        history=history,
+        phase_seconds=phase_seconds,
+    )
     if attn_nn_metrics is not None:
-        comparison[f"{pos} Attention NN"] = attn_nn_metrics
-    if lgbm_metrics is not None:
-        comparison[f"{pos} LightGBM"] = lgbm_metrics
-    if tabpfn_metrics is not None:
-        comparison[f"{pos} TabPFN"] = tabpfn_metrics
-    print_comparison_table(comparison, position=pos, target_names=targets)
+        # Optuna reads per-epoch validation losses from the attention history.
+        result["attn_history"] = attn_history
+    result["cohorts"] = _reporting_cohorts(
+        pos, report_test, prior_frames=(prepared.train, prepared.val)
+    )
 
-    # --- Attach predictions to test DataFrame ---
-    # Totals use ``cfg["aggregate_fn"]`` so ranking metrics compare like-for-like
-    # against the frontend's fantasy-point outputs; falls back to sum(heads) when
-    # no aggregator is registered. The fallback is wrong-sign for K (miss heads
-    # would add instead of subtract) and DST (yards_allowed would add as if
-    # positive); ``validate_pipeline_config`` (src/shared/position_pipeline.py)
-    # now rejects K/DST cfgs that omit ``aggregate_fn`` to surface the mistake
-    # at build time. See audit-318 (W.SHARED-PIPE finding 3).
-    agg = cfg.get("aggregate_fn")
-
-    def _total(preds):
-        if agg is None:
-            raise ValueError(
-                "Pipeline config is missing 'aggregate_fn'; a raw-stat sum is "
-                "wrong-sign for negative-weighted heads (fumbles/INTs, K, DST). "
-                "build_pipeline_config sets it for every position — fail loud "
-                "rather than report a silently-wrong total (#369 F18)."
+    full = "sim_results" in result
+    artifact_branch = cfg.get("_artifact_branch")
+    bundle_ids = {}
+    if full or artifact_branch in {"cpu", "nn"}:
+        if artifact_branch == "cpu" and ridge_model is None:
+            raise RuntimeError("CPU split branch did not train Ridge artifacts")
+        if artifact_branch == "nn" and (model is None or nn_scaler is None):
+            raise RuntimeError("NN split branch did not train base NN artifacts")
+        with timed("save_artifacts", store=phase_seconds):
+            bundle_ids = context.emit_artifacts(
+                lambda: save_artifacts(
+                    output_dir,
+                    pos,
+                    cfg,
+                    prepared,
+                    models,
+                    {"nn": nn_scaler, "attn_nn": attn_nn_scaler},
+                    _attn_saved_static_cols(cfg, attn_feature_cols)
+                    if attn_model is not None
+                    else (),
+                )
             )
-        return agg(preds)
+    if not full:
+        return training_result(result, cfg, prepared, models, context, bundle_ids)
 
-    pos_test = report_test.copy()
-    pos_test["pred_ridge_total"] = _total(ridge_test_preds)
-    pos_test["pred_nn_total"] = _total(nn_test_preds)
-    pos_test["pred_baseline"] = baseline_preds
-    for t in targets:
-        pos_test[f"pred_ridge_{t}"] = ridge_test_preds[t]
-        pos_test[f"pred_nn_{t}"] = nn_test_preds[t]
-
-    backtest_pred_columns = {
-        "Season Avg": "pred_baseline",
-        "Ridge": "pred_ridge_total",
-        "Neural Net": "pred_nn_total",
-    }
-
-    ridge_ranking = _reporting_ranking(pos_test, pos, "pred_ridge_total")
-    nn_ranking = _reporting_ranking(pos_test, pos, "pred_nn_total")
-    print(f"\nRidge Top-12 Hit Rate:    {ridge_ranking['season_avg_hit_rate']:.3f}")
-    print(f"NN Top-12 Hit Rate:       {nn_ranking['season_avg_hit_rate']:.3f}")
-
-    enet_ranking = None
-    if enet_test_preds is not None:
-        pos_test["pred_enet_total"] = _total(enet_test_preds)
-        for t in targets:
-            pos_test[f"pred_enet_{t}"] = enet_test_preds[t]
-        backtest_pred_columns["ElasticNet"] = "pred_enet_total"
-        enet_ranking = _reporting_ranking(pos_test, pos, "pred_enet_total")
-        print(f"ElasticNet Top-12 Hit Rate: {enet_ranking['season_avg_hit_rate']:.3f}")
-
-    attn_nn_ranking = None
-    if attn_nn_test_preds is not None:
-        pos_test["pred_attn_nn_total"] = _total(attn_nn_test_preds)
-        for t in targets:
-            pos_test[f"pred_attn_nn_{t}"] = attn_nn_test_preds[t]
-        backtest_pred_columns["Attention NN"] = "pred_attn_nn_total"
-        attn_nn_ranking = _reporting_ranking(pos_test, pos, "pred_attn_nn_total")
-        print(f"Attention NN Top-12 Hit Rate: {attn_nn_ranking['season_avg_hit_rate']:.3f}")
-
-    lgbm_ranking = None
-    if lgbm_test_preds is not None:
-        pos_test["pred_lgbm_total"] = _total(lgbm_test_preds)
-        for t in targets:
-            pos_test[f"pred_lgbm_{t}"] = lgbm_test_preds[t]
-        backtest_pred_columns["LightGBM"] = "pred_lgbm_total"
-        lgbm_ranking = _reporting_ranking(pos_test, pos, "pred_lgbm_total")
-        print(f"LightGBM Top-12 Hit Rate: {lgbm_ranking['season_avg_hit_rate']:.3f}")
-
-    tabpfn_ranking = None
-    if tabpfn_test_preds is not None:
-        pos_test["pred_tabpfn_total"] = _total(tabpfn_test_preds)
-        for t in targets:
-            pos_test[f"pred_tabpfn_{t}"] = tabpfn_test_preds[t]
-        backtest_pred_columns["TabPFN"] = "pred_tabpfn_total"
-        tabpfn_ranking = _reporting_ranking(pos_test, pos, "pred_tabpfn_total")
-        print(f"TabPFN Top-12 Hit Rate: {tabpfn_ranking['season_avg_hit_rate']:.3f}")
-
-    # --- Weekly backtest ---
-    print("\n=== Weekly Backtest ===")
-    with timed("backtest", store=phase_seconds):
-        sim_results = run_weekly_simulation(
-            _reporting_scored(pos_test, pos),
-            pred_columns=backtest_pred_columns,
-            true_col="actual_projected_total",
-        )
-        for model_name, summary in sim_results["season_summary"].items():
-            print(f"  {model_name}: MAE={summary['mae']:.3f}, R2={summary['r2']:.3f}")
-
-    models = {
-        "ridge": ridge_model,
-        "elasticnet": enet_model,
-        "nn": model,
-        "attn_nn": attn_model,
-        "lgbm": lgbm_model,
-    }
-    with timed("save_artifacts", store=phase_seconds):
-        bundle_ids = context.emit_artifacts(
-            lambda: save_artifacts(
-                output_dir,
-                pos,
-                cfg,
-                prepared,
-                models,
-                {"nn": nn_scaler, "attn_nn": attn_nn_scaler},
-                _attn_saved_static_cols(cfg, attn_feature_cols) if attn_model is not None else (),
-            )
-        )
     with timed("figures", store=phase_seconds):
         context.emit_report(
             lambda: save_figures(
@@ -2360,67 +2041,15 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
                 feature_cols,
                 models,
                 history,
-                sim_results,
-                y_test_dict,
+                result["sim_results"],
+                prepared.y_test,
                 nn_test_preds,
                 attn_history,
             )
         )
 
     print(f"\n{pos} pipeline complete. Outputs saved to {output_dir}/")
-    per_target_preds = {
-        "ridge": ridge_test_preds,
-        "nn": nn_test_preds,
-    }
-    if enet_test_preds is not None:
-        per_target_preds["elasticnet"] = enet_test_preds
-    if attn_nn_test_preds is not None:
-        per_target_preds["attn_nn"] = attn_nn_test_preds
-    if lgbm_test_preds is not None:
-        per_target_preds["lgbm"] = lgbm_test_preds
-    if tabpfn_test_preds is not None:
-        per_target_preds["tabpfn"] = tabpfn_test_preds
-
-    result = {
-        "ridge_metrics": ridge_metrics,
-        "nn_metrics": nn_metrics,
-        "ridge_selection": getattr(ridge_model, "selection_info", None),
-        "lgbm_selection": getattr(lgbm_model, "selection_info", None),
-        "ridge_ranking": ridge_ranking,
-        "nn_ranking": nn_ranking,
-        "history": history,
-        "sim_results": sim_results,
-        "test_df": pos_test,
-        "per_target_preds": per_target_preds,
-        "phase_seconds": phase_seconds,
-    }
-    if enet_metrics is not None:
-        result["elasticnet_metrics"] = enet_metrics
-        result["elasticnet_ranking"] = enet_ranking
-    if attn_nn_metrics is not None:
-        result["attn_nn_metrics"] = attn_nn_metrics
-        result["attn_nn_ranking"] = attn_nn_ranking
-        # Per-epoch attention training curves (dict of "val_loss" / "train_loss"
-        # / "val_mae_{t}" / "val_loss_{t}" lists). Exposed for src/tuning/
-        # tune_nn.py — the tuner uses min(history["val_loss"]) as the Optuna
-        # trial objective so the search optimizes against val, not the leakage-
-        # prone test metrics above.
-        result["attn_history"] = attn_history
-    if lgbm_metrics is not None:
-        result["lgbm_metrics"] = lgbm_metrics
-        result["lgbm_ranking"] = lgbm_ranking
-    if tabpfn_metrics is not None:
-        result["tabpfn_metrics"] = tabpfn_metrics
-        result["tabpfn_ranking"] = tabpfn_ranking
-    result["cohorts"] = _reporting_cohorts(pos, pos_test, prior_frames=(pos_train, pos_val))
-    return training_result(
-        result,
-        cfg,
-        prepared,
-        {"ridge": ridge_model, "nn": model, "attn_nn": attn_model, "lgbm": lgbm_model},
-        context,
-        bundle_ids,
-    )
+    return training_result(result, cfg, prepared, models, context, bundle_ids)
 
 
 @training_entrypoint
@@ -2449,11 +2078,11 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
     # --- Load data ---
     if full_df is None:
         print("Loading splits from disk and combining for CV...")
-        train_df = _read_split(f"{splits_dir}/train.parquet")
-        val_df = _read_split(f"{splits_dir}/val.parquet")
+        train_df = read_split(f"{splits_dir}/train.parquet")
+        val_df = read_split(f"{splits_dir}/val.parquet")
         full_df = pd.concat([train_df, val_df], ignore_index=True)
     if test_df is None:
-        test_df = _read_split(f"{splits_dir}/test.parquet")
+        test_df = read_split(f"{splits_dir}/test.parquet")
 
     # --- Generate CV folds ---
     print(f"\n{'=' * 60}")
@@ -2465,7 +2094,7 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
     print("\nTuning Ridge alphas on full training data...")
     alpha_train_df = full_df[full_df["season"].isin(TRAIN_SEASONS)].copy()
     alpha_val_df = full_df[full_df["season"].isin(VAL_SEASONS)].copy()
-    X_alpha, _, y_alpha_dict, _, pos_alpha, _, _ = _prepare_train_val(
+    alpha_data = _prepare_position_data(
         position,
         cfg,
         alpha_train_df,
@@ -2483,9 +2112,9 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
     ridge_selection = {}
     with lease_cores("ridge_cv") as _nj:
         best_alphas = _tune_ridge_alphas_cv(
-            X_alpha,
-            y_alpha_dict,
-            pos_alpha[cv_col].values,
+            alpha_data.X_train,
+            alpha_data.y_train,
+            alpha_data.train[cv_col].values,
             targets=cv_ridge_targets,
             alpha_grids=cv_ridge_grids,
             n_cv_folds=cfg.get("ridge_cv_folds", 4),
@@ -2505,14 +2134,8 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         print(f"\n--- Fold {fold_idx + 1} ---")
         seed_everything(seed)
 
-        X_train, X_val, y_train_dict, y_val_dict, pos_train, pos_val, feature_cols = (
-            _prepare_train_val(
-                position,
-                cfg,
-                fold_train_df,
-                fold_val_df,
-            )
-        )
+        fold = _prepare_position_data(position, cfg, fold_train_df, fold_val_df)
+        feature_cols = list(fold.feature_columns)
 
         ridge_fold = RidgeMultiTarget(
             target_names=targets,
@@ -2522,14 +2145,14 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             pca_n_components=cfg.get("ridge_pca_components"),
             non_negative_targets=cfg.get("nn_non_negative_targets"),
         )
-        ridge_fold.fit(X_train, y_train_dict)
-        ridge_val_preds = ridge_fold.predict(X_val)
-        fold_ridge_metrics.append(compute_target_metrics(y_val_dict, ridge_val_preds, targets))
+        ridge_fold.fit(fold.X_train, fold.y_train)
+        ridge_val_preds = ridge_fold.predict(fold.X_val)
+        fold_ridge_metrics.append(compute_target_metrics(fold.y_val, ridge_val_preds, targets))
 
         # NN training for this fold
         _, (X_train_s, X_val_s) = _scale_xs(
-            X_train,
-            X_val,
+            fold.X_train,
+            fold.X_val,
             cfg=cfg,
             feature_cols=feature_cols,
         )
@@ -2537,9 +2160,9 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         device = _nn_device()
         train_loader, val_loader = make_dataloaders(
             X_train_s,
-            y_train_dict,
+            fold.y_train,
             X_val_s,
-            y_val_dict,
+            fold.y_val,
             batch_size=cfg["nn_batch_size"],
             device=device,
         )
@@ -2559,7 +2182,7 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         )
 
         nn_val_preds = model.predict_numpy(X_val_s, device)
-        fold_nn_metrics.append(compute_target_metrics(y_val_dict, nn_val_preds, targets))
+        fold_nn_metrics.append(compute_target_metrics(fold.y_val, nn_val_preds, targets))
 
         # LightGBM for this fold
         if cfg.get("train_lightgbm", False):
@@ -2569,11 +2192,13 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             # (#479/#787).
             with lease_cores("lgbm", default=None) as _nj:
                 lgbm_fold = _build_lgbm(targets, cfg, seed, _nj)
-                lgbm_fold.fit(X_train, y_train_dict, X_val, y_val_dict, feature_names=feature_cols)
+                lgbm_fold.fit(
+                    fold.X_train, fold.y_train, fold.X_val, fold.y_val, feature_names=feature_cols
+                )
             lgbm_val_preds = lgbm_fold.predict(
-                X_val, non_negative_targets=cfg.get("nn_non_negative_targets")
+                fold.X_val, non_negative_targets=cfg.get("nn_non_negative_targets")
             )
-            fold_lgbm_metrics.append(compute_target_metrics(y_val_dict, lgbm_val_preds, targets))
+            fold_lgbm_metrics.append(compute_target_metrics(fold.y_val, lgbm_val_preds, targets))
 
     # --- Aggregate CV results ---
     print(f"\n{'=' * 60}")
@@ -2624,21 +2249,10 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
     final_val_df = full_df[full_df["season"].isin(final_val_seasons)].copy()
 
     prepared = _prepare_position_data(position, cfg, final_train_df, final_val_df, test_df)
-    (
-        X_train,
-        X_val,
-        X_test,
-        y_train_dict,
-        y_val_dict,
-        y_test_dict,
-        pos_train,
-        pos_val,
-        pos_test,
-        feature_cols,
-    ) = prepared
+    feature_cols = list(prepared.feature_columns)
 
     # Baseline
-    report_test = _reporting_frame(pos_test, cfg, y_test_dict, position=pos)
+    report_test = _reporting_frame(prepared.test, cfg, prepared.y_test, position=pos)
     baseline_preds, baseline_metrics = _reporting_baseline(report_test)
 
     # Ridge with per-target CV alphas tuned on full training data
@@ -2652,58 +2266,20 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         pca_n_components=cfg.get("ridge_pca_components"),
         non_negative_targets=cfg.get("nn_non_negative_targets"),
     )
-    ridge_model.fit(X_train, y_train_dict)
+    ridge_model.fit(prepared.X_train, prepared.y_train)
     ridge_model.selection_info = ridge_selection or None
-    ridge_test_preds = ridge_model.predict(X_test)
-    ridge_metrics = compute_target_metrics(y_test_dict, ridge_test_preds, targets)
-
-    # ElasticNet (optional parallel linear baseline with L1+L2) — mirrors
-    # run_pipeline so CV mode reports the same model when train_elasticnet=True.
-    enet_metrics = None
-    enet_test_preds = None
-    if cfg.get("train_elasticnet", False):
-        print(f"\n=== {pos} ElasticNet Multi-Target (Final Holdout) ===")
-        enet_tune_grids = {t: cfg["ridge_alpha_grids"][t] for t in cv_ridge_targets}
-        enet_l1_ratios = cfg.get("enet_l1_ratios", [0.3, 0.5, 0.7])
-        if cv_ridge_targets:
-            with lease_cores("enet_cv") as _nj:
-                enet_best = _tune_enet_cv(
-                    X_train,
-                    y_train_dict,
-                    pos_train[cv_col].values,
-                    targets=cv_ridge_targets,
-                    alpha_grids=enet_tune_grids,
-                    l1_ratios=enet_l1_ratios,
-                    n_cv_folds=cfg.get("ridge_cv_folds", 4),
-                    refine_points=cfg.get("ridge_refine_points", 5),
-                    n_jobs=_nj,
-                )
-        else:
-            enet_best = {}
-        enet_model, enet_test_preds, enet_metrics = _train_elasticnet(
-            X_train,
-            X_test,
-            y_train_dict,
-            y_test_dict,
-            cfg,
-            targets,
-            enet_best,
-        )
-        non_converged = [
-            t for t, info in enet_model.convergence_report().items() if not info["converged"]
-        ]
-        if non_converged:
-            print(f"  WARNING: ElasticNet did not converge for: {non_converged}")
+    ridge_test_preds = ridge_model.predict(prepared.X_test)
+    ridge_metrics = compute_target_metrics(prepared.y_test, ridge_test_preds, targets)
 
     # NN
     print(f"\n=== {pos} Multi-Head NN (Final Holdout) ===")
     model, nn_scaler, nn_test_preds, nn_metrics, history = _train_nn(
-        X_train,
-        X_val,
-        X_test,
-        y_train_dict,
-        y_val_dict,
-        y_test_dict,
+        prepared.X_train,
+        prepared.X_val,
+        prepared.X_test,
+        prepared.y_train,
+        prepared.y_val,
+        prepared.y_test,
         cfg,
         targets,
         seed,
@@ -2733,15 +2309,15 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             cfg,
             targets,
             seed,
-            X_train,
-            X_val,
-            X_test,
-            y_train_dict,
-            y_val_dict,
-            y_test_dict,
-            pos_train,
-            pos_val,
-            pos_test,
+            prepared.X_train,
+            prepared.X_val,
+            prepared.X_test,
+            prepared.y_train,
+            prepared.y_val,
+            prepared.y_test,
+            prepared.train,
+            prepared.val,
+            prepared.test,
             feature_cols,
             opp_source_frames=(final_train_df, final_val_df, test_df),
         )
@@ -2755,12 +2331,12 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         # Lease cores + thread n_jobs like the holdout path (#818/#819).
         with lease_cores("lgbm", default=None) as _nj:
             lgbm_model, lgbm_test_preds, lgbm_metrics = _train_lightgbm(
-                X_train,
-                X_val,
-                X_test,
-                y_train_dict,
-                y_val_dict,
-                y_test_dict,
+                prepared.X_train,
+                prepared.X_val,
+                prepared.X_test,
+                prepared.y_train,
+                prepared.y_val,
+                prepared.y_test,
                 cfg,
                 targets,
                 feature_cols,
@@ -2768,94 +2344,20 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
                 n_jobs=_nj,
             )
 
-    # Comparison
-    comparison = {
-        "Season Average Baseline": baseline_metrics,
-        f"{pos} Ridge (per-target CV alphas)": ridge_metrics,
-        f"{pos} Multi-Head NN": nn_metrics,
-    }
-    if enet_metrics is not None:
-        comparison[f"{pos} ElasticNet"] = enet_metrics
-    if attn_nn_metrics is not None:
-        comparison[f"{pos} Attention NN"] = attn_nn_metrics
-    if lgbm_metrics is not None:
-        comparison[f"{pos} LightGBM"] = lgbm_metrics
-    print_comparison_table(comparison, position=pos, target_names=targets)
-
-    # Ranking metrics (totals via aggregate_fn for fantasy-point-scale comparison)
-    agg = cfg.get("aggregate_fn")
-
-    def _total(preds):
-        if agg is None:
-            raise ValueError(
-                "Pipeline config is missing 'aggregate_fn'; a raw-stat sum is "
-                "wrong-sign for negative-weighted heads (fumbles/INTs, K, DST). "
-                "build_pipeline_config sets it for every position — fail loud "
-                "rather than report a silently-wrong total (#369 F18)."
-            )
-        return agg(preds)
-
-    pos_test = report_test.copy()
-    pos_test["pred_ridge_total"] = _total(ridge_test_preds)
-    pos_test["pred_nn_total"] = _total(nn_test_preds)
-    pos_test["pred_baseline"] = baseline_preds
-
-    if position == "DST":
-        for target in targets:
-            pos_test[f"pred_ridge_{target}"] = ridge_test_preds[target]
-            pos_test[f"pred_nn_{target}"] = nn_test_preds[target]
-
-    backtest_pred_columns = {
-        "Season Avg": "pred_baseline",
-        "Ridge": "pred_ridge_total",
-        "Neural Net": "pred_nn_total",
-    }
-
-    ridge_ranking = _reporting_ranking(pos_test, pos, "pred_ridge_total")
-    nn_ranking = _reporting_ranking(pos_test, pos, "pred_nn_total")
-    print(f"\nRidge Top-12 Hit Rate:    {ridge_ranking['season_avg_hit_rate']:.3f}")
-    print(f"NN Top-12 Hit Rate:       {nn_ranking['season_avg_hit_rate']:.3f}")
-
-    # ElasticNet + Attention NN rankings — mirror run_pipeline so CV mode reports
-    # their Top-12 hit rate (and backtests them) instead of silently dropping
-    # both (previously their test preds were discarded → attn_nn_top12 == 0).
-    enet_ranking = None
-    if enet_test_preds is not None:
-        pos_test["pred_enet_total"] = _total(enet_test_preds)
-        for t in targets:
-            pos_test[f"pred_enet_{t}"] = enet_test_preds[t]
-        backtest_pred_columns["ElasticNet"] = "pred_enet_total"
-        enet_ranking = _reporting_ranking(pos_test, pos, "pred_enet_total")
-        print(f"ElasticNet Top-12 Hit Rate: {enet_ranking['season_avg_hit_rate']:.3f}")
-
-    attn_nn_ranking = None
-    if attn_test_preds is not None:
-        pos_test["pred_attn_nn_total"] = _total(attn_test_preds)
-        for t in targets:
-            pos_test[f"pred_attn_nn_{t}"] = attn_test_preds[t]
-        backtest_pred_columns["Attention NN"] = "pred_attn_nn_total"
-        attn_nn_ranking = _reporting_ranking(pos_test, pos, "pred_attn_nn_total")
-        print(f"Attention NN Top-12 Hit Rate: {attn_nn_ranking['season_avg_hit_rate']:.3f}")
-
-    lgbm_ranking = None
-    if lgbm_test_preds is not None:
-        pos_test["pred_lgbm_total"] = _total(lgbm_test_preds)
-        for t in targets:
-            pos_test[f"pred_lgbm_{t}"] = lgbm_test_preds[t]
-        backtest_pred_columns["LightGBM"] = "pred_lgbm_total"
-        lgbm_ranking = _reporting_ranking(pos_test, pos, "pred_lgbm_total")
-        print(f"LightGBM Top-12 Hit Rate: {lgbm_ranking['season_avg_hit_rate']:.3f}")
-
-    # Weekly backtest
-    print("\n=== Weekly Backtest ===")
-    sim_results = run_weekly_simulation(
-        _reporting_scored(pos_test, pos),
-        pred_columns=backtest_pred_columns,
-        true_col="actual_projected_total",
+    result = _report_predictions(
+        pos,
+        cfg,
+        report_test,
+        {
+            "ridge": (ridge_test_preds, ridge_metrics),
+            "nn": (nn_test_preds, nn_metrics),
+            "attn_nn": (attn_test_preds, attn_nn_metrics),
+            "lgbm": (lgbm_test_preds, lgbm_metrics),
+        },
+        baseline_preds,
+        baseline_metrics,
+        cv=True,
     )
-    for model_name, summary in sim_results["season_summary"].items():
-        print(f"  {model_name}: MAE={summary['mae']:.3f}, R2={summary['r2']:.3f}")
-
     models = {"ridge": ridge_model, "nn": model, "attn_nn": attn_model, "lgbm": lgbm_model}
     bundle_ids = context.emit_artifacts(
         lambda: save_artifacts(
@@ -2876,53 +2378,20 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             feature_cols,
             models,
             history,
-            sim_results,
-            y_test_dict,
+            result["sim_results"],
+            prepared.y_test,
             nn_test_preds,
         )
     )
 
     print(f"\n{pos} CV pipeline complete. Outputs saved to {output_dir}/")
-    per_target_preds = {
-        "ridge": ridge_test_preds,
-        "nn": nn_test_preds,
-    }
-    if enet_test_preds is not None:
-        per_target_preds["elasticnet"] = enet_test_preds
-    if attn_test_preds is not None:
-        per_target_preds["attn_nn"] = attn_test_preds
-    if lgbm_test_preds is not None:
-        per_target_preds["lgbm"] = lgbm_test_preds
-
-    result = {
-        "cv_metrics": cv_metrics,
-        "best_cv_alphas": best_cv_alphas,
-        "ridge_selection": ridge_selection or None,
-        "ridge_metrics": ridge_metrics,
-        "nn_metrics": nn_metrics,
-        "ridge_ranking": ridge_ranking,
-        "nn_ranking": nn_ranking,
-        "history": history,
-        "sim_results": sim_results,
-        "test_df": pos_test,
-        "per_target_preds": per_target_preds,
-    }
-    if lgbm_metrics is not None:
-        result["lgbm_metrics"] = lgbm_metrics
-        result["lgbm_ranking"] = lgbm_ranking
-        result["lgbm_selection"] = lgbm_model.selection_info
-    if enet_metrics is not None:
-        result["elasticnet_metrics"] = enet_metrics
-        result["elasticnet_ranking"] = enet_ranking
-    if attn_nn_metrics is not None:
-        result["attn_nn_metrics"] = attn_nn_metrics
-        result["attn_nn_ranking"] = attn_nn_ranking
-    result["cohorts"] = _reporting_cohorts(pos, pos_test, prior_frames=(pos_train, pos_val))
-    return training_result(
-        result,
-        cfg,
-        prepared,
-        {"ridge": ridge_model, "nn": model, "attn_nn": attn_model, "lgbm": lgbm_model},
-        context,
-        bundle_ids,
+    result.update(
+        cv_metrics=cv_metrics,
+        best_cv_alphas=best_cv_alphas,
+        ridge_selection=ridge_selection or None,
+        history=history,
+        cohorts=_reporting_cohorts(pos, report_test, prior_frames=(prepared.train, prepared.val)),
     )
+    if lgbm_metrics is not None:
+        result["lgbm_selection"] = lgbm_model.selection_info
+    return training_result(result, cfg, prepared, models, context, bundle_ids)

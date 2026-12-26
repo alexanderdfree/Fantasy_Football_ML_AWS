@@ -50,6 +50,11 @@ isolated experiment inputs; no canonical data pointer is modified.
 
 ## Reproduction
 
+The recovery tool, launcher, experiment, reporter and tests are archived in
+[the #1588 checkout](https://github.com/owner/Fantasy_Football_ML_AWS/tree/8f88c8a1d129c04686c8adaf2f29993975c38b51).
+Use that checkout for the commands below. The input builder still requires the
+separate historical worker identified above.
+
 The archived object identities are in `archive/`; the verified retrieval receipt
 is `recovery.json`. Recover into a private directory:
 
@@ -71,7 +76,7 @@ s3://__S3_BUCKET__/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8
 
 The worker image is pinned to source `9f4dae30ca55d79985176ab7e7f767d2c592cc43`
 and digest `sha256:561642ef7fea9061a5d4a776ccf62504f8ad520405fc6c6911cea19eac95344e`.
-Use the current `src.tuning.launch_ab` launcher with
+Use the archived `src.tuning.launch_ab` launcher with
 `--spec src.tuning.ab_wr_pr1564 --positions WR --cuda-graph false`, the image pins,
 `FF_DATA_RELEASE` set to the corrected historical release, and container variables
 `FF_AMP_DTYPE=fp32`, `FF_COMPILE=0`, `FF_WR1564_INPUT_URI`, and

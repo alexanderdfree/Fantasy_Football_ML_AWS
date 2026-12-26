@@ -22,7 +22,6 @@ from src.orchestration.datasets import (
     read_json,
     require_id,
     select_dataset,
-    source_identity,
 )
 
 PROVENANCE_ENV = {
@@ -249,15 +248,8 @@ def main(argv=None) -> None:
         batch, args.code_sha, args.gpu_definition, args.cpu_definition
     )
     register_source(s3, args.bucket, args.model_prefix, code_sha, args.repo)
-    source_id = source_identity(args.repo, code_sha)
-    from src.scripts.wait_data_release import producer_hashes_at_revision
-
-    dataset_id = select_dataset(
-        s3,
-        args.bucket,
-        source_id,
-        timeout=args.timeout,
-        expected_hashes=producer_hashes_at_revision(code_sha, repo_root=args.repo),
+    source_id, dataset_id = select_dataset(
+        s3, args.bucket, revision=code_sha, repo=args.repo, timeout=args.timeout
     )
     plan_id, plan = create_plan(
         s3,

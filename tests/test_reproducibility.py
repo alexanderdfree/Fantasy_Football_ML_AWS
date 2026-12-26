@@ -31,9 +31,9 @@ import numpy as np
 import pytest
 import torch
 
+from src.shared.run_pipeline_factory import build_tiny_config
 from tests._pipeline_e2e_utils import (
     ALL_POSITIONS,
-    build_tiny_config,
     load_tiny_splits,
     run_pipeline_in_tmp,
 )

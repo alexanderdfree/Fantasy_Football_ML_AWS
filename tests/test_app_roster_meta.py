@@ -1,7 +1,7 @@
 """Age + rookie-status row enrichment (serving row-contract v7).
 
 Covers the three layers added for the Age / Rookies filters:
-- ``src.serving.roster_meta`` — parquet-backed (player, season) meta with the
+- ``src.data.roster_meta`` — parquet-backed (player, season) meta with the
   loader's stringified-column quirk and graceful degradation.
 - ``serialization._records_to_player_rows`` — ``age``/``is_rookie`` on every
   player row (int / bool / None at the JSON boundary).
@@ -14,8 +14,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import src.serving.roster_meta as roster_meta
-from src.serving.serialization import _records_to_player_rows
+import src.data.roster_meta as roster_meta
+from src.contracts.serialization import _records_to_player_rows
 
 pytestmark = pytest.mark.unit
 

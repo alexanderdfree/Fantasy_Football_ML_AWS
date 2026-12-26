@@ -275,13 +275,21 @@ def _mock_all_nfl_helpers(monkeypatch):
 
 @pytest.mark.unit
 def test_load_raw_data_fresh_fetch_old_seasons_only(tmp_path, monkeypatch):
-    """Happy path: old-style seasons (≤2024) → nfl.import_weekly_data only,
-    no 2025+ URL branch. All six caches get written."""
+    """A clean build captures provider responses inside the loader's worker threads."""
     import src.data.loader as loader
+    from src.data.providers.snapshot import capture_provider_sources, snapshot_source
 
     _mock_all_nfl_helpers(monkeypatch)
-
-    df = loader.load_raw_data([2022, 2023], cache_dir=str(tmp_path))
+    monkeypatch.setattr("src.config.CACHE_DIR", str(tmp_path))
+    provider = loader.nfl_source
+    monkeypatch.setattr(provider, "injuries", snapshot_source(provider.injuries))
+    captures = tmp_path / "provider_sources"
+    with capture_provider_sources(captures):
+        df = loader.load_raw_data([2022, 2023], cache_dir=str(tmp_path))
+    (captured,) = captures.glob("*.parquet")
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(captured), pd.read_parquet(tmp_path / "injuries_2022_2023.parquet")
+    )
     # Merge chain must end with these enrichment columns:
     assert "snap_pct" in df.columns
     assert "practice_status" in df.columns
@@ -291,8 +299,7 @@ def test_load_raw_data_fresh_fetch_old_seasons_only(tmp_path, monkeypatch):
     # downstream consumers (src/k/data.py::load_data,
     # src/shared/weather_features.py::_load_schedules) — not attached via
     # df.attrs, which doesn't survive to_parquet.
-    # Every parquet cache exists.
-    for name in ("weekly", "rosters", "schedules", "snap_counts", "injuries"):
+    for name in ("weekly", "rosters", "rosters_weekly", "schedules", "snap_counts", "injuries"):
         assert (tmp_path / f"{name}_2022_2023.parquet").exists()
     # Depth cache carries the _v2 version sentinel so a pre-#595 stale cache is
     # unreachable and the week-=1 realignment always reruns (#616).

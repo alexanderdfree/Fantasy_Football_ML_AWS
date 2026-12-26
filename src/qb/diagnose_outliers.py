@@ -30,14 +30,13 @@ import numpy as np
 import pandas as pd
 import torch
 
-from src.config import SPLITS_DIR
+from src.data.split import read_splits
 from src.qb.run_pipeline import CONFIG
 from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.feature_build import scale_and_clip
 from src.shared.models import RidgeMultiTarget
 from src.shared.pipeline import (
     _prepare_position_data,
-    _read_split,
     _train_nn,
     _tune_ridge_alphas_cv,
 )
@@ -78,13 +77,6 @@ TARGETS = [
 # ---------------------------------------------------------------------------
 
 
-def _load_splits():
-    train_df = _read_split(f"{SPLITS_DIR}/train.parquet")
-    val_df = _read_split(f"{SPLITS_DIR}/val.parquet")
-    test_df = _read_split(f"{SPLITS_DIR}/test.parquet")
-    return train_df, val_df, test_df
-
-
 def _train_models(seed=42):
     """Replicate the relevant portion of run_pipeline: Ridge + NN only.
 
@@ -97,28 +89,18 @@ def _train_models(seed=42):
     ``MultiTargetLoss``, so the IG attributions were against a *different*
     model than the one the user actually saw outlier predictions from.
     """
-    train_df, val_df, test_df = _load_splits()
+    train_df, val_df, test_df = read_splits()
 
-    (
-        X_train,
-        X_val,
-        X_test,
-        y_train_dict,
-        y_val_dict,
-        y_test_dict,
-        pos_train,
-        pos_val,
-        pos_test,
-        feature_cols,
-    ) = _prepare_position_data("QB", CONFIG, train_df, val_df, test_df)
+    prepared = _prepare_position_data("QB", CONFIG, train_df, val_df, test_df)
+    feature_cols = list(prepared.feature_columns)
 
     # --- Ridge ---
     cfg = CONFIG
     targets = cfg["targets"]
     best_alphas = _tune_ridge_alphas_cv(
-        X_train,
-        y_train_dict,
-        pos_train["season"].values,
+        prepared.X_train,
+        prepared.y_train,
+        prepared.train["season"].values,
         targets=targets,
         alpha_grids={t: cfg["ridge_alpha_grids"][t] for t in targets},
         n_cv_folds=cfg.get("ridge_cv_folds", 4),
@@ -128,17 +110,17 @@ def _train_models(seed=42):
     )
     print(f"Ridge alphas: {best_alphas}")
     ridge_model = RidgeMultiTarget(target_names=targets, alpha=best_alphas)
-    ridge_model.fit(X_train, y_train_dict)
-    ridge_preds = ridge_model.predict(X_test)
+    ridge_model.fit(prepared.X_train, prepared.y_train)
+    ridge_preds = ridge_model.predict(prepared.X_test)
 
     # --- NN (delegated to the shared training routine) ---
     nn_model, nn_scaler, nn_preds, _nn_metrics, _history = _train_nn(
-        X_train,
-        X_val,
-        X_test,
-        y_train_dict,
-        y_val_dict,
-        y_test_dict,
+        prepared.X_train,
+        prepared.X_val,
+        prepared.X_test,
+        prepared.y_train,
+        prepared.y_val,
+        prepared.y_test,
         cfg,
         targets,
         seed,
@@ -147,18 +129,18 @@ def _train_models(seed=42):
     # The IG step backprops through ``nn_model``; pull its device once so
     # downstream tensors land on the right one without a second lookup.
     device = next(nn_model.parameters()).device
-    X_test_s = scale_and_clip(nn_scaler, X_test)
+    X_test_s = scale_and_clip(nn_scaler, prepared.X_test)
 
     return {
         "feature_cols": feature_cols,
         "targets": targets,
-        "pos_train": pos_train,
-        "pos_val": pos_val,
-        "pos_test": pos_test,
+        "pos_train": prepared.train,
+        "pos_val": prepared.val,
+        "pos_test": prepared.test,
         "raw_train": train_df,
         "raw_val": val_df,
         "raw_test": test_df,
-        "X_test": X_test,
+        "X_test": prepared.X_test,
         "X_test_s": X_test_s,
         "ridge_model": ridge_model,
         "nn_model": nn_model,

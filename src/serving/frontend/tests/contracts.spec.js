@@ -17,8 +17,6 @@ async function localAPI(page, { snapshotStatus = 200, snapshot = fixtures.snapsh
             status = snapshotStatus;
             body = status === 200 ? snapshot : { error: "snapshot not available" };
         } else if (url.pathname === "/api/predictions") body = fixtures.predictions[scoring];
-        else if (url.pathname === "/api/weeks") body = { weeks: [1] };
-        else if (url.pathname === "/api/teams") body = { teams: ["KC"] };
         else if (url.pathname === "/api/comparison") body = comparison;
         else if (url.pathname === "/api/model_architecture") body = fixtures.architecture;
         else if (url.pathname.startsWith("/api/player/")) {
@@ -152,12 +150,26 @@ test("snapshot scoring switches and degraded forecasts preserve null versus zero
     await expect(page.locator('[data-player-id="fixture-K"] .col-pred.ridge-col')).toHaveText("0.0");
 });
 
-test("missing snapshot falls back to live predictions and scoring stays aligned", async ({ page }) => {
+test("live predictions load once per scoring change and use the same local filters as snapshots", async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 900 });
     await localAPI(page, { snapshotStatus: 404 });
+    const requests = [];
+    page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (["/api/predictions", "/api/teams", "/api/weeks"].includes(url.pathname)) requests.push(url.pathname + url.search);
+    });
     await page.goto("/#predictions");
     await expect(page.locator('[data-player-id="fixture-QB"] .col-actual')).toHaveText("30.0");
+    await page.locator("#team-filter").selectOption("KC");
+    await page.locator("#week-filter").selectOption("1");
+    await page.locator("#position-filter").getByRole("button", { name: "FLEX" }).click();
+    await expect(page.locator("#predictions-body > tr")).toHaveCount(3);
+    await page.locator("#predictions-head .col-actual").click();
+    await expect(page.locator("#predictions-body .col-pos")).toHaveText(["RB", "WR", "TE"]);
+    await page.locator("#position-filter").getByRole("button", { name: "All" }).click();
     await page.locator("#scoring-filter").getByRole("button", { name: "Half PPR", exact: true }).click();
     await expect(page.locator('[data-player-id="fixture-QB"] .col-actual')).toHaveText("20.0");
+    expect(requests).toEqual(["/api/predictions?scoring=ppr", "/api/predictions?scoring=half_ppr"]);
 });
 
 test("malformed snapshot cannot silently show an empty scoring format", async ({ page }) => {

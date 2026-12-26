@@ -10,9 +10,10 @@ import pandas as pd
 import pytest
 from flask import jsonify
 
-from src.artifacts import serving_snapshot
-from src.serving import core, state
+from src.artifacts import serving_snapshot, snapshot_runtime
+from src.artifacts import snapshot_state as state
 from src.serving.app import create_app
+from src.serving.state import core
 
 pytestmark = pytest.mark.unit
 
@@ -78,7 +79,10 @@ def _write_generation(directory, cache, *, snapshot=None):
         "predictions.parquet": parquet.getvalue(),
         "metrics.json": json.dumps(payload).encode(),
         "fingerprint.json": json.dumps(
-            {"schema_version": core._PREDICTIONS_CACHE_SCHEMA_VERSION, "sha256": "f" * 64}
+            {
+                "schema_version": snapshot_runtime._PREDICTIONS_CACHE_SCHEMA_VERSION,
+                "sha256": "f" * 64,
+            }
         ).encode(),
         "snapshot.json": json.dumps(
             snapshot or {"scoring": {}, "weeks": [1], "degraded_positions": []}
@@ -135,7 +139,7 @@ def test_request_keeps_captured_generation_during_background_publication():
 
     @application.get("/api/capture-probe")
     def capture_probe():
-        before = state._cache["metrics"]["value"]
+        before = state.current_cache()["metrics"]["value"]
 
         def publish():
             owner.cache = _cache(2.0)
@@ -145,7 +149,7 @@ def test_request_keeps_captured_generation_during_background_publication():
         thread.start()
         thread.join(timeout=2)
         assert not thread.is_alive()
-        return jsonify(before=before, after=state._cache["metrics"]["value"])
+        return jsonify(before=before, after=state.current_cache()["metrics"]["value"])
 
     response = application.test_client().get("/api/capture-probe")
     assert response.get_json() == {"before": 1.0, "after": 1.0}
@@ -166,7 +170,7 @@ def test_request_keeps_captured_generation_during_background_publication():
     ],
 )
 def test_cold_artifact_only_endpoints_never_start_computation(tmp_path, monkeypatch, path):
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     _forbid_compute(monkeypatch)
     app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
     response = app.test_client().get(path)
@@ -179,7 +183,7 @@ def test_readiness_and_first_degraded_position_request_hydrate_without_models(
 ):
     cache = _cache(degraded=True)
     _write_generation(tmp_path, cache)
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     _forbid_compute(monkeypatch)
     owner = state.ServingState()
     app = create_app(serving_state=owner, config={"ALLOW_RUNTIME_INFERENCE": False})
@@ -195,17 +199,17 @@ def test_readiness_and_first_degraded_position_request_hydrate_without_models(
 
 def test_artifact_only_background_entrypoints_hydrate_in_app_context(tmp_path, monkeypatch):
     _write_generation(tmp_path, _cache(degraded=True))
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     _forbid_compute(monkeypatch)
     app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
     with app.app_context():
         core._ensure_position_loaded("TE")
         core._ensure_all_positions_loaded()
-        assert state._cache["model_bundle_ids"]["QB"]["nn"] == "served-id"
+        assert state.current_cache()["model_bundle_ids"]["QB"]["nn"] == "served-id"
 
 
 def test_cold_readiness_is_warming_and_health_is_alive(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     _forbid_compute(monkeypatch)
     app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
     assert app.test_client().get("/ready").status_code == 503
@@ -220,7 +224,7 @@ def test_legacy_health_query_uses_strict_artifact_readiness(tmp_path, monkeypatc
             (tmp_path / "generations" / generation / "metrics.json").write_text("corrupt")
         elif artifact == "revoked":
             serving_snapshot.invalidate_generation(tmp_path, generation)
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     _forbid_compute(monkeypatch)
     owner = state.ServingState()
     app = create_app(serving_state=owner, config={"ALLOW_RUNTIME_INFERENCE": False})
@@ -311,9 +315,9 @@ def test_architecture_uses_served_bundle_and_labels_configuration_fallback():
 
 
 def test_model_metadata_survives_persist_and_hydration_without_model_files(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("f" * 64, []))
-    source = state.ServingState(cache=_cache(), publish_remote=False)
+    source = state.ServingState(cache=_cache())
     source.cache["model_metadata"] = _served_metadata()
     source.cache["prediction_inputs_fingerprint"] = "f" * 64
     source.cache["positions_mtime"] = {
@@ -334,7 +338,7 @@ def test_healthy_generation_replaces_previous_errors_and_position_details(tmp_pa
     cache = _cache(degraded=True)
     cache["position_details"] = {"TE": {"target_metrics": {"total": {"nn_mae": 99.0}}}}
     _write_generation(tmp_path, cache)
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     _forbid_compute(monkeypatch)
     owner = state.ServingState()
     app = create_app(serving_state=owner, config={"ALLOW_RUNTIME_INFERENCE": False})
@@ -358,7 +362,7 @@ def test_snapshot_file_matches_captured_generation_while_download_pointer_advanc
     new = _write_generation(tmp_path, _cache(2), snapshot={"source_generation": "b"})
     # A loose legacy file must not override a committed or captured generation.
     (tmp_path / "snapshot.json").write_text(json.dumps({"source_generation": "legacy"}))
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     owner = state.ServingState(cache=_cache())
     if mode != "cold":
         owner.cache["snapshot_generation"] = old if mode == "captured" else None
@@ -374,14 +378,14 @@ def test_snapshot_file_matches_captured_generation_while_download_pointer_advanc
     expected = owner.snapshots.current().generation if mode != "cold" else new
     assert response.headers["X-FFP-Snapshot-Generation"] == expected
     with app.app_context():
-        assert core._cache_read_directory() == tmp_path / "generations" / new
+        assert snapshot_runtime._cache_read_directory() == tmp_path / "generations" / new
 
 
 def test_revocation_reaches_hydrated_and_replacement_workers_without_local_inputs(
     tmp_path, monkeypatch
 ):
     old = _write_generation(tmp_path, _cache(1))
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     _forbid_compute(monkeypatch)
 
     def forbidden(*args):
@@ -407,7 +411,7 @@ def test_revocation_reaches_hydrated_and_replacement_workers_without_local_input
 
 def test_hydration_deserializes_verified_bytes_even_if_files_change(tmp_path, monkeypatch):
     generation = _write_generation(tmp_path, _cache(1))
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     read = pd.read_parquet
     swapped = []
 
@@ -430,8 +434,8 @@ def test_hydration_deserializes_verified_bytes_even_if_files_change(tmp_path, mo
 
 def test_snapshot_response_uses_verified_bytes_without_reopening_the_file(tmp_path, monkeypatch):
     generation = _write_generation(tmp_path, _cache(1), snapshot={"source_generation": "verified"})
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
-    original = core._verified_cache_bytes
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    original = snapshot_runtime._verified_cache_bytes
     swapped = []
 
     def swap_after_verification(*args, **kwargs):
@@ -442,7 +446,7 @@ def test_snapshot_response_uses_verified_bytes_without_reopening_the_file(tmp_pa
         swapped.append(True)
         return selected
 
-    monkeypatch.setattr(core, "_verified_cache_bytes", swap_after_verification)
+    monkeypatch.setattr(snapshot_runtime, "_verified_cache_bytes", swap_after_verification)
     app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
     response = app.test_client().get("/api/snapshot")
     assert response.get_json() == {"source_generation": "verified"}
@@ -452,13 +456,13 @@ def test_snapshot_response_uses_verified_bytes_without_reopening_the_file(tmp_pa
 
 def test_mid_request_revocation_rejects_body_and_retains_contract_headers(tmp_path, monkeypatch):
     generation = _write_generation(tmp_path, _cache(1))
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
 
     @app.get("/api/revocation-probe")
     def revoke():
         serving_snapshot.invalidate_generation(tmp_path, generation)
-        return jsonify(value=state._cache["metrics"]["value"])
+        return jsonify(value=state.current_cache()["metrics"]["value"])
 
     assert app.test_client().get("/ready").status_code == 200
     response = app.test_client().get("/api/revocation-probe")

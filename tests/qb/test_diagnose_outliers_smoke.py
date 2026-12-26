@@ -3,7 +3,7 @@
 This module is ``__main__``-guarded and never imported by the rest of the
 pipeline, so a signature drift in any of the shared helpers it pulls in
 (``src.shared.pipeline._train_nn`` / ``_prepare_position_data`` /
-``_tune_ridge_alphas_cv`` / ``_read_split``, ``src.shared.models.RidgeMultiTarget``,
+``_tune_ridge_alphas_cv``, ``src.shared.models.RidgeMultiTarget``,
 ``src.shared.feature_build.scale_and_clip``, ``src.qb.run_pipeline.CONFIG``)
 would otherwise only surface at PR-review time — ``pytest -m unit`` never
 imports the file. The 2026-05-21 ``_train_nn`` signature-change conflict
@@ -50,7 +50,6 @@ def test_diagnose_outliers_public_callables_exist():
         "_receiving_contamination",
         "_player_history",
         "_unfiltered_history",
-        "_load_splits",
     ):
         fn = getattr(mod, name, None)
         assert callable(fn), f"diagnose_outliers.{name} missing or not callable"

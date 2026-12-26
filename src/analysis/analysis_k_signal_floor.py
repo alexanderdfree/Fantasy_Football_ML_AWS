@@ -1,6 +1,6 @@
 """Signal-floor diagnostic for the K (Kicker) model.
 
-The just-shipped multicollinearity audit (``analysis_k_feature_audit.py``)
+The original multicollinearity audit (#231, now ``analysis_feature_audit K``)
 showed K's feature matrix is well-conditioned (cond=8.33, max VIF=8.49,
 max |Pearson|=0.778), and yet every production model lands at MAE ≈ 4.06–4.13
 with R² ≈ 0 on test. That left an open question: **is K's MAE floor noise,
@@ -77,23 +77,6 @@ OUT_JSON = OUT_DIR / "k_signal_floor.json"
 OUT_PNG = OUT_DIR / "k_signal_floor_segments.png"
 
 BENCHMARK_DIR = PROJECT_ROOT / "benchmark_history"
-# Hard-coded fallback if no benchmark JSON can be located (e.g. CI shard
-# without the directory). Snapshot of the 2026-05-20 K benchmark; matches
-# the post-mortem in this script's docstring.
-BENCHMARK_FALLBACK = {"ridge": 4.079, "nn": 4.128, "attn": 4.132, "lgbm": 4.061}
-
-
-def _latest_benchmark_path() -> Path | None:
-    """Return the most recently modified ``benchmark_history/*.json`` file.
-
-    Filenames carry an ISO-8601 prefix so lexicographic ordering also yields
-    chronological order, but mtime is more robust to filename schema drift.
-    Returns ``None`` if the directory doesn't exist or holds no JSON files.
-    """
-    if not BENCHMARK_DIR.is_dir():
-        return None
-    candidates = sorted(BENCHMARK_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
-    return candidates[-1] if candidates else None
 
 
 # Recommendation gap thresholds (test MAE units = fantasy points).
@@ -497,7 +480,10 @@ def _print_models(in_script: dict, from_bench: dict) -> None:
         v_s = "—" if v is None else f"{v:9.3f}"
         t_s = "—" if t is None else f"{t:9.3f}"
         print(f"    {name:<10s} {v_s:>9s} {t_s:>9s}")
-    print("\nFrom production benchmark (test MAE, for reference):")
+    if not from_bench:
+        print("\nNo K benchmark available.")
+        return
+    print("\nBenchmark history (test MAE, for reference):")
     for name in ("ridge", "nn", "attn", "lgbm"):
         if name in from_bench:
             print(f"    {name:<10s} {from_bench[name]:>9.3f}")
@@ -519,25 +505,30 @@ def _print_segments(segments: dict) -> None:
 # ── Benchmark JSON loader ────────────────────────────────────────────────
 
 
-def _load_benchmark_mae(path: Path | None) -> dict[str, float]:
-    """Return the K MAE numbers from a benchmark_history JSON. Falls back to
-    the hard-coded values from the docstring if ``path`` is None or missing.
-    """
-    if path is None or not path.exists():
-        return dict(BENCHMARK_FALLBACK)
-    try:
-        d = json.loads(path.read_text())
-        for entry in d.get("results", []):
-            if entry.get("position") == "K":
-                return {
-                    "ridge": float(entry.get("ridge_mae", BENCHMARK_FALLBACK["ridge"])),
-                    "nn": float(entry.get("nn_mae", BENCHMARK_FALLBACK["nn"])),
-                    "attn": float(entry.get("attn_nn_mae", BENCHMARK_FALLBACK["attn"])),
-                    "lgbm": float(entry.get("lgbm_mae", BENCHMARK_FALLBACK["lgbm"])),
+def _load_benchmark_mae(path: Path | None) -> tuple[Path | None, dict[str, float]]:
+    """Read one actual K result, keeping missing models unavailable."""
+    # Run filenames start with ISO timestamps. Git checkout mtimes do not identify runs.
+    paths = [path] if path is not None else sorted(BENCHMARK_DIR.glob("*.json"), reverse=True)
+    for candidate in paths:
+        try:
+            results = json.loads(candidate.read_text()).get("results", [])
+        except (json.JSONDecodeError, OSError):
+            continue
+        for row in results:
+            if row.get("position") == "K":
+                values = {
+                    name: float(row[key])
+                    for name, key in (
+                        ("ridge", "ridge_mae"),
+                        ("nn", "nn_mae"),
+                        ("attn", "attn_nn_mae"),
+                        ("lgbm", "lgbm_mae"),
+                    )
+                    if row.get(key) is not None and np.isfinite(float(row[key]))
                 }
-    except (json.JSONDecodeError, OSError):
-        pass
-    return dict(BENCHMARK_FALLBACK)
+                if values:
+                    return candidate, values
+    return None, {}
 
 
 # ── Main ──────────────────────────────────────────────────────────────────
@@ -556,13 +547,11 @@ def main() -> int:
         default=None,
         help=(
             "Path to a benchmark_history JSON file to compare against. "
-            "Defaults to the most recently modified file under "
-            "benchmark_history/; falls back to the script's hardcoded "
-            "2026-05-20 K snapshot if no benchmark JSON is found."
+            "Defaults to the latest dated K result under benchmark_history/."
         ),
     )
     args = parser.parse_args()
-    benchmark_path = args.benchmark_path or _latest_benchmark_path()
+    benchmark_path, benchmark = _load_benchmark_mae(args.benchmark_path)
 
     # ── Load + materialise features ────────────────────────────────────────
     try:
@@ -668,7 +657,6 @@ def main() -> int:
     else:
         in_script["lgbm"] = {"val_mae": None, "test_mae": None, "note": "skipped (--quick)"}
 
-    benchmark = _load_benchmark_mae(benchmark_path)
     _print_models(in_script, benchmark)
 
     # Sanity vs production Ridge — must be in the ballpark or the diagnostic
@@ -752,10 +740,10 @@ def main() -> int:
         "baselines": baselines,
         "models_in_script": in_script,
         "models_from_benchmark": {
-            **{k: float(v) for k, v in benchmark.items()},
+            **benchmark,
             "source": os.path.relpath(benchmark_path, PROJECT_ROOT)
-            if benchmark_path is not None and benchmark_path.exists()
-            else "fallback (no benchmark_history/*.json found)",
+            if benchmark_path is not None
+            else None,
         },
         "segments": segments,
         "flagged_segments": flagged,

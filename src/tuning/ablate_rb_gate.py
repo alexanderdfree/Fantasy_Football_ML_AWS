@@ -168,20 +168,15 @@ def _make_cfg(base_cfg: dict[str, Any], variant: str) -> dict[str, Any]:
     return fn(base_cfg)
 
 
-def _execute_rb_gate_job(job: AblationJob) -> dict[str, Any]:
-    """Run one seed × variant job and return the metrics/timings/metadata payload."""
-    cfg = _make_cfg(job.base_cfg, job.variant)
-    run_fn = get_runner(job.position)
-    result = run_fn(seed=job.seed, config=cfg)
-
+def gate_metrics(result: dict, variant: str) -> dict[str, Any]:
+    """Extract the same decision metrics for local and Batch gate comparisons."""
     attn = result.get("attn_nn_metrics") or result.get("metrics", {}).get("attn_nn")
     if attn is None:
         raise RuntimeError(
-            f"Variant {job.variant}: could not find attn_nn_metrics in result keys "
+            f"Variant {variant}: could not find attn_nn_metrics in result keys "
             f"{sorted(result.keys())}"
         )
 
-    label, _fn = VARIANTS[job.variant]
     count_mae_sum = (
         attn["rushing_tds"]["mae"] + attn["receiving_tds"]["mae"] + attn["fumbles_lost"]["mae"]
     )
@@ -191,7 +186,7 @@ def _execute_rb_gate_job(job: AblationJob) -> dict[str, Any]:
         if isinstance(attn.get(t), dict) and "gate_auc" in attn[t]
     }
 
-    metrics = {
+    return {
         "fp_mae": float(attn["total"]["mae"]),
         "fp_rmse": float(attn["total"]["rmse"]),
         "rushing_tds_mae": float(attn["rushing_tds"]["mae"]),
@@ -203,6 +198,16 @@ def _execute_rb_gate_job(job: AblationJob) -> dict[str, Any]:
         "count_target_mae_sum": float(count_mae_sum),
         "gate_aucs": gate_aucs,
     }
+
+
+def _execute_rb_gate_job(job: AblationJob) -> dict[str, Any]:
+    """Run one seed × variant job and return the metrics/timings/metadata payload."""
+    cfg = _make_cfg(job.base_cfg, job.variant)
+    run_fn = get_runner(job.position)
+    result = run_fn(seed=job.seed, config=cfg)
+
+    metrics = gate_metrics(result, job.variant)
+    label, _fn = VARIANTS[job.variant]
     timings: dict[str, Any] = {}
     phase_seconds = result.get("phase_seconds") or {}
     if phase_seconds.get("attn_nn_train") is not None:

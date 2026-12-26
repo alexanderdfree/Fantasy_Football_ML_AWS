@@ -89,3 +89,14 @@ def test_cli_accepts_benchmark_path_outside_project(monkeypatch, tmp_path, exter
     assert result["models_from_benchmark"]["source"] == (
         "../benchmark.json" if external else "benchmark.json"
     )
+
+
+def test_history_uses_one_dated_k_result_without_inventing_missing_models(monkeypatch, tmp_path):
+    monkeypatch.setattr(floor, "BENCHMARK_DIR", tmp_path)
+    other = tmp_path / "2026-09-03.json"
+    other.write_text('{"results":[{"position":"RB","ridge_mae":3.8}]}')
+    kicker = tmp_path / "2026-09-02.json"
+    kicker.write_text('{"results":[{"position":"K","ridge_mae":3.7,"nn_mae":null}]}')
+    (tmp_path / "2026-09-01.json").write_text('{"results":[{"position":"K","nn_mae":3.9}]}')
+    assert floor._load_benchmark_mae(None) == (kicker, {"ridge": 3.7})
+    assert floor._load_benchmark_mae(other) == (None, {})

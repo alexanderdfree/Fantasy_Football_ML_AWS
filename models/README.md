@@ -18,7 +18,7 @@ snapshot build must match the exact model keys it captured.
 
 ## Model class implementations
 
-- [Tabular models](../src/shared/models.py) include Ridge, ElasticNet, LightGBM,
+- [Tabular models](../src/shared/models.py) include Ridge, LightGBM,
   two-stage regression and baselines.
 - [Neural networks](../src/shared/neural_net.py) include the multi-head backbone,
   gated heads and attention over game history.

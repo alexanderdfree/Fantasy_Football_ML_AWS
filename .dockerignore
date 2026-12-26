@@ -30,7 +30,7 @@ Thumbs.db
 
 # Docs / non-runtime — exclude markdown by default; explicitly re-include the
 # files served by the in-app Wiki tab (/api/wiki/<slug> reads paths listed in
-# src/serving/app.py:WIKI_DOCS). Order matters: re-includes must follow the
+# src/serving/wiki.py:WIKI_DOCS). Order matters: re-includes must follow the
 # broad *.md.
 *.md
 !README.md
@@ -86,7 +86,7 @@ infra/**/*.service
 infra/**/*.timer
 
 # Training + inference data — fetched from S3 at container startup via
-# src.shared.model_sync.sync_data_from_s3 (keeps the image ~60 MB smaller).
+# src.artifacts.model_sync.sync_data_from_s3 (keeps the image ~60 MB smaller).
 data/
 
 # Top-level directories that only contain README pointers into src/ — README files
@@ -95,14 +95,14 @@ models/
 notebooks/
 
 # Per-position outputs — models fetched from S3 at startup via
-# src.shared.model_sync.sync_models_from_s3; figures are always local scratch.
+# src.artifacts.model_sync.sync_models_from_s3; figures are always local scratch.
 **/outputs/models/
 **/outputs/figures/
 
 # Benchmark / tuning artifacts (local scratch, not needed at runtime).
 # benchmark_history/ is intentionally NOT excluded — the serving image
 # bundles it as the floor for the History tab, and
-# src.shared.model_sync.sync_benchmark_history_from_s3 layers on any
+# src.artifacts.model_sync.sync_benchmark_history_from_s3 layers on any
 # newer runs uploaded since the last image build.
 benchmark_*.json
 tune_*.json

@@ -12,10 +12,9 @@ ESPN's endpoints are undocumented and can change without notice, so:
   * parsing is isolated in pure ``_parse_*`` functions that are fixture-tested,
     so a schema drift fails *this* module with a clear error instead of
     silently zero-filling a feature;
-  * the public ``fetch_*`` helpers never raise into the poller — on a hard
-    failure they return an empty result and the caller treats the cycle as
-    "no upcoming data". The ONE deliberate exception is
-    :func:`next_unplayed_week`, which raises :class:`EspnUnreachableError`
+  * injury publication requires one validated league-wide report. Optional
+    feeds can degrade independently. The scoreboard scan in
+    :func:`next_unplayed_week` raises :class:`EspnUnreachableError`
     when ESPN can't be reached at all: the CI artifact builder must
     distinguish a *verified* offseason (ESPN answered: nothing scheduled)
     from an outage — in 2026-08 a scoreboard 403 block read as "offseason",
@@ -81,27 +80,16 @@ _ESPN_TEAM_CODE_MAP = {"LAR": "LA", "WSH": "WAS"}
 # ESPN roster groups whose players are NOT active for the upcoming game.
 _INACTIVE_ROSTER_GROUPS = {"injuredReserveOrOut", "suspended", "practiceSquad"}
 
-# ESPN item-level injury status -> the ``report_status`` build_features'
-# inheritance feature expects. Only ``Out``/``Doubtful`` count; everything else
-# (Active/Questionable) is ignored. Compared case-insensitively.
-_INJURY_STATUS_MAP = {
-    "out": "Out",
-    "injured reserve": "Out",
-    "ir": "Out",
-    "suspension": "Out",
-    "doubtful": "Doubtful",
-}
-
-# ESPN item-level status -> game_status numeric, matching the TRAINING encoding
-# in src/data/loader.py (status_map): Questionable 0.5 / Doubtful 0.1 / Out 0.0.
-# Worst-per-player is taken by fetch_injury_status_map; Active/unknown statuses
-# are omitted so those rows keep build_features' healthy default (1.0).
-_GAME_STATUS_NUM = {
-    "out": 0.0,
-    "injured reserve": 0.0,
-    "ir": 0.0,
-    "doubtful": 0.1,
-    "questionable": 0.5,
+# (role-inheritance vacancy, numeric game status). Questionable players
+# remain eligible. Suspensions create a vacancy without a medical status.
+_INJURY_STATUS = {
+    "out": ("Out", 0.0),
+    "injured reserve": ("Out", 0.0),
+    "ir": ("Out", 0.0),
+    "suspension": ("Out", None),
+    "doubtful": ("Doubtful", 0.1),
+    "questionable": (None, 0.5),
+    "active": (None, None),
 }
 
 # nflverse depth_chart_rank is capped at 3 (the training distribution is
@@ -423,7 +411,7 @@ def _parse_depthchart(payload: dict) -> list[dict]:
 
 
 # --------------------------------------------------------------------------
-# Public fetchers (defensive — never raise into the poller)
+# Public fetchers
 # --------------------------------------------------------------------------
 def fetch_games(season: int, week: int, *, raise_on_error: bool = False) -> list[dict]:
     """Fetch + parse the scoreboard for one (season, week).
@@ -696,54 +684,6 @@ def fetch_active_rosters(
     return result
 
 
-_INJURIES_COLUMNS = ["gsis_id", "position", "team", "season", "week", "report_status"]
-
-
-def fetch_injuries_df(
-    season: int,
-    week: int,
-    *,
-    records: list[dict] | None = None,
-    id_map: dict[str, str] | None = None,
-) -> pd.DataFrame:
-    """Return OUT/Doubtful players shaped for ``build_features``' role-inheritance
-    feature: columns ``(gsis_id, position, team, season, week, report_status)``.
-
-    ``gsis_id`` = nflverse ``player_id`` (via the ESPN id crosswalk); rows whose
-    ESPN id can't be mapped, or whose status isn't Out/Doubtful, are dropped.
-    Empty (with the right columns) on failure — the inheritance feature then
-    degrades to 0 cleanly.
-    """
-    crosswalk = id_map if id_map is not None else espn_to_gsis_map()
-    rows: list[dict] = []
-    if records is None:
-        try:
-            records = _parse_injuries(_get_json(f"{_ESPN_BASE}/injuries"))
-        except Exception as e:  # noqa: BLE001 - network boundary
-            print(f"[espn_live] injuries fetch failed: {e!r}")
-            return pd.DataFrame(columns=_INJURIES_COLUMNS)
-    for rec in records:
-        report = _INJURY_STATUS_MAP.get(rec["status"].lower())
-        if report is None:
-            continue
-        gsis = crosswalk.get(rec["espn_id"]) if rec["espn_id"] else None
-        if not gsis:
-            continue
-        rows.append(
-            {
-                "gsis_id": gsis,
-                "position": rec["position"],
-                "team": rec["team"],
-                "season": season,
-                "week": week,
-                "report_status": report,
-            }
-        )
-    if not rows:
-        return pd.DataFrame(columns=_INJURIES_COLUMNS)
-    return pd.DataFrame(rows)
-
-
 def fetch_depth_chart_ranks(
     season: int, team_id_to_code: dict[str, str], *, id_map: dict[str, str] | None = None
 ) -> dict[str, float]:
@@ -906,38 +846,21 @@ def fetch_fantasy_projections(
     return pd.DataFrame(rows)
 
 
-def fetch_injury_status_map(
-    season: int,
-    week: int,
-    *,
-    records: list[dict] | None = None,
-    id_map: dict[str, str] | None = None,
-) -> dict[str, float]:
-    """``{player_id: game_status}`` from ESPN injuries, on the training encoding.
-
-    Maps ESPN status -> the same numeric scale as src/data/loader.py's
-    ``status_map`` (Questionable 0.5 / Doubtful 0.1 / Out 0.0), worst-per-player.
-    Active/unknown statuses are omitted so those rows keep build_features' healthy
-    default (1.0). ESPN exposes no practice participation, so ``practice_status``
-    is deliberately NOT filled here. ``{}`` on failure.
-    """
-    crosswalk = id_map if id_map is not None else espn_to_gsis_map()
-    out: dict[str, float] = {}
-    if records is None:
-        try:
-            records = _parse_injuries(_get_json(f"{_ESPN_BASE}/injuries"))
-        except Exception as e:  # noqa: BLE001 - network boundary
-            print(f"[espn_live] injury status fetch failed: {e!r}")
-            return {}
-    for rec in records:
-        num = _GAME_STATUS_NUM.get((rec.get("status") or "").lower())
-        if num is None:
-            continue
-        gsis = crosswalk.get(rec["espn_id"]) if rec.get("espn_id") else None
+def _injury_features(records, season, week, id_map):
+    """Derive vacancies and worst status per player from the same validated rows."""
+    vacancies = []
+    statuses = {}
+    for record in records:
+        gsis = id_map.get(record["espn_id"])
         if not gsis:
             continue
-        out[gsis] = min(num, out.get(gsis, 1.0))
-    return out
+        vacancy, status = _INJURY_STATUS[record["status"].lower()]
+        if vacancy is not None:
+            vacancies.append((gsis, record["position"], record["team"], season, week, vacancy))
+        if status is not None:
+            statuses[gsis] = min(status, statuses.get(gsis, 1.0))
+    columns = ["gsis_id", "position", "team", "season", "week", "report_status"]
+    return pd.DataFrame(vacancies, columns=columns), statuses
 
 
 @dataclass
@@ -959,7 +882,6 @@ def fetch_injury_report(
 
     Live publication requires a recent, successful response covering every
     scheduled team. A missing/old/partial feed is not an empty injury list.
-    Legacy best-effort adapters remain available to historical callers.
     """
     url = f"{_ESPN_BASE}/injuries"
     payload = _get_json(url)
@@ -985,13 +907,14 @@ def fetch_injury_report(
     if any(not record["espn_id"] for record in records):
         raise ValueError("ESPN injury report contains an athlete without a usable identity")
     # A new provider status must not silently become the healthy default.
-    known = {*_GAME_STATUS_NUM, *_INJURY_STATUS_MAP, "active"}
-    unknown = sorted({record["status"].lower() for record in records} - known)
+    unknown = sorted({record["status"].lower() for record in records} - _INJURY_STATUS.keys())
     if unknown:
         raise ValueError(f"ESPN injury report has unknown statuses: {unknown}")
+    crosswalk = id_map if id_map is not None else espn_to_gsis_map()
+    injuries, statuses = _injury_features(records, season, week, crosswalk)
     return InjuryReport(
-        injuries=fetch_injuries_df(season, week, records=records, id_map=id_map),
-        statuses=fetch_injury_status_map(season, week, records=records, id_map=id_map),
+        injuries=injuries,
+        statuses=statuses,
         metadata={
             "provider": "ESPN",
             "status": "available",

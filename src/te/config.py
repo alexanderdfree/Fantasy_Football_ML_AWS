@@ -7,7 +7,6 @@ Downstream consumers read from the exported ``POSITION_CONFIG`` exclusively.
 
 from src.shared.position_config import (
     DEFAULT_ATTN_STATIC_CATEGORIES,
-    DEFAULT_ENET_L1_RATIOS,
     PositionConfig,
     alpha_grid,
     derive_attn_static_features,
@@ -179,8 +178,6 @@ POSITION_CONFIG = PositionConfig(
         "receptions": alpha_grid(-2, 3, 15),
         "fumbles_lost": alpha_grid(-1, 4, 15),
     },
-    train_elasticnet=False,
-    enet_l1_ratios=list(DEFAULT_ENET_L1_RATIOS),
     # 2012+ dataset: relaxed regularization.
     nn_backbone_layers=[96, 48],
     nn_head_hidden=24,

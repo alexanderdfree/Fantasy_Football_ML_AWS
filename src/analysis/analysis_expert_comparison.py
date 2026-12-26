@@ -77,14 +77,18 @@ from src.analysis.significance import (
     diebold_mariano_test,
     paired_bootstrap_metric_ci,
 )
-from src.analysis.sleeper_loader import load_sleeper_with_gsis_id
 from src.config import TEST_SEASONS, TOP_K_RANKING
 from src.data.espn_projections import (
     ESPN_NOTE,
     load_espn_with_gsis_id,
 )
-from src.data.expert_sources import project_expert_comparison, score_offensive_projections
+from src.data.expert_sources import (
+    load_sleeper_with_gsis_id,
+    project_expert_comparison,
+    score_offensive_projections,
+)
 from src.data.nflcom_loader import load_nflcom_with_gsis_id
+from src.evaluation.metrics import compute_metrics
 from src.shared.aggregate_targets import (
     DST_TARGETS,
     predictions_to_fantasy_points,
@@ -95,7 +99,7 @@ from src.shared.comparison_scoring import (
     comparison_model_totals,
     scoring_components,
 )
-from src.shared.evaluation import compute_metrics, compute_ranking_metrics
+from src.shared.evaluation import compute_ranking_metrics
 from src.shared.evaluation_cohorts import regular_season_rows
 from src.shared.expert_eligibility import NFLCOM_ELIGIBILITY_NOTE, filter_eligible_forecasts
 from src.shared.registry import get_runner

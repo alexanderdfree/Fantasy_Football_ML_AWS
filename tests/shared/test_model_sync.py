@@ -1,4 +1,4 @@
-"""Tests for src.shared.model_sync — S3 tarball sync at container boot."""
+"""Tests for src.artifacts.model_sync — S3 tarball sync at container boot."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.shared import model_sync
+from src.artifacts import model_sync
 from tests.shared._helpers import FakeBody as _FakeBody
 from tests.shared._helpers import make_tarball as _make_tarball
 
@@ -34,7 +34,7 @@ def _manifest_bytes(
 ) -> bytes:
     """Build a well-formed manifest.json body pointing at the given keys.
 
-    Kept in this test module (not src.shared.model_sync) so that tests exercise
+    Kept in this test module (not src.artifacts.model_sync) so that tests exercise
     the exact JSON shape a real producer would write — drift between
     build_manifest and the consumer's schema expectations would show up here.
 
@@ -100,7 +100,7 @@ class _FakeS3:
     """Returns per-key object bodies; also paginates by prefix for ListBucket.
 
     Missing keys raise ``botocore.exceptions.ClientError`` with code
-    ``NoSuchKey`` to mirror real S3 semantics — ``src.shared.model_sync``
+    ``NoSuchKey`` to mirror real S3 semantics — ``src.artifacts.model_sync``
     distinguishes that from other errors when falling back between
     ``current`` and ``previous`` manifest entries.
     """
@@ -1220,7 +1220,7 @@ def test_start_benchmark_history_poller_survives_sync_exception(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# sync_predictions_cache_from_s3 / upload_predictions_cache_to_s3
+# sync_predictions_cache_from_s3
 # ---------------------------------------------------------------------------
 
 
@@ -1464,33 +1464,6 @@ def test_offline_publisher_then_worker_sync_round_trips(monkeypatch, tmp_path, p
     assert serving_snapshot.read_generation(tmp_path / "worker/data/serving_cache")[1] == payload
     assert all(key.startswith(f"{prefix}/predictions_cache/") for key in fake.puts)
     assert not any(key.endswith("cache.tar.gz") for key in fake.puts)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("bucket", [None, "test-bucket"])
-@pytest.mark.parametrize(
-    "members",
-    [
-        [],
-        ["predictions.parquet"],
-        ["predictions.parquet", "metrics.json", "fingerprint.json", "snapshot.json"],
-    ],
-)
-def test_runtime_cache_upload_never_bypasses_offline_release_publisher(
-    monkeypatch, tmp_path, bucket, members
-):
-    if bucket is None:
-        monkeypatch.delenv("FF_MODEL_S3_BUCKET", raising=False)
-    else:
-        monkeypatch.setenv("FF_MODEL_S3_BUCKET", bucket)
-    monkeypatch.setattr(model_sync, "_repo_root", lambda: tmp_path)
-    cache = tmp_path / "data/serving_cache"
-    cache.mkdir(parents=True)
-    for name in members:
-        (cache / name).write_bytes(b"legacy runtime output")
-    with mock.patch("boto3.client") as client:
-        assert model_sync.upload_predictions_cache_to_s3() is None
-        client.assert_not_called()
 
 
 def _partially_extractable_tarball():

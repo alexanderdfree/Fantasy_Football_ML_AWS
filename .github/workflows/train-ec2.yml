@@ -28,15 +28,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FF_MAINTENANCE_LOCK_TABLE: ${{ vars.FF_MAINTENANCE_LOCK_TABLE }}
   AWS_REGION: ${{ vars.AWS_REGION }}
   S3_BUCKET: __S3_BUCKET__
   FF_MODEL_S3_PREFIX: models
-  # Same cluster/service deploy.yml targets — used by the post-train ECS
-  # rollover step so freshly promoted stable model artifacts get picked
-  # up by the running task without a code-change deploy.
-  ECS_CLUSTER: fantasy-cluster
-  ECS_SERVICE: fantasy-service
 
 permissions:
   contents: read
@@ -442,44 +436,11 @@ jobs:
           FF_ALLOW_RUNTIME_INFERENCE: "1"
         run: python -m src.prediction.build_snapshot
 
-
   ecs_rollout:
-    # A complete cache generation, its data release, and the deployed recipe
-    # are verified together before changing ECS or ALB state.
     needs: train
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency:
-      group: deploy-fantasy-service
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
-      - name: Acquire maintenance publication lease
-        if: vars.FF_MAINTENANCE_LOCK_TABLE != ''
-        run: python3 -m src.maintenance.coordination acquire --owner "${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
-
-      - name: Advance verified serving data release
-        env:
-          DATA_RELEASE: ${{ needs.train.outputs.data_release }}
-        run: |
-          python3 -m src.scripts.advance_data_release --bucket "$S3_BUCKET" \
-            --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --release-id "$DATA_RELEASE" \
-            --state data-release-rollout.json --timeout 1200
-      - name: Restore interrupted serving rollout
-        if: failure() || cancelled()
-        run: |
-          if [ -f data-release-rollout.json ]; then
-            python3 -m src.artifacts.deployment restore --state data-release-rollout.json
-          fi
-
-      - name: Release maintenance publication lease
-        if: always() && vars.FF_MAINTENANCE_LOCK_TABLE != ''
-        run: python3 -m src.maintenance.coordination release --owner "${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
+    uses: ./.github/workflows/_rollout.yml
+    with:
+      release_id: ${{ needs.train.outputs.data_release }}
+    secrets:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

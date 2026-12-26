@@ -1261,7 +1261,7 @@ def _build_defense_matchup_features(df: pd.DataFrame) -> pd.DataFrame:
     # making this a no-op in production — but it closes the latent silent-miss
     # gap if any upstream source ever feeds a frame with historical codes
     # (OAK/SD/STL). A one-sided (schedule-only) normalization cannot survive
-    # that case. See nflcom_loader.schedule_team_code_normalization.
+    # that case. See src.data.identity.schedule_team_code_normalization.
     df = df.copy()
     df["opponent_team"] = df["opponent_team"].replace(TEAM_CODE_NORMALIZATION)
     if "recent_team" in df.columns:

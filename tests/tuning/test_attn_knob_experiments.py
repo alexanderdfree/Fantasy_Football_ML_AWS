@@ -52,7 +52,6 @@ def test_make_cfg_disables_unneeded_sibling_models_and_deep_copies():
         "train_ridge": True,
         "train_base_nn": True,
         "train_lightgbm": True,
-        "train_elasticnet": True,
         "huber_deltas": {"rushing_yards": 15.0},
     }
     cfg = ake._make_cfg(base, {"attn_lr": 0.001}, ridge_sentinel=False)
@@ -61,7 +60,6 @@ def test_make_cfg_disables_unneeded_sibling_models_and_deep_copies():
     assert cfg["train_ridge"] is False
     assert cfg["train_base_nn"] is False
     assert cfg["train_lightgbm"] is False
-    assert cfg["train_elasticnet"] is False
     assert base["train_ridge"] is True
     cfg["huber_deltas"]["rushing_yards"] = 1.0
     assert base["huber_deltas"]["rushing_yards"] == 15.0
@@ -91,7 +89,6 @@ def test_run_one_forces_cpu_device_and_restores(monkeypatch):
             "cpu",
             {
                 "attn_lr": 0.001,
-                "train_elasticnet": False,
                 "train_lightgbm": False,
                 "train_base_nn": False,
                 "train_ridge": False,
@@ -156,40 +153,6 @@ def test_doe_overrides_rejects_wrong_sign_count():
         ake.doe_overrides([1, -1])
 
 
-def test_estimate_doe_effects_known_main_effect():
-    rows = []
-    for run_idx, signs in enumerate(ake.plackett_burman_design(8), start=1):
-        signs_by_name = dict(zip(ake.KNOB_NAMES, signs, strict=True))
-        # Only attn_lr has a true effect: high rows are four points worse than
-        # low rows, so the high-minus-low estimate should be exactly +4.
-        mae = 10.0 + (2.0 if signs_by_name["attn_lr"] > 0 else -2.0)
-        rows.append(
-            {
-                "seed": 42,
-                "run_idx": run_idx,
-                "signs": signs_by_name,
-                "attn_test_mae": mae,
-                "ridge_mae": 4.2,
-            }
-        )
-
-    effects = ake.estimate_doe_effects(rows)
-    assert effects["attn_lr"]["mean_effect"] == pytest.approx(4.0)
-    for name in set(ake.KNOB_NAMES) - {"attn_lr"}:
-        assert effects[name]["mean_effect"] == pytest.approx(0.0)
-
-
-def test_ridge_sentinel_flags_attention_only_data_drift():
-    rows = [
-        {"seed": 42, "ridge_mae": 4.2},
-        {"seed": 42, "ridge_mae": 4.2},
-        {"seed": 43, "ridge_mae": 4.5},
-        {"seed": 43, "ridge_mae": 4.7},
-    ]
-    assert ake.ridge_sentinel_ok(rows[:2]) is True
-    assert ake.ridge_sentinel_ok(rows) is False
-
-
 def test_fanova_importance_uses_core_pool_lease(monkeypatch):
     seen: list[tuple[str, object]] = []
 
@@ -247,70 +210,8 @@ def test_fanova_importance_no_pool_preserves_rf_default(monkeypatch):
 
 
 def test_dry_run_prints_design_without_training(capsys):
-    ake.main(["doe", "--dry-run", "--seeds", "42"])
-    out = capsys.readouterr().out
-    assert "planned pipeline runs: 12" in out
-    assert "plackett_burman_12" in out
-
-
-def test_doe_cli_threads_ridge_sentinel_flag(monkeypatch):
-    seen: list[tuple[bool, int]] = []
-
-    def fake_run_doe(position, seeds, *, ridge_sentinel, n_jobs):
-        assert position == "RB"
-        assert seeds == [42]
-        seen.append((ridge_sentinel, n_jobs))
-        return {"ok": True}
-
-    monkeypatch.setattr(ake, "run_doe", fake_run_doe)
-
-    ake.main(["doe", "--seeds", "42", "--no-history"])
-    ake.main(["doe", "--seeds", "42", "--ridge-sentinel", "--n-jobs", "3", "--no-history"])
-
-    assert seen == [(False, 2), (True, 3)]
-
-
-def test_doe_primes_feature_cache_before_parallel_pool(monkeypatch):
-    calls: list[tuple[str, int | str]] = []
-
-    class FakeFuture:
-        def __init__(self, row):
-            self._row = row
-
-        def result(self):
-            return self._row
-
-    class FakePool:
-        def __init__(self, max_workers):
-            calls.append(("pool", max_workers))
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def submit(self, fn, position, seed, overrides, *, ridge_sentinel):
-            return FakeFuture(
-                {
-                    "position": position,
-                    "seed": seed,
-                    "overrides": dict(overrides),
-                    "attn_test_mae": 1.0,
-                    "ridge_mae": None,
-                }
-            )
-
-    monkeypatch.setattr(
-        ake, "_prime_feature_cache", lambda position: calls.append(("prime", position))
-    )
-    monkeypatch.setattr(ake, "ProcessPoolExecutor", FakePool)
-    monkeypatch.setattr(ake, "as_completed", lambda futures: list(futures))
-
-    result = ake.run_doe("RB", [42], ridge_sentinel=False, n_jobs=2)
-
-    assert calls[:2] == [("prime", "RB"), ("pool", 2)]
-    assert len(result["rows"]) == 12
+    ake.main(["fanova", "--dry-run", "--seeds", "42", "--n-trials", "7"])
+    assert "planned pipeline runs: 7" in capsys.readouterr().out
 
 
 def test_fanova_cli_threads_n_jobs(monkeypatch):

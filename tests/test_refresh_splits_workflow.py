@@ -1,26 +1,7 @@
-"""Contract tests for [.github/workflows/refresh-splits.yml](
-.github/workflows/refresh-splits.yml) — the workflow that regenerates
-``data/splits/*.parquet`` in S3 and triggers a fresh ECS deploy so
-serving containers re-sync their local splits.
+"""Verify split production and publication in refresh-splits.yml.
 
-The motivating bug (2026-05-21): refresh-splits.yml uploaded fresh
-splits to S3 but did NOT kick the ECS service. The serving container's
-in-flight refresh poller only watches model manifests, never the splits
-parquet — so running tasks kept their boot-time stale copy of the
-splits, ``_apply_position_models`` filtered ``attn_history_stats`` down
-to the cols actually in their stale ``pos_test``, and the freshly-trained
-model (with the new col set) hit a state_dict shape mismatch on the
-in-flight model swap. A manual ``aws ecs update-service
---force-new-deployment`` cleared it.
-
-This test pins the workflow's two coupled responsibilities so a future
-edit can't silently break the contract:
-
-1. Uploading splits to S3 (``upload_data``).
-2. Kicking the ECS service so new tasks pick up those splits.
-
-If either disappears in isolation, or the order ever flips, this test
-catches it.
+The shared rollout and its binding to the published release are covered in
+tests/scripts/test_wait_data_release.py.
 """
 
 from __future__ import annotations
@@ -88,9 +69,9 @@ def test_upload_to_s3_step_exists():
     """The workflow MUST have a step that runs ``upload_data`` against S3.
     Otherwise the regen does nothing operationally — splits never land."""
     names = _step_names()
-    matches = [n for n in names if n == "Upload to S3 with force"]
+    matches = [n for n in names if n == "Publish verified data release"]
     assert len(matches) == 1, (
-        f"expected exactly 1 'Upload to S3 with force' step, found {len(matches)} in: {names}"
+        f"expected exactly 1 'Publish verified data release' step, found {len(matches)} in: {names}"
     )
 
 
@@ -104,7 +85,7 @@ def test_splits_rebuild_markers_written_pending_then_ready():
     steps = _refresh_job_steps()
     names = _step_names()
     regen_idx = names.index("Regenerate splits from nflverse + PBP")
-    upload_idx = names.index("Upload to S3 with force")
+    upload_idx = names.index("Publish verified data release")
     pending_idx = ready_idx = None
     for i, step in enumerate(steps):
         run_body = step.get("run", "") or ""
@@ -119,41 +100,8 @@ def test_splits_rebuild_markers_written_pending_then_ready():
         "train gate knows a rebuild is in flight for this SHA."
     )
     assert ready_idx > upload_idx, (
-        "the 'ready' marker must be written AFTER 'Upload to S3 with force' so "
+        "the 'ready' marker must be written AFTER 'Publish verified data release' so "
         "its presence means the S3 splits actually reflect this commit."
-    )
-
-
-def test_ecs_kick_step_exists_after_s3_upload():
-    """The compatible data-pin rollout waits for successful publication/build."""
-    document = _load_workflow()
-    rollout = document["jobs"]["rollout"]
-    assert rollout["needs"] == "refresh"
-    assert (
-        "steps.publish.outputs.release_id" in document["jobs"]["refresh"]["outputs"]["release_id"]
-    )
-    step = next(step for step in rollout["steps"] if "advance_data_release" in step.get("run", ""))
-    assert "needs.refresh.outputs.release_id" in step["env"]["DATA_RELEASE"]
-    assert "--release-id" in step["run"]
-    deploy = yaml.safe_load((WORKFLOW_PATH.parent / "deploy.yml").read_text())
-    assert rollout["concurrency"]["group"] == deploy["concurrency"]["group"]
-    assert "github.ref" not in rollout["concurrency"]["group"]
-    assert document["concurrency"]["group"] != rollout["concurrency"]["group"]
-
-
-def test_ecs_kick_targets_correct_cluster_and_service():
-    """The ECS kick must target the same cluster/service the rest of the
-    serving infra deploys to. Hardcoded names match ``train-batch.yml`` /
-    ``deploy.yml`` / the existing ECS service ARN."""
-    doc = _load_workflow()
-    env = doc.get("env", {})
-    assert env.get("ECS_CLUSTER") == "fantasy-cluster", (
-        f"ECS_CLUSTER must be 'fantasy-cluster' (matches train-batch.yml / "
-        f"deploy.yml); got: {env.get('ECS_CLUSTER')!r}"
-    )
-    assert env.get("ECS_SERVICE") == "fantasy-service", (
-        f"ECS_SERVICE must be 'fantasy-service' (matches train-batch.yml / "
-        f"deploy.yml); got: {env.get('ECS_SERVICE')!r}"
     )
 
 
@@ -171,7 +119,7 @@ def test_regen_step_calls_build_features():
         f"expected exactly 1 'Regenerate splits from nflverse + PBP' step, found {len(regen_steps)}"
     )
     run_body = regen_steps[0].get("run", "") or ""
-    assert run_body.strip() == "python -m src.data.maintenance_build"
+    assert run_body.strip() == "python -m src.data.build"
     # The shared producer's real call order is exercised in
     # tests/maintenance/test_worker.py, so CI and Fargate cannot drift apart.
 
@@ -224,7 +172,7 @@ def test_verify_step_gates_s3_upload():
         "regen-then-upload contract has no column-presence gate."
     )
     verify_idx = names.index("Verify engineered columns present")
-    upload_idx = names.index("Upload to S3 with force")
+    upload_idx = names.index("Publish verified data release")
     regen_idx = names.index("Regenerate splits from nflverse + PBP")
     assert regen_idx < verify_idx < upload_idx, (
         f"verify step must sit between regen (idx {regen_idx}) and upload "
@@ -338,7 +286,7 @@ def test_verify_step_carve_outs_cover_features_py_assignments():
 
 def test_failure_alert_step_exists_and_fires_late():
     """A ``File issue on failure`` step MUST exist with ``if: failure()``,
-    positioned after 'Upload to S3 with force' so it catches failures in
+    positioned after 'Publish verified data release' so it catches failures in
     any operative step (regen, verify gate, upload, ECS kick), and the
     workflow MUST grant ``issues: write`` for its gh calls. Origin:
     2026-06-08→10, seven consecutive refresh-splits failures (the verify
@@ -347,7 +295,7 @@ def test_failure_alert_step_exists_and_fires_late():
     backlog, not an unread CI email."""
     steps = _refresh_job_steps()
     names = _step_names()
-    upload_idx = names.index("Upload to S3 with force")
+    upload_idx = names.index("Publish verified data release")
     alert_idx = None
     for idx, step in enumerate(steps):
         run_body = step.get("run", "") or ""
@@ -364,8 +312,8 @@ def test_failure_alert_step_exists_and_fires_late():
         f"the issue-alert step must run on `if: failure()`; got {alert_step.get('if')!r}."
     )
     assert alert_idx > upload_idx, (
-        f"the issue-alert step (idx {alert_idx}) must come AFTER 'Upload to "
-        f"S3 with force' (idx {upload_idx}) so an upload failure is alerted too."
+        f"the issue-alert step (idx {alert_idx}) must come AFTER 'Publish "
+        f"verified data release' (idx {upload_idx}) so an upload failure is alerted too."
     )
     doc = _load_workflow()
     assert doc.get("permissions", {}).get("issues") == "write", (
@@ -377,7 +325,7 @@ def test_failure_alert_step_exists_and_fires_late():
 def test_recovery_step_closes_stale_splits_issue_on_success():
     steps = _refresh_job_steps()
     names = _step_names()
-    upload_idx = names.index("Upload to S3 with force")
+    upload_idx = names.index("Publish verified data release")
     close_idx = None
     close_step = None
     for idx, step in enumerate(steps):

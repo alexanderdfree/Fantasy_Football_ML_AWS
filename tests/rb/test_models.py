@@ -1,150 +1,31 @@
-"""Tests for src.shared.models.RidgeMultiTarget (using RB raw-stat targets)."""
+"""Model contracts for RB raw stats."""
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from src.rb.config import POSITION_CONFIG
+from src.shared.models import GatedOrdinalTDClassifier, OrdinalTDClassifier, RidgeMultiTarget
+from tests.shared.test_position_models import PositionModelChecks
+
+
+class TestRBModels(PositionModelChecks):
+    position = "RB"
+    config = POSITION_CONFIG
+    scales = {
+        "rushing_tds": 2,
+        "receiving_tds": 1,
+        "rushing_yards": 100,
+        "receiving_yards": 60,
+        "receptions": 6,
+        "fumbles_lost": 1,
+    }
+    overrides = {"rushing_tds": 32, "receiving_tds": 32}
+    trainer_losses = {}
+
 
 GATED_ORDINAL_TARGETS = POSITION_CONFIG.gated_ordinal_targets
 ORDINAL_TARGETS = POSITION_CONFIG.ordinal_targets
 TARGETS = POSITION_CONFIG.targets
-from src.shared.models import (
-    GatedOrdinalTDClassifier,
-    OrdinalTDClassifier,
-    RidgeMultiTarget,
-)
-
-
-@pytest.mark.unit
-class TestRidgeMultiTarget:
-    def test_fit_and_predict_shapes(self, simple_ridge_data):
-        X, y_dict = simple_ridge_data
-        model = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        model.fit(X, y_dict)
-        preds = model.predict(X)
-
-        assert set(preds.keys()) == set(TARGETS)
-        for key in preds:
-            assert preds[key].shape == (len(X),)
-
-    def test_predict_total_matches(self, simple_ridge_data):
-        X, y_dict = simple_ridge_data
-        model = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        model.fit(X, y_dict)
-        total = model.predict_total(X)
-        preds = model.predict(X)
-        np.testing.assert_allclose(total, sum(preds[t] for t in TARGETS), atol=1e-6)
-
-    def test_different_alphas(self, simple_ridge_data):
-        """Different regularization strengths produce different predictions."""
-        X, y_dict = simple_ridge_data
-        m1 = RidgeMultiTarget(target_names=TARGETS, alpha=0.01)
-        m2 = RidgeMultiTarget(target_names=TARGETS, alpha=100.0)
-        m1.fit(X, y_dict)
-        m2.fit(X, y_dict)
-        p1 = m1.predict_total(X)
-        p2 = m2.predict_total(X)
-        assert not np.allclose(p1, p2)
-
-    def test_single_sample_prediction(self, simple_ridge_data):
-        X, y_dict = simple_ridge_data
-        model = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        model.fit(X, y_dict)
-        single = X[:1]
-        preds = model.predict(single)
-        for t in TARGETS:
-            assert preds[t].shape == (1,)
-
-    def test_feature_importance_keys(self, simple_ridge_data):
-        X, y_dict = simple_ridge_data
-        model = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        model.fit(X, y_dict)
-        names = [f"feat_{i}" for i in range(X.shape[1])]
-        importance = model.get_feature_importance(names)
-        assert set(importance.keys()) == set(TARGETS)
-        for _target, series in importance.items():
-            assert isinstance(series, pd.Series)
-            assert len(series) == X.shape[1]
-
-    def test_save_and_load(self, simple_ridge_data, tmp_path):
-        X, y_dict = simple_ridge_data
-        model = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        model.fit(X, y_dict)
-        preds_before = model.predict(X)
-
-        model_dir = str(tmp_path / "rb_model")
-        model.save(model_dir)
-
-        model2 = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        model2.load(model_dir)
-        preds_after = model2.predict(X)
-
-        for key in preds_before:
-            np.testing.assert_allclose(preds_before[key], preds_after[key], atol=1e-6)
-
-    def test_constant_target(self):
-        """Model should handle constant target (zero variance)."""
-        np.random.seed(0)
-        X = np.random.randn(10, 3).astype(np.float32)
-        y_dict = {
-            "rushing_tds": np.full(10, 0.0),
-            "receiving_tds": np.full(10, 0.0),
-            "rushing_yards": np.full(10, 50.0),
-            "receiving_yards": np.full(10, 30.0),
-            "receptions": np.full(10, 2.0),
-            "fumbles_lost": np.full(10, 0.0),
-        }
-        model = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        model.fit(X, y_dict)
-        preds = model.predict(X)
-        assert np.allclose(preds["rushing_tds"], 0.0, atol=1.0)
-
-    def test_per_target_alpha_construction(self, simple_ridge_data):
-        """Per-target alphas produce different results than uniform alpha."""
-        X, y_dict = simple_ridge_data
-        alpha_dict = {t: 1.0 for t in TARGETS}
-        alpha_dict["rushing_yards"] = 0.01
-        alpha_dict["receiving_yards"] = 100.0
-        m_per = RidgeMultiTarget(target_names=TARGETS, alpha=alpha_dict)
-        m_uniform = RidgeMultiTarget(target_names=TARGETS, alpha=1.0)
-        m_per.fit(X, y_dict)
-        m_uniform.fit(X, y_dict)
-        p_per = m_per.predict(X)
-        p_uniform = m_uniform.predict(X)
-        any_different = any(not np.allclose(p_per[t], p_uniform[t]) for t in TARGETS)
-        assert any_different
-
-    def test_per_target_alpha_save_load(self, simple_ridge_data, tmp_path):
-        """Save/load round-trips correctly with per-target alphas."""
-        X, y_dict = simple_ridge_data
-        alpha_dict = {t: 1.0 for t in TARGETS}
-        alpha_dict["rushing_yards"] = 0.1
-        alpha_dict["fumbles_lost"] = 500.0
-        model = RidgeMultiTarget(target_names=TARGETS, alpha=alpha_dict)
-        model.fit(X, y_dict)
-        preds_before = model.predict(X)
-
-        model_dir = str(tmp_path / "per_target_model")
-        model.save(model_dir)
-
-        model2 = RidgeMultiTarget(target_names=TARGETS)
-        model2.load(model_dir)
-        preds_after = model2.predict(X)
-
-        for key in preds_before:
-            np.testing.assert_allclose(preds_before[key], preds_after[key], atol=1e-6)
-
-    def test_alpha_dict_missing_key_raises(self):
-        """Missing target key in alpha dict raises ValueError."""
-        partial = {t: 1.0 for t in TARGETS[:2]}
-        with pytest.raises(ValueError, match="missing keys"):
-            RidgeMultiTarget(target_names=TARGETS, alpha=partial)
-
-
-# ---------------------------------------------------------------------------
-# Ordinal / Gated-Ordinal classifiers on raw TD counts
-# ---------------------------------------------------------------------------
 
 
 def _make_td_data(n=200, mean_tds=0.6, seed=0):

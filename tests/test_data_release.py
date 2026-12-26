@@ -303,10 +303,9 @@ def test_serving_hydrates_snapshot_before_exposing_data(producer, monkeypatch, t
 
     import boto3
 
-    from src.artifacts import serving_snapshot
-    from src.serving import core
+    from src.artifacts import model_sync, serving_snapshot, snapshot_runtime
     from src.serving.app import create_app
-    from src.shared import model_sync
+    from src.serving.state import core
     from tests.serving.test_state import _cache, _write_generation
 
     class SnapshotS3(FakeS3):
@@ -330,7 +329,9 @@ def test_serving_hydrates_snapshot_before_exposing_data(producer, monkeypatch, t
     consumer = tmp_path / "consumer"
     monkeypatch.setattr(model_sync, "_repo_root", lambda: consumer)
     monkeypatch.setattr(boto3, "client", lambda *a, **k: s3)
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(consumer / "data/serving_cache"))
+    monkeypatch.setattr(
+        snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(consumer / "data/serving_cache")
+    )
     monkeypatch.setattr(
         model_sync,
         "sync_data_from_s3",

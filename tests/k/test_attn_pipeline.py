@@ -64,7 +64,6 @@ def _callables() -> dict:
         "add_features_fn": add_specific_features,
         "fill_nans_fn": fill_nans,
         "get_feature_columns_fn": get_feature_columns,
-        "compute_adjustment_fn": None,
         # Set so pipeline.py's ``_total`` lambda uses K's real signed
         # aggregator (fg/pat points minus fg/xp misses) instead of the
         # wrong-sign fallback ``sum(preds[t])``, which adds misses as positive.
@@ -168,14 +167,14 @@ def test_ridge_and_base_nn_bit_identical_across_attention_toggle(
 
 
 # ---------------------------------------------------------------------------
-# Tuner-shape skip path — Ridge/ENet/LGBM/base NN all gated off, attention only
+# Tuner-shape skip path — Ridge/LGBM/base NN all gated off, attention only
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
 def tuner_shape_pipeline_run(prepared_splits, tiny_kicks, outputs_dir):
     """Pipeline run matching what src/tuning/tune_nn.py does per Optuna trial:
-    only the attention NN trains. Ridge / ElasticNet / LightGBM / base NN are
+    only the attention NN trains. Ridge / LightGBM / base NN are
     gated off via cfg, which triggers the short-circuit early return in
     run_pipeline that skips comparison / backtest / artifact and figure writes.
     Available-family predictions, ranking and cohorts remain in the result.
@@ -183,7 +182,6 @@ def tuner_shape_pipeline_run(prepared_splits, tiny_kicks, outputs_dir):
     train, val, test = prepared_splits
     cfg = _attn_config(tiny_kicks)
     cfg["train_ridge"] = False
-    cfg["train_elasticnet"] = False
     cfg["train_lightgbm"] = False
     cfg["train_base_nn"] = False
 
@@ -221,7 +219,6 @@ def test_tuner_shape_returns_attn_history_and_skips_other_models(tuner_shape_pip
     # Skipped models report None.
     assert result["ridge_metrics"] is None
     assert result["nn_metrics"] is None
-    assert "elasticnet_metrics" not in result
     assert "lgbm_metrics" not in result
 
     # Attention NN ran — what the tuner objective reads.

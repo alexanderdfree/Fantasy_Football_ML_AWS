@@ -7,8 +7,7 @@ the smoke-test-validated ``stable`` artifact, falling back only to the
 previous approved ``previous_stable`` artifact if available. The
 legacy ``models/{POS}/model.tar.gz`` mirror is gone (removed in the
 parallel-train-batch race fix); manifest absence in production now raises.
-Automatic destructive retention is suspended until collection is coordinated
-with publication; see ``src/shared/artifact_gc.py``.
+Only the coordinated collector in ``src.artifacts.gc`` may prune releases.
 
 ``sync_data_from_s3`` pulls the splits + raw weekly parquets that inference
 needs (K reconstructs kicker stats from data/raw/, all positions read
@@ -38,7 +37,9 @@ import time
 import uuid
 from pathlib import Path
 
-POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
+from src.shared.position import Position
+
+POSITIONS = tuple(Position.values())
 _ENV_BUCKET = "FF_MODEL_S3_BUCKET"
 _ENV_PREFIX = "FF_MODEL_S3_PREFIX"
 
@@ -68,12 +69,6 @@ class ManifestLockedError(RuntimeError):
 
 
 def _repo_root() -> Path:
-    # __file__ is at <repo>/src/shared/model_sync.py. Walk THREE ``.parent``
-    # hops (model_sync.py → shared/ → src/ → <repo>/) to reach the repo root,
-    # which is where the Flask app expects data/ and benchmark_history/ to
-    # live (CWD = /app in the container). An earlier version walked only two
-    # hops and silently wrote splits/raw under src/data/ instead of
-    # <repo>/data/, breaking inference at boot.
     return Path(__file__).resolve().parent.parent.parent
 
 
@@ -312,12 +307,28 @@ def _try_key(
     return {"key": key, "bytes": len(data), "secs": round(time.time() - t0, 2)}
 
 
-def _resolve_manifest_extract(s3_client, bucket: str, prefix: str, pos: str, dest: Path) -> dict:
+def _read_benchmark_metrics(staged: Path, pos: str) -> dict:
+    try:
+        metrics = json.loads((staged / "benchmark_metrics.json").read_bytes())
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise RuntimeError(f"{pos}: unreadable benchmark_metrics.json") from error
+    if not isinstance(metrics, dict) or not metrics or metrics.get("position", pos) != pos:
+        raise RuntimeError(f"{pos}: invalid or mismatched benchmark_metrics.json")
+    return metrics
+
+
+def _resolve_manifest_extract(
+    s3_client, bucket: str, prefix: str, pos: str, dest: Path | None
+) -> dict:
     """Walk stable → previous_stable, extracting the first approved key that
     successfully downloads + untars into ``dest``. Shared by both the boot-time
     sync (``_sync_one``, extracts into the live ``models/`` dir) and the
     in-flight refresh path (``refresh_position``, extracts into a temporary
     ``models.new/`` so the swap can be atomic).
+
+    With ``dest=None``, read benchmark metrics from staging instead of
+    installing a model. Only accept a generation with readable metrics for
+    this position. Model-only consumers do not require a metrics file.
 
     V2 ``stable`` entries remain approved during migration. Neither ``current``
     nor ``previous`` establishes approval; those slots deliberately include
@@ -364,10 +375,13 @@ def _resolve_manifest_extract(s3_client, bucket: str, prefix: str, pos: str, des
             with tempfile.TemporaryDirectory(prefix="model-sync-") as staging:
                 staged = Path(staging) / "models"
                 r = _try_key(s3_client, bucket, entry["key"], staged, entry.get("sha256"))
-                if dest.exists():
-                    shutil.rmtree(dest)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(staged, dest)
+                if dest is None:
+                    r["metrics"] = _read_benchmark_metrics(staged, pos)
+                else:
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(staged, dest)
         except (ClientError, tarfile.TarError, RuntimeError, OSError, EOFError) as e:
             # ``EOFError`` covers truncated-gzip from ``gzip.py``; ``tarfile.TarError``
             # covers "not a gzip file" / corrupt header; ``ClientError`` handles
@@ -1025,14 +1039,14 @@ def sync_data_from_s3() -> dict | None:
 # Predictions cache (serving pre-warm)
 # ---------------------------------------------------------------------------
 #
-# Offline builders publish complete schema-9 releases. Workers only download
+# Offline builders publish complete releases. Workers only download
 # and verify immutable generation bytes; a missing release stays unavailable.
 
 _PREDICTIONS_CACHE_DIR_REL = "data/serving_cache"
 
 
 def sync_predictions_cache_from_s3() -> dict | None:
-    """Install only a verified schema-9 serving release, retaining the last valid one.
+    """Install only a verified serving release, retaining the last valid one.
 
     Legacy loose files and cache.tar.gz use incompatible protocols. A deployment
     must publish a new offline-built generation before cutting over its workers.
@@ -1059,12 +1073,3 @@ def sync_predictions_cache_from_s3() -> dict | None:
     except Exception as exc:
         print(f"[predcache_sync] generation unavailable; retaining local snapshot: {exc!r}")
         return {"generation_error": repr(exc)}
-
-
-def upload_predictions_cache_to_s3() -> dict | None:
-    """Compatibility no-op: only the offline builder may publish a serving release.
-
-    A runtime worker has no pre-inference model-head CAS token. Uploading loose
-    files or a legacy bundle here would bypass the complete-generation contract.
-    """
-    return None

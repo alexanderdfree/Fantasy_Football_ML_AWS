@@ -172,7 +172,7 @@ CONFIG_TINY = {
     # every head defaults to Huber and the #1566 contract validator requires a
     # delta per target. The count heads keep the pre-#1566 implicit delta of
     # 1.0. head_losses stays deliberately absent: run_pipeline_factory's --tiny
-    # path and tests/_pipeline_e2e_utils.py merge this dict LAST over
+    # path and E2E tests merge this dict last over
     # POSITION_CONFIG, so declaring all-Huber here would override production's
     # poisson/mse/hurdle heads there, whereas the extra deltas are inert.
     "huber_deltas": {**dict.fromkeys(_TARGETS, 1.0), "receiving_yards": 15.0},
@@ -206,7 +206,6 @@ POSITION_CONFIG = PositionConfig(
     # (4.507 → 4.413). PCA removes collinear directions the alpha grid
     # can't fully address.
     ridge_pca_components=30,
-    train_elasticnet=False,
     # 2012+ dataset: widened from [96] to [128] to exploit the largest
     # training set. Most data → most capacity with the least overfit risk.
     nn_backbone_layers=[128],

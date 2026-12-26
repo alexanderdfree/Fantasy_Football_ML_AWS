@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// Bottom tab bar. Five tabs, each its own NavigationStack so back-stacks are
-/// independent. Player detail + wiki doc are value destinations registered on
-/// every stack (player detail is reachable from several tabs).
+/// independent. Register the player detail route on each stack.
 struct RootView: View {
     var body: some View {
         TabView {
@@ -28,7 +27,6 @@ struct RootView: View {
         NavigationStack {
             root()
                 .navigationDestination(for: PlayerRoute.self) { PlayerDetailView(route: $0) }
-                .navigationDestination(for: WikiRoute.self) { WikiDocView(slug: $0.slug, title: $0.name) }
         }
     }
 }

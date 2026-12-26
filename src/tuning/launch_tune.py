@@ -40,13 +40,13 @@ import os
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.batch.launch import (  # noqa: E402
+    ALL_POSITIONS,
     AWS_REGION,
     JOB_DEFINITION,
     JOB_DEFINITION_REVISION,
@@ -58,6 +58,7 @@ from src.batch.launch import (  # noqa: E402
     data_release_environment,
     pin_data_release,
     resolve_launch_binding,
+    submit_positions,
     wait_for_jobs,
 )
 from src.tuning.tune_nn_storage import (  # noqa: E402
@@ -76,12 +77,6 @@ from src.tuning.tune_nn_storage import (  # noqa: E402
 # fixed ENTRYPOINT, exactly like FF_TUNE_STACKED_SEEDS.
 SCOPE_FULL = "full"
 SCOPE_HISTORY = "history"
-HISTORY_POSITIONS = ("QB", "RB", "WR", "TE")
-
-# All six positions now have ``run(config=...)``; argparse choices still pin
-# the input to known names so a typo fails locally instead of submitting a
-# Spot job that will fail on ``get_config()``.
-SUPPORTED_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
 
 # Default Optuna trial budget per position. On the Batch GPU pool each trial is
 # 1–2 min, so 30 trials ≈ 30–60 min per position — well under the 3h wait
@@ -103,6 +98,20 @@ DEFAULT_N_JOBS = "auto"
 # the wider capture is pure throughput; production training keeps the
 # model-only capture until a per-position A/B clears the wider scope.
 DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 7200
+
+
+def wait_for_positions(job_ids: dict[str, str], timeout: int, batch_client) -> list[str]:
+    """Report Batch failures and return only positions with confirmed success."""
+    print(
+        f"\nWaiting for {len(job_ids)} jobs (polling every {POLL_INTERVAL_SECONDS}s, "
+        f"timeout {timeout}s)..."
+    )
+    results = wait_for_jobs(job_ids, timeout_seconds=timeout, batch_client=batch_client)
+    for status, label in (("FAILED", "Failed"), ("TIMED_OUT", "Timed-out")):
+        positions = [pos for pos, (state, _) in results.items() if state == status]
+        if positions:
+            print(f"\n{label} positions: {positions}")
+    return [pos for pos, (state, _) in results.items() if state == "SUCCEEDED"]
 
 
 def _tune_job_definition() -> str:
@@ -169,9 +178,9 @@ def submit_tune_job(
     suffix = uuid.uuid4().hex[:6]
     if stacked_seeds == 1:
         raise SystemExit("--stacked-seeds needs N >= 2 (N=1 is just the eager objective)")
-    if scope == SCOPE_HISTORY and position.upper() not in HISTORY_POSITIONS:
+    if scope == SCOPE_HISTORY and position.upper() not in ENSEMBLE_POSITIONS:
         raise SystemExit(
-            f"--scope history supports {list(HISTORY_POSITIONS)} (flat-history "
+            f"--scope history supports {list(ENSEMBLE_POSITIONS)} (flat-history "
             f"game-history branch); got {position}"
         )
     # K/DST aren't flat-history, so they can't vmap-stack — they run eager even
@@ -336,9 +345,9 @@ def main():
     parser.add_argument(
         "--positions",
         nargs="+",
-        default=list(SUPPORTED_POSITIONS),
-        choices=list(SUPPORTED_POSITIONS),
-        help=f"Positions to tune (default: all {len(SUPPORTED_POSITIONS)} supported)",
+        default=ALL_POSITIONS,
+        choices=ALL_POSITIONS,
+        help=f"Positions to tune (default: all {len(ALL_POSITIONS)} supported)",
     )
     parser.add_argument(
         "--n-trials",
@@ -477,10 +486,10 @@ def main():
         if bad:
             raise SystemExit(f"--stacked-seeds supports QB/RB/WR/TE (flat-history); got {bad}")
     if args.scope == SCOPE_HISTORY:
-        bad = [p for p in positions if p not in HISTORY_POSITIONS]
+        bad = [p for p in positions if p not in ENSEMBLE_POSITIONS]
         if bad:
             raise SystemExit(
-                f"--scope history supports {list(HISTORY_POSITIONS)} (flat-history "
+                f"--scope history supports {list(ENSEMBLE_POSITIONS)} (flat-history "
                 f"game-history branch); got {bad}"
             )
 
@@ -517,37 +526,23 @@ def main():
     pin_data_release(s3, source_ref=binding["image_sha"])
 
     print(f"Submitting {len(positions)} tune jobs: {positions}")
-    job_ids: dict[str, str] = {}
-    submit_failures: list[str] = []  # positions whose submit raised — absent from results
-    with ThreadPoolExecutor(max_workers=len(positions)) as pool:
-        futures = {
-            pool.submit(
-                submit_tune_job,
-                position=pos,
-                n_trials=args.n_trials,
-                timeout=args.timeout,
-                seed=args.seed,
-                n_jobs=args.n_jobs,
-                parallel_backend=args.parallel_backend,
-                cuda_graph=cuda_graph,
-                cuda_graph_full=cuda_graph_full,
-                stacked_seeds=stacked_seeds,
-                stacked_epochs=args.stacked_epochs,
-                attempt_timeout=args.attempt_timeout,
-                scope=args.scope,
-                batch_client=batch_client,
-                binding=binding,
-            ): pos
-            for pos in positions
-        }
-        for future in as_completed(futures):
-            pos = futures[future]
-            try:
-                pos, job_id = future.result()
-                job_ids[pos] = job_id
-            except Exception as e:
-                print(f"[{pos}] FAILED to submit: {e}")
-                submit_failures.append(pos)
+    job_ids, submit_failures = submit_positions(
+        positions,
+        submit_tune_job,
+        n_trials=args.n_trials,
+        timeout=args.timeout,
+        seed=args.seed,
+        n_jobs=args.n_jobs,
+        parallel_backend=args.parallel_backend,
+        cuda_graph=cuda_graph,
+        cuda_graph_full=cuda_graph_full,
+        stacked_seeds=stacked_seeds,
+        stacked_epochs=args.stacked_epochs,
+        attempt_timeout=args.attempt_timeout,
+        scope=args.scope,
+        batch_client=batch_client,
+        binding=binding,
+    )
 
     if not wait:
         print("\nJobs submitted. Use 'aws batch describe-jobs' to check status.")
@@ -560,20 +555,7 @@ def main():
             )
         return
 
-    print(
-        f"\nWaiting for {len(job_ids)} jobs to complete (polling every "
-        f"{POLL_INTERVAL_SECONDS}s, timeout {wait_timeout}s)..."
-    )
-    results = wait_for_jobs(job_ids, timeout_seconds=wait_timeout, batch_client=batch_client)
-
-    succeeded = [p for p, (status, _) in results.items() if status == "SUCCEEDED"]
-    failed = [p for p, (status, _) in results.items() if status == "FAILED"]
-    timed_out = [p for p, (status, _) in results.items() if status == "TIMED_OUT"]
-
-    if failed:
-        print(f"\nFailed positions: {failed}")
-    if timed_out:
-        print(f"\nTimed-out positions: {timed_out}")
+    succeeded = wait_for_positions(job_ids, wait_timeout, batch_client)
     if succeeded:
         print(f"\nSucceeded positions: {succeeded}")
         for pos in succeeded:
@@ -590,7 +572,7 @@ def main():
     # Exit non-zero so the retune-nn-batch step surfaces failures instead of
     # false-greening — failed/timed-out positions, plus any that never
     # submitted (absent from results), mirror src/batch/launch.py.
-    if failed or timed_out or submit_failures:
+    if submit_failures or len(succeeded) != len(positions):
         sys.exit(1)
 
 

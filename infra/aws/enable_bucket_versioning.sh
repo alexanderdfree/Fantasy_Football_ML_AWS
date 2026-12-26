@@ -5,7 +5,7 @@
 # Why we need this on top of manifest-based promotion:
 #   The manifest's stable/current/previous slots already give us logical
 #   versioning, and history/{ts}-{sha7}/model.tar.gz already preserves prior
-#   uploads. But a buggy retention prune (shared/artifact_gc.py) or a
+#   uploads. But a buggy retention prune (artifacts/gc.py) or a
 #   misclick on the AWS console could permanently delete the artifact pointed
 #   to by `stable`. With bucket versioning enabled, S3 keeps a non-current
 #   version on every overwrite/delete, so we can recover from operator error.

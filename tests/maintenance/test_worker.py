@@ -5,34 +5,48 @@ import json
 import pandas as pd
 import pytest
 
-from src.data import maintenance_build
+from src.data import build
 from src.maintenance import storage, worker
 from tests.maintenance.test_contracts import S3, Dynamo, models
 
 pytestmark = pytest.mark.unit
 
 
-def test_ci_and_aws_producer_keeps_the_full_production_build_order(monkeypatch):
-    from src.data import cache_io, loader, nfl_source, preprocessing, release, split
+@pytest.mark.parametrize("weeks", [1, 5])
+def test_ci_and_aws_producer_uses_the_loaders_weekly_context(monkeypatch, tmp_path, weeks):
+    from src import config
+    from src.data import loader, preprocessing, release, split
+    from src.data.providers.snapshot import snapshot_source
     from src.features import engineer
 
+    monkeypatch.setattr(config, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "SEASONS", [2025])
     events = []
     injury = pd.DataFrame({"player_id": ["a"]})
-    roster = pd.DataFrame({"season": [2025] * 5, "week": [1, 2, 3, 4, 5]})
-    monkeypatch.setattr(nfl_source, "injuries", lambda seasons: events.append("injuries") or injury)
+    roster = pd.DataFrame({"season": [2025] * weeks, "week": range(1, weeks + 1)})
+
+    @snapshot_source
+    def weekly_rosters():
+        return roster
+
+    def load():
+        events.append("raw")
+        injury.to_parquet(tmp_path / "injuries_2025_2025.parquet")
+        weekly_rosters().to_parquet(tmp_path / "rosters_weekly_2025_2025.parquet")
+        return "raw"
+
+    monkeypatch.setattr(loader, "load_raw_data", load)
     monkeypatch.setattr(
-        nfl_source, "rosters_weekly", lambda seasons: events.append("rosters") or roster
+        release, "verify_historical_loader_inputs", lambda *_: events.append("verify")
     )
-    monkeypatch.setattr(
-        cache_io, "atomic_write_parquet", lambda *a, **k: events.append("cache-source")
-    )
-    monkeypatch.setattr(loader, "load_raw_data", lambda: events.append("raw") or "raw")
     monkeypatch.setattr(
         preprocessing, "preprocess", lambda df: events.append("preprocess") or "preprocessed"
     )
 
     def features(df, *, injuries_df, rosters_df):
-        assert df == "preprocessed" and injuries_df is injury and rosters_df is roster
+        assert df == "preprocessed"
+        pd.testing.assert_frame_equal(injuries_df, injury)
+        pd.testing.assert_frame_equal(rosters_df, roster)
         events.append("features")
         return "features"
 
@@ -43,20 +57,15 @@ def test_ci_and_aws_producer_keeps_the_full_production_build_order(monkeypatch):
         lambda df: events.append("split") if df == "features" else pytest.fail("features bypassed"),
     )
     monkeypatch.setattr(release, "prewarm_training_dependencies", lambda: events.append("prewarm"))
-    monkeypatch.setattr(release, "seal_inputs", lambda: events.append("seal") or {"sealed": True})
-    assert maintenance_build.build() == {"sealed": True}
-    assert events == [
-        "injuries",
-        "rosters",
-        "cache-source",
-        "cache-source",
-        "raw",
-        "preprocess",
-        "features",
-        "split",
-        "prewarm",
-        "seal",
-    ]
+    monkeypatch.setattr(release, "seal_inputs", lambda **kw: events.append("seal") or kw)
+    if weeks == 1:
+        with pytest.raises(ValueError, match="not weekly-granular"):
+            build.build_training_data()
+        assert events == ["raw", "verify"]
+    else:
+        assert build.build_training_data()["raw_dir"] == str(tmp_path)
+        assert events == ["raw", "verify", "preprocess", "features", "split", "prewarm", "seal"]
+    assert list((tmp_path / "provider_sources").glob("*.parquet"))
 
 
 def test_completed_worker_retry_does_not_recompute_or_republish(monkeypatch, tmp_path):

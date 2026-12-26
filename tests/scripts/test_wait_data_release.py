@@ -152,10 +152,21 @@ def test_image_revision_hashes_are_independent_of_advanced_checkout(producers, m
         return subprocess.check_output(["git", *args], text=True).strip()
 
     git("init", "-q")
-    git("add", "src/config.py")
+    retired = Path("src/analysis/sleeper_loader.py")
+    retired.parent.mkdir()
+    retired.write_text("# data producer in an older image")
+    git("add", "src/config.py", str(retired))
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "image")
     image = git("rev-parse", "HEAD")
-    expected = gate.producer_hashes_at_revision(image)
+    expected = {
+        **data_producer_hashes(producers),
+        str(retired): hashlib.sha256(retired.read_bytes()).hexdigest(),
+    }
+    retired.unlink()
+    git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "retire shim"
+    )
+    assert gate.producer_hashes_at_revision("HEAD") == data_producer_hashes(producers)
     (producers / "src/config.py").write_text("SEASONS = [2026]\n")
     assert gate.producer_hashes_at_revision(image) == expected
     assert data_producer_hashes(producers) != expected
@@ -219,32 +230,53 @@ def test_refresh_covers_every_data_producer_and_publishes_failure_marker():
     assert marker["if"] == "failure()"
 
 
-@pytest.mark.parametrize("name", ["train-batch.yml", "train-ec2.yml"])
-def test_training_rollout_uses_verified_release_and_shared_deploy_lock(name):
-    jobs = workflow(name)["jobs"]
-    assert jobs["train"]["outputs"]["data_release"]
-    build = next(
-        step
-        for step in jobs["train"]["steps"]
-        if "src.prediction.build_snapshot" in step.get("run", "")
+@pytest.mark.parametrize(
+    "name,producer,output,rollout",
+    [
+        ("train-batch.yml", "train", "data_release", "ecs_rollout"),
+        ("train-ec2.yml", "train", "data_release", "ecs_rollout"),
+        ("refresh-splits.yml", "refresh", "release_id", "rollout"),
+    ],
+)
+def test_snapshot_publishers_forward_the_verified_release(name, producer, output, rollout):
+    caller = workflow(name)
+    build = caller["jobs"][producer]
+    assert build["outputs"][output]
+    if producer == "refresh":
+        assert "steps.publish.outputs.release_id" in build["outputs"][output]
+    snapshot = next(
+        s for s in build["steps"] if "src.prediction.build_snapshot" in s.get("run", "")
     )
-    assert build.get("continue-on-error") is not True
-    rollout = jobs["ecs_rollout"]
-    assert rollout["needs"] == "train"
-    assert rollout["concurrency"]["group"] == "deploy-fantasy-service"
+    # A failed optional snapshot build must not block raw-data publication.
+    # The rollout still requires a compatible published snapshot in all cases.
+    assert snapshot.get("continue-on-error", False) is (producer == "refresh")
+    assert "aws ecs update-service" not in json.dumps(build["steps"])
+    job = caller["jobs"][rollout]
+    assert job["needs"] == producer
+    assert job["uses"] == "./.github/workflows/_rollout.yml"
+    assert job["with"]["release_id"] == "${{ needs." + producer + ".outputs." + output + " }}"
+    shared = workflow("_rollout.yml")
+    assert shared["env"]["S3_BUCKET"] == caller["env"]["S3_BUCKET"]
+    assert caller["concurrency"]["group"] != shared["jobs"]["rollout"]["concurrency"]["group"]
+    assert set(job["secrets"]) == {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
+
+
+def test_release_rollout_serializes_with_deploy_and_restores_on_interruption():
+    shared = workflow("_rollout.yml")
+    deploy = workflow("deploy.yml")
+    for key in ("AWS_REGION", "ECS_CLUSTER", "ECS_SERVICE"):
+        assert shared["env"][key] == deploy["env"][key]
+    job = shared["jobs"]["rollout"]
+    assert job["concurrency"]["group"] == deploy["concurrency"]["group"] == "deploy-fantasy-service"
+    assert job["concurrency"]["cancel-in-progress"] is False
     advance = next(
-        step
-        for step in rollout["steps"]
-        if "src.scripts.advance_data_release" in step.get("run", "")
+        s for s in job["steps"] if "src.scripts.advance_data_release" in s.get("run", "")
     )
-    assert advance["env"]["DATA_RELEASE"] == "${{ needs.train.outputs.data_release }}"
+    assert advance["env"]["DATA_RELEASE"] == "${{ inputs.release_id }}"
     assert '--release-id "$DATA_RELEASE"' in advance["run"]
     assert "--state data-release-rollout.json" in advance["run"]
     restore = next(
-        step
-        for step in rollout["steps"]
-        if "src.artifacts.deployment restore" in step.get("run", "")
+        s for s in job["steps"] if "src.artifacts.deployment restore" in s.get("run", "")
     )
     assert "failure()" in restore["if"] and "cancelled()" in restore["if"]
     assert "--state data-release-rollout.json" in restore["run"]
-    assert "aws ecs update-service" not in json.dumps(jobs["train"]["steps"])

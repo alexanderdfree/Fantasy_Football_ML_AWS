@@ -15,10 +15,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.scripts import promote  # noqa: E402
-from src.shared.model_sync import (  # noqa: E402
+from src.artifacts.model_sync import (  # noqa: E402
     manifest_key,
 )
+from src.scripts import promote  # noqa: E402
 from tests.shared._helpers import make_tarball  # noqa: E402
 
 pytestmark = pytest.mark.unit
@@ -108,7 +108,7 @@ class _FakeS3:
 
 
 def _hist_key(n: int) -> str:
-    """Produce a ``src.shared.model_sync.new_history_key``-shaped path."""
+    """Produce a ``src.artifacts.model_sync.new_history_key``-shaped path."""
     return f"models/releases/v3/WR/history/2026-04-{n:02d}T00-00-00Z-aaaa{n:03d}/model.tar.gz"
 
 

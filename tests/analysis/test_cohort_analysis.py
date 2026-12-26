@@ -20,10 +20,60 @@ def test_registry_covers_expected_cohorts_and_import_is_cheap():
         "trade",
         "sparse_history",
         "late_week",
-        "suspension_return",
         "scoring_tier",
     } <= set(ca.COHORTS)
-    assert ca.COHORTS["suspension_return"].feasible is False
+    assert ca.COHORTS["rookie"].positions == ("QB", "RB", "WR", "TE")
+
+
+def test_cli_shares_one_seeded_run_per_position_across_cohorts(monkeypatch, capsys):
+    from src.shared import registry
+
+    frame = pd.DataFrame(
+        {
+            "player_id": ["a", "b"],
+            "season": 2025,
+            "week": 2,
+            "days_rest": [7, 14],
+            "fantasy_points": [10.0, 12.0],
+            "pred_ridge_total": [8.0, 13.0],
+        }
+    )
+    frames = [frame.iloc[:0], frame.iloc[:0], frame]
+    calls = []
+
+    def runner_for(pos):
+        def run(*inputs, seed, context=None):
+            calls.append((pos, len(inputs), seed))
+            return {"test_df": frame}
+
+        return run
+
+    monkeypatch.setattr(ca, "read_splits", lambda _: frames)
+    monkeypatch.setattr(registry, "get_runner", runner_for)
+    ca.main(
+        [
+            "injury_return",
+            "late_week",
+            "--positions",
+            "RB",
+            "K",
+            "--seed",
+            "7",
+            "--with-model-error",
+        ]
+    )
+    assert calls == [("RB", 3, 7), ("K", 0, 7)]
+    output = capsys.readouterr().out
+    assert "returning" in output and "final" in output
+    assert "injury_return_bucket" not in frame and "week_bucket" not in frame
+
+
+def test_ascension_data_only_does_not_require_splits(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ca, "ascension_data_diagnostic", lambda deep_dive: calls.append(deep_dive))
+    monkeypatch.setattr(ca, "read_splits", lambda _: pytest.fail("Unexpected split load"))
+    ca.main(["ascension"])
+    assert calls == [True]
 
 
 def test_prior_season_fp_attaches_S_minus_1_mean_to_season_S():

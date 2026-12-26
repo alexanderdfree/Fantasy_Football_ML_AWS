@@ -97,7 +97,8 @@ verify the pins through that workflow before relying on subsequent rollouts.
   probe is advisory. Use `/ready` for readiness.
 - After training, CI verifies the run's exact artifacts, publishes a complete
   generation under `models/predictions_cache/current.json` and runs
-  `ecs_rollout`. A new weight manifest alone cannot update an artifact-only
+  the [shared rollout job](../../.github/workflows/_rollout.yml) for Batch and EC2.
+  A new weight manifest alone cannot update an artifact-only
   worker (`FF_ALLOW_RUNTIME_INFERENCE=0`). See
   [ADR-0027](../../docs/adr/0027-versioned-prediction-and-execution-contracts.md).
 - [Live forecasts](../../.github/workflows/refresh-upcoming-week.yml) follow a

@@ -1,49 +1,27 @@
-/* Season Leaders (predictions) — the full player-week table. Snapshot mode
- * filters/sorts/paginates client-side over the preloaded rows; live-API mode
- * (no snapshot on this container) refetches /api/predictions on server-side
- * filter changes. Rows expand (via the ▸ caret) into a lazily-fetched
- * per-target breakdown; clicking elsewhere opens the week-trend modal.
- *
- * Filter bar v2 (design system): auto-fit one-row bar with Position (incl.
- * FLEX = RB/WR/TE), Week, Team, Age, Class (Rookies), and Min Proj. Pts,
- * plus pinned Columns / Filters menus.
- * Age/Class only appear when the loaded rows carry `age` (stale snapshot
- * artifacts predating the roster-meta fields degrade to the classic bar). */
+/* Season Leaders — both snapshot and live responses supply complete player-week
+ * rows. Filter, sort and paginate locally. The caret loads a per-stat breakdown,
+ * while clicking the row opens the player trend. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchJSON } from "../api.js";
 import { fmt, errDelta } from "../lib/format.js";
-import { PillGroup, PosBadge, PlayerCell, DeltaCell, Pagination } from "../components/common.jsx";
-import { AutoFitFilterBar, AGE_BUCKETS, ageBucketFor } from "../components/FilterBar.jsx";
+import { PosBadge, PlayerCell, DeltaCell, Pagination, PredictionHeader, nextSort, rowComparator } from "../components/common.jsx";
+import { DEFAULT_FILTERS, PLAYER_COLUMNS, SEASON_FORECASTS, filterPredictions } from "../lib/predictionFilters.js";
+import { FilterBar } from "../components/FilterBar.jsx";
 import { TeamLabel } from "../components/TeamLabel.jsx";
-import { DropdownMenu } from "../ds/controls/DropdownMenu.jsx";
 
 const PAGE_SIZE = 50;
 const COLUMN_FILTER_STORAGE_KEY = "seasonLeaderColumns";
 
-const POSITION_OPTIONS = ["ALL", "QB", "RB", "WR", "TE", "FLEX", "K", "DST"].map((v) => ({
-    value: v, label: v === "ALL" ? "All" : v,
-}));
-const FLEX_POSITIONS = new Set(["RB", "WR", "TE"]);
-
-/* Column registry — mirrors the vanilla TABLE_COLUMNS (keys, classes, sort
- * fields, default visibility, and the localStorage contract). */
 const TABLE_COLUMNS = [
     { key: "rank", label: "#", cls: "col-rank", always: true },
-    { key: "player", label: "Player", cls: "col-player", sort: "name", always: true },
-    { key: "position", label: "Pos", cls: "col-pos", sort: "position", defaultVisible: true },
-    { key: "team", label: "Team", cls: "col-team", sort: "team", defaultVisible: true },
-    { key: "week", label: "Wk", cls: "col-week", sort: "week", defaultVisible: true },
-    { key: "actual", label: "Actual", cls: "col-actual", sort: "actual", defaultVisible: true },
-    { key: "ridge_pred", label: "Ridge", cls: "col-pred ridge-col", sort: "ridge_pred", defaultVisible: true },
-    { key: "nn_pred", label: "NN", cls: "col-pred nn-col", sort: "nn_pred", defaultVisible: true },
-    { key: "attn_nn_pred", label: "Attn NN", cls: "col-pred attn-nn-col", sort: "attn_nn_pred", defaultVisible: true },
-    { key: "lgbm_pred", label: "LGBM", cls: "col-pred lgbm-col", sort: "lgbm_pred", defaultVisible: true },
-    { key: "nflcom_pred", label: "NFL.com", cls: "col-pred nflcom-col", sort: "nflcom_pred", defaultVisible: true },
-    { key: "rotowire_pred", label: "RotoWire", cls: "col-pred rotowire-col", sort: "rotowire_pred", defaultVisible: true },
-    { key: "ridge_err", label: "Ridge Err", cls: "col-delta ridge-col", sort: "ridge_err", defaultVisible: true },
-    { key: "nn_err", label: "NN Err", cls: "col-delta nn-col", sort: "nn_err", defaultVisible: true },
-    { key: "attn_err", label: "Attn Err", cls: "col-delta attn-nn-col", sort: "attn_err", defaultVisible: true },
-    { key: "lgbm_err", label: "LGBM Err", cls: "col-delta lgbm-col", sort: "lgbm_err", defaultVisible: true },
+    ...PLAYER_COLUMNS,
+    { key: "week", label: "Wk", cls: "col-week", sort: "week" },
+    { key: "actual", label: "Actual", cls: "col-actual", sort: "actual" },
+    ...SEASON_FORECASTS,
+    { key: "ridge_err", label: "Ridge Err", cls: "col-delta ridge-col", sort: "ridge_err" },
+    { key: "nn_err", label: "NN Err", cls: "col-delta nn-col", sort: "nn_err" },
+    { key: "attn_err", label: "Attn Err", cls: "col-delta attn-nn-col", sort: "attn_err" },
+    { key: "lgbm_err", label: "LGBM Err", cls: "col-delta lgbm-col", sort: "lgbm_err" },
 ];
 const TOGGLEABLE_COLUMNS = TABLE_COLUMNS.filter((c) => !c.always);
 const COLUMN_KEYS = new Set(TABLE_COLUMNS.map((c) => c.key));
@@ -57,7 +35,7 @@ function loadVisibleColumnKeys() {
             if (parsed.length === 0 || valid.length) return new Set(valid);
         }
     } catch (_e) { /* storage may be disabled or stale JSON may be present */ }
-    return new Set(TOGGLEABLE_COLUMNS.filter((c) => c.defaultVisible).map((c) => c.key));
+    return new Set(TOGGLEABLE_COLUMNS.map((c) => c.key));
 }
 
 function saveVisibleColumnKeys(keys) {
@@ -83,17 +61,11 @@ function renderCell(col, p) {
         case "team": return <TeamLabel abbr={p.team} />;
         case "week": return p.week;
         case "actual": return <strong>{fmt(p.actual)}</strong>;
-        case "ridge_pred": return fmt(p.ridge_pred);
-        case "nn_pred": return fmt(p.nn_pred);
-        case "attn_nn_pred": return fmt(p.attn_nn_pred);
-        case "lgbm_pred": return fmt(p.lgbm_pred);
-        case "nflcom_pred": return fmt(p.nflcom_pred);
-        case "rotowire_pred": return fmt(p.rotowire_pred);
         case "ridge_err": return <DeltaCell pred={p.ridge_pred} actual={p.actual} />;
         case "nn_err": return <DeltaCell pred={p.nn_pred} actual={p.actual} />;
         case "attn_err": return <DeltaCell pred={p.attn_nn_pred} actual={p.actual} />;
         case "lgbm_err": return <DeltaCell pred={p.lgbm_pred} actual={p.actual} />;
-        default: return null;
+        default: return fmt(p[col.key]);
     }
 }
 
@@ -162,74 +134,37 @@ function BreakdownRow({ playerId, week, colSpan }) {
     );
 }
 
-export function SeasonLeadersView({ scoring, search, bootstrap, onPlayer }) {
-    const { usingSnapshot, snapshotData, weeks, teams } = bootstrap;
-    const [position, setPosition] = useState("ALL");
-    const [week, setWeek] = useState("ALL");
-    const [team, setTeam] = useState("ALL");
-    const [age, setAge] = useState("ALL");
-    const [rookieOnly, setRookieOnly] = useState(false);
-    const [minPts, setMinPts] = useState("");
+export function SeasonLeadersView({ scoring, search, snapshot, onPlayer }) {
+    const [filters, setFilters] = useState(DEFAULT_FILTERS);
     const [sort, setSort] = useState({ key: "actual", order: "desc" });
     const [page, setPage] = useState(1);
     const [visibleKeys, setVisibleKeys] = useState(loadVisibleColumnKeys);
     const [expanded, setExpanded] = useState(() => new Set());
-    // Live-API mode state (snapshot rows come straight from `bootstrap`).
-    const [liveRows, setLiveRows] = useState([]);
-    const [liveDegraded, setLiveDegraded] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const [loadError, setLoadError] = useState(false);
     const tableRef = useRef(null);
+    const [live, setLive] = useState(null);
+    const [loadError, setLoadError] = useState(false);
 
-    // Live-API fallback: the server filters position/week/search/sort/scoring;
-    // team/age/class/min-points remain client-side. FLEX is a client-side
-    // union, so the server query falls back to ALL for it.
     useEffect(() => {
-        if (usingSnapshot || !bootstrap.ready) return undefined;
+        if (snapshot !== null) return;
         let cancelled = false;
-        setLoading(true);
         setLoadError(false);
-        const params = new URLSearchParams({
-            position: position === "FLEX" ? "ALL" : position,
-            week, search,
-            sort: sort.key, order: sort.order, scoring,
-        });
-        fetchJSON(`/api/predictions?${params}`)
-            .then((data) => {
-                if (cancelled) return;
-                setLiveRows(data.players || []);
-                setLiveDegraded(data.degraded_positions || []);
-            })
-            .catch((e) => {
-                console.error("Failed to load predictions:", e);
-                if (!cancelled) { setLiveRows([]); setLoadError(true); }
-            })
-            .finally(() => { if (!cancelled) setLoading(false); });
+        fetchJSON(`/api/predictions?${new URLSearchParams({ scoring })}`)
+            .then((data) => { if (!cancelled) setLive({ scoring, data }); })
+            .catch((error) => {
+                console.error("Failed to load predictions:", error);
+                if (!cancelled) setLoadError(true);
+            });
         return () => { cancelled = true; };
-    }, [usingSnapshot, bootstrap.ready, position, week, search, sort, scoring]);
+    }, [snapshot, scoring]);
 
-    const allPlayers = usingSnapshot
-        ? ((snapshotData && snapshotData.scoring[scoring]) || [])
-        : liveRows;
-    const degraded = usingSnapshot ? (bootstrap.degraded || []) : liveDegraded;
-
-    // Stale artifacts predating the roster-meta fields carry no `age` — hide
-    // the Age/Class filters entirely rather than showing dead controls.
-    const hasAge = useMemo(() => allPlayers.some((p) => p.age != null), [allPlayers]);
-
-    const FILTER_ITEMS = useMemo(() => {
-        const items = [
-            { value: "position", label: "Position" },
-            { value: "week", label: "Week" },
-            { value: "team", label: "Team" },
-        ];
-        if (hasAge) {
-            items.push({ value: "age", label: "Age" });
-            items.push({ value: "class", label: "Class" });
-        }
-        items.push({ value: "minpts", label: "Min Proj. Pts" });
-        return items;
-    }, [hasAge]);
+    const response = live?.scoring === scoring ? live.data : null;
+    const loading = !snapshot && !response && !loadError;
+    const allPlayers = snapshot?.scoring[scoring] ?? response?.players ?? [];
+    const degraded = (snapshot ?? response)?.degraded_positions ?? [];
+    // Preserve the controls on a scoring change until the new rows arrive.
+    const filterRows = snapshot?.scoring[scoring] ?? live?.data.players ?? [];
+    const weeks = useMemo(() => snapshot?.weeks ?? [...new Set(filterRows.map((p) => p.week))].sort((a, b) => a - b),
+        [snapshot, filterRows]);
 
     // Keep the active sort on a visible column (hiding it falls back to Actual).
     const visibleColumns = TABLE_COLUMNS.filter((c) => c.always || visibleKeys.has(c.key));
@@ -238,43 +173,9 @@ export function SeasonLeadersView({ scoring, search, bootstrap, onPlayer }) {
         ? { key: "actual", order: "desc" }
         : sort;
 
-    const filtered = useMemo(() => {
-        const q = (search || "").trim().toLowerCase();
-        const minVal = parseFloat(minPts);
-        const bucket = ageBucketFor(age);
-        return allPlayers.filter((p) => {
-            if (position === "FLEX") {
-                if (!FLEX_POSITIONS.has(p.position)) return false;
-            } else if (position !== "ALL" && p.position !== position) {
-                return false;
-            }
-            if (week !== "ALL" && String(p.week) !== String(week)) return false;
-            if (team !== "ALL" && p.team !== team) return false;
-            if (age !== "ALL" && !bucket.test(p.age)) return false;
-            if (rookieOnly && p.is_rookie !== true) return false;
-            if (q && !(p.name || "").toLowerCase().includes(q)) return false;
-            if (!isNaN(minVal)) {
-                const preds = [p.ridge_pred, p.nn_pred, p.attn_nn_pred, p.lgbm_pred, p.nflcom_pred, p.rotowire_pred]
-                    .filter((v) => v != null);
-                if (!preds.length || Math.max(...preds) < minVal) return false;
-            }
-            return true;
-        });
-    }, [allPlayers, position, week, team, age, rookieOnly, search, minPts]);
-
-    const sorted = useMemo(() => {
-        return [...filtered].sort((a, b) => {
-            const va = sortValue(a, effectiveSort.key);
-            const vb = sortValue(b, effectiveSort.key);
-            if (va == null && vb == null) return 0;
-            if (va == null) return 1;
-            if (vb == null) return -1;
-            const cmp = (typeof va === "string" || typeof vb === "string")
-                ? String(va).localeCompare(String(vb))
-                : va - vb;
-            return effectiveSort.order === "desc" ? -cmp : cmp;
-        });
-    }, [filtered, effectiveSort.key, effectiveSort.order]);
+    const sorted = useMemo(() => filterPredictions(allPlayers, filters, search, SEASON_FORECASTS)
+        .sort(rowComparator(effectiveSort, sortValue)),
+        [allPlayers, filters, search, effectiveSort.key, effectiveSort.order]);
 
     const totalPages = Math.ceil(sorted.length / PAGE_SIZE);
     const safePage = Math.min(page, totalPages || 1);
@@ -284,7 +185,7 @@ export function SeasonLeadersView({ scoring, search, bootstrap, onPlayer }) {
 
     const onSort = (key) => {
         setPage(1);
-        setSort((s) => (s.key === key ? { key, order: s.order === "desc" ? "asc" : "desc" } : { key, order: "desc" }));
+        setSort((s) => nextSort(s, key));
     };
 
     const toggleExpanded = (rowKey) => {
@@ -301,156 +202,13 @@ export function SeasonLeadersView({ scoring, search, bootstrap, onPlayer }) {
         if (tableRef.current) tableRef.current.scrollIntoView({ behavior: "smooth" });
     };
 
-    const resetFilter = (key) => {
-        if (key === "position") setPosition("ALL");
-        else if (key === "week") setWeek("ALL");
-        else if (key === "team") setTeam("ALL");
-        else if (key === "age") setAge("ALL");
-        else if (key === "class") setRookieOnly(false);
-        else if (key === "minpts") setMinPts("");
-    };
-
-    const renderControl = (key, measure) => {
-        const idSuffix = measure ? "-m" : "";
-        switch (key) {
-            case "position":
-                return (
-                    <div className="filter-group">
-                        <label className="field-label">Position</label>
-                        <PillGroup
-                            id={measure ? undefined : "position-filter"}
-                            options={POSITION_OPTIONS}
-                            value={position}
-                            onChange={(v) => { setPosition(v); setPage(1); }}
-                        />
-                    </div>
-                );
-            case "week":
-                return (
-                    <div className="filter-group">
-                        <label className="field-label" htmlFor={`week-filter${idSuffix}`}>Week</label>
-                        <select
-                            id={`week-filter${idSuffix}`}
-                            className="field-select"
-                            value={week}
-                            onChange={(e) => { setWeek(e.target.value); setPage(1); }}
-                        >
-                            <option value="ALL">All Weeks</option>
-                            {(weeks || []).map((w) => <option key={w} value={w}>Week {w}</option>)}
-                        </select>
-                    </div>
-                );
-            case "team":
-                return (
-                    <div className="filter-group">
-                        <label className="field-label" htmlFor={`team-filter${idSuffix}`}>Team</label>
-                        <select
-                            id={`team-filter${idSuffix}`}
-                            className="field-select"
-                            value={team}
-                            onChange={(e) => { setTeam(e.target.value); setPage(1); }}
-                        >
-                            <option value="ALL">All Teams</option>
-                            {(teams || []).map((t) => <option key={t} value={t}>{t}</option>)}
-                        </select>
-                    </div>
-                );
-            case "age":
-                return (
-                    <div className="filter-group">
-                        <label className="field-label" htmlFor={`age-filter${idSuffix}`}>Age</label>
-                        <select
-                            id={`age-filter${idSuffix}`}
-                            className="field-select"
-                            value={age}
-                            onChange={(e) => { setAge(e.target.value); setPage(1); }}
-                        >
-                            {AGE_BUCKETS.map((b) => <option key={b.value} value={b.value}>{b.label}</option>)}
-                        </select>
-                    </div>
-                );
-            case "class":
-                return (
-                    <div className="filter-group">
-                        <label className="field-label">Class</label>
-                        <div className="pill-group">
-                            <button
-                                type="button"
-                                className={`pill${rookieOnly ? " active" : ""}`}
-                                onClick={() => { setRookieOnly((v) => !v); setPage(1); }}
-                            >
-                                Rookies
-                            </button>
-                        </div>
-                    </div>
-                );
-            case "minpts":
-                return (
-                    <div className="filter-group">
-                        <label className="field-label" htmlFor={`min-points-filter${idSuffix}`}>Min Proj. Pts</label>
-                        <input
-                            type="number"
-                            id={`min-points-filter${idSuffix}`}
-                            className="text-field"
-                            min="0"
-                            step="any"
-                            placeholder="0"
-                            inputMode="decimal"
-                            value={minPts}
-                            onChange={(e) => { setMinPts(e.target.value); setPage(1); }}
-                        />
-                    </div>
-                );
-            default:
-                return null;
-        }
-    };
-
-    // Columns menu: `locked` columns are always shown (rendered checked but
-    // disabled); rank never appears. Persisted under the legacy storage key.
-    const columnItems = [
-        { value: "player", label: "Player", disabled: true },
-        ...TOGGLEABLE_COLUMNS.map((c) => ({ value: c.key, label: c.label })),
-    ];
-    const columnValue = ["player", ...TOGGLEABLE_COLUMNS.filter((c) => visibleKeys.has(c.key)).map((c) => c.key)];
-    const onColumnsChange = (next) => {
-        const nextSet = new Set(TOGGLEABLE_COLUMNS.filter((c) => next.includes(c.key)).map((c) => c.key));
-        saveVisibleColumnKeys(nextSet);
-        setVisibleKeys(nextSet);
-    };
-
-    const renderMenus = ({ visibleFilters, onFiltersChange, measure }) => (
-        <>
-            <span className="meta-badge">2025 Season</span>
-            <DropdownMenu
-                fieldLabel="Columns"
-                label="Columns"
-                panelTitle="Show columns"
-                align="right"
-                id={measure ? undefined : "column-filter-button"}
-                items={columnItems}
-                value={columnValue}
-                onChange={onColumnsChange}
-            />
-            <DropdownMenu
-                fieldLabel="Filters"
-                label="Filters"
-                panelTitle="Show filters"
-                align="right"
-                items={FILTER_ITEMS}
-                value={visibleFilters}
-                onChange={onFiltersChange}
-            />
-        </>
-    );
-
     return (
         <section id="view-predictions" className="view active">
-            <AutoFitFilterBar
-                items={FILTER_ITEMS}
-                renderControl={renderControl}
-                renderMenus={renderMenus}
-                onResetFilter={resetFilter}
+            <FilterBar
+                filters={filters} setFilters={setFilters} onFilterChange={() => setPage(1)}
+                rows={filterRows} weeks={weeks} badge="2025 Season"
+                columns={TABLE_COLUMNS} visibleKeys={visibleKeys}
+                onColumnsChange={(keys) => { saveVisibleColumnKeys(keys); setVisibleKeys(keys); }}
             />
 
             <div className="results-info">
@@ -468,23 +226,7 @@ export function SeasonLeadersView({ scoring, search, bootstrap, onPlayer }) {
             <div className={`table-container${loading ? " loading" : ""}`} ref={tableRef}>
                 <table id="predictions-table">
                     <thead id="predictions-head">
-                        <tr>
-                            {visibleColumns.map((c) => {
-                                if (!c.sort) return <th key={c.key} className={c.cls}>{c.label}</th>;
-                                const active = c.sort === effectiveSort.key;
-                                const arrow = active ? (effectiveSort.order === "desc" ? "▼" : "▲") : "";
-                                return (
-                                    <th
-                                        key={c.key}
-                                        className={`${c.cls} sortable${active ? " active-sort" : ""}`}
-                                        data-sort={c.sort}
-                                        onClick={() => onSort(c.sort)}
-                                    >
-                                        {c.label} <span className="sort-arrow">{arrow}</span>
-                                    </th>
-                                );
-                            })}
-                        </tr>
+                        <PredictionHeader columns={visibleColumns} sort={effectiveSort} onSort={onSort} />
                     </thead>
                     <tbody id="predictions-body">
                         {loadError && (

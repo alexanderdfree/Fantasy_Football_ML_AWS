@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from src.shared.model_sync import POSITIONS, _resolve_manifest_extract, load_manifest
+from src.artifacts.model_sync import POSITIONS, _resolve_manifest_extract, load_manifest
 
 
 def _check_models(position: str, model_dir: Path) -> None:

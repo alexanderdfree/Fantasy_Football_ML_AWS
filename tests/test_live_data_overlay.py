@@ -10,9 +10,9 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from src.data.live_build import HISTORICAL_CACHE_ENV, run_in_live_overlay
 from src.data.release import DataReleaseError, assert_source_fetch_allowed
-from src.serving import upcoming_week as live
-from src.serving.live_build import HISTORICAL_CACHE_ENV, run_in_live_overlay
+from src.prediction import upcoming as live
 
 pytestmark = pytest.mark.unit
 SUFFIX = "2012_2025"
@@ -73,14 +73,15 @@ import json, os
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
-from src.serving import upcoming_week as live
+from src.prediction import upcoming as live
 from src.data.release import DataReleaseError, assert_source_fetch_allowed, live_source_cache
+from src.artifacts import snapshot_runtime, upcoming as artifact
 root = Path(live.CACHE_DIR)
 original = Path(os.environ["FF_LIVE_HISTORICAL_CACHE_DIR"])
 assert root != original and not (root / ".release.json").exists()
 assert os.environ["FF_DATA_RELEASE"] == "unit-pinned-release"
 assert os.getcwd() == os.environ["TEST_EXPECTED_CWD"]
-assert Path(live._artifact_path()).parent == Path(live.core._REPO_ROOT) / "data/serving_cache"
+assert Path(artifact._artifact_path()).parent == Path(live.core._REPO_ROOT) / "data/serving_cache"
 schedule = pd.read_parquet(root / "schedules_2012_2025.parquet")
 live._augment_schedules_cache(schedule.assign(season=2026))
 live.load_team_week_stats = lambda seasons, cache_dir=None: pd.read_parquet(Path(cache_dir) / "team_stats_2012_2025.parquet")
@@ -104,9 +105,9 @@ with live_source_cache(fresh):
     else:
         raise AssertionError("live scope unlocked original snapshot")
 output = Path(os.environ["TEST_LIVE_EVIDENCE"])
-live.core._PREDICTIONS_CACHE_DIR = str(output.parent / "artifact")
+snapshot_runtime._PREDICTIONS_CACHE_DIR = str(output.parent / "artifact")
 live._write_artifact({"available": True})
-output.write_text(json.dumps({"schedule_seasons": sorted(pd.read_parquet(root / "schedules_2012_2025.parquet").season.unique().tolist()), "team_seasons": sorted(pd.read_parquet(root / "team_stats_2012_2025.parquet").season.unique().tolist()), "artifact": live._artifact_path()}))
+output.write_text(json.dumps({"schedule_seasons": sorted(pd.read_parquet(root / "schedules_2012_2025.parquet").season.unique().tolist()), "team_seasons": sorted(pd.read_parquet(root / "team_stats_2012_2025.parquet").season.unique().tolist()), "artifact": artifact._artifact_path()}))
 """
     assert run_in_live_overlay(str(original), [sys.executable, "-c", command]) == 0
     assert _hashes(original) == before

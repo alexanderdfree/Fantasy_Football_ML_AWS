@@ -28,25 +28,34 @@ def _collinear_frame(n: int = 500, seed: int = 0) -> pd.DataFrame:
     return pd.DataFrame({"x1": x1, "x2": x2, "x3": x3})
 
 
-def test_module_imports_cleanly():
-    for name in (
-        "_present_numeric",
-        "_high_corr_pairs",
-        "_vif",
-        "_condition_number",
-        "_spearman_matrix",
-        "_classify_condition_number",
-        "_decide_drop",
-        "_drop_candidates",
-        "_save_static_heatmap",
+@pytest.mark.parametrize("position", ["K", "RB"])
+def test_position_audit_writes_unified_report(position, tmp_path, monkeypatch):
+    df = _collinear_frame()
+    df.loc[0, "x1"] = np.nan
+    target = fa.SIGNAL_TARGETS[position]
+    df[target] = df["x3"]
+    monkeypatch.setattr(fa, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(fa, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(fa, "_save_static_heatmap", lambda *args: None)
+    monkeypatch.setattr(
+        fa,
         "_resolve_position",
-        "_audit_position",
-        "main",
-    ):
-        assert hasattr(fa, name), f"missing {name}"
-    assert {"QB", "RB", "WR", "TE"} == fa.SPLIT_POSITIONS
-    assert {"DST", "K"} == fa.DEDICATED_POSITIONS
-    assert fa.SIGNAL_TARGETS["DST"] == "def_sacks"  # raw stat, not fantasy_points
+        lambda pos, splits: {
+            "train_df": df,
+            "full_cols": ["x1", "x2", "x3"],
+            "static_cols": ["x1", "x2"],
+            "pca_components": None,
+            "signal_target": target,
+        },
+    )
+    fa._audit_position(position, tmp_path, corr_threshold=0.85, top_n=5)
+    report = json.loads((tmp_path / f"{position.lower()}_feature_audit.json").read_text())
+    assert report["n_rows_complete_case"] == len(df) - 1
+    assert report["n_rows_train"] == len(df)
+    assert set(report["vif_static"]) == {"x1", "x2"}
+    assert report["feature_signal_pearson"]["x3"] == pytest.approx(1.0)
+    if position == "K":
+        assert set(report["vif_full"]) == {"x1", "x2", "x3"}
 
 
 def test_vif_flags_collinear_and_spares_independent():
@@ -192,9 +201,3 @@ def test_spearman_matrix_two_columns():
     m = fa._spearman_matrix(df, ["x1", "x2"])
     assert m.shape == (2, 2)
     assert abs(m.loc["x1", "x2"]) > 0.99
-
-
-def test_vif_output_is_json_serializable():
-    df = _collinear_frame()
-    vif = fa._vif(df, ["x1", "x2", "x3"])
-    json.dumps(vif)  # native floats only, must not raise

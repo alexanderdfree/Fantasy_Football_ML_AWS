@@ -1,4 +1,4 @@
-"""Tests for the upcoming-week subsystem (src/serving/upcoming_week.py).
+"""Tests for the upcoming-week subsystem (src/prediction/upcoming.py).
 
 Component-level tests (skeleton assembly, schedule-cache augmentation,
 serialization, signature, artifact round-trip) plus the ``/api/upcoming_week``
@@ -12,8 +12,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.serving import espn_live, upcoming_week
-from src.serving.serialization import _pred_col
+from src.artifacts import snapshot_runtime, upcoming
+from src.contracts.serialization import _pred_col
+from src.data import espn_live
+from src.prediction import upcoming as upcoming_week
 from src.shared import weather_features
 
 
@@ -373,37 +375,37 @@ def test_input_signature_changes_with_reserve_inactive_roster():
 
 @pytest.mark.unit
 def test_write_then_read_artifact_roundtrip(monkeypatch, tmp_path):
-    monkeypatch.setattr(upcoming_week.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     payload = {"available": True, "season": 2026, "week": 1, "scoring": {"ppr": []}}
     upcoming_week._write_artifact(payload)
-    got = upcoming_week.read_cached_artifact()
+    got = upcoming.read_cached_artifact()
     assert got == payload
 
 
 @pytest.mark.unit
 def test_read_cached_artifact_missing_returns_none(monkeypatch, tmp_path):
-    monkeypatch.setattr(upcoming_week.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
-    assert upcoming_week.read_cached_artifact() is None
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    assert upcoming.read_cached_artifact() is None
 
 
 @pytest.mark.unit
 def test_s3_artifact_key_under_predictions_cache(monkeypatch):
     monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
-    assert upcoming_week._s3_artifact_key() == "models/predictions_cache/upcoming_week.json"
+    assert upcoming._s3_artifact_key() == "models/predictions_cache/upcoming_week.json"
 
 
 @pytest.mark.unit
 def test_s3_sync_and_upload_noop_without_bucket(monkeypatch, tmp_path):
     # No FF_MODEL_S3_BUCKET → both are best-effort no-ops (False), no boto3 call.
     monkeypatch.delenv("FF_MODEL_S3_BUCKET", raising=False)
-    monkeypatch.setattr(upcoming_week.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
-    assert upcoming_week.sync_artifact_from_s3() is False
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    assert upcoming.sync_artifact_from_s3() is False
     assert upcoming_week.upload_artifact_to_s3() is False
 
 
 @pytest.mark.unit
 def test_download_poller_disabled_at_zero_interval():
-    assert upcoming_week.start_artifact_download_poller(interval_s=0) is None
+    assert upcoming.start_artifact_download_poller(interval_s=0) is None
 
 
 def _espn_raw_frame():
@@ -510,7 +512,7 @@ def test_refresh_propagates_unreachable_and_keeps_artifact(monkeypatch, tmp_path
     """2026-08 incident pin: an ESPN outage must propagate loudly out of the
     refresh, NOT overwrite the (possibly last-good) artifact with an
     'offseason' unavailable payload."""
-    monkeypatch.setattr(upcoming_week.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     good = {"available": True, "season": 2026, "week": 1}
     upcoming_week._write_artifact(good)
 
@@ -520,14 +522,14 @@ def test_refresh_propagates_unreachable_and_keeps_artifact(monkeypatch, tmp_path
     monkeypatch.setattr(upcoming_week.espn_live, "next_unplayed_week", boom)
     with pytest.raises(espn_live.EspnUnreachableError):
         upcoming_week.refresh_upcoming_week_cache(force=True)
-    assert upcoming_week.read_cached_artifact() == good
+    assert upcoming.read_cached_artifact() == good
 
 
 @pytest.mark.unit
 def test_publish_artifact_raises_when_configured_upload_fails(monkeypatch, tmp_path):
     """A configured bucket + failed upload = builder failure (red CI), and the
     signature stays uncommitted so the next run re-publishes."""
-    monkeypatch.setattr(upcoming_week.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("FF_MODEL_S3_BUCKET", "some-bucket")
     monkeypatch.setattr(upcoming_week, "upload_artifact_to_s3", lambda: False)
     monkeypatch.setattr(upcoming_week, "_last_signature", None)
@@ -535,18 +537,18 @@ def test_publish_artifact_raises_when_configured_upload_fails(monkeypatch, tmp_p
         upcoming_week._publish_artifact({"available": True}, "sig-1")
     assert upcoming_week._last_signature is None
     # The local artifact WAS written — the upload, not the build, failed.
-    assert upcoming_week.read_cached_artifact() == {"available": True}
+    assert upcoming.read_cached_artifact() == {"available": True}
 
 
 @pytest.mark.unit
 def test_publish_artifact_best_effort_without_bucket(monkeypatch, tmp_path):
     # No bucket (local/dev/tests): publish stays best-effort and commits the sig.
-    monkeypatch.setattr(upcoming_week.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("FF_MODEL_S3_BUCKET", raising=False)
     monkeypatch.setattr(upcoming_week, "_last_signature", None)
     upcoming_week._publish_artifact({"available": True}, "sig-2")
     assert upcoming_week._last_signature == "sig-2"
-    assert upcoming_week.read_cached_artifact() == {"available": True}
+    assert upcoming.read_cached_artifact() == {"available": True}
 
 
 @pytest.mark.unit
@@ -593,7 +595,7 @@ def test_route_503_when_artifact_absent(client):
 
 @pytest.mark.integration
 def test_route_serves_artifact_when_present(client, app_module, tmp_path):
-    # app_module redirects core._PREDICTIONS_CACHE_DIR to tmp; write there.
+    # app_module redirects snapshot_runtime._PREDICTIONS_CACHE_DIR to tmp; write there.
     payload = {
         "available": True,
         "season": 2026,
@@ -601,7 +603,7 @@ def test_route_serves_artifact_when_present(client, app_module, tmp_path):
         "week_label": "Week 1 · 2026",
         "scoring": {"ppr": [{"player_id": "00-1", "name": "Star WR"}]},
     }
-    path = upcoming_week._artifact_path()
+    path = upcoming._artifact_path()
     import os
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -618,7 +620,7 @@ def test_route_serves_artifact_when_present(client, app_module, tmp_path):
 @pytest.mark.integration
 def test_route_serves_offseason_unavailable(client):
     payload = {"available": False, "reason": "offseason"}
-    path = upcoming_week._artifact_path()
+    path = upcoming._artifact_path()
     import os
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -686,7 +688,7 @@ def test_run_upcoming_inference_passes_season_context_and_slices_week(monkeypatc
 
 @pytest.mark.unit
 def test_special_teams_inference_receives_both_live_history_sources(monkeypatch):
-    from src.serving.upcoming_special_teams import SpecialTeamsFrames
+    from src.prediction.upcoming_special_teams import SpecialTeamsFrames
 
     def frame(pos, pid):
         return pd.DataFrame(
@@ -776,7 +778,7 @@ def test_schedule_augmentation_handles_release_id_dtype_drift(monkeypatch, tmp_p
 
 @pytest.mark.unit
 def test_artifact_carries_source_freshness_and_weather_gaps(monkeypatch):
-    monkeypatch.setattr(upcoming_week.core, "_degraded_positions", lambda: [])
+    monkeypatch.setattr(snapshot_runtime, "_degraded_positions", lambda: [])
     status = {"history_before_week": 2, "weather": [{"game_id": "g", "weather": "unknown_roof"}]}
     artifact = upcoming_week._build_artifact(2026, 2, pd.DataFrame(), source_status=status)
     assert set(artifact["positions"]) == {"QB", "RB", "WR", "TE", "K", "DST"}

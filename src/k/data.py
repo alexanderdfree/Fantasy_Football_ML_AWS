@@ -1,13 +1,11 @@
 import os
 
 import pandas as pd
-import pyarrow.parquet as pq
 
 from src.config import CACHE_DIR
 from src.config import SEASONS as GLOBAL_SEASONS
 from src.data import nfl_source
-from src.data.cache_io import atomic_write_parquet
-from src.data.external_sources import _seasons_cache_signature
+from src.data.cache_io import atomic_write_parquet, cache_signature, cached_parquet_has_columns
 from src.data.release import DataReleaseError, assert_source_fetch_allowed
 from src.k.config import POSITION_CONFIG
 from src.shared.weather_features import TEAM_CODE_NORMALIZATION
@@ -83,22 +81,6 @@ _REQUIRED_PBP_COLUMNS = frozenset(
 )
 
 
-def _cached_pbp_is_current(cache_path: str) -> bool:
-    """Return True only if the cached parquet at ``cache_path`` has every
-    column the current aggregation produces.
-
-    Reads just the parquet schema (no row data) so the check is cheap. A
-    False return signals the caller to ignore the cache and regenerate from
-    PBP.
-    """
-    schema_names = set(pq.read_schema(cache_path).names)
-    missing = _REQUIRED_PBP_COLUMNS - schema_names
-    if missing:
-        print(f"  Stale cache at {cache_path} missing {sorted(missing)}; regenerating")
-        return False
-    return True
-
-
 def reconstruct_kicker_weekly_from_pbp(
     seasons: list[int],
     cache_dir: str | None = None,
@@ -120,8 +102,8 @@ def reconstruct_kicker_weekly_from_pbp(
         # seasons[0]/[-1] cache-path build below can't IndexError. (#409)
         return pd.DataFrame()
     seasons = sorted(set(int(s) for s in seasons))
-    cache_path = f"{cache_dir}/kicker_pbp_{_seasons_cache_signature(seasons)}.parquet"
-    if os.path.exists(cache_path) and _cached_pbp_is_current(cache_path):
+    cache_path = f"{cache_dir}/kicker_pbp_{cache_signature(seasons)}.parquet"
+    if os.path.exists(cache_path) and cached_parquet_has_columns(cache_path, _REQUIRED_PBP_COLUMNS):
         return pd.read_parquet(cache_path)
     assert_source_fetch_allowed(cache_path)
 
@@ -717,7 +699,7 @@ def _load_backfill_pbp(season: int) -> pd.DataFrame:
         "roof",
         "surface",
     }
-    if os.path.exists(path) and required.issubset(pq.read_schema(path).names):
+    if os.path.exists(path) and cached_parquet_has_columns(path, required):
         return pd.read_parquet(path)
     assert_source_fetch_allowed(path)
     frame = nfl_source.pbp_data([season], nfl_source.PBP_KICKER_COLS)
@@ -894,22 +876,6 @@ _KICKS_SCHEMA = [
 _REQUIRED_KICK_PBP_COLUMNS = frozenset(_KICKS_SCHEMA)
 
 
-def _cached_kick_pbp_is_current(cache_path: str) -> bool:
-    """Return True only if the cached per-kick parquet has every column the
-    current aggregation produces.
-
-    Mirrors ``_cached_pbp_is_current`` for the weekly cache: reads just the
-    parquet schema (no row data) so the check is cheap. A False return signals
-    the caller to ignore the cache and regenerate from PBP.
-    """
-    schema_names = set(pq.read_schema(cache_path).names)
-    missing = _REQUIRED_KICK_PBP_COLUMNS - schema_names
-    if missing:
-        print(f"  Stale kick cache at {cache_path} missing {sorted(missing)}; regenerating")
-        return False
-    return True
-
-
 def reconstruct_kicker_kicks_from_pbp(
     seasons: list[int],
     cache_dir: str | None = None,
@@ -937,8 +903,12 @@ def reconstruct_kicker_kicks_from_pbp(
         return pd.DataFrame(columns=_KICKS_SCHEMA)
 
     seasons = sorted(set(int(s) for s in seasons))
-    cache_path = f"{cache_dir}/kicker_kicks_pbp_{_seasons_cache_signature(seasons)}.parquet"
-    if pbp is None and os.path.exists(cache_path) and _cached_kick_pbp_is_current(cache_path):
+    cache_path = f"{cache_dir}/kicker_kicks_pbp_{cache_signature(seasons)}.parquet"
+    if (
+        pbp is None
+        and os.path.exists(cache_path)
+        and cached_parquet_has_columns(cache_path, _REQUIRED_KICK_PBP_COLUMNS)
+    ):
         return pd.read_parquet(cache_path)
     if pbp is None:
         assert_source_fetch_allowed(cache_path)

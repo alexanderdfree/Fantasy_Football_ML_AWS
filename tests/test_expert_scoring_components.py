@@ -9,15 +9,15 @@ import pytest
 from src.analysis.analysis_expert_comparison import _project_sleeper_to_ppr
 from src.analysis.analysis_nflcom_baseline import _project_nflcom_to_ppr
 from src.data import nflcom_loader
-from src.data.nflcom_loader import _normalize_one_position
-from src.scripts.build_evaluation_reference import build_reference
-from src.serving.core import _project_rotowire_to_fantasy
-from src.serving.espn_projections import project_espn_to_fantasy
-from src.serving.expert_sources import (
+from src.data.espn_projections import project_espn_to_fantasy
+from src.data.expert_sources import (
     project_expert_comparison,
     project_nflcom_to_fantasy,
     score_offensive_projections,
 )
+from src.data.nflcom_loader import _normalize_one_position
+from src.prediction.historical import _project_rotowire_to_fantasy
+from src.scripts.build_evaluation_reference import build_reference
 from src.shared.evaluation_cohorts import REFERENCE_VERSION, reference_selection
 
 pytestmark = pytest.mark.unit

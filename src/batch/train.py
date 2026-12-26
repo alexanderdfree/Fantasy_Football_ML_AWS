@@ -34,13 +34,13 @@ import boto3
 import pandas as pd
 import torch
 
-from src.orchestration.build_plan import provenance, verify_training_plan
-from src.shared.core_pool import ENV_ADDR, ENV_POS, lease_cores, start_coordinator
-from src.shared.model_sync import (
+from src.artifacts.model_sync import (
     load_manifest_snapshot,
     manifest_key,
     new_history_key,
 )
+from src.orchestration.build_plan import provenance, verify_training_plan
+from src.shared.core_pool import ENV_ADDR, ENV_POS, lease_cores, start_coordinator
 from src.shared.platform_detect import detect_platform
 from src.shared.registry import (
     ALL_POSITIONS,
@@ -408,7 +408,7 @@ def upload_artifacts(s3_bucket, position, model_dir):
     here. Two parallel train-batch runs writing the same legacy key were
     last-write-wins; the manifest's atomic single-PUT promotion is the only
     artifact pointer needed. Consumers — serving via
-    ``src.shared.model_sync._sync_one`` and CI benchmark aggregation via
+    ``src.artifacts.model_sync._sync_one`` and CI benchmark aggregation via
     ``src.batch.benchmark.download_metrics`` — both read the manifest now.
     """
     if not os.path.isdir(model_dir):
@@ -427,7 +427,7 @@ def upload_artifacts(s3_bucket, position, model_dir):
         )
 
     s3 = boto3.client("s3")
-    # Mirrors src.shared.model_sync's consumer-side env read so producer/consumer
+    # Mirrors src.artifacts.model_sync's consumer-side env read so producer/consumer
     # paths can't drift. Default "models" matches the legacy layout.
     s3_prefix = os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/")
     load_manifest_snapshot(
@@ -586,7 +586,9 @@ def _hardware_metadata() -> dict:
 
 def _extract_metrics(position, result):
     """Extract JSON-serializable benchmark metrics from pipeline result."""
+    from src.contracts.api import MODEL_SOURCES
     from src.evaluation.records import record_for_result
+    from src.shared.benchmark_utils import model_selection
     from src.shared.evaluation_cohorts import build_cohorts
 
     metrics: dict = {"position": position, **_artifact_provenance()}
@@ -600,39 +602,23 @@ def _extract_metrics(position, result):
         actual_columns=INFERENCE_REGISTRY[position]["targets"],
     ).to_dict()
 
-    # Stamp the image's commit SHA into the per-position artifact. launch.py
-    # forwards FF_TRAIN_GIT_SHA from train-batch.yml; benchmark.py reads each
-    # position's recorded SHA and warns when they diverge inside a single
-    # train-batch roll-up (the lingering "two parallel runs hit the same
-    # position's manifest in flight" race that Layer A's revision pinning
-    # closes at submit time but can still surface if jobs interleave).
-    git_sha = os.environ.get("FF_TRAIN_GIT_SHA", "").strip()
-    if git_sha:
-        metrics["git_sha"] = git_sha
-
-    for model_key in ["ridge", "elasticnet", "nn", "attn_nn", "lgbm"]:
+    for model_key in MODEL_SOURCES:
         m_key = f"{model_key}_metrics"
         r_key = f"{model_key}_ranking"
         m = result.get(m_key)
         if not m:
             continue
-        selection = result.get(f"{model_key}_selection")
-        if selection is None and model_key in ("nn", "attn_nn"):
-            history_key = "attn_history" if model_key == "attn_nn" else "history"
-            selection = (result.get(history_key) or {}).get("checkpoint_selection")
+        selection = model_selection(result, model_key)
         if selection is not None:
             metrics[f"{model_key}_selection"] = selection
+        if "total" not in m:
+            raise KeyError(f"{m_key} missing total")
         metrics[m_key] = {
-            "total": {
-                k: (round(v, 4) if isinstance(v, (int, float)) else v)
-                for k, v in m["total"].items()
-            },
+            target: {
+                k: round(v, 4) if isinstance(v, (int, float)) else v for k, v in values.items()
+            }
+            for target, values in m.items()
         }
-        for t in m:
-            if t != "total":
-                metrics[m_key][t] = {
-                    k: (round(v, 4) if isinstance(v, (int, float)) else v) for k, v in m[t].items()
-                }
         if r_key in result:
             ranking = result[r_key]
             metrics[r_key] = {
@@ -712,7 +698,6 @@ def _branch_config(position: str, branch: str) -> dict:
     cfg = copy.deepcopy(get_config(position))
     cfg["_artifact_branch"] = branch
     # Split mode intentionally publishes only the served model families.
-    cfg["train_elasticnet"] = False
     cfg["train_tabpfn"] = False
     if branch == "nn":
         cfg["train_base_nn"] = True
@@ -1131,21 +1116,9 @@ def _merge_split_artifacts(
 
 
 def _run_rb_gate_ablation(train_df, val_df, test_df, seed: int) -> None:
-    """Container-side RB TD-head ablation runner.
-
-    Delegates to ``src.tuning.ablate_rb_gate.VARIANTS`` and ``print_summary``
-    so this path stays in sync with the operator-CLI version (running
-    ``python -m src.tuning.ablate_rb_gate`` locally). Previously this
-    function carried a hand-rolled fork that knew only 3 variants (A/B/C)
-    with the old ">=0.05 pt/game keep-gate" rule, while ``ablate_rb_gate``
-    grew to 6 variants (A/B/C/D/E/Bf) and a "lowest count-target MAE sum"
-    decision rule. Two sources of truth shipped from one workflow trigger.
-
-    The dataframes are passed through to avoid the ~30s/variant re-download
-    that ``run(seed=...)`` would trigger inside the container.
-    """
+    """Reuse the tuner's variants and scoring with the already downloaded split frames."""
     from src.rb.run_pipeline import CONFIG, run
-    from src.tuning.ablate_rb_gate import VARIANTS, print_summary
+    from src.tuning.ablate_rb_gate import VARIANTS, gate_metrics, print_summary
 
     rows: list[dict] = []
     for variant in sorted(VARIANTS):
@@ -1154,36 +1127,8 @@ def _run_rb_gate_ablation(train_df, val_df, test_df, seed: int) -> None:
         print(f"Variant {variant}: {label}")
         print(f"{'=' * 72}", flush=True)
         result = run(train_df, val_df, test_df, seed=seed, config=fn(CONFIG))
-        attn = result.get("attn_nn_metrics") or result.get("metrics", {}).get("attn_nn")
-        if attn is None:
-            raise RuntimeError(
-                f"Variant {variant}: could not find attn_nn_metrics in result keys "
-                f"{sorted(result.keys())}"
-            )
         rows.append(
-            {
-                "variant": variant,
-                "label": label,
-                "seed": seed,
-                "fp_mae": attn["total"]["mae"],
-                "fp_rmse": attn["total"]["rmse"],
-                "rushing_tds_mae": attn["rushing_tds"]["mae"],
-                "receiving_tds_mae": attn["receiving_tds"]["mae"],
-                "fumbles_lost_mae": attn["fumbles_lost"]["mae"],
-                "receptions_mae": attn["receptions"]["mae"],
-                "rushing_yards_mae": attn["rushing_yards"]["mae"],
-                "receiving_yards_mae": attn["receiving_yards"]["mae"],
-                "count_target_mae_sum": (
-                    attn["rushing_tds"]["mae"]
-                    + attn["receiving_tds"]["mae"]
-                    + attn["fumbles_lost"]["mae"]
-                ),
-                "gate_aucs": {
-                    t: attn[t].get("gate_auc")
-                    for t in attn
-                    if isinstance(attn.get(t), dict) and "gate_auc" in attn[t]
-                },
-            }
+            {"variant": variant, "label": label, "seed": seed, **gate_metrics(result, variant)}
         )
 
     print_summary(rows)
@@ -1241,13 +1186,6 @@ def main():
         "s3://$S3_BUCKET/ablate_scheduler/{pos}/result.json. Skips model upload.",
     )
     parser.add_argument(
-        "--sweep",
-        action="store_true",
-        help="Run the WR attention NN batch-size sweep (see "
-        "src.scripts.batch_size_sweep). Requires --position WR. Downloads "
-        "splits from S3 then delegates to run_sweep(); skips S3 upload.",
-    )
-    parser.add_argument(
         "--mode",
         choices=["train", "tune"],
         default="train",
@@ -1257,7 +1195,7 @@ def main():
             "src.tuning.tune_nn for Optuna NN hyperparameter search; consumes "
             "--n-trials/--timeout and forwards --checkpoint-s3 so the SQLite "
             "study DB round-trips to s3://$S3_BUCKET/tune_nn/{pos}/. Mutually "
-            "exclusive with --ablation/--sweep/--dry-run."
+            "exclusive with --ablation/--dry-run."
         ),
     )
     parser.add_argument(
@@ -1307,20 +1245,18 @@ def main():
     if args.branch != "full":
         if args.mode == "tune":
             parser.error("--mode=tune is mutually exclusive with --branch")
-        if args.ablation or args.sweep:
-            parser.error("--branch is mutually exclusive with --ablation/--sweep")
+        if args.ablation:
+            parser.error("--branch is mutually exclusive with --ablation")
         if not args.split_run_id and not args.dry_run:
             parser.error("--split-run-id is required for --branch nn/cpu/merge")
     if args.ablation == "rb-gate" and pos != "RB":
         parser.error("--ablation rb-gate requires --position RB")
-    if args.sweep and pos != "WR":
-        parser.error("--sweep requires --position WR")
     if args.mode == "tune":
         # Tune mode runs Optuna over the attention NN — no artifact upload, no
-        # ablation, no sweep. Reject conflicting flags up front so the Batch
+        # ablation. Reject conflicting flags up front so the Batch
         # job fails fast instead of running half a pipeline.
-        if args.ablation or args.sweep or args.dry_run:
-            parser.error("--mode=tune is mutually exclusive with --ablation/--sweep/--dry-run")
+        if args.ablation or args.dry_run:
+            parser.error("--mode=tune is mutually exclusive with --ablation/--dry-run")
         # Forward to src.tuning.tune_nn's CLI. We replace sys.argv rather than
         # constructing the parser dance — keeps tune_nn's behaviour identical
         # whether the operator runs it directly or through this dispatcher.
@@ -1348,7 +1284,7 @@ def main():
 
     s3_bucket = os.environ.get("S3_BUCKET", "__S3_BUCKET__")
     plan = None
-    if not args.dry_run and not args.ablation and not args.sweep:
+    if not args.dry_run and not args.ablation:
         from src.artifacts.source import image_source_sha, source_key
 
         try:
@@ -1375,14 +1311,13 @@ def main():
 
             if args.split_run_id:
                 os.environ["FF_SPLIT_RUN_ID"] = args.split_run_id
-            if not args.ablation and not args.sweep:
-                prepare_training(
-                    boto3.client("s3"),
-                    s3_bucket,
-                    os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/"),
-                    pos,
-                    plan,
-                )
+            prepare_training(
+                boto3.client("s3"),
+                s3_bucket,
+                os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/"),
+                pos,
+                plan,
+            )
         except (RuntimeError, ValueError) as error:
             parser.error(str(error))
 
@@ -1410,13 +1345,6 @@ def main():
     s3_prefix = os.environ.get("S3_DATA_PREFIX", "data")
     data_dir = os.environ.get("TRAINING_DATA_DIR", "/opt/ml/input/data/training")
     model_dir = os.environ.get("MODEL_OUTPUT_DIR", "/opt/ml/model")
-    # LOG_EVERY is consumed directly by src.shared.pipeline._resolve_nn_log_every()
-    # so we don't need to inject it into cfg from here. Historically we
-    # monkey-patched run_pipeline, but that only worked if callers used
-    # `import src.shared.pipeline as pipeline_mod; pipeline_mod.run_pipeline(...)`.
-    # All position runners use `from src.shared.pipeline import run_pipeline`, so
-    # the patch was dead code. Env-var resolution sidesteps the issue.
-
     os.makedirs(model_dir, exist_ok=True)
 
     if args.dry_run:
@@ -1441,8 +1369,6 @@ def main():
         return
 
     run_fn = get_runner(pos)
-    branch_cfg = _branch_config(pos, args.branch) if args.branch in SPLIT_BRANCHES else None
-
     # data/raw/*.parquet is needed for weather features (all positions) and
     # for K/DST's self-contained data loaders. Sync before branching.
     if plan:
@@ -1463,91 +1389,45 @@ def main():
         with _timed("sync_raw_data", store=phase_seconds):
             sync_raw_data(s3_bucket)
 
-    gpu_profile_csv = f"/tmp/gpu_profile_{pos}.csv"
-
+    # Standalone canonical releases hydrate raw and splits together in sync_raw_data.
+    # Only explicit mutable legacy runs need a separate split download.
+    frames = ()
     if accepts_dataframes(pos):
-        # Download train/val/test splits from S3 into the container
-        if not plan:
+        if not plan and os.environ.get("FF_DATA_RELEASE") == "legacy":
             with _timed("download_data", store=phase_seconds):
                 download_data(s3_bucket, s3_prefix, data_dir)
         with _timed("read_parquets", store=phase_seconds):
-            train_df = _read_parquet_cached(os.path.join(data_dir, "train.parquet"))
-            val_df = _read_parquet_cached(os.path.join(data_dir, "val.parquet"))
-            test_df = _read_parquet_cached(os.path.join(data_dir, "test.parquet"))
-            print(f"Loaded data: train={len(train_df)}, val={len(val_df)}, test={len(test_df)}")
-        if args.ablation == "rb-gate":
-            # Ablation runs the six ablate_rb_gate.VARIANTS with config
-            # overrides and prints a decision table. No S3 artifact upload —
-            # this is a diagnostic run, not a shipping build.
-            with _timed("run_ablation", store=phase_seconds):
-                _run_rb_gate_ablation(train_df, val_df, test_df, seed=args.seed)
-            print(f"[timing] total={time.monotonic() - _t_total:.1f}", flush=True)
-            return
-        if args.ablation == "scheduler-type":
-            with _timed("run_ablation", store=phase_seconds):
-                _run_scheduler_type_ablation(
-                    pos, seeds, s3_bucket, frames=(train_df, val_df, test_df)
-                )
-            print(f"[timing] total={time.monotonic() - _t_total:.1f}", flush=True)
-            return
-        if args.sweep:
-            # Sweep runs the WR pipeline N times with attn_batch_size overrides
-            # and prints a wall-clock table. No S3 artifact upload — diagnostic.
-            from src.scripts.batch_size_sweep import run_sweep
+            frames = tuple(
+                _read_parquet_cached(os.path.join(data_dir, name))
+                for name in ("train.parquet", "val.parquet", "test.parquet")
+            )
+            print(
+                f"Loaded data: train={len(frames[0])}, val={len(frames[1])}, test={len(frames[2])}"
+            )
 
-            sweep_sidecar = _start_nvidia_smi_sidecar(gpu_profile_csv)
-            try:
-                with _timed("run_sweep", store=phase_seconds):
-                    run_sweep(train_df, val_df, test_df, seed=args.seed)
-            finally:
-                _stop_nvidia_smi_sidecar(sweep_sidecar)
-            print(f"[timing] total={time.monotonic() - _t_total:.1f}", flush=True)
-            return
-        gpu_sidecar = _start_nvidia_smi_sidecar(gpu_profile_csv) if args.branch != "cpu" else None
-        try:
-            with _timed("run_pipeline", store=phase_seconds):
-                if branch_cfg is None:
-                    result = run_fn(train_df, val_df, test_df, seed=args.seed)
-                elif args.branch == "cpu":
-                    with _dynamic_cpu_core_pool(pos):
-                        result = run_fn(
-                            train_df,
-                            val_df,
-                            test_df,
-                            seed=args.seed,
-                            config=branch_cfg,
-                        )
-                else:
-                    result = run_fn(
-                        train_df,
-                        val_df,
-                        test_df,
-                        seed=args.seed,
-                        config=branch_cfg,
-                    )
-        finally:
-            _stop_nvidia_smi_sidecar(gpu_sidecar)
-    else:
-        # K/DST: self-contained raw-data loaders. They still use the
-        # sync_raw_data() pull above, but they intentionally do not consume the
-        # train/val/test split parquet artifacts used by QB/RB/WR/TE.
-        if args.ablation == "scheduler-type":
-            with _timed("run_ablation", store=phase_seconds):
-                _run_scheduler_type_ablation(pos, seeds, s3_bucket, frames=None)
-            print(f"[timing] total={time.monotonic() - _t_total:.1f}", flush=True)
-            return
-        gpu_sidecar = _start_nvidia_smi_sidecar(gpu_profile_csv) if args.branch != "cpu" else None
-        try:
-            with _timed("run_pipeline", store=phase_seconds):
-                if branch_cfg is None:
-                    result = run_fn(seed=args.seed)
-                elif args.branch == "cpu":
-                    with _dynamic_cpu_core_pool(pos):
-                        result = run_fn(seed=args.seed, config=branch_cfg)
-                else:
-                    result = run_fn(seed=args.seed, config=branch_cfg)
-        finally:
-            _stop_nvidia_smi_sidecar(gpu_sidecar)
+    if args.ablation:
+        with _timed("run_ablation", store=phase_seconds):
+            if args.ablation == "rb-gate":
+                _run_rb_gate_ablation(*frames, seed=args.seed)
+            else:
+                _run_scheduler_type_ablation(pos, seeds, s3_bucket, frames=frames or None)
+        print(f"[timing] total={time.monotonic() - _t_total:.1f}", flush=True)
+        return
+
+    overrides = (
+        {"config": _branch_config(pos, args.branch)} if args.branch in SPLIT_BRANCHES else {}
+    )
+    cpu_branch = args.branch == "cpu"
+    gpu_profile_csv = f"/tmp/gpu_profile_{pos}.csv"
+    gpu_sidecar = None if cpu_branch else _start_nvidia_smi_sidecar(gpu_profile_csv)
+    try:
+        with (
+            _timed("run_pipeline", store=phase_seconds),
+            _dynamic_cpu_core_pool(pos) if cpu_branch else contextlib.nullcontext(),
+        ):
+            result = run_fn(*frames, seed=args.seed, **overrides)
+    finally:
+        _stop_nvidia_smi_sidecar(gpu_sidecar)
 
     if result is None:
         raise RuntimeError(
@@ -1587,7 +1467,7 @@ def main():
     # Record end-to-end elapsed and the per-phase breakdown so the run
     # written under benchmark_history/ by src/batch/benchmark.py --download-only
     # carries timing. elapsed_sec captures everything from seeding through
-    # the S3 upload, matching local benchmark.py's wrap around run_one().
+    # artifact preparation, excluding the upload itself.
     metrics["elapsed_sec"] = round(time.monotonic() - _t_total, 1)
     metrics["phase_seconds"] = phase_seconds
     # Stamp the GPU the job ran on + whether CUDA-graph capture was active so

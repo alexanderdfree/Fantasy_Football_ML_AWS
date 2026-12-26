@@ -55,7 +55,7 @@ def main():
 
     import pandas as pd
 
-    from src.artifacts import serving_snapshot
+    from src.artifacts import serving_snapshot, snapshot_runtime
     from src.artifacts.position_metadata import POSITION_INFO
     from src.contracts.serialization import (
         _MODEL_PRED_COLUMNS,
@@ -65,7 +65,6 @@ def main():
         _actual_col,
         _records_to_player_rows,
     )
-    from src.serving import core
     from src.serving.app import create_app
 
     rows = []
@@ -123,7 +122,7 @@ def main():
         "snapshot.json": json.dumps(snapshot).encode(),
     }
     with tempfile.TemporaryDirectory(prefix="ff-serving-probe-") as directory:
-        core._PREDICTIONS_CACHE_DIR = directory
+        snapshot_runtime._PREDICTIONS_CACHE_DIR = directory
         application = create_app()
         client = application.test_client()
         assert client.get("/health").status_code == 200

@@ -369,7 +369,7 @@ function HistoryDetailRow({ row, colSpan, metric, hidden, targetLabels, targetUn
     );
 }
 
-export function HistoryView({ scoring, search, theme, onPlayer, activateView }) {
+export function HistoryView({ scoring }) {
     const [{ status, data }, setHistory] = useState(() => (
         historyCache ? { status: "ready", data: historyCache } : { status: "loading", data: null }
     ));

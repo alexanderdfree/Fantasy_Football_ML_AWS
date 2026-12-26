@@ -55,13 +55,13 @@ from src.analysis.comparison_frames import (
 )
 from src.analysis.significance import diebold_mariano_test, paired_bootstrap_metric_ci
 from src.config import TEST_SEASONS
+from src.evaluation.metrics import compute_metrics
 from src.shared.comparison_scoring import (
     ACTUAL_BASIS,
     comparison_model_totals,
     score_forecast_components,
     scoring_components,
 )
-from src.shared.evaluation import compute_metrics
 from src.shared.expert_eligibility import filter_eligible_forecasts
 
 ACTUAL_COL = "fantasy_points"
@@ -1087,9 +1087,9 @@ def run_analysis(
     eval_seasons = tuple(int(s) for s in (eval_seasons or TEST_SEASONS or (2025,)))
     positions = tuple(p.upper() for p in positions)
 
-    from src.analysis.cohort_analysis import _load_splits
+    from src.data.split import read_splits
 
-    train_df, val_df, test_df = _load_splits()
+    train_df, val_df, test_df = read_splits()
     experts = build_expert_sources(nflcom_loader, sleeper_loader, local_experts)
     expert_raws: dict[str, pd.DataFrame | None] = {}
     for src in experts:
@@ -1386,7 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.sync:
         from src.analysis.artifact_eval import warn_if_sync_noop
-        from src.shared.model_sync import sync_models_from_s3
+        from src.artifacts.model_sync import sync_models_from_s3
 
         warn_if_sync_noop()
         sync_models_from_s3()

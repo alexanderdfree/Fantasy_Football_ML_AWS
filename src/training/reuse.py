@@ -26,17 +26,15 @@ def fresh_requested():
 
 def _replay(payload, directory, recipe, context, manifest, lookup_seconds):
     from src.prediction.predictor import Predictor
-    from src.shared.backtest import run_weekly_simulation
     from src.shared.evaluation import (
         build_gate_info,
         compute_target_metrics,
     )
     from src.shared.pipeline import (
+        _report_predictions,
         _reporting_baseline,
         _reporting_cohorts,
         _reporting_frame,
-        _reporting_ranking,
-        _reporting_scored,
     )
     from src.training.contracts import TrainingResult
 
@@ -44,41 +42,27 @@ def _replay(payload, directory, recipe, context, manifest, lookup_seconds):
     original_seconds = values.pop("phase_seconds", {})
     start = time.monotonic()
     frame = _reporting_frame(prepared.test, recipe, prepared.y_test, position=recipe.position)
-    columns = {}
-    labels = {
-        "ridge": "Ridge",
-        "nn": "Neural Net",
-        "attn_nn": "Attention NN",
-        "lgbm": "LightGBM",
-        "elasticnet": "ElasticNet",
-        "tabpfn": "TabPFN",
-    }
+    outputs = {}
     for family, predictions in values["per_target_preds"].items():
         gate_info = (
             build_gate_info(predictions, recipe.get("gated_targets") or [])
             if family == "attn_nn"
             else None
         )
-        values[f"{family}_metrics"] = compute_target_metrics(
+        metrics = compute_target_metrics(
             prepared.y_test, predictions, recipe["targets"], gate_info=gate_info
         )
-        prefix = "enet" if family == "elasticnet" else family
-        column = f"pred_{prefix}_total"
-        frame[column] = recipe["aggregate_fn"](predictions)
-        for target in recipe["targets"]:
-            frame[f"pred_{prefix}_{target}"] = predictions[target]
-        values[f"{family}_ranking"] = _reporting_ranking(frame, recipe.position, column)
-        columns[labels[family]] = column
-    if "test_df" in values:
-        values["test_df"] = frame
-        if "sim_results" in values:
-            frame["pred_baseline"], _ = _reporting_baseline(frame)
-            columns["Season Avg"] = "pred_baseline"
-            values["sim_results"] = run_weekly_simulation(
-                _reporting_scored(frame, recipe.position),
-                pred_columns=columns,
-                true_col="actual_projected_total",
-            )
+        outputs[family] = predictions, metrics
+    values.update(
+        _report_predictions(
+            recipe.position,
+            recipe,
+            frame,
+            outputs,
+            *_reporting_baseline(frame),
+            cv="cv_metrics" in values,
+        )
+    )
     values["cohorts"] = _reporting_cohorts(
         recipe.position, frame, prior_frames=(prepared.train, prepared.val)
     )

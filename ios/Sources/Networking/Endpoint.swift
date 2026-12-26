@@ -1,7 +1,6 @@
 import Foundation
 
 /// A typed API endpoint: a path (relative to the host root) plus query items.
-/// Most routes live under `/api`; `/health` sits at the host root.
 struct Endpoint {
     let path: String
     var query: [URLQueryItem] = []
@@ -22,14 +21,11 @@ struct Endpoint {
 
     // MARK: Static routes
     static let snapshot = Endpoint(path: "api/snapshot")
-    static let weeks = Endpoint(path: "api/weeks")
-    static let teams = Endpoint(path: "api/teams")
     static let upcomingWeek = Endpoint(path: "api/upcoming_week")
     static let modelArchitecture = Endpoint(path: "api/model_architecture")
     static let comparison = Endpoint(path: "api/comparison")
     static let benchmarkHistory = Endpoint(path: "api/benchmark_history")
     static let wikiIndex = Endpoint(path: "api/wiki/index")
-    static let health = Endpoint(path: "health") // host root, not /api
 
     // MARK: Parameterized routes
     static func predictions(

@@ -1,18 +1,11 @@
-"""Smoke + unit tests for src/analysis/injury_subgroup_error.py.
-
-The script's ``main()`` / ``analyze_position()`` run the full per-position
-pipeline (slow, data-dependent) and are out of scope for unit tests. These cover
-the pure pieces — the subgroup mask definitions and the small-n flag — against a
-tiny synthetic frame so a future change to the slicing logic is caught by CI, and
-assert that importing the module does not fire any pipeline.
-"""
+"""Injury and return-from-absence masks and sample size warnings."""
 
 from __future__ import annotations
 
 import pandas as pd
 import pytest
 
-from src.analysis import injury_subgroup_error as ise
+from src.analysis import cohort_analysis as ise
 
 pytestmark = pytest.mark.unit
 
@@ -28,13 +21,6 @@ def _synthetic() -> pd.DataFrame:
             "pred_ridge_total": [11.0, 11.0, 9.0, 11.0],
         }
     )
-
-
-def test_module_imports_without_running_pipeline():
-    """Importing must not pull any pipeline — run() is deferred into
-    analyze_position()."""
-    assert hasattr(ise, "analyze_position")
-    assert hasattr(ise, "SUBGROUP_SPECS")
 
 
 def test_subgroup_masks_partition_correctly():
@@ -65,7 +51,7 @@ def test_subgroup_specs_name_their_required_column():
     df_missing = pd.DataFrame({"fantasy_points": [1.0]})
     for _key, _label, req, _fn in ise.SUBGROUP_SPECS:
         if req is not None:
-            assert req not in df_missing.columns  # would be skipped by analyze_position
+            assert req not in df_missing.columns
 
 
 def test_flag_thresholds():

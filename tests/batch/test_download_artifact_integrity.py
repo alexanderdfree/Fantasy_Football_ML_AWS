@@ -17,24 +17,21 @@ pytestmark = pytest.mark.unit
 
 
 class LocalS3:
-    def __init__(self, objects, *, current="new", stable=None):
+    def __init__(self, objects, *, stable="new", previous=None):
         self.objects = objects
-        self.current = current
         self.stable = stable
+        self.previous = previous
 
-    def get_object(self, **kwargs):
+    def get_object(self, *, Bucket, Key):
+        if not Key.endswith("manifest.json"):
+            return {"Body": io.BytesIO(self.objects[Key])}
         manifest = {
-            "schema_version": 2,
-            "current": {"key": self.current},
+            "schema_version": 3,
+            "current": {"key": "rejected", "smoke_passed": False},
             "stable": {"key": self.stable} if self.stable else None,
+            "previous_stable": {"key": self.previous} if self.previous else None,
         }
         return {"Body": io.BytesIO(json.dumps(manifest).encode())}
-
-    def head_object(self, **kwargs):
-        return {}
-
-    def download_file(self, bucket, key, filename):
-        Path(filename).write_bytes(self.objects[key])
 
 
 def _archive(files, *, escape=False):
@@ -69,13 +66,13 @@ def test_download_non_pca_generation_loads_without_previous_pca(tmp_path, monkey
             fresh.load(str(source))
             expected = fresh.predict(inputs)
 
-    s3 = LocalS3(objects, current="old")
+    s3 = LocalS3(objects, stable="old")
     monkeypatch.chdir(tmp_path)
     download_artifacts(["QB"], s3_client=s3)
     destination = tmp_path / "qb/outputs/models/passing_yards"
     assert (destination / "pca.pkl").exists()
 
-    s3.current = "new"
+    s3.stable = "new"
     download_artifacts(["QB"], s3_client=s3)
     loaded = RidgeModel()
     loaded.load(str(destination))
@@ -109,6 +106,7 @@ def test_invalid_candidate_cannot_contaminate_fallback(tmp_path, monkeypatch):
             "new": _archive({"model.pkl": b"complete fallback"}),
         },
         stable="bad",
+        previous="new",
     )
     monkeypatch.chdir(tmp_path)
 
@@ -117,3 +115,13 @@ def test_invalid_candidate_cannot_contaminate_fallback(tmp_path, monkeypatch):
     destination = tmp_path / "qb/outputs/models"
     assert sorted(file.name for file in destination.iterdir()) == ["model.pkl"]
     assert (destination / "model.pkl").read_bytes() == b"complete fallback"
+
+
+def test_candidate_alone_cannot_replace_installed_artifact(tmp_path, monkeypatch):
+    destination = tmp_path / "qb/outputs/models"
+    destination.mkdir(parents=True)
+    (destination / "kept.pkl").write_bytes(b"original")
+    s3 = LocalS3({"rejected": _archive({"kept.pkl": b"unapproved"})}, stable=None)
+    monkeypatch.chdir(tmp_path)
+    download_artifacts(["QB"], s3_client=s3)
+    assert (destination / "kept.pkl").read_bytes() == b"original"

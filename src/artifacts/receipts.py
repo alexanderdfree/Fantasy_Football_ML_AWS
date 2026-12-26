@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from src.artifacts.intent import validate_intent
-from src.artifacts.model_sync import history_prefix
+from src.artifacts.model_sync import POSITIONS, history_prefix
 from src.artifacts.source import source_key
 from src.orchestration.build_plan import load_plan
 from src.orchestration.datasets import (
@@ -21,8 +21,6 @@ from src.orchestration.datasets import (
     read_json,
     require_id,
 )
-
-POSITIONS = {"QB", "RB", "WR", "TE", "K", "DST"}
 
 
 def receipt_key(plan_id: str, position: str) -> str:
@@ -57,7 +55,6 @@ def _validate_common(s3, bucket, prefix, receipt, position, source_sha, dataset_
         "position": position,
         "git_sha": source_sha,
         "dataset_id": dataset_id,
-        "smoke_passed": True,
         "publication_intent": intent,
         "publication_revision": intent.get("publication_revision"),
     }.items():
@@ -82,8 +79,10 @@ def _validate_common(s3, bucket, prefix, receipt, position, source_sha, dataset_
     return receipt
 
 
-def _validate_plan_receipt(s3, bucket, plan_id, position, receipt):
+def _validate_plan_receipt(s3, bucket, plan_id, position, receipt, *, expected_prefix=None):
     plan = load_plan(s3, bucket, plan_id)
+    if expected_prefix is not None and plan.get("model_prefix", "models") != expected_prefix:
+        raise DatasetError("Output claim namespace differs from its immutable plan")
     if receipt.get("build_plan_id") != plan_id or position not in plan["positions"]:
         raise DatasetError("Artifact receipt belongs to another plan or position")
     from src.orchestration.build_plan import plan_data_format
@@ -150,13 +149,18 @@ def claim_successful_output(s3, bucket, prefix, position, entry):
     document = {"schema_version": 1, "position": position, **entry}
     document.pop("promoted", None)
     if plan_id:
-        plan = load_plan(s3, bucket, plan_id)
-        if plan.get("model_prefix", "models") != prefix:
-            raise DatasetError("Output claim namespace differs from its immutable plan")
-        _validate_plan_receipt(s3, bucket, plan_id, position, document)
-    _validate_common(
-        s3, bucket, prefix, document, position, entry["git_sha"], entry.get("dataset_id"), intent
-    )
+        _validate_plan_receipt(s3, bucket, plan_id, position, document, expected_prefix=prefix)
+    else:
+        _validate_common(
+            s3,
+            bucket,
+            prefix,
+            document,
+            position,
+            entry["git_sha"],
+            entry.get("dataset_id"),
+            intent,
+        )
     try:
         s3.put_object(
             Bucket=bucket,
@@ -173,23 +177,10 @@ def claim_successful_output(s3, bucket, prefix, position, entry):
             "409",
         }:
             raise
-    canonical = (
+    return (
         load_receipt(s3, bucket, plan_id, position)
         if plan_id
         else load_run_receipt(s3, bucket, prefix, entry["git_sha"], position, intent["run_id"])
-    )
-    return canonical
-
-
-def publish_receipt(s3, bucket: str, plan_id: str, position: str, entry: dict) -> dict:
-    """Compatibility wrapper around canonical first-success output claiming."""
-    plan = load_plan(s3, bucket, plan_id)
-    return claim_successful_output(
-        s3,
-        bucket,
-        plan.get("model_prefix", "models"),
-        position,
-        {**entry, "build_plan_id": plan_id},
     )
 
 

@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.serving import comparison
+from src.artifacts.snapshot_state import current_cache
+from src.prediction import comparison
 from src.shared.evaluation_cohorts import REFERENCE_VERSION
 
 pytestmark = pytest.mark.unit
@@ -233,8 +234,8 @@ def test_route_ignores_poisoned_static_expert_metrics(app_module, monkeypatch):
         lambda: {"subsets": {"all": {"WR": {"rotowire": {"mae": 0}, "nflcom": {"mae": 0}}}}},
     )
     monkeypatch.setattr(comparison, "load_reference", lambda: None)
-    app_module._cache.update(results=records(), loaded=True)
-    monkeypatch.setattr("src.serving.core._ensure_metrics", lambda: None)
+    current_cache().update(results=records(), loaded=True)
+    monkeypatch.setattr("src.serving.state.core._ensure_metrics", lambda: None)
     with app_module.app.test_client() as client:
         body = client.get("/api/comparison").get_json()
     assert body["subsets"]["all"]["WR"]["rotowire"]["mae"] == 7

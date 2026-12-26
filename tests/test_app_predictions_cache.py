@@ -1,4 +1,4 @@
-"""Unit tests for the serving prediction-cache layer in ``src/serving/app.py``.
+"""Test publication and hydration of the historical serving cache.
 
 Covers:
 - ``_compute_models_fingerprint`` reflects content + size changes (NOT mtime —
@@ -27,7 +27,6 @@ import importlib.util
 import io
 import json
 import os
-import sys
 import threading
 import time
 from pathlib import Path
@@ -37,15 +36,17 @@ import numpy as np
 import pandas as pd
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-import src.serving.core as core
 from src.artifacts import serving_snapshot as prediction_cache
+from src.artifacts import snapshot_runtime
+from src.artifacts import snapshot_state as state
 from src.artifacts.serving_snapshot import read_generation
-from src.serving import state
+from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
+from src.contracts.serialization import _records_to_player_rows
 from src.serving.app import app
+from src.serving.state import core
+from src.shared.registry import ALL_POSITIONS
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def current_generation(directory):
@@ -61,7 +62,7 @@ def publish_generation(directory, files):
 
     manifest = {
         "schema_version": 1,
-        "cache_schema_version": core._PREDICTIONS_CACHE_SCHEMA_VERSION,
+        "cache_schema_version": snapshot_runtime._PREDICTIONS_CACHE_SCHEMA_VERSION,
         "files": {
             name: {"bytes": len(value), "sha256": hashlib.sha256(value).hexdigest()}
             for name, value in files.items()
@@ -130,7 +131,7 @@ def _fake_metrics() -> dict:
 
 def _persist_fixture_cache():
     """The synthetic cache was computed against these unchanged model inputs."""
-    core.app_pkg._cache.setdefault(
+    current_cache().setdefault(
         "prediction_inputs_fingerprint", core._compute_models_fingerprint()[0]
     )
     core._persist_cache_to_disk()
@@ -143,14 +144,13 @@ def _generation(cache_dir: Path) -> Path:
 
 
 def test_sentinel_only_invalidation_rejects_old_generation_without_deleting_readers(
-    cache_dir, fingerprint_files, monkeypatch
+    cache_dir, fingerprint_files
 ):
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    core.app_pkg._cache["results"] = _fake_results()
-    core.app_pkg._cache["metrics_by_format"] = _fake_metrics()
+    current_cache()["results"] = _fake_results()
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
     old, files = read_generation(cache_dir)
-    core._invalidate_metrics_cache(reason="sentinel-only-refresh")
+    snapshot_runtime._invalidate_metrics_cache(reason="sentinel-only-refresh")
     assert old.is_dir()
     assert core._snapshot_response_bytes()[0] is None
     assert core._try_hydrate_from_disk() is False
@@ -165,17 +165,15 @@ def test_sentinel_only_invalidation_rejects_old_generation_without_deleting_read
 
 
 def test_replacement_worker_cannot_hydrate_or_upload_invalidated_generation(
-    cache_dir, fingerprint_files, monkeypatch
+    cache_dir, fingerprint_files
 ):
-
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
     old, files = read_generation(cache_dir)
-    core._invalidate_metrics_cache(reason="sentinel-only-refresh")
+    snapshot_runtime._invalidate_metrics_cache(reason="sentinel-only-refresh")
 
     # Replacement gunicorn worker has no predecessor's in-memory error marker.
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
     assert core._snapshot_response_bytes()[0] is None
     with pytest.raises(ValueError):
@@ -205,29 +203,28 @@ def test_hydrated_worker_reloads_when_another_worker_revokes_its_generation(
         "positions_loaded": set(positions),
         "positions_mtime": dict(mtimes),
     }
-    monkeypatch.setattr(core.app_pkg.DEFAULT_STATE, "cache", worker_a)
+    monkeypatch.setattr(DEFAULT_STATE, "cache", worker_a)
     monkeypatch.setattr(core, "refresh_sentinel_mtime", lambda pos: mtimes[pos])
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
     _persist_fixture_cache()
 
     # B hydrates the old generation after the sentinel changes but before A
     # writes its tombstone. Its mtimes therefore cannot reveal stale predictions.
     mtimes["QB"] = 200.0
     worker_b = {}
-    monkeypatch.setattr(core.app_pkg.DEFAULT_STATE, "cache", worker_b)
+    monkeypatch.setattr(DEFAULT_STATE, "cache", worker_b)
     assert core._try_hydrate_from_disk()
     assert worker_b["positions_mtime"]["QB"] == 200.0
-    monkeypatch.setattr(core.app_pkg.DEFAULT_STATE, "cache", worker_a)
-    core._invalidate_metrics_cache(reason="sentinel-only-refresh")
-    monkeypatch.setattr(core.app_pkg.DEFAULT_STATE, "cache", worker_b)
+    monkeypatch.setattr(DEFAULT_STATE, "cache", worker_a)
+    snapshot_runtime._invalidate_metrics_cache(reason="sentinel-only-refresh")
+    monkeypatch.setattr(DEFAULT_STATE, "cache", worker_b)
     calls = []
 
     def load_splits(results):
-        core.app_pkg._cache["splits"] = dict.fromkeys(positions, (None, None, None))
+        current_cache()["splits"] = dict.fromkeys(positions, (None, None, None))
 
     def apply(train, val, test, pos, results):
         # Mirror production: pandas writes need a lock even for disjoint rows.
-        with core.app_pkg._results_write_lock:
+        with state.current_state().results_write_lock:
             calls.append(pos)
             results.loc[results["position"] == pos, "ridge_pred_ppr"] = 99.0
 
@@ -244,45 +241,44 @@ def test_hydrated_worker_reloads_when_another_worker_revokes_its_generation(
 
 
 def test_delayed_invalidation_preserves_another_workers_new_generation(
-    cache_dir, fingerprint_files, monkeypatch
+    cache_dir, fingerprint_files
 ):
-
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
-    worker_a = dict(core.app_pkg._cache)
+    worker_a = dict(current_cache())
     old, _ = read_generation(cache_dir)
 
     # B consumes the same initial generation, recomputes, and commits first.
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk()
     _persist_fixture_cache()
     new, new_files = read_generation(cache_dir)
     assert new != old
-    core.app_pkg._cache.clear()
-    core.app_pkg._cache.update(worker_a)
-    core._invalidate_metrics_cache(reason="worker-a-delayed-refresh")
+    current_cache().clear()
+    current_cache().update(worker_a)
+    snapshot_runtime._invalidate_metrics_cache(reason="worker-a-delayed-refresh")
 
     assert prediction_cache.is_invalidated(cache_dir, old.name)
     assert not prediction_cache.is_invalidated(cache_dir, new.name)
     assert read_generation(cache_dir) == (new, new_files)
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk()
-    assert core.app_pkg._cache["snapshot_generation"] == new.name
+    assert current_cache()["snapshot_generation"] == new.name
 
 
 def test_recompute_identical_predictions_publishes_new_generation_after_invalidation(
     cache_dir, fingerprint_files, monkeypatch
 ):
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
     # An unchanged browser snapshot cannot be the uniqueness key.
-    monkeypatch.setattr(core, "_snapshot_bytes", lambda: b'{"weeks": [], "scoring": {}}')
+    monkeypatch.setattr(
+        snapshot_runtime, "_snapshot_bytes", lambda: b'{"weeks": [], "scoring": {}}'
+    )
     results, metrics = _fake_results(), _fake_metrics()
-    core.app_pkg._cache.update(results=results, metrics_by_format=metrics)
+    current_cache().update(results=results, metrics_by_format=metrics)
     _persist_fixture_cache()
     old, old_files = read_generation(cache_dir)
-    core._invalidate_metrics_cache(reason="sentinel-only-refresh")
-    core.app_pkg._cache["metrics_by_format"] = metrics
+    snapshot_runtime._invalidate_metrics_cache(reason="sentinel-only-refresh")
+    current_cache()["metrics_by_format"] = metrics
     _persist_fixture_cache()
     new, new_files = read_generation(cache_dir)
 
@@ -292,7 +288,7 @@ def test_recompute_identical_predictions_publishes_new_generation_after_invalida
     old_fp, new_fp = (json.loads(files["fingerprint.json"]) for files in (old_files, new_files))
     assert old_fp["sha256"] == new_fp["sha256"]
     assert old_fp["computation_id"] != new_fp["computation_id"]
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk()
 
 
@@ -301,12 +297,11 @@ def cache_dir(tmp_path, monkeypatch):
     """Redirect the module-level ``_PREDICTIONS_CACHE_DIR`` to a tmp dir so
     persist/hydrate don't write to ``<repo>/data/serving_cache/``.
     """
-    import src.serving.app as app_mod
 
     target = tmp_path / "serving_cache"
     target.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(target))
-    monkeypatch.setattr(app_mod._default_state, "cache", {})
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(target))
+    monkeypatch.setattr(DEFAULT_STATE, "cache", {})
     return target
 
 
@@ -316,7 +311,6 @@ def fingerprint_files(tmp_path, monkeypatch):
     fingerprint. ``_iter_fingerprint_paths`` is monkeypatched to yield them
     in place of walking the real model tree.
     """
-    import src.serving.app as app_mod
 
     files = []
     for name, content in (
@@ -348,7 +342,6 @@ def test_fingerprint_stable_across_mtime_bump_when_content_unchanged(fingerprint
     full reasoning. This test pins the new contract: mtime change with
     identical content must NOT change the fingerprint.
     """
-    import src.serving.app as app_mod
 
     sha1, files1 = core._compute_models_fingerprint()
     assert isinstance(sha1, str) and len(sha1) == 64
@@ -369,7 +362,6 @@ def test_fingerprint_changes_on_content_change(fingerprint_files):
     file in the fingerprint set is much shorter than that, so any byte
     change in the file is fully visible to the hash.
     """
-    import src.serving.app as app_mod
 
     sha1, _ = core._compute_models_fingerprint()
     # Mutate content (same length so size doesn't carry the signal).
@@ -382,8 +374,6 @@ def test_fingerprint_changes_on_content_change(fingerprint_files):
 
 
 def test_fingerprint_changes_on_size_change(fingerprint_files):
-    import src.serving.app as app_mod
-
     sha1, _ = core._compute_models_fingerprint()
     # Rewrite one file with different content (different size).
     Path(fingerprint_files[0]).write_bytes(b"alpha-extended")
@@ -414,7 +404,6 @@ def test_manifest_identity_changes_fingerprint_even_with_identical_models(
 def test_equal_manifest_identity_hydrates_across_containers_with_different_timestamps(
     cache_dir, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
     roots = [tmp_path / "producer", tmp_path / "consumer"]
     for root, timestamp in zip(roots, (100.0, 900.0), strict=True):
         for position in core._ALL_POSITIONS:
@@ -429,17 +418,17 @@ def test_equal_manifest_identity_hydrates_across_containers_with_different_times
             os.utime(sentinel, (timestamp, timestamp))
 
     monkeypatch.setattr(core, "_REPO_ROOT", str(roots[0]))
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
     producer_fingerprint = core._compute_models_fingerprint()[0]
     monkeypatch.setattr(core, "_REPO_ROOT", str(roots[1]))
     assert core._compute_models_fingerprint()[0] == producer_fingerprint
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk()
 
     # A changed manifest in another container rejects the otherwise same bundle.
     (roots[1] / "src/qb/outputs/.manifest-etag").write_text('"QB-new-manifest"')
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
     assert core._snapshot_response_bytes()[0] is None
 
@@ -449,7 +438,6 @@ def test_fingerprint_skips_missing_paths(tmp_path, monkeypatch):
     cache invalidation will trigger naturally because the fingerprint just
     differs.
     """
-    import src.serving.app as app_mod
 
     real = tmp_path / "real.pkl"
     real.write_bytes(b"x")
@@ -539,20 +527,22 @@ def test_fingerprint_sha_ignores_extra_local_raw_caches(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _persist_hydratable_position(cache_dir, monkeypatch, position):
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    core.app_pkg._cache["prediction_inputs_fingerprint"] = core._compute_models_fingerprint()[0]
+def _persist_hydratable_position(cache_dir, position):
+    current_cache()["prediction_inputs_fingerprint"] = core._compute_models_fingerprint()[0]
     results = _fake_results(1).assign(position=position)
-    core.app_pkg._cache["results"] = results
-    core.app_pkg._cache["metrics_by_format"] = _fake_metrics()
+    current_cache()["results"] = results
+    current_cache()["metrics_by_format"] = _fake_metrics()
     core._persist_cache_to_disk()
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     # Positive control: the real hydration path must accept the original cache.
     assert core._try_hydrate_from_disk() is True
-    pd.testing.assert_frame_equal(core.app_pkg._cache["results"], results)
+    pd.testing.assert_frame_equal(current_cache()["results"], results)
     generation = _generation(cache_dir)
-    assert core._snapshot_response_bytes()[0] == (generation / core._SNAPSHOT_JSON).read_bytes()
-    core.app_pkg._cache.clear()
+    assert (
+        core._snapshot_response_bytes()[0]
+        == (generation / snapshot_runtime._SNAPSHOT_JSON).read_bytes()
+    )
+    current_cache().clear()
     return generation
 
 
@@ -572,15 +562,15 @@ def test_hydrate_invalidates_changed_historical_inputs(
     raw.mkdir(parents=True)
     source = raw / filename
     pd.DataFrame({"value": [1]}).to_parquet(source, index=False)
-    generation = _persist_hydratable_position(cache_dir, monkeypatch, position)
+    generation = _persist_hydratable_position(cache_dir, position)
 
     pd.DataFrame({"value": [7]}).to_parquet(source, index=False)
     assert core._try_hydrate_from_disk() is False
-    assert "results" not in core.app_pkg._cache
+    assert "results" not in current_cache()
     assert core._snapshot_response_bytes()[0] is None
     # Reject this input fingerprint without removing another reader's files.
     retained, files = read_generation(cache_dir)
-    assert retained == generation and core._SNAPSHOT_JSON in files
+    assert retained == generation and snapshot_runtime._SNAPSHOT_JSON in files
 
 
 @pytest.mark.parametrize(
@@ -594,14 +584,14 @@ def test_hydrate_invalidates_changed_release_identity(
     marker = tmp_path / relative_path
     marker.parent.mkdir(parents=True)
     marker.write_text(json.dumps({"release_id": "a" * 64}))
-    generation = _persist_hydratable_position(cache_dir, monkeypatch, "DST")
+    generation = _persist_hydratable_position(cache_dir, "DST")
 
     marker.write_text(json.dumps({"release_id": "b" * 64}))
     assert core._try_hydrate_from_disk() is False
-    assert "results" not in core.app_pkg._cache
+    assert "results" not in current_cache()
     assert core._snapshot_response_bytes()[0] is None
     retained, files = read_generation(cache_dir)
-    assert retained == generation and core._SNAPSHOT_JSON in files
+    assert retained == generation and snapshot_runtime._SNAPSHOT_JSON in files
 
 
 def test_hydrate_detects_same_size_kicker_change_after_sampled_head(
@@ -615,7 +605,7 @@ def test_hydrate_detects_same_size_kicker_change_after_sampled_head(
     frame.to_parquet(source, **options)
     original = source.read_bytes()
     assert len(original) > core._FINGERPRINT_CONTENT_BYTES
-    generation = _persist_hydratable_position(cache_dir, monkeypatch, "K")
+    generation = _persist_hydratable_position(cache_dir, "K")
 
     frame.loc[len(frame) - 1, "kick_distance"] = 45
     frame.to_parquet(source, **options)
@@ -624,26 +614,18 @@ def test_hydrate_detects_same_size_kicker_change_after_sampled_head(
     assert changed[: core._FINGERPRINT_CONTENT_BYTES] == original[: core._FINGERPRINT_CONTENT_BYTES]
     assert changed != original
     assert core._try_hydrate_from_disk() is False
-    assert "results" not in core.app_pkg._cache
+    assert "results" not in current_cache()
     assert core._snapshot_response_bytes()[0] is None
     retained, files = read_generation(cache_dir)
-    assert retained == generation and core._SNAPSHOT_JSON in files
+    assert retained == generation and snapshot_runtime._SNAPSHOT_JSON in files
 
 
-def test_persist_then_hydrate_round_trips_results_and_metrics(
-    cache_dir, fingerprint_files, monkeypatch
-):
-    import src.serving.app as app_mod
-
-    # Avoid touching real S3 — upload helper is best-effort but still issues
-    # a print; replacing with a no-op keeps the test output clean.
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-
+def test_persist_then_hydrate_round_trips_results_and_metrics(cache_dir, fingerprint_files):
     results = _fake_results()
     metrics = _fake_metrics()
-    app_mod._cache["results"] = results
-    app_mod._cache["metrics_by_format"] = metrics
-    app_mod._cache["metrics"] = metrics["ppr"]
+    current_cache()["results"] = results
+    current_cache()["metrics_by_format"] = metrics
+    current_cache()["metrics"] = metrics["ppr"]
 
     _persist_fixture_cache()
 
@@ -654,32 +636,29 @@ def test_persist_then_hydrate_round_trips_results_and_metrics(
         assert not (cache_dir / name).exists()
     with open(generation / "fingerprint.json") as f:
         fp = json.load(f)
-    assert fp["schema_version"] == core._PREDICTIONS_CACHE_SCHEMA_VERSION
+    assert fp["schema_version"] == snapshot_runtime._PREDICTIONS_CACHE_SCHEMA_VERSION
 
     # Clear the in-memory cache and hydrate from disk.
-    app_mod._cache.clear()
-    app_mod._cache["base_load_error"] = "Shared data initialization failed"
+    current_cache().clear()
+    current_cache()["base_load_error"] = "Shared data initialization failed"
     assert core._try_hydrate_from_disk() is True
 
-    assert "results" in app_mod._cache
-    assert "metrics_by_format" in app_mod._cache
-    assert app_mod._cache["metrics"] == metrics["ppr"]
-    assert app_mod._cache["positions_loaded"] == set(app_mod._ALL_POSITIONS)
-    assert app_mod._cache.get("base_loaded") is True
-    assert "base_load_error" not in app_mod._cache
+    assert "results" in current_cache()
+    assert "metrics_by_format" in current_cache()
+    assert current_cache()["metrics"] == metrics["ppr"]
+    assert current_cache()["positions_loaded"] == set(ALL_POSITIONS)
+    assert current_cache().get("base_loaded") is True
+    assert "base_load_error" not in current_cache()
 
     pd.testing.assert_frame_equal(
-        app_mod._cache["results"].reset_index(drop=True),
+        current_cache()["results"].reset_index(drop=True),
         results.reset_index(drop=True),
     )
 
 
-def test_truncated_expert_scoring_schema_cannot_hydrate(cache_dir, fingerprint_files, monkeypatch):
-    import src.serving.app as app_mod
-
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    app_mod._cache["results"] = _fake_results()
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+def test_truncated_expert_scoring_schema_cannot_hydrate(cache_dir, fingerprint_files):
+    current_cache()["results"] = _fake_results()
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
     _, files = read_generation(cache_dir)
     stored = json.loads(files["fingerprint.json"])
@@ -687,25 +666,18 @@ def test_truncated_expert_scoring_schema_cannot_hydrate(cache_dir, fingerprint_f
     assert core._try_hydrate_from_disk() is True
     stored["schema_version"] = 10
     publish_generation(cache_dir, {**files, "fingerprint.json": json.dumps(stored).encode()})
-    app_mod._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
 
 
 @pytest.mark.parametrize("source", ["espn", "nflcom", "rotowire"])
-def test_expert_outage_cannot_publish_a_reusable_null_cache(
-    cache_dir, fingerprint_files, monkeypatch, source
-):
-    import src.serving.app as app_mod
-
-    uploads = []
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: uploads.append(True))
+def test_expert_outage_cannot_publish_a_reusable_null_cache(cache_dir, fingerprint_files, source):
     results = _fake_results()
     results.attrs[f"{source}_complete"] = False
-    app_mod._cache["results"] = results
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+    current_cache()["results"] = results
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
     assert current_generation(cache_dir) is None
-    assert uploads == []
     assert core._try_hydrate_from_disk() is False
 
     # Once a retry succeeds, persistence/hydration resume. A later failed
@@ -714,58 +686,47 @@ def test_expert_outage_cannot_publish_a_reusable_null_cache(
     _persist_fixture_cache()
     before = _generation(cache_dir)
     before_files = read_generation(cache_dir)[1]
-    assert uploads == []
     results.attrs[f"{source}_complete"] = False
     _persist_fixture_cache()
     assert _generation(cache_dir) == before
     assert read_generation(cache_dir)[1] == before_files
-    assert uploads == []
-    app_mod._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is True
-    assert app_mod._cache["results"].attrs[f"{source}_complete"] is True
+    assert current_cache()["results"].attrs[f"{source}_complete"] is True
 
 
-def test_hydrate_returns_false_on_fingerprint_mismatch(cache_dir, fingerprint_files, monkeypatch):
-    import src.serving.app as app_mod
-
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    app_mod._cache["results"] = _fake_results()
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+def test_hydrate_returns_false_on_fingerprint_mismatch(cache_dir, fingerprint_files):
+    current_cache()["results"] = _fake_results()
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
 
     # Mutate a fingerprint input — live fingerprint will diverge from the
     # one written into fingerprint.json.
     Path(fingerprint_files[0]).write_bytes(b"changed-content")
 
-    app_mod._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
     # Cache stayed empty — no partial state.
-    assert "results" not in app_mod._cache
-    assert "metrics_by_format" not in app_mod._cache
-    assert app_mod.app.test_client().get("/api/snapshot").status_code == 404
+    assert "results" not in current_cache()
+    assert "metrics_by_format" not in current_cache()
+    assert app.test_client().get("/api/snapshot").status_code == 404
 
 
-def test_persist_requires_pre_inference_fingerprint(cache_dir, fingerprint_files, monkeypatch):
-    uploads = []
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: uploads.append(True))
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+def test_persist_requires_pre_inference_fingerprint(cache_dir, fingerprint_files):
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
 
     core._persist_cache_to_disk()
 
     assert current_generation(cache_dir) is None
-    assert uploads == []
 
 
 @pytest.mark.parametrize("change_during_serialization", [False, True])
 def test_changed_model_inputs_cannot_relabel_existing_predictions(
     cache_dir, fingerprint_files, monkeypatch, change_during_serialization
 ):
-    uploads = []
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: uploads.append(True))
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
     previous, previous_files = read_generation(cache_dir)
-    assert uploads == []
 
     if change_during_serialization:
         serialize = pd.DataFrame.to_parquet
@@ -783,14 +744,12 @@ def test_changed_model_inputs_cannot_relabel_existing_predictions(
     core._persist_cache_to_disk()
 
     assert read_generation(cache_dir) == (previous, previous_files)
-    assert uploads == []
 
 
 def test_hydrate_rejects_model_change_during_parse(cache_dir, fingerprint_files, monkeypatch):
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     read_parquet = pd.read_parquet
 
     def model_changes_while_reading(*args, **kwargs):
@@ -800,15 +759,12 @@ def test_hydrate_rejects_model_change_during_parse(cache_dir, fingerprint_files,
 
     monkeypatch.setattr(pd, "read_parquet", model_changes_while_reading)
     assert core._try_hydrate_from_disk() is False
-    assert not core.app_pkg._cache
+    assert not current_cache()
 
 
-def test_hydrate_returns_false_on_old_cache_schema(cache_dir, fingerprint_files, monkeypatch):
-    import src.serving.app as app_mod
-
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    app_mod._cache["results"] = _fake_results()
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+def test_hydrate_returns_false_on_old_cache_schema(cache_dir, fingerprint_files):
+    current_cache()["results"] = _fake_results()
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
 
     # A well-formed generation with an old application schema must be refused,
@@ -820,10 +776,10 @@ def test_hydrate_returns_false_on_old_cache_schema(cache_dir, fingerprint_files,
     old_schema = publish_generation(cache_dir, files)
     assert (old_schema / "snapshot.json").is_file()
 
-    app_mod._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
-    assert "results" not in app_mod._cache
-    assert app_mod.app.test_client().get("/api/snapshot").status_code == 404
+    assert "results" not in current_cache()
+    assert app.test_client().get("/api/snapshot").status_code == 404
     # Readers can still finish consuming immutable old generations.
     assert (old_schema / "snapshot.json").is_file()
 
@@ -832,37 +788,28 @@ def test_hydrate_returns_false_on_old_cache_schema(cache_dir, fingerprint_files,
     "drop",
     ["predictions.parquet", "metrics.json", "fingerprint.json"],
 )
-def test_hydrate_returns_false_when_any_cache_file_missing(
-    cache_dir, fingerprint_files, monkeypatch, drop
-):
-    import src.serving.app as app_mod
-
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    app_mod._cache["results"] = _fake_results()
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+def test_hydrate_returns_false_when_any_cache_file_missing(cache_dir, fingerprint_files, drop):
+    current_cache()["results"] = _fake_results()
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
 
     (_generation(cache_dir) / drop).unlink()
-    app_mod._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
-    assert app_mod.app.test_client().get("/api/snapshot").status_code == 404
+    assert app.test_client().get("/api/snapshot").status_code == 404
 
 
-def test_hydrate_returns_false_when_fingerprint_unreadable(
-    cache_dir, fingerprint_files, monkeypatch
-):
+def test_hydrate_returns_false_when_fingerprint_unreadable(cache_dir, fingerprint_files):
     """A corrupt fingerprint.json must not crash the boot path."""
-    import src.serving.app as app_mod
 
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    app_mod._cache["results"] = _fake_results()
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+    current_cache()["results"] = _fake_results()
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
 
     _, files = read_generation(cache_dir)
     files["fingerprint.json"] = b"not-valid-json"
     publish_generation(cache_dir, files)
-    app_mod._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
 
 
@@ -870,31 +817,29 @@ def test_hydrate_returns_false_when_fingerprint_unreadable(
     "member", ["predictions.parquet", "metrics.json", "fingerprint.json", "snapshot.json"]
 )
 def test_hydrate_and_snapshot_refuse_changed_immutable_members(
-    cache_dir, fingerprint_files, monkeypatch, member
+    cache_dir, fingerprint_files, member
 ):
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
     (_generation(cache_dir) / member).write_bytes(b"tampered after commit")
-    core.app_pkg._cache.clear()
+    current_cache().clear()
 
     assert core._try_hydrate_from_disk() is False
-    assert not core.app_pkg._cache
+    assert not current_cache()
     assert app.test_client().get("/api/snapshot").status_code == 404
 
 
-def test_hydrate_ignores_valid_legacy_loose_files(cache_dir, fingerprint_files, monkeypatch):
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+def test_hydrate_ignores_valid_legacy_loose_files(cache_dir, fingerprint_files):
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
     _, files = read_generation(cache_dir)
     for name, content in files.items():
         (cache_dir / name).write_bytes(content)
     (cache_dir / "current.json").unlink()
-    core.app_pkg._cache.clear()
+    current_cache().clear()
 
     assert core._try_hydrate_from_disk() is False
-    assert not core.app_pkg._cache
+    assert not current_cache()
     assert app.test_client().get("/api/snapshot").status_code == 404
 
 
@@ -903,9 +848,8 @@ def test_hydrate_ignores_valid_legacy_loose_files(cache_dir, fingerprint_files, 
 # ---------------------------------------------------------------------------
 
 
-def test_atomic_write_survives_concurrent_persist(cache_dir, fingerprint_files, monkeypatch):
+def test_atomic_write_survives_concurrent_persist(cache_dir, fingerprint_files):
     """Two workers with different predictions commit whole browser/API views."""
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
     barrier = threading.Barrier(2)
     errors: list[BaseException] = []
 
@@ -970,8 +914,6 @@ def _load_gunicorn_conf():
 
 
 def test_post_fork_starts_daemon_thread_and_returns_quickly(monkeypatch, request):
-    import src.serving.app as app_mod
-
     gunicorn_conf = _load_gunicorn_conf()
 
     # Slow stand-in for _ensure_metrics — verifies post_fork doesn't block
@@ -1008,7 +950,6 @@ def test_post_fork_swallows_warm_exception(monkeypatch, request):
     """A failure inside the pre-warm thread must NOT propagate to gunicorn —
     the first user request will retry the load through the normal lazy path.
     """
-    import src.serving.app as app_mod
 
     gunicorn_conf = _load_gunicorn_conf()
 
@@ -1042,17 +983,15 @@ def test_post_fork_swallows_warm_exception(monkeypatch, request):
 # ---------------------------------------------------------------------------
 
 
-def test_persist_writes_browser_snapshot(cache_dir, fingerprint_files, monkeypatch):
+def test_persist_writes_browser_snapshot(cache_dir, fingerprint_files):
     """``_persist_cache_to_disk`` emits ``snapshot.json`` with all three scoring
     formats, the week list, and rows identical to the ``/api/predictions``
     serializer — so the static snapshot can never drift from the live API.
     """
-    import src.serving.app as app_mod
 
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
     results = _fake_results()
-    app_mod._cache["results"] = results
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+    current_cache()["results"] = results
+    current_cache()["metrics_by_format"] = _fake_metrics()
 
     _persist_fixture_cache()
 
@@ -1064,18 +1003,18 @@ def test_persist_writes_browser_snapshot(cache_dir, fingerprint_files, monkeypat
     assert snap["degraded_positions"] == []
     # Rows are exactly what /api/predictions would serialize for each format.
     for fmt in ("ppr", "half_ppr", "standard"):
-        assert snap["scoring"][fmt] == app_mod._records_to_player_rows(results, scoring=fmt)
+        assert snap["scoring"][fmt] == _records_to_player_rows(results, scoring=fmt)
         assert {"nflcom_pred", "rotowire_pred"}.issubset(snap["scoring"][fmt][0])
 
 
-def test_hydrate_rejects_snapshot_absent_generation(cache_dir, fingerprint_files, monkeypatch):
+def test_hydrate_rejects_snapshot_absent_generation(cache_dir, fingerprint_files):
     """Schema 9 requires the browser snapshot; schema-8 caches must be rebuilt."""
-    core.app_pkg._cache.update(results=_fake_results(), metrics_by_format=_fake_metrics())
+    current_cache().update(results=_fake_results(), metrics_by_format=_fake_metrics())
     _persist_fixture_cache()
     _, files = read_generation(cache_dir)
     files.pop("snapshot.json")
     incomplete = publish_generation(cache_dir, files)
-    core.app_pkg._cache.clear()
+    current_cache().clear()
     assert core._try_hydrate_from_disk() is False
     assert app.test_client().get("/api/snapshot").status_code == 404
     assert not (incomplete / "snapshot.json").exists()
@@ -1087,20 +1026,18 @@ def test_snapshot_route_serves_file_without_triggering_compute(
     """``/api/snapshot`` serves straight off disk and MUST NOT call the heavy
     ``_ensure_metrics`` model-load path — that decoupling is the whole point.
     """
-    import src.serving.app as app_mod
 
     def _boom():
         raise AssertionError("/api/snapshot must not call _ensure_metrics")
 
     monkeypatch.setattr(core, "_ensure_metrics", _boom)
-    monkeypatch.setattr(core, "upload_predictions_cache_to_s3", lambda: None)
-    app_mod._cache["results"] = _fake_results()
-    app_mod._cache["metrics_by_format"] = _fake_metrics()
+    current_cache()["results"] = _fake_results()
+    current_cache()["metrics_by_format"] = _fake_metrics()
     _persist_fixture_cache()
 
     payload = json.loads((_generation(cache_dir) / "snapshot.json").read_bytes())
 
-    resp = app_mod.app.test_client().get("/api/snapshot")
+    resp = app.test_client().get("/api/snapshot")
     assert resp.status_code == 200
     assert resp.get_json() == payload
     assert resp.headers["Cache-Control"] == "no-cache"
@@ -1110,12 +1047,11 @@ def test_snapshot_route_404_when_absent(cache_dir, monkeypatch):
     """No snapshot on disk -> 404 (frontend falls back to /api/predictions),
     still without invoking the compute path.
     """
-    import src.serving.app as app_mod
 
     def _boom():
         raise AssertionError("/api/snapshot must not call _ensure_metrics")
 
     monkeypatch.setattr(core, "_ensure_metrics", _boom)
 
-    resp = app_mod.app.test_client().get("/api/snapshot")
+    resp = app.test_client().get("/api/snapshot")
     assert resp.status_code == 404

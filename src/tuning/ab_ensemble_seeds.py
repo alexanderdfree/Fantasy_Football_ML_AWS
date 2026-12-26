@@ -163,7 +163,6 @@ def ensemble_env(fixed_epochs: int):
 
 # ---------------------------------------------------------------------------
 # Construction capture — reuse the REAL pipeline construction per seed
-# (streams_6pos_prototype precedent: patch train()/predict to capture, not run)
 # ---------------------------------------------------------------------------
 
 
@@ -305,7 +304,6 @@ def capture_seeds(
                     "vmap side effect; disable it for ensemble runs"
                 )
             cfg["train_ridge"] = False
-            cfg["train_elasticnet"] = False
             cfg["train_lightgbm"] = False
             cfg["train_base_nn"] = False
             cfg["trial_data_memo"] = memo  # reuse prepared frames across seed captures
@@ -820,7 +818,6 @@ def _attention_only_cfg(position: str) -> dict:
 
     cfg = copy.deepcopy(get_config(position))
     cfg["train_ridge"] = False
-    cfg["train_elasticnet"] = False
     cfg["train_lightgbm"] = False
     cfg["train_base_nn"] = False
     return cfg

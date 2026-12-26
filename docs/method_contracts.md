@@ -183,11 +183,12 @@ non-negativity rules per head.
 Uses per-target regularization and supports optional PCA. Position settings
 can select specialized two-stage or ordinal heads for sparse counts.
 
-#### `class ElasticNetMultiTarget`
+<a id="class-elasticnetmultitarget"></a>
 
-The optional ElasticNet variant substitutes L1/L2 regularization for the
-ordinary linear heads, keeps the specialized heads and skips PCA.
-`convergence_report()` identifies heads that reached the iteration limit.
+The [linear baseline](adr/0003-three-way-model-comparison-no-ensemble.md)
+is Ridge. The unused ElasticNet branch and the unweighted `predict_total`
+shortcut have been retired. Use `predictions_to_fantasy_points` with the
+position's scoring rules after predicting the raw heads.
 
 #### `class LightGBMMultiTarget`
 

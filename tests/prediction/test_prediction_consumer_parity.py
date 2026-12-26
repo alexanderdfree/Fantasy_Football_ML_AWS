@@ -277,3 +277,42 @@ def test_bundle_normalization_is_independent_of_runtime_environment(
     actual = loaded.predict_raw(inputs)
     for target in cfg["targets"]:
         np.testing.assert_array_equal(actual[target], expected[target])
+
+
+def test_aggregate_refresh_retries_only_the_failed_position_after_its_sentinel_changes(monkeypatch):
+    from src.artifacts.snapshot_state import ServingState, use_state
+    from src.prediction import historical
+
+    owner = ServingState()
+    owner.cache.update(
+        base_loaded=True,
+        results=pd.DataFrame(),
+        splits=dict.fromkeys(ALL_POSITIONS, (None, None, None)),
+        positions_loaded=set(ALL_POSITIONS) - {"QB"},
+        positions_mtime=dict.fromkeys(set(ALL_POSITIONS) - {"QB"}, 1),
+        positions_failed={"QB"},
+        positions_failed_mtime={"QB": 1},
+        position_load_errors={"QB": "missing weight"},
+        metrics_by_format={"ppr": {}},
+    )
+    sentinels = dict.fromkeys(ALL_POSITIONS, 1)
+    calls = []
+    monkeypatch.setattr(historical, "refresh_sentinel_mtime", sentinels.get)
+    monkeypatch.setattr(historical, "_compute_models_fingerprint", lambda: ("fixture", []))
+    monkeypatch.setattr(historical, "_apply_position_models", lambda *args: calls.append(args[3]))
+    monkeypatch.setattr(
+        historical,
+        "_compute_metrics_locked",
+        lambda: owner.cache.update(metrics_by_format={"ppr": {}}),
+    )
+    with use_state(owner):
+        historical._ensure_metrics()
+        assert calls == []
+        sentinels["QB"] = 2
+        historical._ensure_metrics()
+        historical._ensure_metrics()
+    assert calls == ["QB"]
+    assert owner.cache["positions_loaded"] == set(ALL_POSITIONS)
+    assert owner.cache["positions_failed"] == set()
+    assert owner.cache["positions_mtime"]["QB"] == 2
+    assert owner.cache["position_load_errors"] == {}

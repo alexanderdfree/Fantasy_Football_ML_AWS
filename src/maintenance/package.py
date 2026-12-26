@@ -11,6 +11,8 @@ from src.maintenance.image_metadata import build
 
 CONTROL_FILES = (
     "src/__init__.py",
+    "src/shared/__init__.py",
+    "src/shared/position.py",
     "src/data/__init__.py",
     "src/data/release.py",
     "src/artifacts/__init__.py",

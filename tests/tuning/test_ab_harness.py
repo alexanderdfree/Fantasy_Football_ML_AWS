@@ -135,22 +135,6 @@ def test_example_spec_resolves_as_dotted():
     assert "+season_recency" in spec.variants
 
 
-def test_history_token_spec_resolves_as_dotted():
-    """The history-token A/B spec imports + resolves and keeps its design shape:
-    both ``+`` arms carry a frame injector and declare ``expect_ridge_identical=
-    False`` (a real feature must move Ridge), and the history arm only *adds* the
-    NN-history token on top of the static arm's mutations."""
-    spec = H.resolve_spec("src.tuning.ab_history_token")
-    assert spec.dotted == "src.tuning.ab_history_token"
-    assert spec.positions == ["RB", "WR"]
-    assert set(spec.variants) == {"baseline", "+static", "+static+history"}
-    for name in ("+static", "+static+history"):
-        v = spec.variants[name]
-        assert v.frame_injector is not None
-        assert v.cfg_mutator is not None
-        assert v.expect_ridge_identical is False
-
-
 # --------------------------------------------------------------------------- #
 # cell grid
 # --------------------------------------------------------------------------- #
@@ -572,7 +556,7 @@ def test_run_ab_sets_and_restores_cache_env(tmp_path, monkeypatch):
     # set explicitly during the run (so workers inherit) and restored afterwards.
     captured = {}
 
-    def fake_seq(spec, cells, data_dir):
+    def fake_seq(spec, units, data_dir, stacked_epochs):
         captured["during"] = os.environ.get("FF_FEATURE_CACHE_DISABLE")
         return []
 
@@ -580,9 +564,6 @@ def test_run_ab_sets_and_restores_cache_env(tmp_path, monkeypatch):
     monkeypatch.delenv("FF_FEATURE_CACHE_DISABLE", raising=False)
     mod = SimpleNamespace(VARIANTS=[Variant("baseline")], POSITIONS=["K"], SEEDS=[1])
 
-    # stacked_seeds=False forces the eager (run_sequential) path so the mocked
-    # run_sequential is exercised on a CUDA box too — the GPU-gated default
-    # (None) would take the vmap stacked path and never call it.
     H.run_ab(mod, sequential=True, stacked_seeds=False, data_dir=str(tmp_path))
     assert captured["during"] == "1"  # disabled by default
     assert "FF_FEATURE_CACHE_DISABLE" not in os.environ  # restored (was unset)
@@ -655,15 +636,11 @@ def test_run_ab_stacked_default_is_gpu_gated(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(H, "print_report", lambda *a, **k: None)
 
-    def _seq_stacked(resolved, groups, leftover, data_dir, stacked_epochs):
-        captured.update(mode="stacked", seeds=resolved.seeds)
+    def _seq(resolved, units, data_dir, stacked_epochs):
+        mode = "stacked" if isinstance(units[0], H.Group) else "eager"
+        captured.update(mode=mode, seeds=resolved.seeds)
         return []
 
-    def _seq(resolved, cells, data_dir):
-        captured.update(mode="eager", seeds=resolved.seeds)
-        return []
-
-    monkeypatch.setattr(H, "run_sequential_stacked", _seq_stacked)
     monkeypatch.setattr(H, "run_sequential", _seq)
 
     monkeypatch.setattr("src.shared.utils.cuda_enabled", lambda: True)
@@ -850,7 +827,7 @@ def test_run_sequential_stacked_flattens_and_isolates_failures(monkeypatch):
             "error": None,
         },  # fmt: skip
     )
-    results = H.run_sequential_stacked(spec, groups, cells, data_dir="data", stacked_epochs=3)
+    results = H.run_sequential(spec, [*groups, *cells], data_dir="data", stacked_epochs=3)
     assert len(results) == 8  # 2 groups x 2 seeds + 4 eager K cells
     ok_by_variant = {(r["variant"], r["ok"]) for r in results if r["position"] == "QB"}
     assert ok_by_variant == {("baseline", True), ("v", False)}

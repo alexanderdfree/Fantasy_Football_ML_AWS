@@ -8,8 +8,7 @@ add on top of the shared ``ab_harness`` execution + #720 PB engine:
     correct ``expect_ridge_identical`` per spec — feature drops MUST move Ridge,
     attention-only knob arms must keep Ridge byte-identical),
   * the cfg mutators against the REAL runtime cfg shape (no ``include_features``
-    key — the #1172 null-result bug): the feature drop still removes columns via
-    ``_FAMILY_COLS``; knob arms apply overrides and run the full pipeline,
+    key — the #1172 null-result bug): the feature drop still removes columns from both model paths; knob arms apply overrides and run the full pipeline,
   * the main-effects estimators recover a single planted effect and leave the
     orthogonal factors at zero (the PB design is balanced 6/6, so the contrast
     is clean).
@@ -84,43 +83,30 @@ def _runtime_like_cfg() -> dict:
     }
 
 
-def test_drop_family_removes_cols_without_cfg_include_features():
-    """#1172 regression: the runtime cfg has NO ``include_features``, yet dropping
-    a family must still remove its columns (sourced from _FAMILY_COLS, not the
-    cfg). The buggy version no-opped → this asserts something WAS removed."""
+@pytest.mark.parametrize("variant", F.VARIANTS[1:], ids=lambda variant: variant.name)
+def test_core_screen_applies_exact_pb_row_to_both_paths_and_keeps_production_pca(variant):
+    """Exercise the runtime shape without include_features, including #1172."""
+    from src.rb.config import POSITION_CONFIG
+
     cfg = _runtime_like_cfg()
-    assert "include_features" not in cfg  # the real runtime shape
-    before = set(cfg["get_feature_columns_fn"]())
-    F._drop_families(cfg, frozenset({"rolling"}))
-    after = set(cfg["get_feature_columns_fn"]())
-    rolling = F._FAMILY_COLS["rolling"]
-    assert rolling  # rolling is populated for RB
-    assert before - after  # something was actually removed (a no-op would fail here)
-    assert after == before - rolling  # exactly rolling's columns removed
-
-
-def test_drop_static_family_also_filters_attn_static():
-    cfg = _runtime_like_cfg()
-    pri = F._FAMILY_COLS["prior_season"]
-    assert set(cfg["attn_static_features"]) & pri  # prior_season feeds the static branch
-    F._drop_families(cfg, frozenset({"prior_season"}))
-    assert not (set(cfg["attn_static_features"]) & pri)  # gone from the static branch
-    assert not (set(cfg["get_feature_columns_fn"]()) & pri)  # and the linear/tree path
-
-
-def test_drop_nonstatic_family_leaves_attn_static_untouched():
-    cfg = _runtime_like_cfg()
-    static_before = list(cfg["attn_static_features"])
-    F._drop_families(cfg, frozenset({"rolling"}))  # rolling is not a static category
-    assert cfg["attn_static_features"] == static_before
-
-
-def test_drop_unknown_family_is_safe_noop():
-    """An unscreened/empty family contributes no columns → mutator is a no-op."""
-    cfg = {"get_feature_columns_fn": lambda: ["a", "b"], "attn_static_features": ["a"]}
-    F._drop_families(cfg, frozenset({"ewma"}))  # ewma is not in SCREENED_FAMILIES
-    assert cfg["get_feature_columns_fn"]() == ["a", "b"]
-    assert cfg["attn_static_features"] == ["a"]
+    cfg["ridge_pca_components"] = 30
+    flat = cfg["get_feature_columns_fn"]()
+    static = cfg["attn_static_features"]
+    design = plackett_burman_design(len(F.SCREENED_FAMILIES))
+    signs = design[int(variant.name[2:]) - 1]
+    dropped = {
+        column
+        for family, sign in zip(F.SCREENED_FAMILIES, signs, strict=True)
+        if sign < 0
+        for column in POSITION_CONFIG.include_features.get(family, ())
+    }
+    assert dropped
+    updated = variant.cfg_mutator(cfg)
+    assert updated["get_feature_columns_fn"]() == [
+        column for column in flat if column not in dropped
+    ]
+    assert updated["attn_static_features"] == [column for column in static if column not in dropped]
+    assert updated["ridge_pca_components"] == 30
 
 
 # --------------------------------------------------------------------------- #
@@ -186,3 +172,92 @@ def test_knob_main_effects_recovers_single_planted_effect():
     for name in KNOB_NAMES:
         if name != target:
             assert effects[name]["mean_effect"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_knob_cli_prints_and_persists_effects_only_for_complete_designs(monkeypatch, capsys):
+    saved = {}
+    rows = [
+        {
+            "position": "RB",
+            "variant": name,
+            "seed": 42,
+            "ok": True,
+            "ridge_mae": 3.0,
+            "metrics": {"Attention NN": {"mae": 2.0 + ("attn_lr" in high)}},
+        }
+        for name, high in {"baseline": set(), **K._HIGH_KNOBS}.items()
+    ]
+    spec = H.resolve_spec(K, seeds=[42])
+    monkeypatch.setattr(H, "run_sequential", lambda *args: rows)
+    monkeypatch.setattr(
+        "src.tuning.history.append_tuning_run", lambda kind, data: saved.update(data)
+    )
+    H.ab_main("src.tuning.ab_knob_doe", ["--no-stacked-seeds", "--sequential", "--seeds", "42"])
+    assert "mean_effect" in capsys.readouterr().out
+    assert saved["RB"]["execution_regime"] == "eager"
+    assert "attn_patience" in saved["RB"]["effects"]
+    assert saved["RB"]["ridge_sentinel_ok"] is True
+    assert saved["RB"]["effects"]["attn_lr"]["mean_effect"] == pytest.approx(1.0)
+    assert not H.aggregate(spec, rows[:-1])["diagnostics"]["RB"]["effects"]
+    stacked = [dict(row, stacked=True, fixed_epochs=30) for row in rows]
+    report = H.aggregate(spec, stacked)["diagnostics"]["RB"]
+    assert report["execution_regime"] == "stacked"
+    assert report["fixed_epochs"] == 30
+    assert report["unmeasured"] == ["attn_patience"]
+    assert set(report["effects"]) == set(KNOB_NAMES) - {"attn_patience"}
+    assert not H.aggregate(spec, [rows[0], *stacked[1:]])["diagnostics"]["RB"]["effects"]
+    rows[-1]["ridge_mae"] += 1
+    assert not H.aggregate(spec, rows)["diagnostics"]["RB"]["effects"]
+    example = H.resolve_spec("src.tuning.ab_example")
+    assert "diagnostics" not in H.aggregate(example, [])
+
+
+@pytest.mark.parametrize("position,extra", [("TE", "rushing_tds"), ("RB", "passing_tds")])
+def test_knob_mae_uses_available_projected_components_and_live_member_totals(position, extra):
+    import pandas as pd
+
+    from src.shared.comparison_scoring import scoring_components
+    from src.shared.comparison_truth import attach_comparison_actuals
+
+    frame = pd.DataFrame(0.0, index=range(4), columns=scoring_components(position))
+    frame[extra] = [1, 0, 0, 0]
+    frame["fantasy_points"] = [6, 0, 0, 0]
+    frame["receiving_yards"] = [0, 0, float("nan"), 0]
+    frame["pred_ridge_total"] = frame["pred_attn_nn_total"] = [0, 0, 9, 0]
+    result = {"test_df": frame, "attn_nn_metrics": {"total": {"mae": 99.0}}}
+    score = K.metric_fn(result, position)["Attention NN"]
+    assert score["mae"] == 0 and score["n"] == 3
+
+    # A missing observation filled for training must remain unavailable for scoring.
+    frame["receiving_yards"] = 0.0
+    attach_comparison_actuals(frame, position, pd.Series([True, True, False, True]))
+    # Stacked mode replaces the attention total only. Ignore Phase A's stale metrics.
+    frame["pred_attn_nn_total"] = [0, 3, 9, float("nan")]
+    score = K.metric_fn(result, position)["Attention NN"]
+    assert score["mae"] == pytest.approx(1.5) and score["n"] == 2
+    assert frame["fantasy_points"].iloc[0] == 6
+
+
+@pytest.mark.parametrize(
+    "failed,options,expected",
+    [
+        (True, [], 1),
+        (True, ["--only", "pb01"], 1),
+        (False, [], 1),
+        (False, ["--no-history"], 1),
+        (False, ["--only", "pb01"], 0),
+    ],
+)
+def test_knob_cli_does_not_publish_failed_or_partial_designs(
+    monkeypatch, failed, options, expected
+):
+    result = {
+        "failed": [{"error": "worker stopped"}] if failed else [],
+        "diagnostics": {"RB": {"status": "incomplete design or Ridge drift", "effects": {}}},
+    }
+    monkeypatch.setattr(H, "run_ab", lambda *a, **kw: result)
+    monkeypatch.setattr(
+        "src.tuning.history.append_tuning_run",
+        lambda *args: pytest.fail("an incomplete design was persisted"),
+    )
+    assert H.ab_main("src.tuning.ab_knob_doe", options) == expected

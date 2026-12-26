@@ -65,3 +65,5 @@ These tests establish correctness; no general production speedup is claimed.
 ## Changelog
 
 - 2026-09-17 · Introduce exact complete-run and pinned-artifact prediction reuse.
+
+- 2026-12-26 · Replay exact results through the same reporting and cohort code as fresh fits.

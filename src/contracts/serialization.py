@@ -1,22 +1,12 @@
-"""Pure serialization / scoring-column helpers for the serving app.
-
-Extracted from ``app.py`` — no Flask, no ``_cache``, no model state. JSON-safe
-number/string coercion, scoring-format validation, prediction/actual column
-names, and the player-row record builder. ``app.py`` imports (and re-exports)
-these so existing ``from src.serving.app import _safe_num`` style call sites and
-the route handlers keep working unchanged.
-"""
+"""Pure scoring-column and player-row serialization helpers for the wire contract."""
 
 import numpy as np
 
-_VALID_SCORING = ("ppr", "half_ppr", "standard")
-_MODEL_PRED_PREFIXES = ("ridge", "nn", "attn_nn", "lgbm")
-_EXPERT_PRED_PREFIXES = ("nflcom", "rotowire", "espn")
-_ROW_PRED_PREFIXES = (*_MODEL_PRED_PREFIXES, *_EXPERT_PRED_PREFIXES)
+from src.contracts.api import EXPERT_SOURCES as _EXPERT_PRED_PREFIXES
+from src.contracts.api import MODEL_SOURCES as _MODEL_PRED_PREFIXES
+from src.contracts.api import SCORING_FORMATS as _VALID_SCORING
 
-# (display_name, column_prefix) pairs — the per-model metrics loop in
-# core._compute_metrics_locked iterates these. (comparison.py keys its per-model
-# blocks by the bare prefixes in _MODEL_PRED_PREFIXES above.)
+_ROW_PRED_PREFIXES = (*_MODEL_PRED_PREFIXES, *_EXPERT_PRED_PREFIXES)
 _MODEL_PRED_COLUMNS = [
     ("Ridge Regression", "ridge"),
     ("Neural Network", "nn"),

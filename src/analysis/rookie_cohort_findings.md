@@ -57,7 +57,7 @@ Two systematic patterns:
    role is established (`rookie_rest`) the sign flips to *under*-prediction.
 2. **RB: under-prediction throughout**, worst on `rookie_rest` (−1.0 to −1.6) —
    the same lagged-input structural under-prediction the RB-ascension diagnostic
-   found (`src/analysis/rb_ascension.py`): a rookie back who seizes a workhorse
+   found (`src/analysis/cohort_analysis.py`): a rookie back who seizes a workhorse
   role is scored off backup-level lagged inputs.
 
 So "handling rookies" is a **calibration/bias** problem, position-specific in
@@ -148,7 +148,7 @@ rookies are to be addressed, the candidate levers and how to judge them:
   absolute error). The bias column is the de-confounded read.
 
 Reproduce: `python -m src.analysis.cohort_analysis rookie --with-model-error`
-(add `--no-model` for instant cohort sizes, `--positions RB` to scope).
+(omit `--with-model-error` for instant cohort sizes, `--positions RB` to scope).
 
 ## 2026-06-07 — QB current-role features (`season_starts_to_date` + `prior_season_games_played`)
 

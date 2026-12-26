@@ -17,8 +17,10 @@ from botocore.exceptions import ClientError, IncompleteReadError
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 
-from src.serving import upcoming_artifact as transfer
-from src.serving import upcoming_status, upcoming_week
+from src.artifacts import snapshot_runtime
+from src.artifacts import upcoming_transfer as transfer
+from src.contracts import upcoming_status
+from src.prediction import upcoming as upcoming_week
 
 pytestmark = pytest.mark.unit
 BUCKET = "test-upcoming"
@@ -234,7 +236,7 @@ def test_exhausted_transient_download_preserves_last_good(s3, tmp_path, good):
 def test_publication_retries_same_built_bytes_and_only_commits_after_success(
     monkeypatch, tmp_path, good, succeed
 ):
-    monkeypatch.setattr(upcoming_week.core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("FF_MODEL_S3_BUCKET", BUCKET)
     monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
     monkeypatch.setattr(upcoming_week, "_last_signature", "old")

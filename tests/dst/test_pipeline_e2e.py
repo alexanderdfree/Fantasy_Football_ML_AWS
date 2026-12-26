@@ -137,7 +137,6 @@ def _make_dst_tiny_cfg() -> dict:
         "add_features_fn": add_specific_features,
         "fill_nans_fn": fill_nans,
         "get_feature_columns_fn": get_feature_columns,
-        "compute_adjustment_fn": None,
         "loss_weights": LOSS_WEIGHTS,
         "huber_deltas": HUBER_DELTAS,
         "head_losses": HEAD_LOSSES,

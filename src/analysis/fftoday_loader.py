@@ -42,17 +42,8 @@ import pandas as pd
 from src.config import CACHE_DIR
 from src.data import nfl_source
 from src.data.cache_io import atomic_write_parquet
-
-# Reuse the canonical name/team normalizers + roster lookup + diagnostic from the
-# NFL.com loader (same name-keyed bridge problem; no native player id). Importing
-# the shared helpers keeps one source of truth for name/team canonicalization.
-from src.data.identity import valid_player_ids
-from src.data.nflcom_loader import (
-    _build_roster_lookup,
-    _format_unmatched_diagnostic,
-    _team_abbr_normalize,
-    normalize_player_name,
-)
+from src.data.identity import normalize_player_name, normalize_team_code, valid_player_ids
+from src.data.nflcom_loader import _build_roster_lookup, _format_unmatched_diagnostic
 
 FFTODAY_BASE = "https://www.fftoday.com/rankings/playerwkproj.php"
 
@@ -380,8 +371,8 @@ def load_fftoday_with_gsis_id(
     lookup = _build_roster_lookup(rosters)
 
     proj = proj.copy()
-    proj["team"] = proj["team"].map(_team_abbr_normalize)
-    proj["opponent"] = proj["opponent"].map(_team_abbr_normalize)
+    proj["team"] = proj["team"].map(normalize_team_code)
+    proj["opponent"] = proj["opponent"].map(normalize_team_code)
     proj["norm_name"] = proj["player_name"].map(normalize_player_name)
 
     primary = proj.merge(

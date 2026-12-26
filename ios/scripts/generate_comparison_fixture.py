@@ -16,9 +16,11 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+from src.artifacts import snapshot_state as state
+from src.contracts.serialization import _EXPERT_PRED_PREFIXES, _ROW_PRED_PREFIXES
+from src.prediction import comparison
 from src.serving import app as app_module
-from src.serving import comparison, core, state
-from src.serving.serialization import _EXPERT_PRED_PREFIXES, _ROW_PRED_PREFIXES
+from src.serving.state import core
 from src.shared.comparison_scoring import score_actual_components, scoring_components
 from src.shared.evaluation_cohorts import REFERENCE_VERSION
 

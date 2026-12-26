@@ -3,9 +3,7 @@
 These functions aren't exercised by the position-level E2E tests because
 E2E goes through ``run_pipeline`` which only hits the onecycle+ridge path.
 Direct tests target the uncovered branches: onecycle/cosine/plateau
-scheduler dispatch + the unknown-scheduler ValueError, ElasticNet
-alpha/l1_ratio CV tuner (coarse + fine pass), the ``_read_split``
-parquet helper, and the ``_attn_saved_static_cols`` attention-artifact
+scheduler dispatch + the unknown-scheduler ValueError, and the ``_attn_saved_static_cols`` attention-artifact
 metadata resolver (#1432).
 """
 
@@ -14,24 +12,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 import torch
-
-# --------------------------------------------------------------------------
-# _read_split
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_read_split_loads_parquet(tmp_path):
-    from src.shared.pipeline import _read_split
-
-    path = tmp_path / "train.parquet"
-    pd.DataFrame({"a": [1, 2, 3]}).to_parquet(path)
-    out = _read_split(str(path))
-    assert len(out) == 3
-
 
 # --------------------------------------------------------------------------
 # _build_scheduler — all four branches
@@ -175,91 +157,6 @@ def test_build_scheduler_unknown_raises():
     opt, loader = _dummy_optim_and_loader()
     with pytest.raises(ValueError, match="Unknown scheduler type"):
         _build_scheduler(opt, {"scheduler_type": "bogus"}, loader)
-
-
-# --------------------------------------------------------------------------
-# _eval_enet_cv / _tune_enet_cv
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_eval_enet_cv_returns_positive_mae():
-    """Single (alpha, l1_ratio) eval over a tiny fold set returns a finite
-    non-negative MAE."""
-    from src.shared.pipeline import _eval_enet_cv
-
-    rng = np.random.default_rng(0)
-    n = 60
-    X = rng.normal(size=(n, 3))
-    # Linear target with noise: y = 2*x0 + 0.5*x1 + noise (non-negative range).
-    y = np.clip(2 * X[:, 0] + 0.5 * X[:, 1] + rng.normal(0, 0.3, n), 0, None)
-    folds = [(np.arange(0, 40), np.arange(40, n))]
-    mae = _eval_enet_cv(X, y, folds, alpha=1.0, l1_ratio=0.5)
-    assert np.isfinite(mae)
-    assert mae >= 0
-
-
-@pytest.mark.unit
-def test_tune_enet_cv_returns_best_alpha_and_l1_ratio():
-    """Tuner runs the coarse + fine search across two targets and returns
-    ``{target: {alpha, l1_ratio}}``."""
-    from src.shared.pipeline import _tune_enet_cv
-
-    rng = np.random.default_rng(0)
-    n = 100
-    X = rng.normal(size=(n, 4))
-    y_dict = {
-        "target_a": np.clip(X[:, 0] + rng.normal(0, 0.2, n), 0, None),
-        "target_b": np.clip(0.5 * X[:, 1] + rng.normal(0, 0.2, n), 0, None),
-    }
-    split_values = np.concatenate(
-        [np.full(25, 2020), np.full(25, 2021), np.full(25, 2022), np.full(25, 2023)]
-    )
-    alpha_grids = {"target_a": [0.1, 1.0, 10.0], "target_b": [0.1, 1.0, 10.0]}
-    best = _tune_enet_cv(
-        X_train=X,
-        y_train_dict=y_dict,
-        split_values=split_values,
-        targets=["target_a", "target_b"],
-        alpha_grids=alpha_grids,
-        l1_ratios=[0.1, 0.5, 0.9],
-        n_cv_folds=2,
-        refine_points=3,
-    )
-    assert set(best) == {"target_a", "target_b"}
-    for t in best:
-        assert "alpha" in best[t]
-        assert "l1_ratio" in best[t]
-        assert 0 <= best[t]["l1_ratio"] <= 1
-
-
-@pytest.mark.unit
-def test_tune_enet_cv_no_refinement_when_refine_points_zero():
-    """refine_points=0 → only the coarse-grid pass fires (no logspace search)."""
-    from src.shared.pipeline import _tune_enet_cv
-
-    rng = np.random.default_rng(0)
-    n = 60
-    X = rng.normal(size=(n, 3))
-    y_dict = {"t": np.abs(X[:, 0] + rng.normal(0, 0.2, n))}
-    split_values = np.concatenate([np.full(20, 2020), np.full(20, 2021), np.full(20, 2022)])
-    best = _tune_enet_cv(
-        X_train=X,
-        y_train_dict=y_dict,
-        split_values=split_values,
-        targets=["t"],
-        alpha_grids={"t": [0.1, 1.0]},
-        l1_ratios=[0.5],
-        n_cv_folds=2,
-        refine_points=0,
-    )
-    # alpha must be one of the coarse-grid values (no refinement).
-    assert best["t"]["alpha"] in {0.1, 1.0}
-
-
-# --------------------------------------------------------------------------
-# _build_expanding_cv_folds
-# --------------------------------------------------------------------------
 
 
 # --------------------------------------------------------------------------

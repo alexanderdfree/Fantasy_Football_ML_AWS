@@ -3,8 +3,6 @@ doesn't reach with the default tiny config.
 
 These functions are imported but never exercised end-to-end:
 
-- ``_train_elasticnet`` — wired up only when ``cfg["train_elasticnet"]=True``.
-  Default tiny configs leave it off.
 - ``_tune_ridge_alphas_cv`` fine-refinement branch — fires only when
   ``refine_points > 0``. ``tests/shared/test_pipeline_helpers.py`` already
   hits the ``refine_points=0`` shortcut and the ``_eval_alpha_cv``-without-
@@ -19,82 +17,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.shared.pipeline import _train_elasticnet, _tune_ridge_alphas_cv, build_train_matrix
-
-# --------------------------------------------------------------------------
-# _train_elasticnet
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_train_elasticnet_returns_model_preds_and_metrics():
-    """Returns ``(model, test_preds, metrics)`` with finite predictions per
-    target plus a ``total`` metrics row keyed alongside the per-target rows."""
-    rng = np.random.default_rng(0)
-    n_train, n_test, d = 80, 30, 5
-    X_train = rng.normal(size=(n_train, d)).astype(np.float64)
-    X_test = rng.normal(size=(n_test, d)).astype(np.float64)
-    targets = ["rushing_yards", "receiving_yards", "rushing_tds"]
-    # Linear-ish signal on first two features.
-    y_train_dict = {
-        "rushing_yards": np.maximum(0, 2 * X_train[:, 0] + rng.normal(0, 0.5, n_train)),
-        "receiving_yards": np.maximum(0, X_train[:, 1] + rng.normal(0, 0.4, n_train)),
-        "rushing_tds": np.abs(X_train[:, 2] * 0.3 + rng.normal(0, 0.1, n_train)),
-    }
-    y_test_dict = {
-        "rushing_yards": np.maximum(0, 2 * X_test[:, 0] + rng.normal(0, 0.5, n_test)),
-        "receiving_yards": np.maximum(0, X_test[:, 1] + rng.normal(0, 0.4, n_test)),
-        "rushing_tds": np.abs(X_test[:, 2] * 0.3 + rng.normal(0, 0.1, n_test)),
-    }
-    cfg = {}  # no two-stage / classification overrides; vanilla path
-    best_hparams = {t: {"alpha": 1.0, "l1_ratio": 0.5} for t in targets}
-
-    model, test_preds, metrics = _train_elasticnet(
-        X_train, X_test, y_train_dict, y_test_dict, cfg, targets, best_hparams
-    )
-
-    # Predictions: one finite array per target with the right shape.
-    assert set(test_preds) == set(targets)
-    for t in targets:
-        assert test_preds[t].shape == (n_test,)
-        assert np.isfinite(test_preds[t]).all()
-
-    # Metrics: per-target plus a ``total`` row.
-    assert "total" in metrics
-    for t in targets:
-        assert t in metrics
-        assert "mae" in metrics[t]
-
-
-@pytest.mark.unit
-def test_train_elasticnet_propagates_two_stage_and_classification_targets():
-    """When the cfg declares two-stage / classification overrides, those keys
-    flow into the ``ElasticNetMultiTarget`` constructor (no error, no silent
-    drop). Asserted via the model's stored attributes."""
-    rng = np.random.default_rng(1)
-    n_train, n_test, d = 60, 20, 4
-    X_train = rng.normal(size=(n_train, d)).astype(np.float64)
-    X_test = rng.normal(size=(n_test, d)).astype(np.float64)
-    targets = ["yards", "tds"]
-    y_train_dict = {
-        "yards": np.maximum(0, X_train[:, 0] + rng.normal(0, 0.3, n_train)),
-        "tds": np.abs(X_train[:, 1] * 0.2 + rng.normal(0, 0.1, n_train)),
-    }
-    y_test_dict = {
-        "yards": np.maximum(0, X_test[:, 0] + rng.normal(0, 0.3, n_test)),
-        "tds": np.abs(X_test[:, 1] * 0.2 + rng.normal(0, 0.1, n_test)),
-    }
-    cfg = {
-        "two_stage_targets": {},
-        "classification_targets": {},
-        "nn_non_negative_targets": {"yards", "tds"},
-    }
-    best = {t: {"alpha": 0.5, "l1_ratio": 0.3} for t in targets}
-
-    model, _, _ = _train_elasticnet(X_train, X_test, y_train_dict, y_test_dict, cfg, targets, best)
-    # Sanity: model was actually constructed and fit.
-    assert model is not None
-
+from src.shared.pipeline import _tune_ridge_alphas_cv, build_train_matrix
 
 # --------------------------------------------------------------------------
 # _tune_ridge_alphas_cv — fine refinement pass
@@ -159,14 +82,14 @@ def test_tune_ridge_alphas_cv_with_pca_components():
 
 
 # --------------------------------------------------------------------------
-# build_train_matrix — reads SPLITS_DIR parquets via _read_split
+# build_train_matrix — reads SPLITS_DIR parquets via read_split
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 def test_build_train_matrix_loads_synthetic_splits(tmp_path, monkeypatch):
     """``build_train_matrix`` reads ``data/splits/{train,val}.parquet`` and
-    delegates to ``_prepare_train_val``. We monkeypatch ``SPLITS_DIR`` to a
+    delegates to ``_prepare_position_data``. We monkeypatch ``SPLITS_DIR`` to a
     tmp dir + write minimal parquets that survive the QB feature build."""
     import src.shared.pipeline as p
 

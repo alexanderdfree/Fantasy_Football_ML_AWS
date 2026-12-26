@@ -16,8 +16,7 @@ import pandas as pd
 
 from src import config
 from src.data import nfl_source
-from src.data.cache_io import atomic_write_parquet
-from src.data.external_sources import _seasons_cache_signature
+from src.data.cache_io import atomic_write_parquet, cache_signature
 from src.shared.weather_features import TEAM_CODE_NORMALIZATION
 
 SCORING_KEYS = ("team", "season", "week")
@@ -122,7 +121,7 @@ def load_dst_scoring_events(
     if not seasons:
         raise ValueError("D/ST scoring requires at least one season")
     directory = Path(config.CACHE_DIR if cache_dir is None else cache_dir)
-    path = directory / f"dst_scoring_pbp_v1_{_seasons_cache_signature(seasons)}.parquet"
+    path = directory / f"dst_scoring_pbp_v1_{cache_signature(seasons)}.parquet"
     if path.exists():
         frame = pd.read_parquet(path)
         if _valid_cache(frame, seasons):

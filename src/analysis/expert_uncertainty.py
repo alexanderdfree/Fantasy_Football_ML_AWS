@@ -65,9 +65,9 @@ from src.analysis.build_comparison_summary import (
     _normalize_keys,
     _position_actuals,
 )
-from src.analysis.expert_intervals import lookahead_seasons
-from src.analysis.sleeper_loader import load_sleeper_with_gsis_id
+from src.data.expert_sources import load_sleeper_with_gsis_id
 from src.data.nflcom_loader import load_nflcom_with_gsis_id
+from src.evaluation.metrics import compute_metrics
 
 # 2018 is the first season Sleeper/RotoWire publishes genuine projections (earlier
 # is placeholder junk). NFL.com reaches back to ~2015 — pass --seasons explicitly
@@ -81,10 +81,24 @@ _NOTE = (
     "projections in every year 2018–2025. NFL.com 2021–2023 are BACKFILLED (look-ahead: the archive "
     "carries realized box scores, not projections — near-zero σ / R²≈0.99 in those "
     "seasons); such seasons are auto-excluded from the pooled σ and 'seasons' "
-    "(detector shared with expert_intervals.py; they stay in per_season flagged "
+    "(they stay in per_season flagged "
     "look_ahead and are listed in excluded_seasons). "
     "K is NFL.com totals-only (standard scoring); DST is RotoWire-only."
 )
+
+
+def lookahead_seasons(actual: pd.Series, projection: pd.Series, season: pd.Series) -> set[int]:
+    """Flag copied results and seasons without measurable residual variation.
+
+    A partial backfill can leave the residual standard deviation looking normal.
+    In the historical archive at least 40% of backfilled rows were within half a
+    point of the actual score, compared with at most 18% for genuine forecasts.
+    """
+    residual = actual.astype(float) - projection.astype(float)
+    near_exact = (residual.abs() < 0.5).groupby(season).mean()
+    spread = residual.groupby(season).std()
+    flagged = (near_exact > 0.30) | ~np.isfinite(spread) | spread.eq(0)
+    return set(map(int, spread.index[flagged]))
 
 
 def _residual_block(actual: np.ndarray, pred: np.ndarray) -> dict | None:
@@ -98,10 +112,6 @@ def _residual_block(actual: np.ndarray, pred: np.ndarray) -> dict | None:
     n = int(len(actual))
     if n == 0:
         return None
-    # compute_metrics is imported transitively; recompute mae/rmse/r2 locally to
-    # avoid a second import hop and keep the block self-contained.
-    from src.shared.evaluation import compute_metrics
-
     m = compute_metrics(actual, pred)
     resid = pred - actual
     bias = float(np.mean(resid))
@@ -136,7 +146,7 @@ def _reliability_from_joined(
     """Pooled residual block + a per-season breakdown for one (source, position).
 
     Look-ahead seasons (backfilled realized stats — see
-    :func:`src.analysis.expert_intervals.lookahead_seasons`) are excluded from
+    :func:`lookahead_seasons`) are excluded from
     the pooled block and ``seasons`` so they can't understate the pooled σ;
     their per-season blocks are kept for visibility, flagged ``look_ahead``,
     and listed in ``excluded_seasons``. Returns ``None`` if no genuine rows

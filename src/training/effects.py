@@ -19,8 +19,6 @@ def save_artifacts(output_dir, position, cfg, prepared, models, scalers, attenti
     for family in ("ridge", "lgbm"):
         if models.get(family) is not None:
             models[family].save(str(destination))
-    if models.get("elasticnet") is not None:
-        models["elasticnet"].save(str(destination / "elasticnet"))
     for family, suffix, stem, inputs in (
         ("nn", "multihead", "nn_scaler", columns),
         ("attn_nn", "attention", "attention_nn_scaler", list(attention_features)),
@@ -38,7 +36,7 @@ def save_artifacts(output_dir, position, cfg, prepared, models, scalers, attenti
         position,
         cfg,
         columns,
-        {name: model for name, model in models.items() if name != "elasticnet"},
+        models,
         prepared.train,
         attention_features=attention_features,
     )

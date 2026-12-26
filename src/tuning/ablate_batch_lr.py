@@ -24,7 +24,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from typing import Any
 
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import ALL_POSITIONS, get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -40,7 +40,6 @@ from src.tuning.ablation_runner import (
 
 ABLATION_NAME = "batch_lr_attention"
 DEFAULT_LOG_DIR = os.path.join("logs", "ablations", ABLATION_NAME)
-DEFAULT_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
 # 3 seeds by default (AGENTS.md "Default to 3 seeds for FP-MAE A/Bs"): 8 was too
 # slow for a full six-position × five-variant sweep. Bump via --seeds (e.g.
 # 42,43,44,45,46) when a variant's MAE delta lands inside the seed band and the
@@ -113,7 +112,6 @@ def _make_cfg(
 
     cfg["train_attention_nn"] = True
     cfg["train_base_nn"] = False
-    cfg["train_elasticnet"] = False
     cfg["train_lightgbm"] = False
     cfg["train_ridge"] = bool(ridge_sentinel)
 
@@ -207,7 +205,6 @@ def _prime_feature_cache(position: str, *, log_dir: str | None = None) -> None:
     cfg = copy.deepcopy(base_cfg)
     cfg["train_attention_nn"] = False
     cfg["train_base_nn"] = False
-    cfg["train_elasticnet"] = False
     cfg["train_lightgbm"] = False
     cfg["train_ridge"] = False
     if log_dir:
@@ -437,14 +434,6 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
         print(f"Recommendation: {pos_summary['recommendation']}")
 
 
-def _parse_positions(raw_positions: list[str]) -> list[str]:
-    positions = [pos.upper() for pos in raw_positions]
-    unknown = [pos for pos in positions if pos not in DEFAULT_POSITIONS]
-    if unknown:
-        raise ValueError(f"unknown position(s): {unknown}; choose from {list(DEFAULT_POSITIONS)}")
-    return positions
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -452,7 +441,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--positions",
         nargs="+",
-        default=list(DEFAULT_POSITIONS),
+        type=str.upper,
+        choices=ALL_POSITIONS,
+        default=ALL_POSITIONS,
         help="Positions to run (default: all six)",
     )
     parser.add_argument(
@@ -488,7 +479,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     try:
-        positions = _parse_positions(args.positions)
+        positions = args.positions
         seeds = parse_seed_list(args.seeds)
         variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
     except ValueError as exc:

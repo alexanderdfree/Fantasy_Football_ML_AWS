@@ -156,17 +156,6 @@ across epochs and seeds, including early stopping, before changing training.
 Validation retains partial batches. Check static-shape requirements for
 [GPU execution](agent-guides/stop-rules.md#gpu-execution).
 
-<a id="low-drop-ridgemultitargetpredict_total-elasticnetmultitargetpredict_total"></a>
-
-### [LOW] Review the default for `predict_total` on linear models
-
-[`_MultiTargetLinear.predict_total`](src/shared/models.py) supports both Ridge
-and ElasticNet. With `pos=None` it adds raw heads without weights. Specifying
-the position uses the corresponding fantasy scoring rule. Check callers and
-the six position test suites, including [ElasticNet tests](tests/shared/test_elasticnet.py),
-before removing or changing the default. Never use the unweighted result for
-ranking. A shared model change needs benchmark evidence.
-
 ### [LOW] Defer per-position `CONFIG = build_pipeline_config(...)` to function level
 
 All six `src/{pos}/run_pipeline.py` modules build `CONFIG` at import time.
@@ -200,6 +189,12 @@ differ by more than 50 percentage points between splits.
 ---
 
 ## Archive (Fixed)
+
+<a id="low-drop-ridgemultitargetpredict_total-elasticnetmultitargetpredict_total"></a>
+<a id="low-review-the-default-for-predict_total-on-linear-models"></a>
+
+The [runtime consolidation](todo/fixed-archive/consolidated-runtime-2026-12.md)
+removed the unweighted `predict_total` shortcut and the unused ElasticNet branch.
 
 Use the [fixed-issue index](todo/fixed-archive.md) to find individual records.
 Follow the [incident format](agent-guides/delivery.md#decision-and-incident-records)

@@ -26,10 +26,6 @@ def test_snapshot_record_rename_preserves_serialized_transport_contract():
 
 @pytest.fixture(autouse=True)
 def isolated_snapshot_state(monkeypatch):
-    monkeypatch.delenv("FF_DATASET_ID", raising=False)
-    monkeypatch.delenv("FF_CAPTURE_PROVIDER_SOURCES", raising=False)
-    monkeypatch.delenv("FF_DATA_RELEASE", raising=False)
-    monkeypatch.delenv("FF_DATA_FORMAT", raising=False)
     monkeypatch.setattr("src.config.CACHE_DIR", "data/raw")
     monkeypatch.setattr(snapshot, "_missing", set())
 
@@ -44,13 +40,12 @@ def test_capture_and_replay_preserve_observed_empty_distinction(tmp_path, monkey
         return pd.DataFrame({"season": [] if empty else seasons})
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FF_CAPTURE_PROVIDER_SOURCES", "data/raw/provider_sources")
-    expected = provider([2025])
+    with snapshot.capture_provider_sources("data/raw/provider_sources"):
+        expected = provider([2025])
     metadata = json.loads(next((tmp_path / "data/raw/provider_sources").glob("*.json")).read_text())
     assert metadata["status"] == ("empty" if empty else "observed")
     assert metadata["request"] == {"seasons": [2025]}
     assert metadata["retrieved_at"] and metadata["content_digest"]
-    monkeypatch.delenv("FF_CAPTURE_PROVIDER_SOURCES")
     monkeypatch.setenv("FF_DATASET_ID", "a" * 64)
     pd.testing.assert_frame_equal(provider(seasons=[2025]), expected)
     assert len(calls) == 1
@@ -82,8 +77,7 @@ def test_unavailable_capture_has_explicit_status(tmp_path, monkeypatch):
         raise OSError("provider unavailable")
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FF_CAPTURE_PROVIDER_SOURCES", str(tmp_path))
-    with pytest.raises(OSError):
+    with snapshot.capture_provider_sources(tmp_path), pytest.raises(OSError):
         provider()
     metadata = json.loads(next(tmp_path.glob("*.json")).read_text())
     assert metadata["status"] == "unavailable"
@@ -134,9 +128,8 @@ def test_replay_uses_selected_run_context_instead_of_checkout_data(
         (raw_root / "provider_sources", 2),
     ):
         value = captured_value
-        monkeypatch.setenv("FF_CAPTURE_PROVIDER_SOURCES", str(directory))
-        provider([2025])
-    monkeypatch.delenv("FF_CAPTURE_PROVIDER_SOURCES")
+        with snapshot.capture_provider_sources(directory):
+            provider([2025])
     monkeypatch.setenv("FF_DATASET_ID", "b" * 64)
     with use_context(context):
         assert provider([2025])["value"].tolist() == [2]

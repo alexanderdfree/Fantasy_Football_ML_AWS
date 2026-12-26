@@ -3,7 +3,7 @@
 import pandas as pd
 import pytest
 
-from src.serving import practice_reports as pr
+from src.data import practice_reports as pr
 
 pytestmark = pytest.mark.unit
 

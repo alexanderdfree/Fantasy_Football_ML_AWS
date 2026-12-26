@@ -3,7 +3,7 @@ name: Refresh upcoming-week projections
 # Builds the live next-week projections artifact (data/serving_cache/
 # upcoming_week.json) OUT of the serving container and uploads it to
 # s3://${S3_BUCKET}/models/predictions_cache/upcoming_week.json. The serving
-# container only downloads + serves it (src/serving/upcoming_week.py:
+# container only downloads + serves it (src/artifacts/upcoming.py:
 # sync_artifact_from_s3 / start_artifact_download_poller). See ADR-0018: the
 # in-serving build OOM'd the 2-worker task (PBP rebuild + a runtime 2025-PBP
 # download), so the heavy load_raw_data + build_features + inference runs here,

@@ -7,9 +7,3 @@ struct PlayerRoute: Hashable {
     var name: String? = nil
     var week: Int? = nil
 }
-
-/// Value route to a wiki document.
-struct WikiRoute: Hashable {
-    let slug: String
-    var name: String? = nil
-}

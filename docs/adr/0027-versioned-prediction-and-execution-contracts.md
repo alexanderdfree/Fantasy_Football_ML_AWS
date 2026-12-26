@@ -179,8 +179,20 @@ Swift stores have injectable clients/cache; stale/offline state is explicit.
 CI builds the committed web bundle, exercises browser interactions, and compiles
 and tests the native client. Dependency declarations live in `pyproject.toml`;
 environment-specific requirements are generated without changing their selected
-numerical versions. Existing module/CLI compatibility adapters remain during
-migration, with import and change-scope checks covering the new owners.
+numerical versions.
+
+### Current entrypoints
+
+Use `python -m src.prediction.build_snapshot` and `python -m src.prediction.upcoming`
+for offline builds. Import provider, contract and artifact functions from their
+own packages. The HTTP adapter in `src.serving.state` selects the read-only
+runtime or the local builder once. State and cache accessors bind to the
+current application or request.
+
+Batch, EC2 and historical refresh call `.github/workflows/_rollout.yml`.
+Each caller supplies the release ID and its time budget. The job serializes
+ECS updates, acquires the maintenance lease when configured, verifies the
+pinned generation and restores the prior deployment on failure or cancellation.
 
 ## Consequences and validation
 
@@ -194,15 +206,12 @@ a temporary six-position artifact and verifies that ML packages are absent.
 Offline historical and upcoming-week construction belongs to `src/prediction/`;
 provider adapters belong to `src/data/`. The builders use snapshot state from
 `src/artifacts/snapshot_state.py` without importing Flask or `src.serving`.
-The HTTP state module installs context adapters for requests. Existing Python
-imports and CLI entrypoints under `src/serving` remain compatibility adapters
-for full local installations; production never loads their inference branch.
-Numerical model implementation, fitted bundle formats and scoring are preserved.
-
-Contract violations fail at boundaries instead of becoming plausible predictions.
-The migration adds metadata and compatibility adapters; lower line count is not
-the acceptance criterion. Retained generations/plans require a future explicit
-expiration policy; this change does not guess one or delete their provenance.
+The HTTP state module installs context adapters for requests. Model bundle
+formats, scoring and approved-generation recovery remain supported. The
+immutable recipe holds each validated value once. Preparation returns named
+fields, and holdout, CV and cached replays share reporting. A retained release
+uses the producer identity of its pinned revision, including inputs since
+removed from current builds. Retention of generations and plans remains explicit.
 Registry tag immutability and production GPU validation remain distinct from
 recording image references and CPU numerical parity.
 
@@ -230,3 +239,5 @@ evidence, not asserted as timeless performance guarantees here.
 - 2026-09-10: Separate the serving dependency subset and artifact reader from historical/live prediction construction; verify both directions in fresh interpreters and the built image.
 
 - 2026-09-10: Establish the contracts, migrate consumers and add boundary tests (PR #1566).
+
+- 2026-12-26 · Remove import shims and duplicate recipe views. Use named preparation fields, explicit state access and one verified release rollout.

@@ -73,7 +73,7 @@ def test_public_native_cv_builds_real_folds_before_training(native_inputs, monke
         raise ReachedTrainingBoundary
 
     monkeypatch.setattr(pipeline, "expanding_window_folds", capture_folds)
-    monkeypatch.setattr(pipeline, "_prepare_train_val", stop_before_training)
+    monkeypatch.setattr(pipeline, "_prepare_position_data", stop_before_training)
     with pytest.raises(ReachedTrainingBoundary):
         run_cv(seed=11)
 

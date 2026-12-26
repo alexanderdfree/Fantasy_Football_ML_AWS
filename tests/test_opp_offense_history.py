@@ -144,7 +144,7 @@ class TestBuildOppOffensePerGameDf:
         carries postseason rows (it is written unfiltered by
         ``src/data/loader.py``), unlike every other REG-only signal. The
         pipeline / serving read now applies the same ``season_type == "REG"``
-        filter ``_read_split`` uses before aggregating. This pins that contract:
+        filter ``read_split`` uses before aggregating. This pins that contract:
         a POST game must not inflate the opp-offense per-game aggregate.
         """
         df = _synthetic_offense_df(weeks=(1, 2))
@@ -161,7 +161,7 @@ class TestBuildOppOffensePerGameDf:
         weekly.to_parquet(cache)
 
         # Replicate the pipeline/serving read seam (src/shared/pipeline.py,
-        # src/serving/core.py): read, then drop non-REG rows before aggregation.
+        # src/prediction/historical.py): read, then drop non-REG rows before aggregation.
         read = pd.read_parquet(cache)
         if "season_type" in read.columns:
             read = read[read["season_type"] == "REG"].copy()

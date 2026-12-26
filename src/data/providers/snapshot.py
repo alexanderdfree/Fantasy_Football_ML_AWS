@@ -56,7 +56,7 @@ _capture_directory = ContextVar("capture_provider_sources", default=None)
 @contextmanager
 def capture_provider_sources(directory):
     """Capture the producer's source calls into its eventual sealed raw root."""
-    token = _capture_directory.set(str(Path(directory).resolve()))
+    token = _capture_directory.set(Path(directory).resolve())
     try:
         yield
     finally:
@@ -148,11 +148,7 @@ def snapshot_source(function):
 
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
-        capture = (
-            (_capture_directory.get() or os.environ.get("FF_CAPTURE_PROVIDER_SOURCES"))
-            if not _live_sources.get()
-            else None
-        )
+        capture = None if _live_sources.get() else _capture_directory.get()
         mode = provider_replay_mode()
         if mode == "derived_only":
             from src.data.release import DataReleaseError
@@ -169,7 +165,7 @@ def snapshot_source(function):
         request = _plain(dict(request.arguments))
         identity = {"loader": function.__name__, "request": request}
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-        directory = Path(capture) if capture and not replay else _raw_root() / "provider_sources"
+        directory = _raw_root() / "provider_sources" if replay else capture
         metadata, parquet = directory / f"{key}.json", directory / f"{key}.parquet"
         missing_key = str(directory) + ":" + function.__name__ + ":" + key
         with _lock:

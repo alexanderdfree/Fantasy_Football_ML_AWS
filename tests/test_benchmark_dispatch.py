@@ -24,12 +24,12 @@ def delegate(monkeypatch):
     """Replace the real orchestrator with a recorder; returns the list of captured calls."""
     calls: list[dict] = []
 
-    def _fake(positions, jobs, passthrough, note, no_sync, dry_run, rolling_origin=False):
+    def _fake(positions, jobs, significance, note, no_sync, dry_run, rolling_origin=False):
         calls.append(
             {
                 "positions": positions,
                 "jobs": jobs,
-                "passthrough": passthrough,
+                "significance": significance,
                 "note": note,
                 "no_sync": no_sync,
                 "dry_run": dry_run,
@@ -64,33 +64,14 @@ def test_capable_host_autodetects_parallel_all_positions(monkeypatch, delegate):
     assert delegate[0]["dry_run"] is True
 
 
-def test_non_cuda_host_runs_sequential(monkeypatch, delegate):
-    _patch_platform(monkeypatch, "cpu", 16)
-    rc = benchmark.main(["QB", "RB", "--dry-run"])
-    assert rc == 0
-    assert delegate == []  # sequential path; orchestrator never invoked
-
-
-def test_low_core_cuda_host_runs_sequential(monkeypatch, delegate):
-    # The autodetect gate is cuda AND >=12 cores; an 8-core CUDA box stays sequential.
-    _patch_platform(monkeypatch, "cuda", 8)
-    rc = benchmark.main([*ALL_SIX, "--dry-run"])
-    assert rc == 0
-    assert delegate == []
-
-
-def test_sequential_flag_overrides_autodetect(monkeypatch, delegate):
-    _patch_platform(monkeypatch, "cuda", 16)  # capable, but --sequential wins
-    rc = benchmark.main([*ALL_SIX, "--sequential", "--dry-run"])
-    assert rc == 0
-    assert delegate == []
-
-
-def test_jobs_one_forces_sequential(monkeypatch, delegate):
-    _patch_platform(monkeypatch, "cuda", 16)
-    rc = benchmark.main(["QB", "RB", "-j", "1", "--dry-run"])
-    assert rc == 0
-    assert delegate == []
+@pytest.mark.parametrize(
+    "backend, cpu_count, flags",
+    [("cpu", 16, []), ("cuda", 8, []), ("cuda", 16, ["--sequential"]), ("cuda", 16, ["-j", "1"])],
+)
+def test_in_process_dispatch(monkeypatch, delegate, backend, cpu_count, flags):
+    _patch_platform(monkeypatch, backend, cpu_count)
+    assert benchmark.main([*flags, "--dry-run"]) == 0
+    assert not delegate
 
 
 def test_explicit_jobs_delegates_with_that_count(delegate):
@@ -119,10 +100,10 @@ def test_single_position_rolling_origin_delegates_with_origin_cells(monkeypatch,
     assert delegate[0]["positions"] == ["RB"]
     assert delegate[0]["jobs"] == 3  # min(6 GPU slots, 3 origin cells)
     assert delegate[0]["rolling_origin"] is True
-    assert delegate[0]["passthrough"] == ["--rolling-origin"]
+    assert delegate[0]["significance"] is False
 
 
-def test_passthrough_flags_forwarded(monkeypatch, delegate):
+def test_benchmark_options_forwarded(monkeypatch, delegate):
     _patch_platform(monkeypatch, "cuda", 16)
     rc = benchmark.main(
         [*ALL_SIX, "--rolling-origin", "--significance", "--no-sync", "--note", "x", "--dry-run"]
@@ -130,7 +111,7 @@ def test_passthrough_flags_forwarded(monkeypatch, delegate):
     assert rc == 0
     assert len(delegate) == 1
     call = delegate[0]
-    assert call["passthrough"] == ["--rolling-origin", "--significance"]
+    assert call["significance"] is True
     assert call["rolling_origin"] is True
     # Full-6 --rolling-origin = 18 cells capped at the GPU slot count: min(6, 18) = 6.
     assert call["jobs"] == 6

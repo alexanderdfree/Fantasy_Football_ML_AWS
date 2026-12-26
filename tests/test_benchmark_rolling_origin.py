@@ -50,18 +50,6 @@ def _patch_benchmark_io(monkeypatch, tmp_path):
     monkeypatch.setattr(b, "_maybe_upload_to_s3", lambda path: pytest.fail("unexpected S3 sync"))
 
 
-def test_module_exposes_rolling_origin_api():
-    for fn in (
-        "run_rolling_origin",
-        "_aggregate_rolling_origin",
-        "_score_origin",
-        "_rolling_origin_inputs",
-        "score_one_origin",
-        "finalize_rolling_origin",
-    ):
-        assert hasattr(b, fn)
-
-
 def test_aggregate_rolling_origin_mean_std_math():
     per_origin = [
         (2023, _summary("RB", 4.9, 4.8)),
@@ -153,49 +141,7 @@ def test_score_one_origin_raises_on_unknown_origin(monkeypatch):
         b.score_one_origin("RB", 1999)
 
 
-def test_finalize_rolling_origin_keeps_production_flat_keys_and_block():
-    # Same result as the tail of run_rolling_origin: production-origin (2025) flat keys
-    # + a rolling_origin mean±std block over all origins.
-    per_origin = [
-        (2023, _summary("RB", 4.9, 4.8)),
-        (2024, _summary("RB", 4.8, 4.7)),
-        (2025, _summary("RB", 4.7, 4.6)),  # production origin == TEST_SEASONS[0]
-    ]
-    final = b.finalize_rolling_origin("RB", per_origin)
-    assert final["ridge_mae"] == 4.7 and final["nn_mae"] == 4.6
-    ro = final["rolling_origin"]
-    assert ro["test_seasons"] == [2023, 2024, 2025]
-    assert ro["n_origins"] == 3
-    assert ro["aggregate"]["ridge"]["mae_mean"] == round(statistics.mean([4.9, 4.8, 4.7]), 4)
-    json.dumps(final)
-
-
-def test_run_rolling_origin_delegates_to_finalize(monkeypatch):
-    """run_rolling_origin still loads the frame once + loops origins, then defers the
-    production-origin selection + aggregation to finalize_rolling_origin (relocated,
-    not duplicated)."""
-    origins = [(ts, None, None, ts) for ts in (2023, 2024, 2025)]
-    canned = {
-        ts: _summary("RB", 5.0 - i * 0.1, 4.9 - i * 0.1) for i, ts in enumerate((2023, 2024, 2025))
-    }
-    monkeypatch.setattr(b, "_rolling_origin_inputs", lambda pos: (origins, None))
-    monkeypatch.setattr(b, "_score_origin", lambda pos, tr, va, te, cfg, seed=42: dict(canned[te]))
-
-    seen = {}
-
-    def _fake_finalize(pos, per_origin):
-        seen["pos"] = pos
-        seen["seasons"] = [ts for ts, _ in per_origin]
-        return {"position": pos, "finalized": True}
-
-    monkeypatch.setattr(b, "finalize_rolling_origin", _fake_finalize)
-    out = b.run_rolling_origin("RB")
-    assert out == {"position": "RB", "finalized": True}
-    assert seen["pos"] == "RB"
-    assert seen["seasons"] == [2023, 2024, 2025]
-
-
-def test_main_cv_alias_routes_to_rolling_origin_and_marks_history(tmp_path, monkeypatch, capsys):
+def test_sequential_rolling_origin_marks_history(tmp_path, monkeypatch, capsys):
     _patch_benchmark_io(monkeypatch, tmp_path)
     calls = []
 
@@ -204,15 +150,9 @@ def test_main_cv_alias_routes_to_rolling_origin_and_marks_history(tmp_path, monk
         return _rolling_summary(pos)
 
     monkeypatch.setattr(b, "run_rolling_origin", fake_rolling_origin)
-    monkeypatch.setattr(b, "run_one", lambda *a, **k: pytest.fail("run_one must not handle --cv"))
-
-    # --sequential pins the in-process loop (vs the parallel orchestrator a capable
-    # CUDA box would otherwise pick for the 3 origin cells) so we test the --cv ->
-    # rolling-origin REPORTING route + history write here, not the dispatch path.
-    b.main(["RB", "--cv", "--no-sync", "--sequential"])
+    b.main(["RB", "--rolling-origin", "--no-sync", "--sequential"])
 
     out = capsys.readouterr().out
-    assert "DEPRECATED: benchmark --cv now aliases --rolling-origin" in out
     assert "# BENCHMARKING RB (ROLLING-ORIGIN)" in out
     assert calls == ["RB"]
 
@@ -222,31 +162,6 @@ def test_main_cv_alias_routes_to_rolling_origin_and_marks_history(tmp_path, monk
         entry = json.load(f)
     assert entry["mode"] == "rolling_origin"
     assert entry["results"][0]["rolling_origin"]["test_seasons"] == [2025]
-
-
-def test_main_rolling_origin_with_cv_runs_once_without_deprecation(tmp_path, monkeypatch, capsys):
-    _patch_benchmark_io(monkeypatch, tmp_path)
-    calls = []
-
-    def fake_rolling_origin(pos):
-        calls.append(pos)
-        return _rolling_summary(pos)
-
-    monkeypatch.setattr(b, "run_rolling_origin", fake_rolling_origin)
-    monkeypatch.setattr(b, "run_one", lambda *a, **k: pytest.fail("run_one must not handle --cv"))
-
-    # --sequential pins the in-process loop (see the --cv test above).
-    b.main(["RB", "--rolling-origin", "--cv", "--no-sync", "--sequential"])
-
-    out = capsys.readouterr().out
-    assert "DEPRECATED" not in out
-    assert calls == ["RB"]
-
-    history_files = list((tmp_path / "history").glob("*.json"))
-    assert len(history_files) == 1
-    with open(history_files[0]) as f:
-        entry = json.load(f)
-    assert entry["mode"] == "rolling_origin"
 
 
 def test_k_rolling_origin_reuses_run_pipeline_kick_history_closure(monkeypatch):

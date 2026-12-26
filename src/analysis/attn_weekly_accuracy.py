@@ -154,7 +154,7 @@ def attach_experts(df: pd.DataFrame, scoring_format: str = "ppr") -> pd.DataFram
         _project_nflcom_expert,
         _project_sleeper_to_ppr,
     )
-    from src.analysis.sleeper_loader import load_sleeper_with_gsis_id
+    from src.data.expert_sources import load_sleeper_with_gsis_id
     from src.data.nflcom_loader import load_nflcom_with_gsis_id
 
     seasons = sorted(int(s) for s in df["season"].unique())

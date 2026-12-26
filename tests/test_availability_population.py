@@ -6,8 +6,8 @@ import pytest
 
 from src.features.engineer import _build_inheritance_features
 from src.features.roster_availability import weekly_roster_status
-from src.serving import upcoming_week
-from src.serving.upcoming_week import _availability_rosters
+from src.prediction import upcoming as upcoming_week
+from src.prediction.upcoming import _availability_rosters
 
 pytestmark = pytest.mark.unit
 FEATURES = ["is_top_available", "inherited_opportunity"]

@@ -52,6 +52,36 @@ export function DeltaCell({ pred, actual }) {
     return <span className={deltaClass(d)}>{fmtDelta(d.toFixed(1))}</span>;
 }
 
+export function nextSort(sort, key) {
+    return { key, order: sort.key === key && sort.order === "desc" ? "asc" : "desc" };
+}
+
+// Missing results belong at the bottom in both directions.
+export function rowComparator({ key, order }, sortValue) {
+    return (a, b) => {
+        const va = sortValue(a, key);
+        const vb = sortValue(b, key);
+        if (va == null) return vb == null ? 0 : 1;
+        if (vb == null) return -1;
+        const cmp = typeof va === "string" || typeof vb === "string"
+            ? String(va).localeCompare(String(vb))
+            : va - vb;
+        return order === "desc" ? -cmp : cmp;
+    };
+}
+
+export function PredictionHeader({ columns, sort, onSort }) {
+    return (
+        <tr>
+            {columns.map((column) => column.sort
+                ? <SortableTh key={column.key} label={column.label} sortKey={column.sort}
+                    className={column.cls} sort={sort.key} order={sort.order} onSort={onSort} />
+                : <th key={column.key} className={column.cls}>{column.label}</th>
+            )}
+        </tr>
+    );
+}
+
 /* Sortable table header cell: click cycles desc → asc; shows ▼/▲ when active. */
 export function SortableTh({ label, sortKey, sort, order, onSort, className = "" }) {
     const active = sort === sortKey;

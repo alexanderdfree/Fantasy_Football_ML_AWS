@@ -19,8 +19,8 @@ import numpy as np
 import pandas as pd
 
 from src.config import TEST_SEASONS
-from src.serving import core
-from src.serving.serialization import _actual_col, _pred_col
+from src.contracts.serialization import _MODEL_PRED_PREFIXES, _actual_col, _pred_col
+from src.serving.state import core
 from src.shared.comparison_scoring import (
     ACTUAL_BASIS,
     EXCLUDED_SOURCES,
@@ -32,7 +32,6 @@ from src.shared.comparison_uncertainty import METHOD as UNCERTAINTY_METHOD
 from src.shared.evaluation_cohorts import regular_season_rows
 from src.shared.expert_eligibility import eligible_forecast_rows
 
-_TIMELINE_MODELS = ("ridge", "nn", "attn_nn", "lgbm")
 TIMELINE_GROUPS = {
     "offense": {
         "label": "Offense",
@@ -124,7 +123,7 @@ def _matched_metrics(frame, scoring, sources, experts):
     }
     edges = {
         model: min(maes[expert] - maes[model] for expert in experts) if len(common) else None
-        for model in _TIMELINE_MODELS
+        for model in _MODEL_PRED_PREFIXES
     }
     unavailable = [source for source, n in source_n.items() if not n]
     reason = None
@@ -157,7 +156,7 @@ def _season_edge_intervals(frame, scoring, sources, experts) -> dict:
     if frame.empty or "player_id" not in frame:
         return {}
     columns = {source: _pred_col(source, scoring) for source in sources}
-    gaps = group_gap_intervals(frame, _actual_col(scoring), columns, _TIMELINE_MODELS, experts)
+    gaps = group_gap_intervals(frame, _actual_col(scoring), columns, _MODEL_PRED_PREFIXES, experts)
     if gaps.get("status") != "available":
         return {}
     verdicts = {"models": "model", "experts": "experts", "tie": "tie"}
@@ -176,7 +175,7 @@ def compute_timeline(scoring: str, group: str = "offense", season: int | None = 
     if season is None:
         season = seasons[-1] if seasons else None
     config = TIMELINE_GROUPS[group]
-    sources = (*_TIMELINE_MODELS, *config["experts"])
+    sources = (*_MODEL_PRED_PREFIXES, *config["experts"])
     weeks = []
     if not results.empty:
         results = results.loc[results["season"].eq(season)].copy()
@@ -205,7 +204,7 @@ def compute_timeline(scoring: str, group: str = "offense", season: int | None = 
             results.loc[eligible.index[~eligible], column] = np.nan
 
     weekly = []
-    wins = dict.fromkeys(_TIMELINE_MODELS, 0)
+    wins = dict.fromkeys(_MODEL_PRED_PREFIXES, 0)
     for week in weeks:
         frame = results.loc[results["week"].eq(week)]
         metrics = _matched_metrics(frame, scoring, sources, config["experts"])
@@ -225,7 +224,7 @@ def compute_timeline(scoring: str, group: str = "offense", season: int | None = 
             "beat_experts": wins[model],
             "evaluated_weeks": summary["evaluated_weeks"],
         }
-        for model in _TIMELINE_MODELS
+        for model in _MODEL_PRED_PREFIXES
     }
     return {
         "schema_version": 2,

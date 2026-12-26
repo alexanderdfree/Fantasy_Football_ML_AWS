@@ -126,9 +126,15 @@ def test_newer_global_head_cannot_replace_own_download_or_benchmark(monkeypatch,
     monkeypatch.setattr(launch, "S3_BUCKET", "bucket")
     monkeypatch.setattr(benchmark, "S3_BUCKET", "bucket")
     monkeypatch.setattr(benchmark.boto3, "client", lambda *_, **__: s3)
-    monkeypatch.setattr(benchmark, "load_manifest", lambda *_: pytest.fail("Mutable head read"))
+    monkeypatch.setattr(
+        model_sync, "_resolve_manifest_extract", lambda *_: pytest.fail("Mutable head read")
+    )
     monkeypatch.chdir(tmp_path)
+    old = tmp_path / "qb/outputs/models/prior-scaler"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"stale")
     launch.download_artifacts(["QB"], s3_client=s3)
+    assert not old.exists()
     assert (tmp_path / "qb/outputs/models/own-model").read_bytes() == b"own"
     collected = []
 
@@ -152,6 +158,8 @@ def test_newer_global_head_cannot_replace_own_download_or_benchmark(monkeypatch,
     del s3.objects[receipts.run_receipt_key("models", SOURCE, "QB", RUN_ID)]
     with pytest.raises(Exception, match="NoSuchKey"):
         launch.download_artifacts(["QB"], s3_client=s3)
+    with pytest.raises(Exception, match="NoSuchKey"):
+        benchmark.download_metrics(["QB"])
 
 
 def test_explicit_download_only_retains_latest_retrieval(monkeypatch):
@@ -178,7 +186,7 @@ def test_training_benchmark_records_requested_source_not_operator_checkout(monke
     mock_submission_boundaries(monkeypatch, launch)
     monkeypatch.setattr(launch, "upload_data", lambda *_, **__: None)
     monkeypatch.setattr(benchmark, "submit_job", lambda pos, _, **kw: (pos, "job"))
-    monkeypatch.setattr(benchmark, "wait_for_jobs", lambda _: {"QB": ("SUCCEEDED", 0)})
+    monkeypatch.setattr(benchmark, "wait_for_jobs", lambda _, **kw: {"QB": ("SUCCEEDED", 0)})
     recorded = Mock()
     monkeypatch.setattr(benchmark, "record_benchmark_run", recorded)
     monkeypatch.setattr("sys.argv", ["benchmark", "--positions", "QB"])

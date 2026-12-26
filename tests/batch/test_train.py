@@ -1,6 +1,5 @@
 """Tests for src/batch/train.py — position registry, S3 staging, artifact handling."""
 
-import argparse
 import hashlib
 import io
 import json
@@ -244,67 +243,22 @@ class TestPositionRegistry:
 # ---------------------------------------------------------------------------
 
 
-class TestArgumentParsing:
-    def test_position_required(self):
-        parser = argparse.ArgumentParser()
-        parser.add_argument(
-            "--position", required=True, choices=["QB", "RB", "WR", "TE", "K", "DST"]
-        )
-        with pytest.raises(SystemExit):
-            parser.parse_args([])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--position", "INVALID"],
+        ["--position", "RB", "--ablation", "nope"],
+        ["--position", "WR", "--ablation", "rb-gate"],
+    ],
+)
+def test_invalid_invocations_exit_before_training(monkeypatch, argv):
+    from src.batch import train
 
-    def test_valid_position_accepted(self):
-        parser = argparse.ArgumentParser()
-        parser.add_argument(
-            "--position", required=True, choices=["QB", "RB", "WR", "TE", "K", "DST"]
-        )
-        parser.add_argument("--seed", type=int, default=42)
-        args = parser.parse_args(["--position", "RB"])
-        assert args.position == "RB"
-        assert args.seed == 42
-
-    def test_invalid_position_rejected(self):
-        parser = argparse.ArgumentParser()
-        parser.add_argument(
-            "--position", required=True, choices=["QB", "RB", "WR", "TE", "K", "DST"]
-        )
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--position", "INVALID"])
-
-    def test_custom_seed(self):
-        parser = argparse.ArgumentParser()
-        parser.add_argument(
-            "--position", required=True, choices=["QB", "RB", "WR", "TE", "K", "DST"]
-        )
-        parser.add_argument("--seed", type=int, default=42)
-        args = parser.parse_args(["--position", "QB", "--seed", "123"])
-        assert args.seed == 123
-
-    def test_ablation_flag_requires_known_name(self):
-        """--ablation accepts 'rb-gate' but not arbitrary strings."""
-        parser = argparse.ArgumentParser()
-        parser.add_argument(
-            "--position", required=True, choices=["QB", "RB", "WR", "TE", "K", "DST"]
-        )
-        parser.add_argument("--ablation", choices=["rb-gate"], default=None)
-        args = parser.parse_args(["--position", "RB", "--ablation", "rb-gate"])
-        assert args.ablation == "rb-gate"
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--position", "RB", "--ablation", "nope"])
-
-    def test_ablation_rb_gate_rejects_non_rb_position(self, capsys):
-        """src.batch.train.main() must error when --ablation rb-gate is paired with
-        a non-RB position — otherwise the ablation would clobber another
-        position's run with bogus RB overrides."""
-        from src.batch import train
-
-        with (
-            mock.patch.object(
-                sys, "argv", ["train.py", "--position", "WR", "--ablation", "rb-gate"]
-            ),
-            pytest.raises(SystemExit),
-        ):
-            train.main()
+    monkeypatch.setattr(sys, "argv", ["train.py", *argv])
+    with pytest.raises(SystemExit) as exc:
+        train.main()
+    assert exc.value.code == 2
 
 
 # ---------------------------------------------------------------------------
@@ -551,8 +505,8 @@ class TestUploadArtifacts:
     def test_same_intent_concurrent_uploads_share_first_successful_canonical_output(
         self, monkeypatch, tmp_path, existing_manifest
     ):
+        from src.artifacts.model_sync import build_manifest
         from src.batch import train
-        from src.shared.model_sync import build_manifest
 
         fake = _FakeS3Producer()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
@@ -609,8 +563,8 @@ class TestUploadArtifacts:
         assert fake.ops == []
 
     def test_failed_first_smoke_cannot_be_served(self, monkeypatch, tmp_path):
+        from src.artifacts import model_sync
         from src.batch import train
-        from src.shared import model_sync
 
         fake = _FakeS3Producer()
         monkeypatch.setattr(train.boto3, "client", lambda *_: fake)
@@ -748,7 +702,7 @@ class TestUploadArtifacts:
     ):
         """After two back-to-back uploads, manifest.previous must equal the
         first upload's current. This is the rollback path: if upload #2's
-        artifact later fails to load, ``src.shared.model_sync._sync_one`` falls
+        artifact later fails to load, ``src.artifacts.model_sync._sync_one`` falls
         back to #1's versioned key via manifest.previous."""
         from src.batch.train import upload_artifacts
 
@@ -788,13 +742,13 @@ class TestUploadArtifacts:
     def test_manifest_validates_end_to_end_with_consumer(
         self, mock_boto_client, tmp_path, monkeypatch
     ):
-        """Contract test: what upload_artifacts writes, src.shared.model_sync can
+        """Contract test: what upload_artifacts writes, src.artifacts.model_sync can
         read. Uses a real RB tarball layout (via _write_fake_model_dir) and
-        src.shared.model_sync._sync_one against the same fake S3. If the producer
+        src.artifacts.model_sync._sync_one against the same fake S3. If the producer
         ever changes the manifest schema without updating the consumer, this
         test breaks."""
+        from src.artifacts import model_sync
         from src.batch.train import upload_artifacts
-        from src.shared import model_sync
 
         fake_s3 = _FakeS3Producer()
         mock_boto_client.return_value = fake_s3
@@ -932,17 +886,6 @@ class TestMetricExtraction:
         assert metrics["position"] == "K"
         assert "nn_metrics" not in metrics
         assert "attn_nn_metrics" not in metrics
-
-    def test_extracts_elasticnet_metrics(self):
-        from src.batch.train import _extract_metrics
-
-        result = {
-            "elasticnet_metrics": {"total": {"mae": 4.25, "r2": 0.35}},
-            "elasticnet_ranking": {"season_avg_hit_rate": 0.51},
-        }
-        metrics = _extract_metrics("RB", result)
-        assert metrics["elasticnet_metrics"]["total"]["mae"] == 4.25
-        assert metrics["elasticnet_ranking"]["season_avg_hit_rate"] == 0.51
 
     def test_stamps_git_sha_when_env_set(self, monkeypatch):
         """FF_TRAIN_GIT_SHA env var (passed by launch.py via containerOverrides)
@@ -1154,7 +1097,6 @@ class TestSplitBranchHelpers:
         assert cfg["train_lightgbm"] is True
         assert cfg["train_base_nn"] is False
         assert cfg["train_attention_nn"] is False
-        assert cfg["train_elasticnet"] is False
         assert cfg["train_tabpfn"] is False
 
     def test_branch_config_nn_disables_cpu_models(self):
@@ -1355,6 +1297,7 @@ class TestArtifactCopy:
 
 
 class TestMainIntegration:
+    @pytest.mark.parametrize("release", ["legacy", "b" * 64])
     @mock.patch("src.batch.train.sync_raw_data")
     @mock.patch("src.batch.train.upload_artifacts")
     @mock.patch("src.batch.train.shutil.copytree")
@@ -1367,6 +1310,7 @@ class TestMainIntegration:
         mock_copytree,
         mock_upload,
         mock_sync,
+        release,
         tmp_path,
         monkeypatch,
     ):
@@ -1393,14 +1337,11 @@ class TestMainIntegration:
         )
 
         runner_called = {}
-        fake_mod = mock.MagicMock()
 
         # Pipeline must return a non-None result now — return a minimal metrics dict
         def fake_runner(train_df, val_df, test_df, seed=42):
             runner_called["args"] = (len(train_df), len(val_df), len(test_df), seed)
             return {"ridge_metrics": {"total": {"mae": 1.0, "r2": 0.5}}}
-
-        fake_mod.fake_runner = fake_runner
 
         model_dir = tmp_path / "model"
         data_dir = tmp_path / "data"
@@ -1411,6 +1352,8 @@ class TestMainIntegration:
                 os.environ,
                 {
                     "S3_BUCKET": "test-bucket",
+                    "FF_DATA_RELEASE": release,
+                    "FF_LEGACY_RUN_ID": "standalone-test",
                     "TRAINING_DATA_DIR": str(data_dir),
                     "MODEL_OUTPUT_DIR": str(model_dir),
                     "REQUIRE_GPU": "0",
@@ -1426,7 +1369,7 @@ class TestMainIntegration:
             main()
 
         mock_sync.assert_called_once_with("test-bucket")
-        mock_download.assert_called_once()
+        assert mock_download.call_count == int(release == "legacy")
         assert mock_parquet.call_count == 3
         assert "args" in runner_called
         mock_upload.assert_called_once()

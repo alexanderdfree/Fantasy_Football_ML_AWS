@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from src.k.features import compute_features, fill_nans
+from tests.shared.position_fixtures import check_train_mean_fill
 
 FEATURE_COLS = [
     "fg_attempts_L3",
@@ -145,31 +146,5 @@ class TestComputeKFeatures:
 
 
 @pytest.mark.unit
-class TestFillKNans:
-    def test_fills_nan_with_train_mean(self, make_splits):
-        train, val, test = make_splits([1.0, 2.0, 3.0], [np.nan], [np.nan])
-        train, val, test = fill_nans(train, val, test, ["feat1"])
-        assert pytest.approx(val["feat1"].iloc[0]) == 2.0
-        assert pytest.approx(test["feat1"].iloc[0]) == 2.0
-
-    def test_replaces_inf_with_train_mean(self, make_splits):
-        train, val, test = make_splits([1.0, 3.0], [np.inf], [-np.inf])
-        train, val, test = fill_nans(train, val, test, ["feat1"])
-        assert pytest.approx(val["feat1"].iloc[0]) == 2.0
-        assert pytest.approx(test["feat1"].iloc[0]) == 2.0
-
-    def test_no_nans_unchanged(self, make_splits):
-        train, val, test = make_splits([1.0, 2.0], [3.0], [4.0])
-        train, val, test = fill_nans(train, val, test, ["feat1"])
-        assert pytest.approx(val["feat1"].iloc[0]) == 3.0
-        assert pytest.approx(test["feat1"].iloc[0]) == 4.0
-
-    def test_multiple_columns(self):
-        train = pd.DataFrame({"f1": [1.0, 3.0], "f2": [10.0, 20.0]})
-        val = pd.DataFrame({"f1": [np.nan], "f2": [np.nan]})
-        test = pd.DataFrame({"f1": [5.0], "f2": [np.nan]})
-        train, val, test = fill_nans(train, val, test, ["f1", "f2"])
-        assert pytest.approx(val["f1"].iloc[0]) == 2.0
-        assert pytest.approx(val["f2"].iloc[0]) == 15.0
-        assert pytest.approx(test["f1"].iloc[0]) == 5.0
-        assert pytest.approx(test["f2"].iloc[0]) == 15.0
+def test_fill_nans():
+    check_train_mean_fill(fill_nans)

@@ -3,22 +3,9 @@
 import pandas as pd
 import pytest
 
-from src.data import identity, nflcom_loader
 from src.data.source_result import SourceResult, SourceStatus, content_identity
 
 pytestmark = pytest.mark.unit
-
-
-def test_normalization_reexports_preserve_identity_and_join_universes():
-    assert nflcom_loader.normalize_team_code is identity.normalize_team_code
-    assert nflcom_loader.normalize_player_name is identity.normalize_player_name
-    assert (
-        nflcom_loader.schedule_team_code_normalization is identity.schedule_team_code_normalization
-    )
-    assert nflcom_loader.TEAM_CODE_MAP is identity.TEAM_CODE_MAP
-    assert identity.normalize_team_code("@STL") == "LAR"
-    assert identity.schedule_team_code_normalization()["STL"] == "LA"
-    assert identity.normalize_player_name("A.J. Brown Jr.") == "aj brown"
 
 
 def test_source_outcomes_do_not_turn_unknown_values_into_observed_zero():

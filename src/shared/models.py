@@ -1,26 +1,16 @@
-"""Generic multi-target models for any position (Ridge, Ordinal, LightGBM, TabPFN).
-
-Single-target building blocks (``RidgeModel``, ``ElasticNetModel``,
-``SeasonAverageBaseline``) used to live in
-``src/models/``; they've been inlined here so the only "models" module is
-this one. The multi-target wrappers below loop the per-target classes;
-``src/shared/pipeline.py`` also imports ``RidgeModel`` /
-``ElasticNetModel`` directly for its per-fold CV evaluators.
-"""
+"""Generic multi-target models for any position (Ridge, Ordinal, LightGBM, TabPFN)."""
 
 import copy
 import json
 import os
 import shutil
-import warnings
 
 import joblib
 import lightgbm as lgb
 import mord
 import numpy as np
 import pandas as pd
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.linear_model import ElasticNet, LogisticRegression, Ridge
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.preprocessing import StandardScaler
 
 
@@ -42,17 +32,6 @@ from sklearn.preprocessing import StandardScaler
 # override — module-import-time reads would freeze the value at first import.
 def _lgbm_n_jobs() -> int:
     return int(os.environ.get("LGBM_N_JOBS", "1"))
-
-
-# ---------------------------------------------------------------------------
-# Single-target building blocks
-#
-# Loop-friendly wrappers around a single sklearn estimator. The multi-target
-# classes below loop one per target; ``src/shared/pipeline.py`` also uses
-# ``RidgeModel`` / ``ElasticNetModel`` directly inside the per-fold CV
-# evaluators (``_eval_alpha_cv``, ``_eval_enet_cv``). Baselines are pure
-# DataFrame transforms — no per-feature fit needed.
-# ---------------------------------------------------------------------------
 
 
 class RidgeModel:
@@ -133,84 +112,6 @@ class RidgeModel:
             # from a previous load, otherwise predict() would apply the old
             # transform to freshly-loaded scaler output.
             self.pca = None
-
-
-class ElasticNetModel:
-    """ElasticNet linear model (L1 + L2).
-
-    Mirrors RidgeModel's fit/predict/save/load interface but intentionally
-    omits the PCA branch: L1's coordinate-wise sparsity is incompatible with
-    PCA's rotated basis (zeroing components != zeroing features). Persists a
-    sidecar meta.json with ``{alpha, l1_ratio, converged, n_iter}`` so a
-    reviewer can tell whether the CV-selected hyperparameters converged.
-    """
-
-    def __init__(
-        self,
-        alpha: float = 1.0,
-        l1_ratio: float = 0.5,
-        max_iter: int = 5000,
-        tol: float = 1e-4,
-    ):
-        self.alpha = alpha
-        self.l1_ratio = l1_ratio
-        self.scaler = StandardScaler()
-        self.model = ElasticNet(
-            alpha=alpha,
-            l1_ratio=l1_ratio,
-            max_iter=max_iter,
-            tol=tol,
-            random_state=0,
-        )
-        self.converged = True
-        self.n_iter = 0
-
-    def fit(self, X_train: np.ndarray, y_train: np.ndarray) -> None:
-        X_scaled = self.scaler.fit_transform(X_train)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ConvergenceWarning)
-            self.model.fit(X_scaled, y_train)
-        self.converged = not any(issubclass(w.category, ConvergenceWarning) for w in caught)
-        n_iter_attr = getattr(self.model, "n_iter_", None)
-        # sklearn reports n_iter_ as a scalar for single-output ElasticNet.
-        if isinstance(n_iter_attr, np.ndarray):
-            self.n_iter = int(n_iter_attr.max())
-        elif n_iter_attr is not None:
-            self.n_iter = int(n_iter_attr)
-
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        return self.model.predict(self.scaler.transform(X))
-
-    def get_feature_importance(self, feature_names: list[str]) -> pd.Series:
-        return pd.Series(np.abs(self.model.coef_), index=feature_names).sort_values(ascending=False)
-
-    def save(self, model_dir: str = "outputs/models") -> None:
-        os.makedirs(model_dir, exist_ok=True)
-        joblib.dump(self.scaler, f"{model_dir}/scaler.pkl")
-        joblib.dump(self.model, f"{model_dir}/elasticnet_model.pkl")
-        meta = {
-            "alpha": float(self.alpha),
-            "l1_ratio": float(self.l1_ratio),
-            "converged": bool(self.converged),
-            "n_iter": int(self.n_iter),
-        }
-        with open(f"{model_dir}/meta.json", "w") as f:
-            json.dump(meta, f)
-
-    def load(self, model_dir: str = "outputs/models") -> None:
-        self.scaler = joblib.load(f"{model_dir}/scaler.pkl")
-        self.model = joblib.load(f"{model_dir}/elasticnet_model.pkl")
-        meta_path = f"{model_dir}/meta.json"
-        if os.path.exists(meta_path):
-            with open(meta_path) as f:
-                meta = json.load(f)
-            self.alpha = meta.get("alpha", self.model.alpha)
-            self.l1_ratio = meta.get("l1_ratio", self.model.l1_ratio)
-            self.converged = meta.get("converged", True)
-            self.n_iter = meta.get("n_iter", 0)
-        else:
-            self.alpha = self.model.alpha
-            self.l1_ratio = self.model.l1_ratio
 
 
 def _baseline_workframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -535,58 +436,53 @@ class GatedOrdinalTDClassifier:
         self._ordinal_alpha = meta.get("ordinal_alpha", self._ordinal_alpha)
 
 
-class _MultiTargetLinear:
-    """Shared scaffolding for the per-target linear multi-target wrappers.
+class RidgeMultiTarget:
+    """Separate Ridge models for each target in a multi-target decomposition.
 
-    Holds the common construction (alpha-dict validation + per-target model
-    dispatch over classification / two-stage / plain-linear heads), plus the
-    identical ``fit`` / ``predict`` / ``predict_total`` / ``get_feature_importance``
-    / ``save`` / ``load`` machinery. Subclasses supply only the plain-linear
-    estimator via :meth:`_build_estimator` (used at construction) and
-    :meth:`_default_estimator` (used by ``load`` to rebuild a plain head).
-    Two-stage and ordinal/gated classification heads are identical across
-    subclasses, so they live here.
+    Works for any position — target names are passed at construction time.
+    Accepts a single alpha (shared) or a dict mapping target names to alphas.
     """
 
-    def _init_common(
-        self, target_names, alpha, two_stage_targets, classification_targets, non_negative_targets
+    def __init__(
+        self,
+        target_names: list[str],
+        alpha: float | dict[str, float] = 1.0,
+        two_stage_targets: dict | None = None,
+        classification_targets: dict | None = None,
+        pca_n_components: int | None = None,
+        non_negative_targets: set | None = None,
     ):
+        self.selection_info = None
         self.target_names = target_names
-        # Which targets are clamped to >= 0. Default: all targets.
         self.non_negative_targets = (
             set(target_names) if non_negative_targets is None else non_negative_targets
         )
-        self._two_stage_targets = two_stage_targets or {}
-        self._classification_targets = classification_targets or {}
-        special = set(self._two_stage_targets) | set(self._classification_targets)
+        two_stage_targets = two_stage_targets or {}
+        classification_targets = classification_targets or {}
         if isinstance(alpha, dict):
-            missing = set(target_names) - set(alpha) - special
+            missing = set(target_names).difference(alpha, two_stage_targets, classification_targets)
             if missing:
                 raise ValueError(f"alpha dict missing keys for targets: {missing}")
-            self._alphas = {name: alpha.get(name, 1.0) for name in target_names}
-        else:
-            self._alphas = {name: alpha for name in target_names}
         self._models = {}
         for name in target_names:
-            if name in self._classification_targets:
-                cfg = dict(self._classification_targets[name])
+            if name in classification_targets:
+                cfg = dict(classification_targets[name])
                 model_type = cfg.pop("type", "ordinal")
                 if model_type == "gated_ordinal":
                     self._models[name] = GatedOrdinalTDClassifier(**cfg)
                 else:
                     self._models[name] = OrdinalTDClassifier(**cfg)
-            elif name in self._two_stage_targets:
-                self._models[name] = TwoStageRidge(**self._two_stage_targets[name])
+            elif name in two_stage_targets:
+                self._models[name] = TwoStageRidge(**two_stage_targets[name])
             else:
-                self._models[name] = self._build_estimator(name)
-
-    def _build_estimator(self, name):
-        raise NotImplementedError
-
-    def _default_estimator(self):
-        raise NotImplementedError
+                self._models[name] = RidgeModel(
+                    alpha=alpha[name] if isinstance(alpha, dict) else alpha,
+                    pca_n_components=pca_n_components,
+                )
 
     def fit(self, X_train: np.ndarray, y_train_dict: dict) -> None:
+        # Refitting invalidates a prior dataset's CV selection provenance.
+        self.selection_info = None
         for name, model in self._models.items():
             model.fit(X_train, y_train_dict[name])
 
@@ -599,43 +495,6 @@ class _MultiTargetLinear:
                 pred = np.maximum(pred, 0)
             preds[name] = pred
         return preds
-
-    def predict_total(
-        self,
-        X: np.ndarray,
-        pos: str | None = None,
-        scoring_format: str = "ppr",
-    ) -> np.ndarray:
-        """Aggregate per-target predictions into a single total per row.
-
-        ``pos=None`` (default) returns the unweighted sum of all heads — the
-        long-standing behavior, kept for backward compatibility with callers
-        that just want a "sum the heads" sanity check. This default is
-        position-blind, so for **K** it sums miss penalties as positive
-        contributions and for **DST** it ignores points-allowed / yards-allowed
-        tier bonuses; both are wrong as fantasy-point totals.
-
-        Pass ``pos="K"`` / ``"DST"`` / ``"QB"`` / ``"RB"`` / ``"WR"`` /
-        ``"TE"`` to route through ``src.shared.aggregate_targets`` and get
-        the position-correct fantasy total:
-
-          * K — sign-vectored sum (fg_yard_points + pat_points - fg_misses
-            - xp_misses), format-invariant.
-          * DST — linear stat scoring + tier-mapped points-allowed and
-            yards-allowed bonuses (matches ``src.dst.targets.compute_targets``).
-          * QB/RB/WR/TE — raw stats weighted by ``scoring_format``'s scoring
-            dict (``"ppr"``, ``"half_ppr"``, or ``"standard"``).
-        """
-        preds = self.predict(X)
-        if pos is None:
-            return sum(preds[t] for t in self.target_names)
-        # Import lazily so this module has no src.shared.aggregate_targets
-        # import cycle (aggregate_targets pulls in src.dst.targets and
-        # src.config; keeping it inside the method keeps models.py importable
-        # from any layer).
-        from src.shared.aggregate_targets import predictions_to_fantasy_points
-
-        return predictions_to_fantasy_points(pos, preds, scoring_format=scoring_format)
 
     def get_feature_importance(self, feature_names: list) -> dict:
         return {
@@ -664,6 +523,13 @@ class _MultiTargetLinear:
         with open(f"{model_dir}/non_negative_targets.json", "w") as f:
             json.dump({"non_negative_targets": sorted(self.non_negative_targets)}, f)
 
+        path = os.path.join(model_dir, "ridge_selection.json")
+        if self.selection_info:
+            with open(path, "w") as handle:
+                json.dump(self.selection_info, handle)
+        elif os.path.exists(path):
+            os.remove(path)
+
     def load(self, model_dir: str) -> None:
         for name in self.target_names:
             target_dir = f"{model_dir}/{name}"
@@ -678,7 +544,7 @@ class _MultiTargetLinear:
             elif os.path.exists(f"{target_dir}/classifier.pkl"):
                 self._models[name] = TwoStageRidge()
             else:
-                self._models[name] = self._default_estimator()
+                self._models[name] = RidgeModel()
             self._models[name].load(target_dir)
         # Restore the per-head non-negative set written by save(). Older
         # artifacts predate the sidecar — fall back to the constructor default
@@ -688,115 +554,11 @@ class _MultiTargetLinear:
             with open(nn_path) as f:
                 self.non_negative_targets = set(json.load(f)["non_negative_targets"])
 
-
-class RidgeMultiTarget(_MultiTargetLinear):
-    """Separate Ridge models for each target in a multi-target decomposition.
-
-    Works for any position — target names are passed at construction time.
-    Accepts a single alpha (shared) or a dict mapping target names to alphas.
-    """
-
-    def __init__(
-        self,
-        target_names: list[str],
-        alpha: float | dict[str, float] = 1.0,
-        two_stage_targets: dict | None = None,
-        classification_targets: dict | None = None,
-        pca_n_components: int | None = None,
-        non_negative_targets: set | None = None,
-    ):
-        self.pca_n_components = pca_n_components
-        self._init_common(
-            target_names, alpha, two_stage_targets, classification_targets, non_negative_targets
-        )
-        self.selection_info = None
-
-    def fit(self, X_train, y_train_dict):
-        # Refitting invalidates a prior dataset's CV selection provenance.
-        self.selection_info = None
-        return super().fit(X_train, y_train_dict)
-
-    def _build_estimator(self, name):
-        return RidgeModel(alpha=self._alphas[name], pca_n_components=self.pca_n_components)
-
-    def _default_estimator(self):
-        return RidgeModel()
-
-    def save(self, model_dir):
-        super().save(model_dir)
-        path = os.path.join(model_dir, "ridge_selection.json")
-        if self.selection_info:
-            with open(path, "w") as handle:
-                json.dump(self.selection_info, handle)
-        elif os.path.exists(path):
-            os.remove(path)
-
-    def load(self, model_dir):
-        super().load(model_dir)
         path = os.path.join(model_dir, "ridge_selection.json")
         self.selection_info = None
         if os.path.exists(path):
             with open(path) as handle:
                 self.selection_info = json.load(handle)
-
-
-class ElasticNetMultiTarget(_MultiTargetLinear):
-    """ElasticNet parallel to RidgeMultiTarget (L1+L2 linear baseline).
-
-    Replaces only the vanilla RidgeModel branch with ElasticNet; two-stage and
-    ordinal classification targets keep their existing domain-specific classes
-    (those aren't plain linear regressions). Never uses PCA — L1 on a rotated
-    basis zeros components, not original features, which defeats the purpose.
-    """
-
-    def __init__(
-        self,
-        target_names: list[str],
-        alpha: float | dict[str, float] = 1.0,
-        l1_ratio: float | dict[str, float] = 0.5,
-        two_stage_targets: dict | None = None,
-        classification_targets: dict | None = None,
-        non_negative_targets: set | None = None,
-        max_iter: int = 5000,
-        tol: float = 1e-4,
-    ):
-        special = set(two_stage_targets or {}) | set(classification_targets or {})
-        if isinstance(l1_ratio, dict):
-            missing = set(target_names) - set(l1_ratio) - special
-            if missing:
-                raise ValueError(f"l1_ratio dict missing keys for targets: {missing}")
-            self._l1_ratios = {name: l1_ratio.get(name, 0.5) for name in target_names}
-        else:
-            self._l1_ratios = {name: l1_ratio for name in target_names}
-        self.max_iter = max_iter
-        self.tol = tol
-        self._init_common(
-            target_names, alpha, two_stage_targets, classification_targets, non_negative_targets
-        )
-
-    def _build_estimator(self, name):
-        return ElasticNetModel(
-            alpha=self._alphas[name],
-            l1_ratio=self._l1_ratios[name],
-            max_iter=self.max_iter,
-            tol=self.tol,
-        )
-
-    def _default_estimator(self):
-        return ElasticNetModel()
-
-    def convergence_report(self) -> dict:
-        """Per-target convergence status for ElasticNet heads.
-
-        Used by the pipeline to log whether CV-selected (alpha, l1_ratio) pairs
-        actually converged. Two-stage and ordinal heads are omitted — they
-        don't expose a ConvergenceWarning path in a way that's meaningful here.
-        """
-        return {
-            name: {"converged": model.converged, "n_iter": model.n_iter}
-            for name, model in self._models.items()
-            if isinstance(model, ElasticNetModel)
-        }
 
 
 class LightGBMMultiTarget:
@@ -980,8 +742,7 @@ class LightGBMMultiTarget:
     def predict(self, X, non_negative_targets: set[str] | None = None):
         """Return per-target predictions, clamping the non-negative subset to >= 0.
 
-        ``non_negative_targets`` mirrors the kwarg on ``RidgeMultiTarget.predict``
-        / ``ElasticNetMultiTarget.predict``. When omitted (``None``) it falls
+        When ``non_negative_targets`` is omitted (``None``), the clamp falls
         back to ``self.non_negative_targets`` (set at construction / restored by
         ``load``), which itself defaults to "clamp every target" — preserving the
         long-standing behavior for callers that never set it. Pass an explicit

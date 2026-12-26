@@ -93,7 +93,7 @@ def published(tmp_path, monkeypatch):
 def test_snapshot_survives_later_mutable_source_update(published, tmp_path):
     s3, source, selected = published
     manifest = datasets.load_dataset(s3, "bucket", selected)
-    assert datasets.select_dataset(s3, "bucket", source, timeout=0) == selected
+    assert datasets.select_dataset(s3, "bucket", revision="image", timeout=0) == (source, selected)
     # Publishing another dataset changes the source selection, never the
     # previously selected content-addressed manifest or objects.
     newer = write_release(
@@ -111,29 +111,21 @@ def test_snapshot_survives_later_mutable_source_update(published, tmp_path):
     assert (tmp_path / "job/raw/weekly.parquet").read_bytes() == b"weekly raw"
 
 
-def test_missing_source_never_falls_back_to_mutable_data():
-    s3 = MemoryS3()
-    s3.objects["data/train.parquet"] = b"old mutable data"
-    with pytest.raises(datasets.DatasetError, match="fallback is disabled"):
-        datasets.select_dataset(s3, "bucket", "f" * 64, timeout=0)
-
-
 def test_waits_for_delayed_completed_snapshot(published):
     s3, source, selected = published
     key = f"data/by-producer/{source}/manifest.json"
     ready = s3.objects.pop(key)
+    del s3.objects["data/manifest.json"]
     now = [0]
 
     def sleep(duration):
         now[0] += duration
         s3.objects[key] = ready
 
-    assert (
-        datasets.select_dataset(
-            s3, "bucket", source, timeout=2, poll=1, clock=lambda: now[0], sleep=sleep
-        )
-        == selected
-    )
+    assert datasets.select_dataset(
+        s3, "bucket", revision="image", timeout=2, poll=1, clock=lambda: now[0], sleep=sleep
+    ) == (source, selected)
+    assert now[0] == 1
 
 
 def test_corrupt_object_cannot_replace_existing_inputs(published, tmp_path):
@@ -187,7 +179,7 @@ def test_unsealed_upload_never_exposes_ready_source(tmp_path):
     assert s3.objects == {}
 
 
-def test_legacy_dataset_requires_explicit_immutable_format(tmp_path):
+def test_legacy_dataset_requires_explicit_immutable_format(tmp_path, monkeypatch):
     s3 = MemoryS3()
     files = []
     for name, body in {
@@ -216,8 +208,12 @@ def test_legacy_dataset_requires_explicit_immutable_format(tmp_path):
         splits_dir=tmp_path / "splits",
     )
     assert (tmp_path / "raw/weekly.parquet").read_bytes() == b"old raw"
-    with pytest.raises(datasets.DatasetError, match="fallback is disabled"):
-        datasets.select_dataset(s3, "bucket", "a" * 64, timeout=0)
+    monkeypatch.setattr(
+        "src.scripts.wait_data_release.producer_hashes_at_revision",
+        lambda *a, **kw: PRODUCER_HASHES,
+    )
+    with pytest.raises(TimeoutError, match="No compatible training data"):
+        datasets.select_dataset(s3, "bucket", revision="image", timeout=0)
 
 
 def test_source_dependency_paths_match_refresh_workflow():
@@ -228,13 +224,6 @@ def test_source_dependency_paths_match_refresh_workflow():
     paths = (workflow.get("on") or workflow[True])["push"]["paths"]
     for source in datasets.SOURCE_PATHS:
         assert source in paths or source + "/**" in paths, source
-
-
-def test_artifact_compatibility_alias_is_same_module():
-    from src.artifacts import model_sync as implementation
-    from src.shared import model_sync as compatibility
-
-    assert implementation is compatibility
 
 
 def test_source_identity_is_bound_to_image_revision_not_latest_checkout(tmp_path):

@@ -21,6 +21,7 @@ import numpy as np
 import optuna
 import pytest
 
+from src.training.contracts import PreparedDataset
 from src.tuning import tune_lgbm
 
 pytestmark = pytest.mark.unit
@@ -235,7 +236,7 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
     def fake_prepare(pos, cfg, train_df, val_df, test_df):
         import pandas as pd
 
-        return (
+        return PreparedDataset(
             np.array([[0.0]]),
             np.array([[0.0]]),
             np.array([[0.0]]),
@@ -245,7 +246,8 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
             None,
             None,
             pd.DataFrame({"fantasy_points": [0.0]}),
-            ["feature"],
+            ("feature",),
+            "synthetic",
         )
 
     def fake_target_metrics(y_true, preds, targets):

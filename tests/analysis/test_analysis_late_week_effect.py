@@ -1,11 +1,4 @@
-"""Smoke + unit tests for src/analysis/analysis_late_week_effect.py.
-
-The stage2 / ablation paths train production models (slow, data-dependent) and are
-out of scope for unit tests. These cover the pure helpers — the season-aware
-final-week bucketing, the eval-week bucketer, the train-cut filter, and the weekly
-ranking aggregator — so a regression in the decision-relevant logic (especially the
-era-aware "final week" definition) fails CI rather than the PR-review pass.
-"""
+"""Season-aware final-week bucketing and ranking."""
 
 from __future__ import annotations
 
@@ -13,25 +6,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.analysis import analysis_late_week_effect as alwe
+from src.analysis import cohort_analysis as alwe
 
 pytestmark = pytest.mark.unit
-
-
-def test_module_imports_cleanly():
-    for sym in ("stage1_label_anomaly", "stage2_prediction_degradation", "run_ablation", "main"):
-        assert hasattr(alwe, sym)
-    # Stage 1 is skill-only by design: the raw split's fantasy_points is skill-scoring
-    # (~0 for K) and DST is absent from that split. A change here would be a silent
-    # scope regression.
-    assert alwe.SKILL_POSITIONS == ["QB", "RB", "WR", "TE"]
-
-
-def test_eval_week_bucket():
-    assert alwe._week_bucket_eval(1) == "wk1-16"
-    assert alwe._week_bucket_eval(16) == "wk1-16"
-    assert alwe._week_bucket_eval(17) == "wk17"
-    assert alwe._week_bucket_eval(18) == "wk18"
 
 
 def test_final_week_is_season_aware():
@@ -86,3 +63,17 @@ def test_avg_weekly_ranking_skips_thin_weeks():
     df = pd.DataFrame({"week": [1], "player_id": ["a"], "fantasy_points": [5.0], "pred": [5.0]})
     hit, spear = alwe._avg_weekly_ranking(df, "pred", top_k=2)
     assert np.isnan(hit) and np.isnan(spear)
+
+
+def test_avg_weekly_ranking_keeps_years_separate():
+    frame = pd.DataFrame(
+        {
+            "season": [2024, 2024, 2025, 2025],
+            "week": 1,
+            "player_id": ["a", "b", "a", "b"],
+            "fantasy_points": [4, 8, 6, 9],
+            "pred": [4, 8, 9, 6],
+        }
+    )
+    hit, spear = alwe._avg_weekly_ranking(frame, "pred", top_k=1)
+    assert hit == 0.5 and spear == pytest.approx(0.0)

@@ -1,7 +1,7 @@
 """Shared feature-building for training and inference paths.
 
 Both ``src/shared/pipeline.py::_prepare_position_data`` (training) and
-``src/serving/core.py::_apply_position_models`` (serving) need the same per-position
+``src/prediction/historical.py::_apply_position_models`` (serving) need the same per-position
 feature-engineering pipeline. They drifted in the past — TODO.md archive
 entry "Weather/Vegas features missing at inference in ``app.py``" was the
 most recent recurrence: a training-side feature wasn't mirrored at serving
@@ -64,7 +64,7 @@ FEATURE_CLIP: tuple[float, float] = (-4.0, 4.0)
 #
 # Expressing this as scaler state rather than a separate transform is
 # deliberate: the fitted scaler is persisted and reused verbatim at serving time
-# (``src/serving/core.py::_apply_position_models``), so training and inference
+# (``src/prediction/historical.py::_apply_position_models``), so training and inference
 # cannot drift.
 #
 # Only genuinely bounded ordinal codes belong here. The other high-|z| static

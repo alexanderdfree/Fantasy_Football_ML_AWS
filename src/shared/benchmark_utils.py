@@ -8,6 +8,8 @@ import json
 import os
 import subprocess
 
+from src.contracts.api import MODEL_SOURCES
+
 
 def utc_now_iso() -> str:
     """ISO8601 UTC timestamp with seconds precision (no timezone marker).
@@ -80,31 +82,25 @@ def _json_default(obj):
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
-def _per_target(metrics: dict, exclude="total") -> dict:
-    out: dict[str, dict] = {}
-    for t, v in metrics.items():
-        if t == exclude:
-            continue
-        entry = {"mae": round(v["mae"], 3), "r2": round(v["r2"], 3)}
-        # rmse is additive: real pipeline metrics (compute_metrics) always carry
-        # it, but synthetic test fixtures and the dry-run stub omit it — guard so
-        # those stay {mae, r2} (and the exact-equality tests keep passing) while
-        # production runs gain a per-target rmse for the History tab's toggle.
-        if v.get("rmse") is not None:
-            entry["rmse"] = round(v["rmse"], 3)
-        out[t] = entry
-    return out
+def model_selection(result: dict, model: str):
+    """Use serialized selection provenance or recover it from local NN history."""
+    selection = result.get(f"{model}_selection")
+    if selection is None and model in ("nn", "attn_nn"):
+        history = "history" if model == "nn" else "attn_history"
+        selection = (result.get(history) or {}).get("checkpoint_selection")
+    return selection
 
 
-def _rmse_field(prefix: str, total: dict) -> dict:
-    """``{prefix}_rmse`` as a one-key dict, or empty when the block has no rmse.
+def _scores(metrics: dict) -> dict:
+    # Dry runs and historical records can lack RMSE. Preserve missingness.
+    scores = {"mae": round(metrics["mae"], 3), "r2": round(metrics["r2"], 3)}
+    if metrics.get("rmse") is not None:
+        scores["rmse"] = round(metrics["rmse"], 3)
+    return scores
 
-    Mirrors ``_per_target``'s additive guard so summaries built from synthetic
-    fixtures / the dry-run stub (no rmse) stay byte-identical, while production
-    summaries gain ``{model}_rmse`` for the History tab's MAE/RMSE toggle.
-    """
-    rmse = total.get("rmse")
-    return {f"{prefix}_rmse": round(rmse, 3)} if rmse is not None else {}
+
+def _per_target(metrics: dict) -> dict:
+    return {target: _scores(values) for target, values in metrics.items() if target != "total"}
 
 
 def _top12_value(result: dict, ranking_key: str) -> float | None:
@@ -129,66 +125,27 @@ def summarize_pipeline_result(position: str, result: dict) -> dict:
     (src/batch/benchmark.py with parsed benchmark_metrics.json) — the nested shape
     is identical.
     """
-    ridge = result["ridge_metrics"]["total"]
-    nn = result["nn_metrics"]["total"]
     summary = {
         "position": position,
-        "ridge_mae": round(ridge["mae"], 3),
-        "ridge_r2": round(ridge["r2"], 3),
-        "nn_mae": round(nn["mae"], 3),
-        "nn_r2": round(nn["r2"], 3),
-        "nn_wins_mae": nn["mae"] < ridge["mae"],
-        "nn_per_target": _per_target(result["nn_metrics"]),
-        "ridge_per_target": _per_target(result["ridge_metrics"]),
-        "ridge_top12": _top12_value(result, "ridge_ranking"),
-        "nn_top12": _top12_value(result, "nn_ranking"),
+        "nn_wins_mae": result["nn_metrics"]["total"]["mae"]
+        < result["ridge_metrics"]["total"]["mae"],
     }
-    summary.update(_rmse_field("ridge", ridge))
-    summary.update(_rmse_field("nn", nn))
-    for model, history_key in (
-        ("ridge", None),
-        ("nn", "history"),
-        ("attn_nn", "attn_history"),
-        ("lgbm", None),
-    ):
-        # Preserve optional provenance without changing metrics or model selection.
-        selection = result.get(f"{model}_selection")
-        if selection is None and history_key is not None:
-            selection = (result.get(history_key) or {}).get("checkpoint_selection")
+    for model in MODEL_SOURCES:
+        selection = model_selection(result, model)
         if selection is not None:
             summary[f"{model}_selection"] = selection
-    if "elasticnet_metrics" in result:
-        enet = result["elasticnet_metrics"]["total"]
-        summary["elasticnet_mae"] = round(enet["mae"], 3)
-        summary["elasticnet_r2"] = round(enet["r2"], 3)
-        summary.update(_rmse_field("elasticnet", enet))
-        summary["elasticnet_per_target"] = _per_target(result["elasticnet_metrics"])
-        summary["elasticnet_top12"] = _top12_value(result, "elasticnet_ranking")
-    if "attn_nn_metrics" in result:
-        attn = result["attn_nn_metrics"]["total"]
-        summary["attn_nn_mae"] = round(attn["mae"], 3)
-        summary["attn_nn_r2"] = round(attn["r2"], 3)
-        summary.update(_rmse_field("attn_nn", attn))
-        summary["attn_nn_per_target"] = _per_target(result["attn_nn_metrics"])
-        summary["attn_nn_top12"] = _top12_value(result, "attn_nn_ranking")
-    if "lgbm_metrics" in result:
-        lgbm = result["lgbm_metrics"]["total"]
-        summary["lgbm_mae"] = round(lgbm["mae"], 3)
-        summary["lgbm_r2"] = round(lgbm["r2"], 3)
-        summary.update(_rmse_field("lgbm", lgbm))
-        summary["lgbm_per_target"] = _per_target(result["lgbm_metrics"])
-        summary["lgbm_top12"] = _top12_value(result, "lgbm_ranking")
+        if f"{model}_metrics" not in result:
+            continue
+        metrics = result[f"{model}_metrics"]
+        for key, value in _scores(metrics["total"]).items():
+            summary[f"{model}_{key}"] = value
+        summary[f"{model}_per_target"] = _per_target(metrics)
+        summary[f"{model}_top12"] = _top12_value(result, f"{model}_ranking")
     if "cv_metrics" in result:
-        cv = result["cv_metrics"]
-        summary["cv_ridge_mae_mean"] = round(cv["ridge"]["total"]["mae_mean"], 3)
-        summary["cv_ridge_mae_std"] = round(cv["ridge"]["total"]["mae_std"], 3)
-        summary["cv_nn_mae_mean"] = round(cv["nn"]["total"]["mae_mean"], 3)
-        summary["cv_nn_mae_std"] = round(cv["nn"]["total"]["mae_std"], 3)
-        # ``run_cv_pipeline`` returns per-target alphas under ``best_cv_alphas``
-        # (plural dict). The old code read ``best_cv_alpha`` (singular scalar) —
-        # a key that hasn't existed since the per-target rename, so every
-        # ``benchmark --cv`` run KeyError'd here. Store the dict; the printer
-        # renders a compact distinct-value summary.
+        for model in ("ridge", "nn"):
+            total = result["cv_metrics"][model]["total"]
+            for stat in ("mae_mean", "mae_std"):
+                summary[f"cv_{model}_{stat}"] = round(total[stat], 3)
         summary["best_cv_alphas"] = result["best_cv_alphas"]
     # EC2 path: src/batch/train.py writes these into benchmark_metrics.json so the
     # row appended by src/batch/benchmark.py --download-only carries timing. Local
@@ -216,158 +173,66 @@ def summarize_pipeline_result(position: str, result: dict) -> dict:
     return summary
 
 
-def _best_model_mae(s: dict) -> tuple[str, float]:
-    models = {"Ridge": s["ridge_mae"], "NN": s["nn_mae"]}
-    if "elasticnet_mae" in s:
-        models["ENet"] = s["elasticnet_mae"]
-    if "attn_nn_mae" in s:
-        models["Attn"] = s["attn_nn_mae"]
-    if "lgbm_mae" in s:
-        models["LGBM"] = s["lgbm_mae"]
-    best = min(models, key=models.get)
-    return best, models[best]
-
-
 def print_comparison_table(summaries: list, *, header: str, show_time: bool = True) -> None:
-    """Print MAE / R² / Top-12 / per-target comparison tables."""
-    has_cv = any("cv_ridge_mae_mean" in s for s in summaries)
-    has_enet = any("elasticnet_mae" in s for s in summaries)
-    has_attn = any("attn_nn_mae" in s for s in summaries)
-    has_lgbm = any("lgbm_mae" in s for s in summaries)
+    """Print comparisons using one column order across positions and metrics."""
+    labels = {"ridge": "Ridge", "nn": "NN", "attn_nn": "Attn", "lgbm": "LGBM"}
+    models = [
+        key
+        for key in MODEL_SOURCES
+        if key in ("ridge", "nn") or any(f"{key}_mae" in row for row in summaries)
+    ]
+    headings = "".join(f" {'Attn NN' if key == 'attn_nn' else labels[key]:>9}" for key in models)
+    headings += f" {'Best':>9}"
 
-    hdr = f"{'Pos':<5} {'Ridge':>9} {'NN':>9}"
-    if has_enet:
-        hdr += f" {'ENet':>9}"
-    if has_attn:
-        hdr += f" {'Attn NN':>9}"
-    if has_lgbm:
-        hdr += f" {'LGBM':>9}"
-    hdr += f" {'Best':>9}"
+    def score_cells(values, metric):
+        available = {key: val for key, val in values.items() if isinstance(val, (int, float))}
+        choose = min if metric == "mae" else max
+        best = labels[choose(available, key=available.get)] if available else "—"
+        # A missing Top-12 observation is distinct from a measured zero.
+        missing = "—" if metric == "top12" else "nan"
+        cells = "".join(
+            f" {available[key]:>9.3f}" if key in available else f" {missing:>9}" for key in models
+        )
+        return f"{cells} {best:>9}"
+
+    hdr = f"{'Pos':<5}{headings}"
     if show_time:
         hdr += f" {'Time':>8}"
-    w = len(hdr)
-
-    print(f"\n{'=' * w}")
+    width = len(hdr)
+    print(f"\n{'=' * width}")
     print(header)
-    print(f"{'=' * w}")
-    print(hdr)
-    print("-" * w)
-    for s in summaries:
-        best_name, _ = _best_model_mae(s)
-        line = f"{s['position']:<5} {s['ridge_mae']:>9.3f} {s['nn_mae']:>9.3f}"
-        if has_enet:
-            line += f" {s.get('elasticnet_mae', float('nan')):>9.3f}"
-        if has_attn:
-            line += f" {s.get('attn_nn_mae', float('nan')):>9.3f}"
-        if has_lgbm:
-            line += f" {s.get('lgbm_mae', float('nan')):>9.3f}"
-        line += f" {best_name:>9}"
-        if show_time:
-            line += f" {s.get('elapsed_sec', 0):>7.0f}s"
-        print(line)
-    print("=" * w)
+    print("=" * width)
+    for metric, title in (("mae", hdr), ("r2", "R-squared"), ("top12", "Top-12 Hit Rate")):
+        if metric != "mae":
+            print()
+        print(title)
+        print("-" * width)
+        for row in summaries:
+            values = {key: row.get(f"{key}_{metric}") for key in models}
+            line = f"{row['position']:<5}{score_cells(values, metric)}"
+            if show_time and metric == "mae":
+                line += f" {row.get('elapsed_sec', 0):>7.0f}s"
+            print(line)
+        print("=" * width)
 
-    print(f"\n{'R-squared':>5}")
-    print("-" * w)
-    for s in summaries:
-        models = {"Ridge": s["ridge_r2"], "NN": s["nn_r2"]}
-        if "elasticnet_r2" in s:
-            models["ENet"] = s["elasticnet_r2"]
-        if "attn_nn_r2" in s:
-            models["Attn"] = s["attn_nn_r2"]
-        if "lgbm_r2" in s:
-            models["LGBM"] = s["lgbm_r2"]
-        best = max(models, key=models.get)
-        line = f"{s['position']:<5} {s['ridge_r2']:>9.3f} {s['nn_r2']:>9.3f}"
-        if has_enet:
-            line += f" {s.get('elasticnet_r2', float('nan')):>9.3f}"
-        if has_attn:
-            line += f" {s.get('attn_nn_r2', float('nan')):>9.3f}"
-        if has_lgbm:
-            line += f" {s.get('lgbm_r2', float('nan')):>9.3f}"
-        line += f" {best:>9}"
-        print(line)
-    print("=" * w)
-
-    print(f"\n{'Top-12 Hit Rate':>5}")
-    print("-" * w)
-    dash = "—"
-
-    def _t12(v) -> str:
-        # None = the run recorded no ranking block for that model (e.g. a
-        # pre-fix split-path artifact) — render an em-dash, never a fake 0.000.
-        return f"{v:>9.3f}" if isinstance(v, (int, float)) else f"{dash:>9}"
-
-    for s in summaries:
-        models = {"Ridge": s.get("ridge_top12"), "NN": s.get("nn_top12")}
-        if has_enet:
-            models["ENet"] = s.get("elasticnet_top12")
-        if has_attn:
-            models["Attn"] = s.get("attn_nn_top12")
-        if has_lgbm:
-            models["LGBM"] = s.get("lgbm_top12")
-        numeric = {k: v for k, v in models.items() if isinstance(v, (int, float))}
-        best = max(numeric, key=numeric.get) if numeric else dash
-        line = f"{s['position']:<5} {_t12(models['Ridge'])} {_t12(models['NN'])}"
-        if has_enet:
-            line += f" {_t12(models['ENet'])}"
-        if has_attn:
-            line += f" {_t12(models['Attn'])}"
-        if has_lgbm:
-            line += f" {_t12(models['LGBM'])}"
-        line += f" {best:>9}"
-        print(line)
-    print("=" * w)
-
-    tgt_w, col_w = 20, 9
-    pt_hdr = f"  {'Target':<{tgt_w}} {'Ridge':>{col_w}} {'NN':>{col_w}}"
-    if has_enet:
-        pt_hdr += f" {'ENet':>{col_w}}"
-    if has_attn:
-        pt_hdr += f" {'Attn NN':>{col_w}}"
-    if has_lgbm:
-        pt_hdr += f" {'LGBM':>{col_w}}"
-    pt_hdr += f" {'Best':>{col_w}}"
-
-    for metric_key, label, higher_better in [
-        ("mae", "Per-Target MAE", False),
-        ("r2", "Per-Target R\u00b2", True),
-    ]:
-        print(f"\n{label}")
+    pt_hdr = f"  {'Target':<20}{headings}"
+    for metric, title in (("mae", "Per-Target MAE"), ("r2", "Per-Target R²")):
+        print(f"\n{title}")
         print("=" * len(pt_hdr))
-        for s in summaries:
-            print(f"\n  {s['position']}")
+        for row in summaries:
+            print(f"\n  {row['position']}")
             print(pt_hdr)
             print("  " + "-" * (len(pt_hdr) - 2))
-            targets = list(s.get("nn_per_target", s.get("ridge_per_target", {})).keys())
-            for t in targets:
-                models = {}
-                for mname, key in [
-                    ("Ridge", "ridge_per_target"),
-                    ("NN", "nn_per_target"),
-                    ("ENet", "elasticnet_per_target"),
-                    ("Attn", "attn_nn_per_target"),
-                    ("LGBM", "lgbm_per_target"),
-                ]:
-                    if key in s and t in s[key]:
-                        models[mname] = s[key][t][metric_key]
-                if not models:
-                    continue
-                best = (max if higher_better else min)(models, key=models.get)
-                line = f"  {t:<{tgt_w}}"
-                line += f" {models.get('Ridge', float('nan')):>{col_w}.3f}"
-                line += f" {models.get('NN', float('nan')):>{col_w}.3f}"
-                if has_enet:
-                    line += f" {models.get('ENet', float('nan')):>{col_w}.3f}"
-                if has_attn:
-                    line += f" {models.get('Attn', float('nan')):>{col_w}.3f}"
-                if has_lgbm:
-                    line += f" {models.get('LGBM', float('nan')):>{col_w}.3f}"
-                line += f" {best:>{col_w}}"
-                print(line)
+            for target in row.get("nn_per_target", row.get("ridge_per_target", {})):
+                values = {
+                    key: row[f"{key}_per_target"][target][metric]
+                    for key in models
+                    if target in row.get(f"{key}_per_target", {})
+                }
+                print(f"  {target:<20}{score_cells(values, metric)}")
         print("=" * len(pt_hdr))
 
-    if has_cv:
+    if any("cv_ridge_mae_mean" in row for row in summaries):
         print(f"\n{'=' * 72}")
         print("Cross-Validation Metrics (mean +/- std across 4 folds)")
         print("=" * 72)

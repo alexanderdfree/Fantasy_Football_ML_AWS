@@ -1,45 +1,33 @@
-"""Unit tests for the ``/warm`` cache-warm endpoint (D14 backend pre-warm).
-
-``/warm`` runs the same ``_ensure_metrics()`` the first
-``/api/predictions?position=ALL`` call would, so a CI / operator probe pays the
-30-60s cold compute (or a disk/S3 hydrate) instead of a real visitor — and the
-recompute re-uploads the S3 prediction cache so later containers hydrate. See
-``src/serving/app.py::warm`` and ``docs/ARCHITECTURE.md`` D14.
-
-Both collaborators are monkeypatched (``_ensure_metrics`` and
-``_compute_models_fingerprint``) so these stay fast unit tests with no
-dependency on a real ``src/{pos}/outputs/models/`` tree. The ``app_module``
-fixture (tests/conftest.py) supplies a clean ``_cache`` plus a
-``tmp_path``-redirected ``_PREDICTIONS_CACHE_DIR`` per test.
-"""
+"""Test /warm using the same metric loader as the prediction routes."""
 
 from __future__ import annotations
 
 import pandas as pd
 import pytest
 
-import src.serving.core as core
+from src.artifacts.snapshot_state import current_cache
+from src.serving.state import core
 
 pytestmark = pytest.mark.unit
 
 
-def _install_fake_ensure(app_mod, monkeypatch, calls):
+def _install_fake_ensure(monkeypatch, calls):
     """Replace ``_ensure_metrics`` with a stub that records each call and seeds
     the minimal ``_cache`` state ``/warm`` reads back (mirrors the post-success
     invariant: ``results`` + ``positions_loaded`` + ``metrics_by_format`` set)."""
 
     def _fake():
         calls.append(1)
-        app_mod._cache.setdefault("metrics_by_format", {"ppr": {}})
-        app_mod._cache.setdefault("positions_loaded", {"QB", "RB", "WR", "TE", "K", "DST"})
-        app_mod._cache.setdefault("results", pd.DataFrame({"position": ["QB", "RB"]}))
+        current_cache().setdefault("metrics_by_format", {"ppr": {}})
+        current_cache().setdefault("positions_loaded", {"QB", "RB", "WR", "TE", "K", "DST"})
+        current_cache().setdefault("results", pd.DataFrame({"position": ["QB", "RB"]}))
 
     monkeypatch.setattr(core, "_ensure_metrics", _fake)
 
 
 def test_warm_returns_status_fingerprint_and_rows(app_module, monkeypatch):
     calls = []
-    _install_fake_ensure(app_module, monkeypatch, calls)
+    _install_fake_ensure(monkeypatch, calls)
     monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("abc123def4567890ff", []))
     app_module.app.config["TESTING"] = True
     with app_module.app.test_client() as client:
@@ -58,11 +46,11 @@ def test_warm_returns_status_fingerprint_and_rows(app_module, monkeypatch):
 
 def test_warm_surfaces_degraded_positions(app_module, monkeypatch):
     calls = []
-    _install_fake_ensure(app_module, monkeypatch, calls)
+    _install_fake_ensure(monkeypatch, calls)
     monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("d" * 64, []))
     # A per-model load error must surface so CI logs (and the frontend banner)
     # can see a degraded warm rather than a falsely-clean one.
-    app_module._cache["position_load_errors"] = {"DST_ridge": "missing artifact"}
+    current_cache()["position_load_errors"] = {"DST_ridge": "missing artifact"}
     app_module.app.config["TESTING"] = True
     with app_module.app.test_client() as client:
         body = client.get("/warm").get_json()
@@ -72,7 +60,7 @@ def test_warm_surfaces_degraded_positions(app_module, monkeypatch):
 
 def test_warm_idempotent_returns_stable_fingerprint(app_module, monkeypatch):
     calls = []
-    _install_fake_ensure(app_module, monkeypatch, calls)
+    _install_fake_ensure(monkeypatch, calls)
     monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("f" * 64, []))
     app_module.app.config["TESTING"] = True
     with app_module.app.test_client() as client:

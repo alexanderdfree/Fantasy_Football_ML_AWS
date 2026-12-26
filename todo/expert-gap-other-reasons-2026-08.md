@@ -30,7 +30,7 @@ Ordered by plausibility × testability within each section.
 ### A1. Every expert head-to-head grades the season's final rest-noise week — #615 was never wired into the expert comparisons — **HIGH, trivially testable**
 - **Code reality:** [src/analysis/analysis_expert_comparison.py](../src/analysis/analysis_expert_comparison.py)
   joins on all `(player_id, season, week)` overlap with **no max-week filter**; same for the
-  rolling-origin study ([src/tuning/ab_rolling_origin_rotowire.py](../src/tuning/ab_rolling_origin_rotowire.py))
+  rolling-origin study ([src/tuning/ab_rolling_origin_rotowire.py](https://github.com/owner/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/tuning/ab_rolling_origin_rotowire.py))
   and the Comparison-tab metrics path (`src/shared/evaluation.py` iterates every
   `test_df['week'].unique()` — the known #615
   deferral, tracked in TODO.md "Late-week eval exclusion").
@@ -72,7 +72,7 @@ Ordered by plausibility × testability within each section.
   studies computed their own rank metrics and are unaffected.)
 
 ### A4. The Comparison tab scores on the experts' home turf — **LOW**
-- The committed top-30 slices ([src/serving/comparison.py](../src/serving/comparison.py),
+- The committed top-30 slices ([src/prediction/comparison.py](../src/prediction/comparison.py),
   `comparison_experts.json`) derive from expert-scored pools; per-row scoring is fair (same
   players both sides), but the slice *chooser* names players it understands. One-off
   sensitivity check: recompute on a symmetric slice (top-30 by actual, or by model) and

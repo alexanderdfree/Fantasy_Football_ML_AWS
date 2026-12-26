@@ -6,10 +6,9 @@
 
 Rewrite the serving dashboard frontend (formerly a single 2,290-line vanilla-JS
 `app.js`) as React function components under `src/serving/frontend/`, adopting
-the Fantasy Football Predictor design system's tokens and OLED night mode. Its
-React component kit is retained under `frontend/src/ds/`; the live views currently
-import only `DropdownMenu` from that kit and use app-specific components for the
-other controls (see the [kit README](../../src/serving/frontend/src/ds/README.md)).
+the Fantasy Football Predictor design system's tokens and OLED night mode. Shared controls
+including `DropdownMenu` live in `frontend/src/components/`. Prediction views
+use the same filtering and ordering rules for snapshots and API responses.
 The bundle is built by
 esbuild (`npm run build` in `src/serving/frontend/`) and **committed at the old
 path `src/serving/static/js/app.js`** — the serving runtime, Dockerfile, and
@@ -100,3 +99,5 @@ front:
   transform already satisfies React 19's requirement.
 - 2026-07-05 · Initial decision: React + esbuild committed-bundle frontend,
   design-system adoption (midnight/OLED themes), CI staleness guard.
+
+- 2026-12-26 · Remove the unused component kit and share prediction table behavior. The iOS client shares fixed-endpoint loading and consumes the current uncertainty fields.
