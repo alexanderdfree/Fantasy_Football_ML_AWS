@@ -236,3 +236,28 @@ def test_knob_mae_uses_available_projected_components_and_live_member_totals(pos
     score = K.metric_fn(result, position)["Attention NN"]
     assert score["mae"] == pytest.approx(1.5) and score["n"] == 2
     assert frame["fantasy_points"].iloc[0] == 6
+
+
+@pytest.mark.parametrize(
+    "failed,options,expected",
+    [
+        (True, [], 1),
+        (True, ["--only", "pb01"], 1),
+        (False, [], 1),
+        (False, ["--no-history"], 1),
+        (False, ["--only", "pb01"], 0),
+    ],
+)
+def test_knob_cli_does_not_publish_failed_or_partial_designs(
+    monkeypatch, failed, options, expected
+):
+    result = {
+        "failed": [{"error": "worker stopped"}] if failed else [],
+        "diagnostics": {"RB": {"status": "incomplete design or Ridge drift", "effects": {}}},
+    }
+    monkeypatch.setattr(H, "run_ab", lambda *a, **kw: result)
+    monkeypatch.setattr(
+        "src.tuning.history.append_tuning_run",
+        lambda *args: pytest.fail("an incomplete design was persisted"),
+    )
+    assert H.ab_main("src.tuning.ab_knob_doe", options) == expected

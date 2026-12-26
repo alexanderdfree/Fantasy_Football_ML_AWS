@@ -1122,10 +1122,18 @@ def main(argv: list[str] | None = None, *, default_spec: str | None = None) -> i
         stacked_epochs=args.stacked_epochs,
         fresh=args.fresh,
     )
-    if not args.no_history and agg.get("diagnostics"):
+    diagnostics = agg.get("diagnostics")
+    if diagnostics:
+        if agg["failed"]:
+            return 1
+        if any(row["status"] != "ok" for row in diagnostics.values()):
+            # A deliberately restricted grid is useful for smoke tests, but
+            # does not provide a complete design for the tuning history.
+            return 0 if args.only else 1
+    if not args.no_history and diagnostics:
         from src.tuning.history import append_tuning_run
 
-        append_tuning_run(spec_ref.rsplit(".", 1)[-1], agg["diagnostics"])
+        append_tuning_run(spec_ref.rsplit(".", 1)[-1], diagnostics)
     return 0
 
 

@@ -118,4 +118,4 @@ def summary_fn(spec: Spec, results: list[dict], sentinel: list[dict]) -> dict:
 
 
 if __name__ == "__main__":
-    ab_main(__spec__.name)
+    raise SystemExit(ab_main(__spec__.name))
