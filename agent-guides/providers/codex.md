@@ -86,8 +86,9 @@ Two specialized sibling wrappers follow the same tracked-only pattern and reuse 
 
 ## Auto-memory
 
-The [session hooks](../../.codex/hooks.json) attempt a Codex pull at startup
-and an all-provider push at Stop. Inspect `scripts/agent-memory-sync.sh all path`
+With `FF_MEMORY_S3_BUCKET` set, the [session hooks](../../.codex/hooks.json)
+attempt a Codex pull at startup and an all-provider push at Stop.
+Inspect `scripts/agent-memory-sync.sh all path`
 and the [sync settings](../../SETUP.md#sync-agent-auto-memory-across-machines-owner-only)
 before relying on either operation. The script selects the global Codex
 `memories/` directory and excludes Git internals and `.DS_Store`. Its tree may

@@ -30,8 +30,9 @@ Set `GEMINI_MEMORY_DIR` if the derived
 `${GEMINI_HOME:-~/.gemini}/tmp/<project>/memory` differs from the runtime.
 The global `~/.gemini/GEMINI.md` lies outside the default sync tree.
 
-Session start attempts a Gemini pull. Session end attempts an all-provider
-push. Check [sync settings](../../SETUP.md#sync-agent-auto-memory-across-machines-owner-only)
+With `FF_MEMORY_S3_BUCKET` set, session start attempts a Gemini pull and
+session end attempts an all-provider push.
+Check [sync settings](../../SETUP.md#sync-agent-auto-memory-across-machines-owner-only)
 and the active provider's memory rules first. Keep personal notes private
 and put durable project rules in the relevant [guide](../README.md) or ADR.
 

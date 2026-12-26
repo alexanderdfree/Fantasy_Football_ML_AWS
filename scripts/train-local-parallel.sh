@@ -4,12 +4,12 @@
 # Train all six positions in parallel on a many-core CUDA box (WSL2 / RTX 5080 /
 # 9950X3D). Thin wrapper over ``python -m src.benchmarking.parallel_train``:
 #
-#   1. sources scripts/wsl-env.sh — BLAS caps + FF_MODEL_S3_BUCKET so the run reaches
-#      the website History tab (metrics only; never deploys weights).
-#   2. warns if no AWS creds are visible (the History sync would silently no-op).
+#   1. sources scripts/wsl-env.sh for BLAS caps and LightGBM threads.
+#   2. warns if History sync is configured but no AWS creds are visible.
 #   3. execs the orchestrator, which autodetects the box, partitions the physical cores
 #      across the active positions, re-pins survivors onto freed cores as positions
-#      finish, then merges into one benchmark record and mirrors it to S3.
+#      finish, then merges into one benchmark record. Set FF_MODEL_S3_BUCKET
+#      to mirror the metrics to S3.
 #
 # Usage:
 #   scripts/train-local-parallel.sh                 # all 6, concurrency autodetected
@@ -25,17 +25,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-# BLAS caps + FF_MODEL_S3_BUCKET / FF_MODEL_S3_PREFIX for the History sync.
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/wsl-env.sh"
 
-# The orchestrator's S3 sync is on by default; warn early if creds are absent so the
-# operator isn't surprised when the run doesn't appear on the site. Skip the warning
-# for --dry-run / --no-sync.
+# Check for credentials only when the run can upload metrics.
 case " $* " in
   *" --dry-run "* | *" --no-sync "*) ;;
   *)
-    if [ -z "${AWS_ACCESS_KEY_ID:-}" ] && [ -z "${AWS_PROFILE:-}" ] && [ ! -f "$HOME/.aws/credentials" ]; then
+    if [ -n "${FF_MODEL_S3_BUCKET:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] &&
+        [ -z "${AWS_PROFILE:-}" ] && [ ! -f "$HOME/.aws/credentials" ]; then
       echo "[train-local-parallel] WARNING: no AWS creds detected (env or ~/.aws/credentials);" \
            "History sync will no-op. Set creds, or pass --no-sync to silence." >&2
     fi
