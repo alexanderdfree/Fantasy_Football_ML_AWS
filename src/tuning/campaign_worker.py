@@ -123,13 +123,7 @@ def _flags(options, *, skip=()):
 
 
 def _benchmark_cell(task):
-    from src.benchmarking.benchmark import (
-        _cohorts_block,
-        _significance_block,
-        run_one,
-        score_one_origin,
-    )
-    from src.shared.benchmark_utils import summarize_pipeline_result
+    from src.benchmarking.benchmark import score_one_origin, score_single_split
     from src.training.context import RunContext, use_context
 
     pos, origin = task["position"], task["origin"]
@@ -137,15 +131,13 @@ def _benchmark_cell(task):
         Path(task["output"]), Path(task["data"]), seed=task["seed"], reuse_results=False
     )
     start = time.monotonic()
-    with use_context(context):
-        if origin is not None:
+    if origin is not None:
+        with use_context(context):
             _, summary = score_one_origin(pos, origin, seed=context.seed)
-        else:
-            result = run_one(pos, context=context)
-            summary = summarize_pipeline_result(pos, result)
-            summary["cohorts"] = _cohorts_block(pos, result)
-            if task.get("significance"):
-                summary["significance"] = _significance_block(pos, result)
+    else:
+        summary = score_single_split(
+            pos, significance=task.get("significance", False), context=context
+        )
     summary["elapsed_sec"] = round(time.monotonic() - start, 3)
     row = {"position": pos, "origin": origin, "summary": clean(summary)}
     atomic_json(Path(task["output"]) / "cell_result.json", row)

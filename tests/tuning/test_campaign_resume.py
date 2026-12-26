@@ -81,7 +81,8 @@ def test_checkpoint_detects_tampering_and_other_manifest(tmp_path):
         checkpoint.load("RB/baseline")
 
 
-def test_ab_resume_keeps_successful_cells_when_another_cell_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stacked", [False, True])
+def test_ab_resume_keeps_successful_cells_when_another_cell_fails(tmp_path, monkeypatch, stacked):
     from src.shared import core_pool
     from src.tuning import ab_harness
 
@@ -89,26 +90,75 @@ def test_ab_resume_keeps_successful_cells_when_another_cell_fails(tmp_path, monk
     monkeypatch.setattr(
         core_pool, "start_coordinator", lambda *a: ("unused", lambda n: None, lambda: None)
     )
-    spec = ab_harness.resolve_spec("src.tuning.ab_example", positions=["RB"], seeds=[42])
-    units = [("cell", cell) for cell in ab_harness.build_cells(spec)]
+    spec = ab_harness.resolve_spec("src.tuning.ab_example", positions=["RB"], seeds=[42, 43])
+    units = ab_harness.build_stacked_units(spec)[0] if stacked else ab_harness.build_cells(spec)
     calls = []
     fail = [True]
 
-    def execute(task):
-        key = task[1].key
+    def execute(spec, work, data_dir, epochs):
+        key = work.key
         calls.append(key)
-        ok = not (key == units[1][1].key and fail[0])
+        ok = not (key == units[1].key and fail[0])
         if not ok:
             fail[0] = False
-        return [{"ok": ok, "metric": 1.0}]
+        return [
+            {
+                "position": work.position,
+                "variant": work.variant,
+                "seed": seed,
+                "ok": ok,
+                "metrics": {},
+                "error": None if ok else "interrupted",
+            }
+            for seed in (work.seeds if stacked else [work.seed])
+        ]
 
-    monkeypatch.setattr(ab_harness, "_execute_spec_task", execute)
+    monkeypatch.setattr(ab_harness, "run_unit", execute)
     checkpoint = CellCheckpoint(Journal(tmp_path / "journal"), "cells", "frozen")
-    first = ab_harness._run_parallel_units(spec, units, 1, str(tmp_path), 30, checkpoint)
-    assert sum(row["ok"] for row in first) == len(units) - 1
-    second = ab_harness._run_parallel_units(spec, units, 1, str(tmp_path), 30, checkpoint)
-    assert all(row["ok"] for row in second)
-    assert len(calls) == len(units) + 1
+    options = dict(
+        positions=spec.positions,
+        seeds=spec.seeds,
+        jobs=1,
+        data_dir=str(tmp_path),
+        stacked_seeds=stacked,
+        checkpoint=checkpoint,
+    )
+    first = ab_harness.run_ab(spec.dotted, **options)
+    assert len(first["failed"]) == (2 if stacked else 1)
+    second = ab_harness.run_ab(spec.dotted, **options)
+    assert not second["failed"] and second["n_ok"] == len(ab_harness.build_cells(spec))
+    assert calls == [u.key for u in units] + [units[1].key]
+
+
+def test_holdout_cell_scores_with_campaign_seed_and_isolated_paths(tmp_path, monkeypatch):
+    from src.benchmarking import benchmark
+    from src.shared import registry, utils
+    from src.training.context import current_context
+
+    output, inputs = tmp_path / "cell", tmp_path / "inputs"
+    task = dict(
+        position="RB", origin=None, output=str(output), data=str(inputs), seed=17, significance=True
+    )
+    seed_rng = Mock()
+    monkeypatch.setattr(utils, "seed_everything", seed_rng)
+
+    def run(*, seed):
+        context = current_context()
+        assert seed == context.seed == 17
+        assert not context.reuse_results
+        assert context.output_root == output and context.data_root == inputs
+        return {
+            "ridge_metrics": {"total": {"mae": 4.2, "r2": 0.5}},
+            "nn_metrics": {"total": {"mae": 4.0, "r2": 0.6}},
+        }
+
+    monkeypatch.setattr(registry, "get_runner", lambda pos: run)
+    monkeypatch.setattr(benchmark, "_significance_block", lambda result: {"p": 0.1})
+    row = worker._benchmark_cell(task)
+    seed_rng.assert_called_once_with(17)
+    assert row["summary"]["cohorts"]["elite_top24"]["status"] == "unavailable"
+    assert row["summary"]["significance"] == {"p": 0.1}
+    assert json.loads((output / "cell_result.json").read_text()) == row
 
 
 def test_benchmark_resume_runs_only_missing_or_corrupt_folds(tmp_path, monkeypatch):

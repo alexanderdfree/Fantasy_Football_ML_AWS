@@ -151,7 +151,7 @@ def test_campaign_resume_rechecks_cell_contents_and_ownership(batch_env, monkeyp
     monkeypatch.setenv("FF_CAMPAIGN_ID", "smoke")
     monkeypatch.setenv("FF_CAMPAIGN_MANIFEST_ID", "a" * 64)
     monkeypatch.setenv("FF_CAMPAIGN_STEP", "paired")
-    monkeypatch.setattr(ab_batch, "run_cell", _ok_result)
+    monkeypatch.setattr("src.tuning.ab_harness.run_cell", _ok_result)
     initial = _fake_s3()
     monkeypatch.setattr("boto3.client", lambda *a, **k: initial)
     ab_batch.run_batch_entry("TE")

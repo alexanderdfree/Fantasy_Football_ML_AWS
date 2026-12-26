@@ -67,6 +67,16 @@ def test_campaign_groups_work_by_position_and_resource_without_extra_allocations
     assert len(work_units(spec(), "local")) == 1
 
 
+def test_batch_entrypoint_routes_campaign_mode(monkeypatch):
+    from src.batch import train
+
+    launch = Mock()
+    monkeypatch.setattr(campaign, "run_batch_entry", launch)
+    monkeypatch.setattr("sys.argv", ["train", "--mode", "campaign", "--position", "RB"])
+    train.main()
+    launch.assert_called_once_with("RB")
+
+
 @pytest.mark.parametrize(
     "change",
     [
