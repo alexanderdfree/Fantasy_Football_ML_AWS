@@ -1,7 +1,7 @@
 name: Build & Push Batch Training Image
 
-# Builds src/batch/Dockerfile.train, pushes to ECR, and registers a new revision
-# of the Batch job definition pinned to the new image digest.
+# Builds src/batch/Dockerfile.train, pushes to ECR, and registers GPU and CPU
+# job definition revisions pinned to the same full commit in each repository.
 # Only runs on main when the training image surface actually changes.
 
 on:
@@ -19,7 +19,12 @@ on:
       - ".github/workflows/batch-image.yml"
       - "!**/tests/**"
       - "!**/*.md"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      build_cpu_image:
+        description: "Also build the CPU image for testing. Only BATCH_CPU_IMAGE_ACTIVE promotes it."
+        type: boolean
+        default: false
 
 # Default GITHUB_TOKEN to read-only at the workflow level. Mirrors the
 # hardening M4 applied to tests.yml and _detect-positions.yml. Individual
@@ -33,6 +38,7 @@ permissions:
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
   ECR_REPOSITORY: ff-training
+  ECR_REPOSITORY_CPU: ff-training-cpu
   JOB_DEFINITION: ff-training-job
   JOB_DEFINITION_CPU: ff-training-cpu-job
   # Same bucket train-batch.yml uses. The revision-stash step below writes to
@@ -42,9 +48,22 @@ env:
 
 jobs:
   check-docs-only:
+    # Subject-line scan for the [docs-only] tag — line 1 of the merge commit
+    # plus any `* `-prefixed bullet (squash-merge constituent subjects). The
+    # previous flat `contains()` check matched prose mentions in commit
+    # bodies, causing both the PR that ADDED the [docs-only] feature
+    # (6d0490e2 — its title contains the literal `[docs-only]`) and a perf
+    # PR that DESCRIBED the feature in a constituent CI commit's body
+    # (e802a47 / PR #293) to skip their own image rebuilds. Moved from a
+    # workflow-expression `if:` to a shell-backed leading job because
+    # workflow expressions don't support regex or awk. workflow_dispatch
+    # bypasses the check (operator-driven re-build).
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.check.outputs.skip }}
+      # Snapshot this once. Changing a repository variable mid-build must
+      # never select a CPU image that wasn't built in this workflow.
+      cpu_enabled: ${{ vars.BATCH_CPU_IMAGE_ACTIVE == 'true' }}
     permissions:
       contents: read
     steps:
@@ -70,11 +89,13 @@ jobs:
           if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             range="${BEFORE_SHA}..${MERGE_SHA}"
           fi
-          if bash scripts/docs-only.sh "$range"; then
-            echo "[docs-only] subject in $range, skipping image rebuild."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          for sha in $(git log --format=%H "$range"); do
+            if git log -1 --format=%B "$sha" | awk 'NR==1 || /^\* /' | grep -F '[docs-only]' >/dev/null; then
+              echo "[docs-only] detected in subject line of $sha — skipping image rebuild."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
   # Tests run in tests.yml (matrix across positions). Branch protection on
@@ -83,6 +104,9 @@ jobs:
   build-and-push:
     needs: check-docs-only
     if: needs.check-docs-only.outputs.skip != 'true'
+    strategy:
+      matrix:
+        device: ${{ fromJSON((needs.check-docs-only.outputs.cpu_enabled == 'true' || inputs.build_cpu_image) && '["gpu","cpu"]' || '["gpu"]') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -121,18 +145,26 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/.buildx-cache
-          key: buildx-training-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/batch/requirements.txt', 'src/batch/Dockerfile.train') }}
+          key: buildx-training-${{ matrix.device }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/batch/requirements-common.txt', format('src/batch/requirements-torch-{0}.txt', matrix.device), 'src/batch/Dockerfile.train', 'src/batch/Dockerfile.train.dockerignore') }}
           restore-keys: |
-            buildx-training-${{ runner.os }}-${{ runner.arch }}-
+            buildx-training-${{ matrix.device }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build & push training image
         id: build
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+          TRAIN_DEVICE: ${{ matrix.device }}
+          CPU_ENABLED: ${{ needs.check-docs-only.outputs.cpu_enabled }}
           CACHE_HIT: ${{ steps.buildx-cache.outputs.cache-hit }}
         run: |
-          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY"
+          set -euo pipefail
+          IMAGE_TAG=$(git rev-parse HEAD)
+          test "$IMAGE_TAG" = "$GITHUB_SHA"
+          case "$TRAIN_DEVICE" in
+            gpu) IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY" ;;
+            cpu) IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY_CPU" ;;
+            *) exit 1 ;;
+          esac
 
           # Cold-start opt 2c (docs/batch_design.md): when the operator has
           # created the ECR pull-through cache rule for Docker Hub, route the
@@ -140,37 +172,44 @@ jobs:
           # base layers from inside AWS instead of dockerhub. Auto-detect to
           # keep this safe to merge regardless of whether the rule exists
           # yet — first build without the rule just hits dockerhub directly.
-          build_args=()
+          IMAGE_ARGS=(--tag "$IMAGE_URI:$IMAGE_TAG")
           RULE_COUNT=$(aws ecr describe-pull-through-cache-rules \
             --ecr-repository-prefixes dockerhub \
             --region "$AWS_REGION" \
             --query 'length(pullThroughCacheRules)' \
             --output text 2>/dev/null || echo 0)
           if [ "$RULE_COUNT" != "0" ] && [ "$RULE_COUNT" != "None" ]; then
-            build_args+=("--build-arg=PULL_THROUGH_PREFIX=$ECR_REGISTRY/dockerhub/")
+            IMAGE_ARGS+=("--build-arg=PULL_THROUGH_PREFIX=$ECR_REGISTRY/dockerhub/")
             echo "Pull-through cache 'dockerhub' detected; base image routed through ECR."
           else
             echo "Pull-through cache not configured; base image pulls from dockerhub directly."
           fi
 
-          # Diagnostics use :latest. A branch build may only publish its SHA.
-          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            build_args+=(--tag "$IMAGE_URI:latest")
+          # Branch builds (workflow_dispatch on a non-main ref — used to bake
+          # an unmerged branch into ff-training:{sha} for src/tuning/launch_ab
+          # A/B jobs) must NOT move :latest: the EC2 rollback path
+          # (infra/ec2/user-data.sh) and the ablate-rb-gate / retune-lgbm
+          # workflows all resolve :latest, so tagging it from a branch would
+          # silently route their next run onto unmerged code. The SHA tag is
+          # all the A/B job definition needs.
+          if [[ "$GITHUB_REF" == "refs/heads/main" && ( "$TRAIN_DEVICE" == gpu || "$CPU_ENABLED" == true ) ]]; then
+            IMAGE_ARGS+=(--tag "$IMAGE_URI:latest")
           fi
+
+          # Exact-key archives are immutable and will not be saved again.
           if [ "$CACHE_HIT" != "true" ]; then
-            build_args+=(--cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max")
+            IMAGE_ARGS+=(--cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max")
           fi
 
           docker buildx build \
             --platform linux/amd64 \
             --provenance=false \
             --file src/batch/Dockerfile.train \
-            --build-arg TRAIN_GIT_SHA="$(git rev-parse HEAD)" \
+            --build-arg TRAIN_GIT_SHA="$IMAGE_TAG" \
+            --build-arg TRAIN_DEVICE="$TRAIN_DEVICE" \
             --cache-from type=local,src=/tmp/.buildx-cache \
-            --tag "$IMAGE_URI:$IMAGE_TAG" \
-            "${build_args[@]}" \
+            "${IMAGE_ARGS[@]}" \
             --push .
-          echo "image_uri=$IMAGE_URI:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
 
       # Swap caches so actions/cache stores the freshly-written one on
       # post-job save, rather than the (now stale) input cache.
@@ -187,6 +226,21 @@ jobs:
       # no-op cold-start cost (and pushed soon-deprecated v1 indexes). See
       # todo/fixed-archive.md + docs/batch_design.md §2a.
 
+  # Neither job definition advances if either enabled build or smoke fails.
+  register:
+    needs: [check-docs-only, build-and-push]
+    if: vars.BATCH_ACTIVE == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Register new job definition revision
         # Gated behind BATCH_ACTIVE so Batch can ride on the image path while
         # the active trainer is the 24/7 EC2 instance (docs/ec2_design.md).
@@ -197,27 +251,195 @@ jobs:
         # would silently become what un-pinned submitters train. The A/B path
         # instead clones its own ff-ab-job definition at submit time
         # (src/tuning/launch_ab.py::resolve_job_definition).
-        if: vars.BATCH_ACTIVE == 'true' && github.ref == 'refs/heads/main'
         env:
-          IMAGE_URI: ${{ steps.build.outputs.image_uri }}
+          CPU_ENABLED: ${{ needs.check-docs-only.outputs.cpu_enabled }}
         run: |
           set -euo pipefail
-          # Preserve both active revisions for rollback. Training binds
-          # each job family to the revision for this exact image commit.
-          for family in gpu cpu; do
-            if [ "$family" = gpu ]; then
-              name=$JOB_DEFINITION
-              key="job-def-revisions/$GITHUB_SHA.txt"
-            else
-              name=$JOB_DEFINITION_CPU
-              key="job-def-revisions/cpu/$GITHUB_SHA.txt"
-            fi
-            aws batch describe-job-definitions --job-definition-name "$name" \
-              --status ACTIVE --max-results 1 --region "$AWS_REGION" --output json |
-              python3 src/batch/job_definition.py "$family" "$IMAGE_URI" > new.json
-            revision=$(aws batch register-job-definition --cli-input-json file://new.json \
-              --region "$AWS_REGION" --query revision --output text)
-            printf '%s' "$revision" | aws s3 cp - "s3://$S3_BUCKET/$key" \
-              --region "$AWS_REGION" --no-cli-pager
-            echo "Pinned $name revision $revision at s3://$S3_BUCKET/$key"
-          done
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ECR_REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          CPU_IMAGE_URI="$IMAGE_URI"
+          if [[ "$CPU_ENABLED" == true ]]; then
+            CPU_IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY_CPU:$GITHUB_SHA"
+          fi
+          # Pull the current definition, replace the image, re-register as a
+          # new revision. Never deregisters existing revisions, so operator
+          # rollback is always possible.
+          aws batch describe-job-definitions \
+            --job-definition-name "$JOB_DEFINITION" \
+            --status ACTIVE \
+            --max-results 1 \
+            --region "$AWS_REGION" > current.json
+
+          # retryStrategy + timeout are HARDCODED here, not carried forward
+          # from the existing definition. This file is the source of truth;
+          # any change here propagates on the next image push. Keep these
+          # values in sync with infra/batch/setup.sh (the seed for brand-new
+          # accounts only — once a definition exists, this workflow owns it).
+          # Mirrors src/batch/launch.py's per-submission RETRY_STRATEGY so
+          # all paths into this job definition (launch.py, manual aws batch
+          # submit-job, future tools) see the same retry behaviour. Update
+          # all three together.
+          RETRY_STRATEGY='{
+            "attempts": 3,
+            "evaluateOnExit": [
+              {"onStatusReason": "Host EC2*", "action": "RETRY"},
+              {"onReason": "CannotPullContainerError*", "action": "RETRY"},
+              {"onReason": "*", "action": "EXIT"}
+            ]
+          }'
+          TIMEOUT='{"attemptDurationSeconds": 1800}'
+
+          # These BLAS-thread env vars are pinned at the job-definition level so
+          # every Batch run inherits them (per-submission containerOverrides in
+          # src/batch/launch.py still append/override on top of these).
+          # (NN_DATALOADER_NUM_WORKERS=3 used to be pinned here too, but PR #309's
+          # GPU-resident batcher fixed DataLoader workers at 0, leaving it a no-op
+          # — see src/shared/training.py — so it's dropped from the env below.)
+          #
+          # OMP_NUM_THREADS=1 / MKL_NUM_THREADS=1 / OPENBLAS_NUM_THREADS=1 /
+          # NUMEXPR_NUM_THREADS=1 — cap BLAS-via-OMP threads to 1 *per
+          # process*, not per Batch host. Required because:
+          #      • src/shared/pipeline.py:_tune_ridge_alphas_cv runs alphas
+          #        through joblib.Parallel(n_jobs=-1, prefer="threads") — 4
+          #        threads on a 4-vCPU box.
+          #      • Each sklearn Ridge solve delegates the normal-equation
+          #        solve to BLAS, which defaults to OMP_NUM_THREADS=nproc=4.
+          #      • 4 joblib threads × 4 BLAS threads each + main GPU thread
+          #        (historically + 3 DataLoader worker subprocesses, now 0 under
+          #        PR #309's GPU-resident batcher) = ~17 thread slots on 4 cores.
+          #        The CPU branch hangs in OpenBLAS under that oversubscription
+          #        on Linux.
+          #    PR #293 (BF16 autocast) masked this by hanging the GPU branch
+          #    first, so CPU branch had the cores to itself. PR #301 fixed the
+          #    BF16 hang → CPU and GPU branches now actually overlap, exposing
+          #    the BLAS oversubscription as a ridge_tune wedge that wasted ~25
+          #    min/Batch run before this fix. Single-threaded BLAS + 4 joblib
+          #    threads = exact 4-core fan-out, no overcommit. Verified on T4
+          #    in a single DST job with these caps: ridge_tune=6.1s,
+          #    attn_nn_train=87.8s (better than PR #293's 110s target),
+          #    total=225s. With no caps DST hung indefinitely in ridge_tune.
+          jq --arg image "$IMAGE_URI" \
+             --argjson retry "$RETRY_STRATEGY" \
+             --argjson timeout "$TIMEOUT" '
+            .jobDefinitions[0] as $d |
+            {
+              jobDefinitionName: $d.jobDefinitionName,
+              type: $d.type,
+              containerProperties: (
+                $d.containerProperties
+                | .image = $image
+                | .environment = (
+                    ((.environment // []) | map(select(
+                      # Strip-only (no re-append): the dead NN_DATALOADER_NUM_WORKERS
+                      # no-op is currently baked into the live job def, so keep
+                      # filtering it out of the inherited env on every re-register
+                      # to actually purge it from the rendered definition.
+                      .name != "NN_DATALOADER_NUM_WORKERS"
+                      and .name != "OMP_NUM_THREADS"
+                      and .name != "MKL_NUM_THREADS"
+                      and .name != "OPENBLAS_NUM_THREADS"
+                      and .name != "NUMEXPR_NUM_THREADS"
+                    )))
+                    + [
+                        {name: "OMP_NUM_THREADS", value: "1"},
+                        {name: "MKL_NUM_THREADS", value: "1"},
+                        {name: "OPENBLAS_NUM_THREADS", value: "1"},
+                        {name: "NUMEXPR_NUM_THREADS", value: "1"}
+                      ]
+                  )
+              ),
+              retryStrategy: $retry,
+              timeout: $timeout,
+              platformCapabilities: ($d.platformCapabilities // []),
+              propagateTags: ($d.propagateTags // false),
+              tags: ($d.tags // {})
+            } | with_entries(select(.value != null and .value != "" and .value != []))
+          ' current.json > new.json
+
+          REVISION=$(aws batch register-job-definition \
+            --cli-input-json file://new.json \
+            --region "$AWS_REGION" \
+            --query 'revision' \
+            --output text)
+          echo "Registered new revision of $JOB_DEFINITION: revision $REVISION"
+
+          # Stash the revision number under a SHA-keyed S3 path so the
+          # downstream train-batch workflow can pin its submissions to this
+          # specific revision (FF_JOB_DEFINITION_REVISION in src/batch/launch.py).
+          # Without this, AWS Batch resolves bare job-definition names to the
+          # newest active revision at submit time, so two parallel image-builds
+          # registering revisions in the same window can cause one workflow run
+          # to silently train the other's image.
+          echo -n "$REVISION" > "$RUNNER_TEMP/revision.txt"
+          aws s3 cp "$RUNNER_TEMP/revision.txt" \
+            "s3://${S3_BUCKET}/job-def-revisions/${GITHUB_SHA}.txt" \
+            --region "$AWS_REGION" \
+            --no-cli-pager
+          echo "Stashed revision $REVISION at s3://${S3_BUCKET}/job-def-revisions/${GITHUB_SHA}.txt"
+
+          aws batch describe-job-definitions \
+            --job-definition-name "$JOB_DEFINITION_CPU" \
+            --status ACTIVE \
+            --max-results 1 \
+            --region "$AWS_REGION" > current-cpu.json
+
+          jq --arg image "$CPU_IMAGE_URI" \
+             --argjson retry "$RETRY_STRATEGY" \
+             --argjson timeout "$TIMEOUT" '
+            .jobDefinitions[0] as $d |
+            {
+              jobDefinitionName: $d.jobDefinitionName,
+              type: $d.type,
+              containerProperties: (
+                $d.containerProperties
+                | .image = $image
+                | .vcpus = 4
+                | .memory = 7500
+                | del(.resourceRequirements)
+                | .environment = (
+                    ((.environment // []) | map(select(
+                      .name != "REQUIRE_GPU"
+                      and .name != "FF_DEVICE"
+                      and .name != "FF_CPU_BRANCH_CORES"
+                      and .name != "LGBM_N_JOBS"
+                      and .name != "LOKY_MAX_CPU_COUNT"
+                      and .name != "OMP_NUM_THREADS"
+                      and .name != "MKL_NUM_THREADS"
+                      and .name != "OPENBLAS_NUM_THREADS"
+                      and .name != "NUMEXPR_NUM_THREADS"
+                    )))
+                    + [
+                        {name: "REQUIRE_GPU", value: "0"},
+                        {name: "FF_DEVICE", value: "cpu"},
+                        {name: "FF_CPU_BRANCH_CORES", value: "4"},
+                        {name: "LGBM_N_JOBS", value: "1"},
+                        {name: "LOKY_MAX_CPU_COUNT", value: "4"},
+                        {name: "OMP_NUM_THREADS", value: "1"},
+                        {name: "MKL_NUM_THREADS", value: "1"},
+                        {name: "OPENBLAS_NUM_THREADS", value: "1"},
+                        {name: "NUMEXPR_NUM_THREADS", value: "1"}
+                      ]
+                  )
+              ),
+              retryStrategy: $retry,
+              timeout: $timeout,
+              platformCapabilities: ($d.platformCapabilities // []),
+              propagateTags: ($d.propagateTags // false),
+              tags: ($d.tags // {})
+            } | with_entries(select(.value != null and .value != "" and .value != []))
+          ' current-cpu.json > new-cpu.json
+
+          CPU_REVISION=$(aws batch register-job-definition \
+            --cli-input-json file://new-cpu.json \
+            --region "$AWS_REGION" \
+            --query 'revision' \
+            --output text)
+          echo "Registered new revision of $JOB_DEFINITION_CPU: revision $CPU_REVISION"
+
+          echo -n "$CPU_REVISION" > "$RUNNER_TEMP/revision-cpu.txt"
+          aws s3 cp "$RUNNER_TEMP/revision-cpu.txt" \
+            "s3://${S3_BUCKET}/job-def-revisions/cpu/${GITHUB_SHA}.txt" \
+            --region "$AWS_REGION" \
+            --no-cli-pager
+          echo "Stashed CPU revision $CPU_REVISION at s3://${S3_BUCKET}/job-def-revisions/cpu/${GITHUB_SHA}.txt"

@@ -17,7 +17,14 @@
 # leave unset to pull from Docker Hub directly. nvidia/cuda is an org image, so
 # it routes through the cache exactly like pytorch/pytorch did.
 ARG PULL_THROUGH_PREFIX=
-FROM --platform=linux/amd64 ${PULL_THROUGH_PREFIX}nvidia/cuda:13.2.1-base-ubuntu24.04
+ARG TRAIN_DEVICE=gpu
+FROM --platform=linux/amd64 ${PULL_THROUGH_PREFIX}nvidia/cuda:13.2.1-base-ubuntu24.04 AS gpu
+FROM --platform=linux/amd64 ${PULL_THROUGH_PREFIX}library/ubuntu:24.04 AS cpu
+
+# BuildKit skips the unselected base. Both variants retain the exact same
+# Python minor, system libraries, source marker and Batch entrypoint.
+FROM ${TRAIN_DEVICE} AS train
+ARG TRAIN_DEVICE
 
 # g++ supports Inductor's CPU probe and libgomp supplies OpenMP for
 # LightGBM and scikit-learn. Keep CA certificates for uv and S3.
@@ -42,24 +49,24 @@ WORKDIR /opt/ml/code
 # cache mount lives on a different overlay, so hardlinking falls back to copy —
 # explicit copy mode skips the failed probe and silences the CI warning.
 ENV UV_LINK_MODE=copy
-# requirements.txt carries the cu132 torch wheel via an --extra-index-url
-# (mirrors requirements-gpu.txt). unsafe-best-match lets uv resolve torch +
-# its nvidia-*-cu13 deps from the pytorch index while everything else resolves
-# from PyPI (matches train-batch.yml's UV_INDEX_STRATEGY).
+# Explicit +cpu and +cu132 pins keep PyPI from silently selecting a
+# CUDA-enabled wheel on an x86 CPU worker.
 ENV UV_INDEX_STRATEGY=unsafe-best-match
 
-# Single uv-install layer: any requirements.txt change invalidates exactly one
-# cached layer. The cache mount on /root/.cache/uv persists wheel downloads
-# across builds (CI mirrors this via actions/cache — see batch-image.yml).
-COPY src/batch/requirements.txt .
+# Install the large, infrequently changed torch stack in its own cached
+# layer. Local BuildKit cache mounts aren't exported by Actions layer caches.
+COPY src/batch/requirements-torch-${TRAIN_DEVICE}.txt requirements-torch.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python /opt/venv/bin/python -r requirements.txt
+    uv pip install --python /opt/venv/bin/python -r requirements-torch.txt
+COPY src/batch/requirements-common.txt .
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python -r requirements-common.txt
 
 # Fail the build (on the CPU CI runner) if the install is incoherent, instead of
 # discovering it on the first GPU Batch job. torch imports fine CPU-side, so this
 # catches unresolved deps / missing system libs (e.g. libgomp). GPU/CUDA-lib
 # loading is validated by the post-build Batch smoke run (docs/batch_design.md).
-RUN python -c "import torch, lightgbm, sklearn, scipy, pandas, numpy, pyarrow; print('import smoke OK; torch', torch.__version__)"
+RUN python -c "import os, torch, lightgbm, sklearn, scipy, pandas, numpy, pyarrow; assert (torch.version.cuda is None) == (os.environ['TRAIN_DEVICE'] == 'cpu'), torch.__version__; print('import smoke OK; torch', torch.__version__)"
 
 # All Python source lives under src/. .dockerignore handles coarse exclusions
 # (Flask UI, scratch scripts, tests); src/ is the only Python copy needed.

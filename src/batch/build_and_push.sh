@@ -17,7 +17,9 @@
 #
 # Env overrides (all optional):
 #   AWS_REGION             default us-east-1
-#   ECR_REPO               default ff-training
+#   TRAIN_DEVICE           gpu (default) or cpu
+#   ECR_REPO               GPU repository, default ff-training
+#   ECR_REPO_CPU           CPU repository, default ff-training-cpu
 #   IMAGE_TAG              default the full built Git SHA
 #   USE_PULL_THROUGH       1 (default) to use <acct>.dkr.ecr/dockerhub/ base, 0 to hit Docker Hub directly
 #   PULL_THROUGH_PREFIX    override the prefix string entirely
@@ -33,6 +35,19 @@ fi
 
 AWS_REGION="${AWS_REGION:-us-east-1}"
 ECR_REPO="${ECR_REPO:-ff-training}"
+TRAIN_DEVICE="${TRAIN_DEVICE:-gpu}"
+case "$TRAIN_DEVICE" in
+  gpu) ;;
+  cpu)
+    ECR_REPO_CPU="${ECR_REPO_CPU:-ff-training-cpu}"
+    if [[ "$ECR_REPO_CPU" == "$ECR_REPO" ]]; then
+      echo "ERROR: use distinct CPU and GPU repositories for the same source tag" >&2
+      exit 1
+    fi
+    ECR_REPO="$ECR_REPO_CPU"
+    ;;
+  *) echo "ERROR: TRAIN_DEVICE must be gpu or cpu" >&2; exit 1 ;;
+esac
 IMAGE_TAG="${IMAGE_TAG:-$TRAIN_GIT_SHA}"
 USE_PULL_THROUGH="${USE_PULL_THROUGH:-1}"
 
@@ -58,6 +73,7 @@ echo "==> docker build"
 docker build \
   --platform linux/amd64 \
   --build-arg PULL_THROUGH_PREFIX="$PULL_THROUGH_PREFIX" \
+  --build-arg TRAIN_DEVICE="$TRAIN_DEVICE" \
   --build-arg TRAIN_GIT_SHA="$TRAIN_GIT_SHA" \
   -f src/batch/Dockerfile.train \
   -t "$IMAGE_URI" \

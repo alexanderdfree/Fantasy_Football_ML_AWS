@@ -12,7 +12,8 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize("dirty", [False, True])
-def test_local_build_stamps_full_source_sha_before_aws_calls(tmp_path, dirty):
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_local_build_stamps_full_source_sha_before_aws_calls(tmp_path, dirty, device):
     repo = tmp_path / "repo"
     source = repo / "src/batch"
     source.mkdir(parents=True)
@@ -49,6 +50,9 @@ def test_local_build_stamps_full_source_sha_before_aws_calls(tmp_path, dirty):
         os.environ,
         PATH=f"{bin_path}:{os.environ['PATH']}",
         BUILD_LOG=str(log),
+        TRAIN_DEVICE=device,
+        ECR_REPO="ff-training",
+        ECR_REPO_CPU="ff-training-cpu",
         TRAIN_GIT_SHA="not-the-source",
         IMAGE_TAG="preview",
     )
@@ -64,5 +68,7 @@ def test_local_build_stamps_full_source_sha_before_aws_calls(tmp_path, dirty):
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         build = next(call for call in calls if call[0] == "build")
         assert f"TRAIN_GIT_SHA={sha}" in build
-        assert any(arg.endswith(":preview") for arg in build)
+        assert f"TRAIN_DEVICE={device}" in build
+        repo = "ff-training-cpu" if device == "cpu" else "ff-training"
+        assert any(arg.endswith(f"/{repo}:preview") for arg in build)
         assert "not-the-source" not in str(calls)

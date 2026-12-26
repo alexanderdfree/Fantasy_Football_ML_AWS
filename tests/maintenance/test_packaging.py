@@ -20,6 +20,22 @@ def template():
     return yaml.safe_load((ROOT / "infra/maintenance/template.yaml").read_text())
 
 
+def test_maintenance_image_keeps_cpu_runtime_without_development_tools():
+    manifest = "requirements-maintenance.txt"
+    dockerfile = (ROOT / "infra/maintenance/Dockerfile").read_text()
+    ignore = (ROOT / "infra/maintenance/Dockerfile.dockerignore").read_text().splitlines()
+    assert f"COPY requirements.txt {manifest}" in dockerfile
+    assert f"-r {manifest}" in dockerfile and f"!{manifest}" in ignore
+    assert "requirements-dev.txt" not in dockerfile
+    requirements = (ROOT / manifest).read_text().splitlines()
+    dev = (ROOT / "requirements-dev.txt").read_text().splitlines()
+    assert "-r requirements.txt" in requirements
+    assert [line for line in requirements if line.startswith(("torch==", "--extra-index-url"))] == [
+        line for line in dev if line.startswith(("torch==", "--extra-index-url"))
+    ]
+    assert not any(line.startswith(("pytest", "ruff", "optuna")) for line in requirements)
+
+
 def test_two_small_workflows_wait_for_workers_and_verify_publication():
     resources = template()["Resources"]
     machines = [r for r in resources.values() if r["Type"] == "AWS::StepFunctions::StateMachine"]

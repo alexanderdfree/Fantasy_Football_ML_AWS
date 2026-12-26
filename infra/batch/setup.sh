@@ -8,7 +8,9 @@
 #     GPU Spot hosts: two concurrent six-position fan-outs plus tune-fleet
 #     headroom). Script refuses to proceed otherwise.
 #   - Export S3_BUCKET naming the existing training bucket.
-#   - ECR repo ff-training exists (created by batch-image.yml's first run).
+#   - ECR repo ff-training exists.
+#   - BATCH_CPU_IMAGE_ACTIVE=true optionally provisions ff-training-cpu.
+#     The GitHub variable of the same name controls subsequent CI activation.
 #
 # Run from the repo root:  bash infra/batch/setup.sh
 
@@ -27,6 +29,10 @@ INSTANCE_PROFILE="ecsInstanceRole"
 TASK_EXEC_ROLE="ecsTaskExecutionRole"
 SG_NAME="ff-batch-sg"
 ECR_REPO="ff-training"
+CPU_ECR_REPO="$ECR_REPO"
+if [[ "${BATCH_CPU_IMAGE_ACTIVE:-false}" == true ]]; then
+  CPU_ECR_REPO="ff-training-cpu"
+fi
 LOG_GROUP="/aws/batch/job"
 # "All G and VT Spot Instance Requests" — service quota code.
 SPOT_QUOTA_CODE="L-3819A6DF"
@@ -168,6 +174,19 @@ if [ "$CPU_QUOTA_INT" -lt "$CPU_MAX_VCPUS" ]; then
   exit 1
 fi
 log "Standard Spot quota OK: $CPU_QUOTA vCPUs"
+
+# Keep the two full-SHA tags in distinct repositories. Never reinterpret
+# missing permissions or network failures as a missing CPU repository.
+if [[ "$CPU_ECR_REPO" != "$ECR_REPO" ]]; then
+  if ! response=$(aws ecr describe-repositories --repository-names "$CPU_ECR_REPO" \
+      --region "$REGION" 2>&1); then
+    if [[ "$response" != *RepositoryNotFoundException* ]]; then
+      printf '%s\n' "$response" >&2
+      exit 1
+    fi
+    aws ecr create-repository --repository-name "$CPU_ECR_REPO" --region "$REGION"
+  fi
+fi
 
 # --- 3. BatchTrainingRole (container/job role) --------------------------
 if ! aws iam get-role --role-name "$JOB_ROLE" >/dev/null 2>&1; then
@@ -478,8 +497,10 @@ ensure_job_queue "$CPU_JOB_QUEUE" "$CPU_COMPUTE_ENV"
 for family in gpu cpu; do
   if [ "$family" = gpu ]; then
     name=$JOB_DEF
+    repo=$ECR_REPO
   else
     name=$CPU_JOB_DEF
+    repo=$CPU_ECR_REPO
   fi
   active=$(aws batch describe-job-definitions --job-definition-name "$name" \
     --status ACTIVE --max-results 1 --region "$REGION" \
@@ -490,7 +511,7 @@ for family in gpu cpu; do
   fi
   log "Registering Job Definition $name rev 1..."
   definition=$(python3 "$renderer" "$family" \
-    "$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/$ECR_REPO:latest" --seed "$name" \
+    "$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/$repo:latest" --seed "$name" \
     "arn:aws:iam::$ACCOUNT_ID:role/$JOB_ROLE" "arn:aws:iam::$ACCOUNT_ID:role/$TASK_EXEC_ROLE" \
     "$LOG_GROUP" "$REGION")
   aws batch register-job-definition --cli-input-json "$definition" --region "$REGION"

@@ -31,9 +31,16 @@ def render_manifests(project: dict) -> dict[str, str]:
     rows = {
         "requirements.txt": runtime,
         "requirements-serving.txt": group("serving"),
+        "requirements-maintenance.txt": ["-r requirements.txt", *cpu],
         "requirements-dev.txt": ["-r requirements.txt", *cpu, *tools],
         "requirements-gpu.txt": ["-r requirements.txt", *cuda, *tools],
+        # Preserve the complete GPU manifest for existing operators and AMI
+        # provenance. The two AMD64 image builds install torch first so an
+        # unrelated dependency bump cannot invalidate the large wheel layer.
         "src/batch/requirements.txt": [*cuda, *group("batch")],
+        "src/batch/requirements-common.txt": group("batch"),
+        "src/batch/requirements-torch-gpu.txt": cuda,
+        "src/batch/requirements-torch-cpu.txt": [cpu[0], f"{cpu[1]}+cpu"],
     }
     return {name: header + "\n".join(lines) + "\n" for name, lines in rows.items()}
 

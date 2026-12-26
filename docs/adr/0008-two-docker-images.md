@@ -9,10 +9,11 @@
   `FF_ALLOW_RUNTIME_INFERENCE=0` makes workers serve verified predictions
   built outside ECS. The build runs an [artifact-backed API probe](../../scripts/check-serving-runtime.py)
   that also checks for unwanted ML dependencies.
-- The [training image](../../src/batch/Dockerfile.train) serves Batch and the
-  EC2 rollback host. It installs the [GPU requirements](../../src/batch/requirements.txt)
-  in a Python 3.15 environment on a CUDA base, records the full source SHA and runs `src.batch.train`.
-  Batch and EC2 select specific image revisions for each run.
+- The [training Dockerfile](../../src/batch/Dockerfile.train) serves Batch and the
+  EC2 rollback host with Python 3.15. GPU workers use the CUDA base. An optional CPU build uses
+  Ubuntu and the CPU PyTorch wheel for the CPU and merge branches. Both variants
+  record the full source SHA and run `src.batch.train`. Batch pins a definition
+  for each role. EC2 retains the GPU image.
 
 **Context.** Fitting and offline prediction need numerical libraries,
 model loaders and provider adapters. HTTP requests only need published data.
@@ -45,6 +46,10 @@ locally using the exact training image.
   uv 0.14.0. The CUDA base ships an older system Python, so uv installs
   CPython and its headers under `/opt/python` and creates the training
   environment at `/opt/venv`. Serving still excludes the ML dependencies.
+
+- **2026-12-26** — Separate PyTorch and common dependency layers. Keep the
+  [CPU variant](../../infra/batch/RESOURCES.md) opt-in and gate registration on
+  all enabled builds. Image repositories differ by role, source SHA must match.
 
 - **2026-09-10** — Align serving, local CPU/GPU, and Batch on Torch 2.14.0;
   retain CUDA 13.0 for GPU wheels and update both images to uv 0.12.12.
