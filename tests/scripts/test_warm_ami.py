@@ -197,6 +197,120 @@ def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
     assert "--checkpoint-prefix" in (ROOT / ".github/workflows/warm-ami.yml").read_text()
 
 
+def test_workflow_uses_the_configured_bucket_for_inputs_and_evidence(tmp_path):
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/warm-ami.yml").read_text())
+    job = workflow["jobs"]["warm-ami"]
+    assert job["env"]["S3_BUCKET"] == "${{ secrets.S3_BUCKET }}"
+    steps = {step["name"]: step["run"] for step in job["steps"] if "run" in step}
+    assert '--bucket "$S3_BUCKET"' in steps["Execute selected operation"]
+    assert "s3://$S3_BUCKET/$CONTROL_PREFIX/" in steps["Preserve evidence"]
+    shell = (
+        'aws() { printf "%s" "$3"; }\n'
+        + steps["Require artifact bucket"]
+        + "\n"
+        + steps["Resolve operator inputs"]
+    )
+    key = "experiments/warm-ami/control/42-1/manifest.json"
+    for bucket, value, accepted in [
+        ("test-bucket", key, True),
+        ("test-bucket", f"s3://test-bucket/{key}", True),
+        ("test-bucket", f"s3://other/{key}", False),
+        ("test-bucket", "experiments/warm-ami/control/../manifest.json", False),
+        ("test-bucket", "other/manifest.json", False),
+        ("", key, False),
+        ("test-bucket/prefix", key, False),
+    ]:
+        result = subprocess.run(
+            ["bash", "-eu", "-c", shell],
+            env={
+                "S3_BUCKET": bucket,
+                "ACTION": "canary",
+                "INPUT_URI": value,
+                "RUNNER_TEMP": str(tmp_path),
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert (result.returncode == 0) == accepted
+        assert result.stdout == (f"s3://test-bucket/{key}" if accepted else "")
+
+
+@pytest.mark.parametrize(
+    "args", [["canary"], ["check", "--checkpoint-prefix", "experiments/warm-ami/test"]]
+)
+def test_remote_controller_requires_bucket_before_clients(tmp_path, monkeypatch, args):
+    from infra.batch import warm_ami
+
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr(warm_ami, "clients", lambda *_: pytest.fail("AWS access"))
+    source = tmp_path / "input.json"
+    source.write_text("{}")
+    with pytest.raises(SystemExit) as error:
+        warm_ami.main([*args, "--input", str(source), "--output", str(tmp_path / "out.json")])
+    assert error.value.code == 2
+    monkeypatch.setattr(warm_ami, "assess", lambda *_: {"passed": True})
+    assert warm_ami.main(["assess", "--input", str(source)]) == 0
+
+
+@pytest.mark.parametrize(
+    "override, expected", [(None, "operator-bucket"), ("cli-bucket", "cli-bucket")]
+)
+def test_canary_uses_one_bucket_for_source_worker_and_evidence(
+    tmp_path, monkeypatch, override, expected
+):
+    from infra.batch import warm_ami
+    from src.artifacts import source
+
+    monkeypatch.setenv("FF_S3_BUCKET", "operator-bucket")
+    monkeypatch.setenv("S3_BUCKET", "environment-bucket")
+    monkeypatch.setattr(warm_ami, "_UPLOAD_STATE", None)
+    store, batch, register = Mock(), Mock(), Mock()
+    batch.submit_job.return_value = {"jobId": "test-job"}
+    monkeypatch.setattr(warm_ami, "clients", lambda region: {"batch": batch, "s3": store})
+    monkeypatch.setattr(source, "register_source", register)
+    sha = "a" * 40
+
+    def canary(aws, bake, path, bucket, *_):
+        owned = {"name": "test-queue", "jobs": {}}
+        state = {
+            "id": "test-run",
+            "bucket": bucket,
+            "bake": bake,
+            "dataset_id": "b" * 64,
+            "resources": [owned],
+        }
+        binding = {"image_sha": sha, "gpu_definition": "test:1", "cpu_definition": ""}
+        warm_ami.submit(aws, state, path, owned, "RB", binding)
+        return 0
+
+    monkeypatch.setattr(warm_ami, "canary", canary)
+    input_path = tmp_path / "bake.json"
+    input_path.write_text(json.dumps({"source_sha": sha}))
+    argv = [
+        "canary",
+        "--input",
+        str(input_path),
+        "--output",
+        str(tmp_path / "out.json"),
+        "--checkpoint-prefix",
+        "experiments/warm-ami/control/test",
+    ]
+    if override:
+        argv.extend(["--bucket", override])
+    assert warm_ami.main(argv) == 0
+    prefix = "experiments/warm-ami/test-run/test-queue/models"
+    register.assert_called_once_with(store, expected, prefix, sha, str(ROOT))
+    request = batch.submit_job.call_args.kwargs
+    env = {item["name"]: item["value"] for item in request["containerOverrides"]["environment"]}
+    assert env["S3_BUCKET"] == expected and env["FF_MODEL_S3_PREFIX"] == prefix
+    assert {call.kwargs["Bucket"] for call in store.put_object.call_args_list} == {expected}
+    assert os.environ["FF_S3_BUCKET"] == "operator-bucket"
+    assert os.environ["S3_BUCKET"] == "environment-bucket"
+
+
 def test_cleanup_deletes_invalid_disabled_environment(tmp_path):
     from infra.batch.warm_ami import cleanup
 

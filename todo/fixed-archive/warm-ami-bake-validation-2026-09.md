@@ -14,7 +14,8 @@ parameters as JSON, use supported cleanup commands, and preserve layer/recipe
 evidence. Add temporary Spot canaries, separate pull-time measurements, numeric
 launch-template activation and recorded rollback with ownership-checked cleanup.
 Require matching host and receipt identity on every job, and reject direct
-AMI selection through provisioning.
+AMI selection through provisioning. Bind canary source registration, worker
+outputs and recovery checkpoints to the configured bucket for the entire run.
 
 **Lesson:** A successful image build is not evidence of a working fresh host or
 a cold-start improvement. Measure the actual image pull and execute all six

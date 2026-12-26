@@ -6,6 +6,10 @@ layers, removes registry credentials and builder registration state, then
 snapshots the stopped host. The builder is terminated on success or failure.
 A CPU builder is sufficient for pulling; GPU behavior is checked in the canary.
 
+Set `S3_BUCKET` to the artifact bucket name for canaries and checkpoint uploads.
+The CLI accepts `FF_S3_BUCKET` as a launcher override and `--bucket` takes
+precedence over both variables. Offline `assess` needs no bucket.
+
 ```sh
 FF_WARM_AMI_BUILDER_TYPE=m7a.large FF_WARM_AMI_MANIFEST=bake.json \
   bash infra/batch/build-warm-ami.sh ACCOUNT.dkr.ecr.us-east-1.amazonaws.com/ff-training:FULL_SHA
@@ -17,10 +21,12 @@ python infra/batch/warm_ami.py activate --input canary.json --output activation.
 python infra/batch/warm_ami.py rollback --input activation.json --output rollback.json
 ```
 
-`warm-ami.yml` provides these operations as a dispatch-only workflow. Each run
+`warm-ami.yml` reads the `S3_BUCKET` repository secret on manual dispatch. Each run
 keeps its evidence under `experiments/warm-ami/control/<workflow-run>-<attempt>/`
 and as a workflow artifact. Supply the preceding manifest, canary or activation
-JSON URI for the next operation. Canaries checkpoint their controller state to
+JSON key as `evidence_uri` for the next operation. A key keeps the bucket name
+out of the dispatch inputs. A full S3 URI in the configured bucket also works.
+Canaries checkpoint their controller state to
 S3 before creating or submitting work. A local operator can enable the same
 recovery journal with `--checkpoint-prefix experiments/warm-ami/control/<id>`.
 

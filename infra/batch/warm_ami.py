@@ -263,7 +263,7 @@ def job_definition(aws, bake, state, path):
     properties["environment"] = [
         item
         for item in properties.get("environment", [])
-        if not item["name"].startswith(("FF_", "S3_DATA_PREFIX"))
+        if not item["name"].startswith(("FF_", "S3_DATA_PREFIX")) and item["name"] != "S3_BUCKET"
     ]
     response = aws["batch"].register_job_definition(
         jobDefinitionName=state["id"],
@@ -298,10 +298,12 @@ def environment(values):
 
 
 def submit(aws, state, path, owned, position, binding):
+    from src.artifacts.source import register_source
     from src.batch import launch
 
     prefix = f"experiments/warm-ami/{state['id']}/{owned['name']}/models"
     values = {
+        "S3_BUCKET": state["bucket"],
         "FF_LEGACY_RUN_ID": owned["name"],
         "FF_TRAIN_GIT_SHA": state["bake"]["source_sha"],
         "FF_MODEL_S3_PREFIX": prefix,
@@ -312,6 +314,11 @@ def submit(aws, state, path, owned, position, binding):
 
     class Queue:
         def submit_job(self, **request):
+            # The canary owns both the queue and the receipt destination.
+            # Never inherit an operator's default training bucket here.
+            for item in request["containerOverrides"]["environment"]:
+                if item["name"] == "S3_BUCKET":
+                    item["value"] = state["bucket"]
             request.update(
                 jobQueue=owned["name"],
                 jobName=f"{owned['name']}-{position}",
@@ -323,13 +330,8 @@ def submit(aws, state, path, owned, position, binding):
     owned["jobs"][position] = {"job_name": f"{owned['name']}-{position}", "model_prefix": prefix}
     save(path, state)
     with environment(values):
-        previous_bucket = launch.S3_BUCKET
-        try:
-            launch.S3_BUCKET = state["bucket"]
-            launch.register_submission_source(aws["s3"])
-            _, job_id = launch.submit_job(position, seed=42, batch_client=Queue(), binding=binding)
-        finally:
-            launch.S3_BUCKET = previous_bucket
+        register_source(aws["s3"], state["bucket"], prefix, state["bake"]["source_sha"], str(ROOT))
+        _, job_id = launch.submit_job(position, seed=42, batch_client=Queue(), binding=binding)
     owned["jobs"][position]["job_id"] = job_id
     save(path, state)
 
@@ -845,7 +847,12 @@ def main(argv=None):
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--region", default="us-east-1")
-    parser.add_argument("--bucket", default="__S3_BUCKET__")
+    parser.add_argument(
+        "--bucket",
+        type=str.strip,
+        default=os.environ.get("FF_S3_BUCKET", "").strip() or os.environ.get("S3_BUCKET", ""),
+        help="Artifact bucket for canaries and checkpoints (defaults to FF_S3_BUCKET or S3_BUCKET)",
+    )
     parser.add_argument("--data-release", default="")
     parser.add_argument("--image-sha", default="")
     parser.add_argument("--timeout", type=int, default=1800)
@@ -866,7 +873,13 @@ def main(argv=None):
         parser.error("Choose a new --output path to preserve existing evidence")
     if args.timeout < 60:
         parser.error("--timeout must be at least 60 seconds")
-    aws = clients(args.region)
+    if args.action == "canary" or args.checkpoint_prefix:
+        if not args.bucket or "/" in args.bucket:
+            parser.error(
+                "Supply --bucket, FF_S3_BUCKET or S3_BUCKET without a URI scheme or prefix"
+            )
+        if value.get("bucket", args.bucket) != args.bucket:
+            parser.error("Controller evidence belongs to a different bucket")
     if args.checkpoint_prefix:
         if not args.checkpoint_prefix.startswith(
             "experiments/warm-ami/"
@@ -882,6 +895,7 @@ def main(argv=None):
             )
 
         _UPLOAD_STATE = upload
+    aws = clients(args.region)
     if args.action == "check":
         result = freshness(value, aws["ecr"], args.image_sha, ssm=aws["ssm"])
         print(json.dumps(result, indent=2))
