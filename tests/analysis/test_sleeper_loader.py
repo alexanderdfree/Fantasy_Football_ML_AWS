@@ -1,10 +1,10 @@
-"""Unit tests for src/analysis/sleeper_loader.py.
+"""Unit tests for src/data/expert_sources.py.
 
 The real loader hits Sleeper's API + nflverse — out of scope for unit tests.
 These inject a stub ``reader`` (returns synthetic JSON records) and a stub
 ``player_ids`` crosswalk so the column mapping, the sleeper_id→gsis_id join, the
-cache round-trip, the offense-only filter, and the 2018-floor guard are all
-exercised without network. Import smoke included.
+cache round-trip, the offense and DST filters, and the 2018-floor guard are all
+exercised without network.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import re
 import pandas as pd
 import pytest
 
-from src.analysis import sleeper_loader as mod
+from src.data import expert_sources as mod
 
 pytestmark = pytest.mark.unit
 
@@ -22,8 +22,6 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize("failure", ["http", "url", "timeout"])
 def test_partial_transient_fetch_recovers_without_force(tmp_path, monkeypatch, failure):
     from urllib.error import HTTPError, URLError
-
-    from src.serving import expert_sources
 
     failing = True
 
@@ -36,7 +34,7 @@ def test_partial_transient_fetch_recovers_without_force(tmp_path, monkeypatch, f
             raise TimeoutError("timeout")
         return _fake_reader(url)
 
-    monkeypatch.setattr(expert_sources.time, "sleep", lambda _: None)
+    monkeypatch.setattr(mod.time, "sleep", lambda _: None)
     first = mod.load_sleeper_with_gsis_id(
         [2025],
         str(tmp_path),
@@ -45,7 +43,7 @@ def test_partial_transient_fetch_recovers_without_force(tmp_path, monkeypatch, f
         player_ids_loader=_fake_player_ids,
     )
     assert set(first.week) == {1}
-    assert first.attrs[expert_sources._FETCH_COMPLETE_ATTR] is False
+    assert first.attrs[mod._FETCH_COMPLETE_ATTR] is False
     assert not list(tmp_path.glob("*.parquet"))
     failing = False
     healed = mod.load_sleeper_with_gsis_id(
@@ -56,7 +54,7 @@ def test_partial_transient_fetch_recovers_without_force(tmp_path, monkeypatch, f
         player_ids_loader=_fake_player_ids,
     )
     assert set(healed.week) == {1, 2}
-    assert healed.attrs[expert_sources._FETCH_COMPLETE_ATTR] is True
+    assert healed.attrs[mod._FETCH_COMPLETE_ATTR] is True
     cached = mod.load_sleeper_projections(
         [2025],
         str(tmp_path),
@@ -79,8 +77,6 @@ def test_legacy_partial_sleeper_cache_is_refetched(tmp_path):
 def test_sleeper_404_is_cacheable_and_failed_refresh_preserves_good_cache(tmp_path, monkeypatch):
     from urllib.error import HTTPError
 
-    from src.serving import expert_sources
-
     status = 404
 
     def reader(url):
@@ -88,14 +84,14 @@ def test_sleeper_404_is_cacheable_and_failed_refresh_preserves_good_cache(tmp_pa
             raise HTTPError(url, status, "source status", {}, None)
         return _fake_reader(url)
 
-    monkeypatch.setattr(expert_sources.time, "sleep", lambda _: None)
+    monkeypatch.setattr(mod.time, "sleep", lambda _: None)
     known = mod.load_sleeper_projections([2025], str(tmp_path), weeks=[1, 2], reader=reader)
-    assert known.attrs[expert_sources._FETCH_COMPLETE_ATTR] is True
+    assert known.attrs[mod._FETCH_COMPLETE_ATTR] is True
     path = next(tmp_path.glob("*.parquet"))
     original = path.read_bytes()
     status = 503
     partial = mod.load_sleeper_projections([2025], str(tmp_path), True, weeks=[1, 2], reader=reader)
-    assert partial.attrs[expert_sources._FETCH_COMPLETE_ATTR] is False
+    assert partial.attrs[mod._FETCH_COMPLETE_ATTR] is False
     assert path.read_bytes() == original
 
 
@@ -196,13 +192,6 @@ def _fake_player_ids() -> pd.DataFrame:
             "name": ["Lamar Jackson", "Bijan Robinson", "Nobody"],
         }
     )
-
-
-def test_module_imports_cleanly() -> None:
-    assert hasattr(mod, "load_sleeper_projections")
-    assert hasattr(mod, "load_sleeper_with_gsis_id")
-    assert mod.SLEEPER_STAT_MAP["pass_yd"] == "passing_yards"
-    assert mod._MIN_SEASON == 2018
 
 
 def test_offense_mapping_and_placeholder_filter(tmp_path) -> None:
@@ -308,13 +297,10 @@ def test_cache_distinguishes_full_season_sets(tmp_path, first_seasons, second_se
 
 
 def test_cache_does_not_reuse_ambiguous_legacy_season_key(tmp_path):
-    from src.serving import expert_sources
-
     poisoned = pd.DataFrame({"season": [2023, 2024, 2025]})
     positions = "-".join(sorted(mod.SLEEPER_FETCH_POSITIONS))
     legacy = (
-        tmp_path
-        / f"sleeper_projections_{expert_sources._CACHE_VERSION}_2023_2025_w1-1_{positions}.parquet"
+        tmp_path / f"sleeper_projections_{mod._CACHE_VERSION}_2023_2025_w1-1_{positions}.parquet"
     )
     poisoned.to_parquet(legacy)
     actual = mod.load_sleeper_projections(

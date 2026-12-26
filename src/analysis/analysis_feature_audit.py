@@ -1,11 +1,5 @@
 """Parameterized feature-collinearity audit for any position.
 
-K and RB already have bespoke, hypothesis-driven audits
-(``analysis_k_feature_audit.py`` / ``analysis_rb_feature_audit.py`` — left
-untouched). This is the *discovery* tool for the positions that lack one
-(QB, WR, TE, DST), but it works for all six so a single run produces a
-consistent cross-position comparison.
-
 For each requested position it materialises the training feature matrix the
 way the production pipeline does, then computes:
 
@@ -74,35 +68,21 @@ import matplotlib
 
 matplotlib.use("Agg")  # headless-safe; this script writes PNGs, no GUI needed
 
+import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from scipy.stats import spearmanr  # noqa: E402
 from sklearn.decomposition import PCA  # noqa: E402
+from sklearn.linear_model import LinearRegression  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.analysis._feature_stats import (
-    _classify_condition_number,
-    _clean_features,
-    _decide_drop,
-    _high_corr_pairs,
-    _present_numeric,
-    _print_top,
-    _print_vif,
-    _save_static_heatmap,
-    _spearman_matrix,
-    _vif,
-)
+from src.config import POSITIONS  # noqa: E402
 
 OUT_DIR = PROJECT_ROOT / "analysis_output"
-
-# How each position sources its training matrix. "split" positions live in the
-# shared player-level data/splits parquet; "dedicated" positions self-load.
-SPLIT_POSITIONS = {"QB", "RB", "WR", "TE"}
-DEDICATED_POSITIONS = {"DST", "K"}
-ALL_POSITIONS = sorted(SPLIT_POSITIONS | DEDICATED_POSITIONS)
 
 # Leak-free raw stat per position for the feature-signal sanity check and the
 # _decide_drop tie-break. Deliberately a raw stat, NOT fantasy_points (which is
@@ -126,9 +106,164 @@ DROP_VIF = 10.0
 PCA_VARIANCE_TARGET = 0.99
 
 
-# ───────────────────────── shared numeric helpers ──────────────────────────
-# (Ported verbatim from analysis_rb_feature_audit.py / analysis_k_feature_audit.py;
-#  those scripts keep their own copies — this is the canonical tested version.)
+def _clean_features(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    """Return a copy of ``df`` with NaN/±inf in the present ``cols`` filled to 0.0.
+
+    Mirrors the production catch-all at ``src/shared/feature_build.py:110``
+    (``build_position_features``: ``replace([inf,-inf], nan).fillna(0)``), the
+    last NaN-handling step every model's feature matrix passes through. Using
+    this instead of listwise ``dropna()`` keeps the audit on the SAME full,
+    imputed population the models actually train on — not the veteran-heavy
+    complete-case subset (rookies have NaN ``prior_season_*``; a player's early
+    games have NaN rolling stats). dropna() silently restricted the audit to a
+    minority of rows; production sees 100%. See PR #594.
+    """
+    out = df.copy()
+    present = [c for c in cols if c in out.columns]
+    if present:
+        out[present] = out[present].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    return out
+
+
+def _high_corr_pairs(corr: pd.DataFrame, threshold: float) -> list[tuple[str, str, float]]:
+    """Return upper-triangle (a, b, r) pairs with |r| >= threshold, sorted by |r| desc."""
+    arr = corr.to_numpy()
+    rows, cols = np.triu_indices_from(arr, k=1)
+    pairs = []
+    for i, j in zip(rows, cols, strict=True):
+        r = arr[i, j]
+        if np.isnan(r):
+            continue
+        if abs(r) >= threshold:
+            pairs.append((corr.index[i], corr.columns[j], float(r)))
+    pairs.sort(key=lambda x: abs(x[2]), reverse=True)
+    return pairs
+
+
+def _vif(df: pd.DataFrame, cols: list[str]) -> dict[str, float]:
+    """VIF_i = 1 / (1 - R^2_i) via sklearn LinearRegression.
+
+    Drops rows with any NaN in ``cols`` first; standardises columns so the R²
+    is scale-invariant (matches statsmodels' default behaviour).
+    """
+    sub = df[cols].dropna()
+    if len(sub) < 50 or len(cols) < 2:
+        return {c: float("nan") for c in cols}
+
+    scaler = StandardScaler()
+    X = scaler.fit_transform(sub.to_numpy(dtype=float))
+    out: dict[str, float] = {}
+    lr = LinearRegression(n_jobs=1)
+    for i, c in enumerate(cols):
+        y = X[:, i]
+        Xi = np.delete(X, i, axis=1)
+        lr.fit(Xi, y)
+        r2 = lr.score(Xi, y)
+        # Numerical floor: r2 can creep slightly above 1.0 with rank-deficient X.
+        r2 = min(r2, 1.0 - 1e-12)
+        out[c] = float(1.0 / (1.0 - r2))
+    return out
+
+
+def _spearman_matrix(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    sub = df[cols].dropna()
+    rho, _ = spearmanr(sub.to_numpy(dtype=float))
+    if np.isscalar(rho):  # only happens if n_cols == 2
+        rho = np.array([[1.0, rho], [rho, 1.0]])
+    return pd.DataFrame(rho, index=cols, columns=cols)
+
+
+def _classify_condition_number(cond: float) -> str:
+    if np.isnan(cond):
+        return "n/a"
+    if cond < 1e2:
+        return "well-conditioned"
+    if cond < 1e4:
+        return "moderate"
+    if cond < 1e6:
+        return "suspect"
+    return "multicollinear"
+
+
+def _save_static_heatmap(corr: pd.DataFrame, path: Path, pos: str) -> None:
+    """Save a Pearson-r heatmap of the static feature block.
+
+    Uses ``matplotlib.imshow`` directly rather than ``seaborn.heatmap`` so the
+    audit doesn't pull in ``seaborn`` (not pinned in requirements.txt).
+    """
+    if corr.empty:
+        return
+    n = len(corr)
+    fig, ax = plt.subplots(figsize=(max(8, 0.32 * n), max(7, 0.32 * n)))
+    im = ax.imshow(
+        corr.to_numpy(), cmap="RdBu_r", vmin=-1.0, vmax=1.0, aspect="equal", interpolation="nearest"
+    )
+    ax.set_xticks(range(n))
+    ax.set_yticks(range(n))
+    ax.set_xticklabels(corr.columns, rotation=70, ha="right", fontsize=7)
+    ax.set_yticklabels(corr.index, fontsize=7)
+    ax.set_title(f"{pos} attn_static_features correlation (training split)")
+    cbar = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+    cbar.set_label("Pearson r")
+    plt.tight_layout()
+    plt.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def _print_top(pairs: list[tuple[str, str, float]], k: int, label: str) -> None:
+    print(f"\n  Top {min(k, len(pairs))} pairs by |Pearson| ({label}):")
+    print(f"    {'a':<46s} {'b':<46s} {'r':>7s}")
+    for a, b, r in pairs[:k]:
+        print(f"    {a[:46]:<46s} {b[:46]:<46s} {r:>7.3f}")
+
+
+def _print_vif(vif: dict[str, float], k: int = 15) -> None:
+    items = sorted(vif.items(), key=lambda kv: kv[1], reverse=True)[:k]
+    print(f"\n  Top {len(items)} VIF on static block (>= 5 is a smell, >= 10 is bad):")
+    print(f"    {'feature':<48s} {'VIF':>10s}")
+    for name, v in items:
+        print(f"    {name[:48]:<48s} {v:>10.2f}")
+
+
+def _present_numeric(df: pd.DataFrame, cols: list[str]) -> list[str]:
+    """Filter to columns that are present, numeric, and have non-zero variance."""
+    out = []
+    for c in cols:
+        if c not in df.columns:
+            continue
+        if not pd.api.types.is_numeric_dtype(df[c]):
+            continue
+        # zero-variance cols make corr/VIF undefined and inflate the heatmap
+        if df[c].std(ddof=0) == 0 or df[c].nunique(dropna=True) <= 1:
+            continue
+        out.append(c)
+    return out
+
+
+def _decide_drop(
+    a: str, b: str, target_signal: dict[str, float], target_col: str | None
+) -> tuple[str, str, str]:
+    """Pick which side of a redundant pair to drop. Returns (drop, keep, reason).
+
+    Tie-break ladder (each step exits early once a decision is reached):
+      1. Higher |corr-with-target| wins (keep).
+      2. Prefer L3 over L5 rolling window.
+      3. Final fallback: drop the longer name (proxy for "more derived").
+    """
+    sa = abs(target_signal.get(a, float("nan")))
+    sb = abs(target_signal.get(b, float("nan")))
+    if not np.isnan(sa) and not np.isnan(sb) and abs(sa - sb) > 1e-6:
+        drop = a if sa < sb else b
+        return drop, (b if drop == a else a), f"lower |corr-with-{target_col}|"
+
+    a_l5 = "_L5" in a
+    b_l5 = "_L5" in b
+    if a_l5 != b_l5:
+        drop = a if a_l5 else b
+        return drop, (b if drop == a else a), "L5 rolling window (prefer fresher L3)"
+
+    drop = a if len(a) >= len(b) else b
+    return drop, (b if drop == a else a), "more derived / longer name"
 
 
 def _pca_conditioning(
@@ -196,12 +331,7 @@ def _drop_candidates(
     target_signal: dict[str, float],
     target_col: str | None,
 ) -> list[dict]:
-    """Discovery drop candidates: |r|>DROP_R AND a side VIF>DROP_VIF.
-
-    No pre-registered-pair gate (unlike the K/RB scripts) — we have no
-    hypotheses for the new positions, so any pair clearing both thresholds is
-    surfaced for a human to investigate.
-    """
+    """Flag static pairs above the correlation and VIF thresholds for investigation."""
     out = []
     for a, b, r in _high_corr_pairs(corr, threshold=DROP_R):
         va = vif.get(a, float("nan"))
@@ -239,9 +369,9 @@ def _resolve_position(pos: str, splits_dir: Path) -> dict:
     pca_components = cfg.ridge_pca_components
     signal_target = SIGNAL_TARGETS.get(pos)
 
-    if pos in SPLIT_POSITIONS:
-        data_mod = importlib.import_module(f"src.{pl}.data")
-        feat_mod = importlib.import_module(f"src.{pl}.features")
+    data_mod = importlib.import_module(f"src.{pl}.data")
+    feat_mod = importlib.import_module(f"src.{pl}.features")
+    if pos not in {"K", "DST"}:
         from src.shared.weather_features import merge_schedule_features
 
         train_path = splits_dir / "train.parquet"
@@ -259,29 +389,18 @@ def _resolve_position(pos: str, splits_dir: Path) -> dict:
         empty = df.iloc[:0].copy()
         df, _, _ = feat_mod.add_specific_features(df, empty.copy(), empty.copy())
         full_cols = feat_mod.get_feature_columns()
-    elif pos == "DST":
-        data_mod = importlib.import_module("src.dst.data")
-        feat_mod = importlib.import_module("src.dst.features")
-        tgt_mod = importlib.import_module("src.dst.targets")
-        from src.config import TRAIN_SEASONS
-
-        df = data_mod.build_data()
+    else:
+        tgt_mod = importlib.import_module(f"src.{pl}.targets")
+        df = data_mod.load_data() if pos == "K" else data_mod.build_data()
         df = tgt_mod.compute_targets(df)
-        feat_mod.compute_features(df)  # in-place, mirrors run_pipeline
-        df = df[df["season"].isin(TRAIN_SEASONS)].copy()
-        full_cols = list(cfg.all_features)
-    elif pos == "K":
-        data_mod = importlib.import_module("src.k.data")
-        feat_mod = importlib.import_module("src.k.features")
-        tgt_mod = importlib.import_module("src.k.targets")
+        feat_mod.compute_features(df)
+        if pos == "K":
+            df, _, _ = data_mod.season_split(df)
+        else:
+            from src.config import TRAIN_SEASONS
 
-        df = data_mod.load_data()
-        df = tgt_mod.compute_targets(df)
-        feat_mod.compute_features(df)  # in-place, mirrors run_pipeline
-        df, _, _ = data_mod.season_split(df)
+            df = df[df["season"].isin(TRAIN_SEASONS)].copy()
         full_cols = list(cfg.all_features)
-    else:  # unreachable given argparse choices, but explicit
-        raise ValueError(f"unknown position {pos!r}")
 
     return {
         "train_df": df,
@@ -447,6 +566,9 @@ def _audit_position(pos: str, splits_dir: Path, corr_threshold: float, top_n: in
         "feature_signal_pearson": target_signal,
         "drop_candidates_static": drop_candidates,
     }
+    # K's signal-floor check also measures redundancy across all kick features.
+    if pos == "K":
+        payload["vif_full"] = _vif(df_imp, full_present)
     out_json = OUT_DIR / f"{pos.lower()}_feature_audit.json"
     out_json.write_text(json.dumps(payload, indent=2, sort_keys=False))
     print(f"\n  wrote {out_json.relative_to(PROJECT_ROOT)}")
@@ -511,7 +633,7 @@ def main() -> int:
     parser.add_argument(
         "positions",
         nargs="+",
-        help=f"Positions to audit ({' '.join(ALL_POSITIONS)}).",
+        help=f"Positions to audit ({' '.join(POSITIONS)}).",
     )
     parser.add_argument(
         "--splits-dir",
@@ -534,9 +656,9 @@ def main() -> int:
     args = parser.parse_args()
 
     requested = [p.upper() for p in args.positions]
-    unknown = [p for p in requested if p not in ALL_POSITIONS]
+    unknown = [p for p in requested if p not in POSITIONS]
     if unknown:
-        parser.error(f"unknown position(s): {unknown}; choose from {ALL_POSITIONS}")
+        parser.error(f"unknown position(s): {unknown}; choose from {POSITIONS}")
 
     summary_rows: list[dict] = []
     for pos in requested:

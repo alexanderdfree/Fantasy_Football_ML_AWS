@@ -327,7 +327,7 @@ def validate_reconstruction(
 def warn_if_sync_noop() -> bool:
     """Warn loudly when an ``--sync`` will silently no-op (S3 bucket unconfigured).
 
-    ``src.shared.model_sync.sync_models_from_s3`` is opt-in via ``FF_MODEL_S3_BUCKET``
+    ``src.artifacts.model_sync.sync_models_from_s3`` is opt-in via ``FF_MODEL_S3_BUCKET``
     and skips with only a terse ``[model_sync]`` line when it's unset — so ``--sync``
     then scores whatever (often stale) on-disk artifacts exist instead of the served
     set. That is the same silent failure this module's loud-failure contract kills,
@@ -371,14 +371,14 @@ def _main(argv: list[str] | None = None) -> None:
 
     if args.sync:
         warn_if_sync_noop()
-        from src.shared.model_sync import sync_models_from_s3
+        from src.artifacts.model_sync import sync_models_from_s3
 
         print("Syncing latest model artifacts from S3 ...")
         sync_models_from_s3()
 
-    from src.analysis.cohort_analysis import _load_splits
+    from src.data.split import read_splits
 
-    train_df, val_df, test_df = _load_splits()
+    train_df, val_df, test_df = read_splits()
     for pos in (p.upper() for p in args.positions):
         # resolve_model_dir raises loudly when a position has NO artifacts; in a
         # multi-position sweep that should skip that position, not abort the rest

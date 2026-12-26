@@ -64,11 +64,11 @@ import pandas as pd
 warnings.filterwarnings("ignore", message=".*DataFrame is highly fragmented.*")
 
 from src.analysis.artifact_eval import build_test_df_from_artifacts
-from src.analysis.cohort_analysis import _load_splits
 from src.config import SCORING_PPR
+from src.data.split import read_splits
+from src.evaluation.metrics import compute_metrics
 from src.shared.aggregate_targets import POSITION_TARGET_MAP, predictions_to_fantasy_points
 from src.shared.error_analysis import compute_stratum_metrics
-from src.shared.evaluation import compute_metrics
 
 try:  # torch is a hard dep of artifact_eval; cap its threads too.
     import torch
@@ -123,7 +123,7 @@ def _model_loss_labels(
 
     The per-head loss *families* (Poisson-NLL / hurdle-NegBin / MSE) are the **NN's**
     ``head_losses`` — NN-only. LightGBM fits one regressor per target but all share a
-    single ``lgbm_objective`` (``regression`` = L2 here); Ridge is L2, ElasticNet L1+L2.
+    single ``lgbm_objective`` (``regression`` = L2 here); Ridge is L2.
     So the same target is optimized by very different objectives depending on the model,
     and the NN's family labels must NOT be pinned onto a LightGBM/Ridge decomposition.
     """
@@ -131,8 +131,6 @@ def _model_loss_labels(
         return {t: _LOSS_PRETTY.get(nn_families[t], nn_families[t]) for t in targets}
     if model == "ridge":
         return {t: "L2" for t in targets}
-    if model == "enet":
-        return {t: "L1+L2" for t in targets}
     if model == "lgbm":
         import importlib
 
@@ -456,8 +454,8 @@ def _with_experts(positions, train, val, test) -> None:
     try:
         from src.analysis.analysis_expert_comparison import _project_sleeper_to_ppr
         from src.analysis.analysis_nflcom_baseline import _project_nflcom_to_ppr
-        from src.analysis.sleeper_loader import load_sleeper_with_gsis_id
         from src.config import TEST_SEASONS
+        from src.data.expert_sources import load_sleeper_with_gsis_id
         from src.data.nflcom_loader import load_nflcom_with_gsis_id
 
         nflcom_full = load_nflcom_with_gsis_id(seasons=TEST_SEASONS)
@@ -563,7 +561,7 @@ def _main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     positions = [p.upper() for p in args.positions]
-    train, val, test = _load_splits()
+    train, val, test = read_splits()
 
     for pos in positions:
         if pos not in POSITION_TARGET_MAP:

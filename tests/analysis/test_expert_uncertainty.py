@@ -297,6 +297,17 @@ def test_pooled_sigma_excludes_lookahead_season():
     assert block["sigma"] > 2.0
 
 
+def test_partial_backfill_with_high_variance_and_degenerate_seasons():
+    # 40% copied is flagged despite the high residual variance, 30% is allowed.
+    # Errors of exactly 0.5 fall outside the near-exact matches.
+    errors = pd.Series(
+        [0.0] * 4 + [6.0, -6.0] * 3 + [0.0] * 3 + [0.5] + [6.0, -6.0] * 3 + [2.0, 2.0] + [3.0]
+    )
+    seasons = pd.Series([2022] * 10 + [2023] * 10 + [2024, 2024, 2025])
+    actual = pd.Series(10.0, index=errors.index)
+    assert mod.lookahead_seasons(actual, actual + errors, seasons) == {2022, 2024, 2025}
+
+
 def test_all_lookahead_returns_none():
     joined = pd.DataFrame(
         {

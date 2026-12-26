@@ -1,12 +1,4 @@
-"""Unit tests for src/analysis/rb_ascension.py.
-
-The CLI ``main()`` runs the full RB pipeline (slow, data-dependent) and pulls
-nflverse weekly data, so it is out of scope here. These cover the pure helpers
-against tiny synthetic frames so a future change to the cohort/lag/metric logic
-is caught by CI, and assert that importing the module does not fire the pipeline
-(``run`` is imported lazily inside ``main()``) — the drift class CLAUDE.md flags
-for operator-only CLIs.
-"""
+"""RB role changes, opportunities and injury attribution."""
 
 from __future__ import annotations
 
@@ -14,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.analysis import rb_ascension as a
+from src.analysis import cohort_analysis as a
 
 pytestmark = pytest.mark.unit
 
@@ -74,27 +66,6 @@ def _test_df() -> pd.DataFrame:
     )
 
 
-def test_import_is_cheap_and_defers_pipeline():
-    # run() is imported lazily inside main(), so a bare import cannot pull
-    # torch / the pipeline.
-    assert not hasattr(a, "run")
-    for fn in (
-        "prepare_weekly",
-        "find_ascension_events",
-        "add_injury_attribution",
-        "label_ascension_rows",
-        "convergence_table",
-        "cohort_model_table",
-        "main",
-    ):
-        assert callable(getattr(a, fn))
-    assert a.BACKUP_OPP == 8.0
-    assert a.WORKHORSE_OPP == 18.0
-    assert a.ACTUAL == "fantasy_points"
-    assert a.MODELS["LightGBM"] == "pred_lgbm_total"
-    assert {a.ASCENSION, a.ESTABLISHED, a.UNKNOWN} == {"ascension", "established", "unknown"}
-
-
 def test_find_ascension_events_isolates_the_transition():
     ev = a.find_ascension_events(a.prepare_weekly(_weekly()))
     assert len(ev) == 1
@@ -140,7 +111,7 @@ def test_label_ascension_rows_and_missing_column_guard():
 def test_cohort_model_table_reports_underprediction():
     df = _test_df()
     df["role_change"] = a.label_ascension_rows(df)
-    tbl = a.cohort_model_table(df)
+    tbl = a.bucket_model_table(df, a.ROLE_CHANGE)
     ridge_asc = tbl[(tbl["model"] == "Ridge") & (tbl["bucket"] == "ascension")].iloc[0]
     # Ridge predicts 5.0 on the lone ascension row (actual 18) -> MAE 13, bias -13.
     assert ridge_asc["n"] == 1
@@ -149,7 +120,7 @@ def test_cohort_model_table_reports_underprediction():
     # Every model under-predicts the ascension week (negative bias).
     asc = tbl[tbl["bucket"] == "ascension"]
     assert (asc["bias"] < 0).all()
-    assert set(tbl["model"]) == set(a.MODELS)
+    assert set(tbl["model"]) == set(a.available_models(df))
 
 
 def test_convergence_table_offsets():

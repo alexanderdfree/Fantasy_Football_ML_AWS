@@ -28,8 +28,8 @@ import shutil
 import subprocess
 
 from src.analysis.artifact_eval import _producer_model_dir
-from src.analysis.cohort_analysis import _load_splits
 from src.config import SPLITS_DIR
+from src.data.split import read_splits
 from src.shared.registry import INFERENCE_REGISTRY, accepts_dataframes, get_runner
 from src.shared.utils import seed_everything
 
@@ -38,7 +38,6 @@ _METRIC_KEYS = (
     "nn_metrics",
     "attn_nn_metrics",
     "lgbm_metrics",
-    "elasticnet_metrics",
 )
 
 
@@ -96,7 +95,7 @@ def regen(pos: str, seed: int = 42) -> None:
             f"(run from the repo root, not src/, so they differ)."
         )
 
-    train_df, val_df, test_df = _load_splits()
+    train_df, val_df, test_df = read_splits()
     seed_everything(seed)
     print(f"[regen] {pos}: training on current data/splits (producer path {producer}) ...")
     result = get_runner(pos)(train_df=train_df, val_df=val_df, test_df=test_df, seed=seed)

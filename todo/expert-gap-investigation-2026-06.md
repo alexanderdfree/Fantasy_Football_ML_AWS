@@ -123,6 +123,12 @@ current-week starter-news feed (#1134), not a derivable feature.
   doesn't). Ran for QB locally; post-regen QB validates OK (Δ0.018) and dcr1 bias is +0.32 (calibrated).
 
 ## Code shipped
+
+The completed recalibration and multi-season confirmation commands below
+belong to [the archived source tree](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/tree/e7be5987e097cc53171fa5aa22679435a88de813).
+They require the original local substrate and archived RotoWire parquet.
+The regular rolling-origin benchmark remains in `src.benchmarking.benchmark`.
+
 | file | what |
 |---|---|
 | `src/analysis/artifact_eval.py` | `validate_reconstruction()` Ridge-tell check + `--validate`/`--strict` CLI |

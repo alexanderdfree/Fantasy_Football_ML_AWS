@@ -9,8 +9,8 @@ import pytest
 from src.analysis import tier_expert_comparison, topn_expert_gap
 from src.analysis.analysis_expert_comparison import ExpertSource, _compare_one_position
 from src.analysis.comparison_frames import common_forecast_frames
-from src.serving.comparison import comparison_tables
-from src.serving.expert_sources import project_nflcom_to_fantasy
+from src.data.expert_sources import project_nflcom_to_fantasy
+from src.prediction.comparison import comparison_tables
 from src.shared.expert_eligibility import eligible_forecast_rows
 
 pytestmark = pytest.mark.unit
@@ -205,7 +205,7 @@ def test_offline_preprojected_totals_cannot_bypass_backfill_rule():
 
 def test_dst_expert_comparison_preserves_normal_forecasts_and_cache_rounding(app_module):
     from src.analysis.analysis_expert_comparison import _build_experts
-    from src.serving.core import _apply_expert_predictions
+    from src.prediction.historical import _apply_expert_predictions
     from src.shared.aggregate_targets import DST_TARGETS
 
     raw = pd.DataFrame({name: [0.0, 0.0] for name in DST_TARGETS})

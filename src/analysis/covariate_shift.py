@@ -191,13 +191,6 @@ def compute_feature_shift(
     return records
 
 
-def _load_split(path: Path) -> pd.DataFrame:
-    df = pd.read_parquet(path)
-    if "season_type" in df.columns:
-        df = df[df["season_type"] == "REG"].copy()
-    return df
-
-
 def shift_report_for_position(
     position: str,
     *,
@@ -210,6 +203,7 @@ def shift_report_for_position(
     compute targets -> ``build_position_features``) so the standardized values match what the
     NN's scaler sees. Requires ``data/splits/{train,val,test}.parquet``.
     """
+    from src.data.split import read_splits
     from src.shared.feature_build import build_position_features
     from src.shared.registry import get_config
 
@@ -217,9 +211,7 @@ def shift_report_for_position(
     allowlist = allowlist if allowlist is not None else DEFAULT_ALLOWLIST.get(position, set())
     cfg = get_config(position)
 
-    train_df = _load_split(splits_dir / "train.parquet")
-    val_df = _load_split(splits_dir / "val.parquet")
-    test_df = _load_split(splits_dir / "test.parquet")
+    train_df, val_df, test_df = read_splits(splits_dir)
 
     pos_train = cfg["filter_fn"](train_df)
     pos_val = cfg["filter_fn"](val_df)

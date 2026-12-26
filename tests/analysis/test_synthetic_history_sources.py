@@ -41,7 +41,7 @@ def fake_loaders(monkeypatch, tmp_path):
         calls.append(("prepare", position, len(train), len(val)))
         return prepared_dataset(position_rows(position), position)
 
-    monkeypatch.setattr(sources, "_read_split", read_split)
+    monkeypatch.setattr(sources, "read_split", read_split)
     monkeypatch.setattr(sources, "_prepare_position_data", prepare)
     return splits, calls
 

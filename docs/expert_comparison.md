@@ -230,7 +230,7 @@ that checkout's recipe and inputs.
 
 ### Second expert: Sleeper (RotoWire)
 
-[Sleeper projections](../src/analysis/sleeper_loader.py) come from one provider,
+[Sleeper projections](../src/data/expert_sources.py) come from one provider,
 RotoWire. Offensive rows use the nflverse `sleeper_id` to `gsis_id` crosswalk.
 DST rows use team IDs. K is excluded.
 

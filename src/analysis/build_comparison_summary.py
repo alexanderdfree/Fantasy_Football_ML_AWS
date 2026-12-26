@@ -45,14 +45,14 @@ from src.analysis.analysis_nflcom_baseline import (
     _json_default,
     _load_actuals,
 )
-from src.analysis.sleeper_loader import load_sleeper_with_gsis_id
 from src.config import TEST_SEASONS
 from src.data.espn_projections import ESPN_NOTE, load_espn_with_gsis_id
+from src.data.expert_sources import load_sleeper_with_gsis_id
 from src.data.nflcom_loader import load_nflcom_with_gsis_id
 from src.dst.data import build_data as build_dst_data
 from src.dst.targets import compute_targets as compute_dst_targets
+from src.evaluation.metrics import compute_metrics
 from src.shared.comparison_scoring import score_actual_components
-from src.shared.evaluation import compute_metrics
 
 EVAL_SEASONS_DEFAULT: tuple[int, ...] = tuple(TEST_SEASONS) if TEST_SEASONS else (2025,)
 POSITIONS: tuple[str, ...] = ("QB", "RB", "WR", "TE", "K", "DST")

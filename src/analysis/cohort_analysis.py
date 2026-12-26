@@ -1,10 +1,5 @@
 """Unified cohort/subgroup diagnostics for fantasy-football model errors.
 
-This is the consolidated home for read-only cohort analysis. It replaces the
-older one-off CLIs for RB ascension, late-week effects, RB sparse-history/LGBM
-disagreement, rookie metrics, and injury/return metrics while keeping their
-tested pure helpers available for compatibility wrappers.
-
 The rookie and injury-return cohorts are labels for error analysis only. They do
 not add model features and do not revisit the rejected draft-capital feature.
 Pipeline imports stay lazy so importing this module does not train models or
@@ -12,7 +7,7 @@ pull torch.
 
 Usage:
     python -m src.analysis.cohort_analysis
-    python -m src.analysis.cohort_analysis rookie --no-model
+    python -m src.analysis.cohort_analysis rookie
     python -m src.analysis.cohort_analysis ascension --positions RB --with-model-error
     python -m src.analysis.cohort_analysis sparse_history --positions RB --with-model-error --deep-dive
     python -m src.analysis.cohort_analysis scoring_tier --with-model-error --tier-topn 24 --deep-dive
@@ -23,7 +18,6 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,36 +30,21 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import POSITIONS, SCORING_PPR, SEASONS, SPLITS_DIR, TEST_SEASONS  # noqa: E402
+from src.data.split import read_splits
 from src.evaluation.metrics import (
-    ACTUAL as ACTUAL,
-)
-from src.evaluation.metrics import (
-    MODELS as MODELS,
-)
-from src.evaluation.metrics import (
-    available_models as available_models,
-)
-from src.evaluation.metrics import (
-    best_model as best_model,
-)
-from src.evaluation.metrics import (
-    bias_corrected_mae as bias_corrected_mae,
-)
-from src.evaluation.metrics import (
-    bucket_model_table as bucket_model_table,
-)
-from src.evaluation.metrics import compute_metrics
-from src.evaluation.metrics import (
-    per_model_metrics as per_model_metrics,
-)
-from src.evaluation.metrics import (
-    prediction_columns as _prediction_columns,
+    ACTUAL,
+    available_models,
+    best_model,
+    bias_corrected_mae,
+    bucket_model_table,
+    compute_metrics,
+    per_model_metrics,
+    prediction_columns,
 )
 from src.rb.data import compute_team_rb_totals  # noqa: E402
 from src.shared.error_analysis import compute_stratum_metrics  # noqa: E402
 from src.shared.feature_build import rolling_agg, safe_divide  # noqa: E402
 
-TRUE_COL = ACTUAL
 LGBM = "LightGBM"
 PEERS = ["Ridge", "NN", "Attention NN"]
 
@@ -87,7 +66,7 @@ EARLY, PENULT, FINAL = "early", "penult", "final"
 BUCKET_ORDER = [EARLY, PENULT, FINAL]
 DEFAULT_ESTABLISHED_GAMES = 8
 DEFAULT_TOP_K = 12
-SKILL_POSITIONS = ["QB", "RB", "WR", "TE"]
+SKILL_POSITIONS = ("QB", "RB", "WR", "TE")
 
 # Rookie constants.
 ROOKIE_EARLY = "rookie_early"
@@ -95,7 +74,6 @@ ROOKIE_REST = "rookie_rest"
 VETERAN = "veteran"
 ROOKIE_BUCKET = "rookie_bucket"
 EARLY_GAMES = 3
-DEFAULT_ROOKIE_POSITIONS = ["QB", "RB", "WR", "TE"]
 
 # Sparse-history / LGBM-disagreement constants.
 DISAGREEMENT_THRESHOLD = 4.0
@@ -106,9 +84,6 @@ RECENT_MAX_COL = "rolling_max_fantasy_points_L3"
 HISTORY_BUCKET = "history_bucket"
 
 # Injury-return constants.
-ANALYSIS_NAME = "cohort_analysis"
-HISTORY_DIR = os.path.join("benchmark_history", "analysis")
-DEFAULT_POSITIONS = ["QB", "RB", "WR", "TE", "K", "DST"]
 SMALL_N = 40
 RETURN_FLAG = "is_returning_from_absence"
 DAYS_REST = "days_rest"
@@ -123,14 +98,12 @@ TIER_ELITE = "elite_top_drafted"
 TIER_FIELD = "field"
 TIER_BUCKET = "tier_bucket"
 DEFAULT_TIER_TOPN = 24
-TIER_POSITIONS = ["QB", "RB", "WR", "TE"]
 
 # New consolidated cohorts.
 COMMITTEE = "committee"
 NON_COMMITTEE = "non_committee"
 TRADED = "midseason_trade"
 STABLE_TEAM = "stable_team"
-SUSPENSION_RETURN = "suspension_return"
 
 
 @dataclass(frozen=True)
@@ -150,9 +123,7 @@ class CohortSpec:
     description: str
     positions: tuple[str, ...]
     label_col: str
-    cohort_value: str
     label_fn: Callable[[pd.DataFrame, CohortContext], pd.Series]
-    feasible: bool = True
 
 
 SUBGROUP_SPECS: list[tuple[str, str, str | None, Callable[[pd.DataFrame], pd.Series]]] = [
@@ -196,11 +167,6 @@ def _flag(n: int) -> str:
     if n < SMALL_N:
         return f"  [small-n<{SMALL_N}: noisy, do not act on alone]"
     return ""
-
-
-# --------------------------------------------------------------------------- #
-# Shared model/error helpers
-# --------------------------------------------------------------------------- #
 
 
 # --------------------------------------------------------------------------- #
@@ -319,27 +285,6 @@ def convergence_table(
             }
         )
     return pd.DataFrame(rows)
-
-
-def ascension_cohort_model_table(
-    df: pd.DataFrame, models: dict[str, str] | None = None
-) -> pd.DataFrame:
-    """Historical ascension-only MAE/bias table, expected by compatibility tests."""
-    models = models or {n: c for n, c in MODELS.items() if c in df.columns}
-    out = []
-    for name, col in models.items():
-        metrics = compute_stratum_metrics(df, ACTUAL, col, ROLE_CHANGE)
-        for _, r in metrics.iterrows():
-            out.append(
-                {
-                    "model": name,
-                    "bucket": str(r[ROLE_CHANGE]),
-                    "n": int(r["n"]),
-                    "mae": r["mae"],
-                    "bias": r["bias"],
-                }
-            )
-    return pd.DataFrame(out)
 
 
 def _print_lag_gap(events: pd.DataFrame) -> None:
@@ -605,23 +550,16 @@ def label_rookie_rows(
     early_games: int = EARLY_GAMES,
 ) -> pd.Series:
     """Label rows ``rookie_early`` / ``rookie_rest`` / ``veteran``."""
-    needed = ["player_id", "season", "week"]
-    if any(c not in test_df.columns for c in needed) or min_season is None or len(min_season) == 0:
-        return pd.Series([UNKNOWN] * len(test_df), index=test_df.index, dtype=object)
-
+    game_idx = _prior_game_counts(test_df)
+    if game_idx is None or min_season is None or min_season.empty:
+        return pd.Series(UNKNOWN, index=test_df.index, dtype=object)
     debut = test_df["player_id"].map(min_season)
     is_rookie = (test_df["season"].eq(debut) & debut.notna()).to_numpy()
-
-    tmp = test_df[_GRP + ["week"]].copy()
-    tmp["_pos"] = np.arange(len(tmp))
-    tmp = tmp.sort_values(_GRP + ["week"])
-    tmp["_game_idx"] = tmp.groupby(_GRP).cumcount()
-    game_idx = tmp.sort_values("_pos")["_game_idx"].to_numpy()
 
     out = np.where(
         ~is_rookie,
         VETERAN,
-        np.where(game_idx < early_games, ROOKIE_EARLY, ROOKIE_REST),
+        np.where(game_idx.to_numpy() < early_games, ROOKIE_EARLY, ROOKIE_REST),
     )
     return pd.Series(out, index=test_df.index, dtype=object)
 
@@ -696,12 +634,8 @@ def _print_cohort_sizes(
     print("\n  (realized rookie FP should sit below veteran FP - rookies score less on average.)")
 
 
-def _print_rookie_model_error(
-    pos: str, test_df: pd.DataFrame, min_season: pd.Series, early_games: int
-) -> None:
+def _print_rookie_model_error(pos: str, df: pd.DataFrame) -> None:
     _hr(f"{pos}: PER-MODEL ERROR on rookie vs veteran (test set)")
-    df = test_df.copy()
-    df[ROOKIE_BUCKET] = label_rookie_rows(df, min_season, early_games)
     counts = df[ROOKIE_BUCKET].value_counts().to_dict()
     print(f"  cohort sizes: {counts}")
     if counts.get(ROOKIE_EARLY, 0) + counts.get(ROOKIE_REST, 0) == 0:
@@ -736,33 +670,6 @@ def _print_rookie_model_error(
 # --------------------------------------------------------------------------- #
 # Late-week helpers
 # --------------------------------------------------------------------------- #
-def _load_splits(splits_dir: str | Path = SPLITS_DIR) -> list[pd.DataFrame]:
-    """Load train/val/test split parquets, REG-only."""
-    frames = []
-    for name in ("train", "val", "test"):
-        path = Path(splits_dir) / f"{name}.parquet"
-        if not path.exists():
-            raise FileNotFoundError(f"missing split: {path}")
-        df = pd.read_parquet(path)
-        if "season_type" in df.columns:
-            df = df[df["season_type"] == "REG"].copy()
-        frames.append(df)
-    return frames
-
-
-def _load_split_subset(splits_dir: str | Path, which: tuple[str, ...]) -> pd.DataFrame:
-    frames = []
-    for name in which:
-        path = Path(splits_dir) / f"{name}.parquet"
-        if not path.exists():
-            raise FileNotFoundError(f"missing split: {path}")
-        df = pd.read_parquet(path)
-        if "season_type" in df.columns:
-            df = df[df["season_type"] == "REG"].copy()
-        frames.append(df)
-    return pd.concat(frames, ignore_index=True)
-
-
 def assign_final_week_buckets(df: pd.DataFrame) -> pd.DataFrame:
     """Add season-aware final-week bucket columns."""
     df = df.copy()
@@ -786,13 +693,13 @@ def _composition_table(df: pd.DataFrame, title: str) -> None:
     print(f"    {'pos':<5}{'bucket':<8}{'n':>7}{'mean':>9}{'median':>9}{'dMean':>9}{'dMean%':>8}")
     for pos in ["ALL", *_ordered_positions(df)]:
         sub = df if pos == "ALL" else df[df["position"] == pos]
-        early_mean = sub.loc[sub["week_bucket"] == EARLY, TRUE_COL].mean()
+        early_mean = sub.loc[sub["week_bucket"] == EARLY, ACTUAL].mean()
         for bucket in BUCKET_ORDER:
             cell = sub[sub["week_bucket"] == bucket]
             if cell.empty:
                 continue
-            mean = cell[TRUE_COL].mean()
-            median = cell[TRUE_COL].median()
+            mean = cell[ACTUAL].mean()
+            median = cell[ACTUAL].median()
             d = mean - early_mean
             dpct = 100.0 * d / early_mean if early_mean else float("nan")
             tag = "*" if bucket == FINAL else ""
@@ -811,14 +718,14 @@ def _player_relative_drop(df: pd.DataFrame, established_games: int) -> pd.DataFr
         early = g[g["week"] <= fw - 2]
         if early.empty:
             continue
-        base = early[TRUE_COL].mean()
+        base = early[ACTUAL].mean()
         pos = g["position"].iloc[0]
         fin = g[g["week"] == fw]
         if not fin.empty:
-            recs.append((pos, FINAL, fin[TRUE_COL].mean() - base))
+            recs.append((pos, FINAL, fin[ACTUAL].mean() - base))
         pen = g[g["week"] == fw - 1]
         if not pen.empty:
-            recs.append((pos, PENULT, pen[TRUE_COL].mean() - base))
+            recs.append((pos, PENULT, pen[ACTUAL].mean() - base))
     return pd.DataFrame(recs, columns=["position", "bucket", "drop"])
 
 
@@ -852,13 +759,13 @@ def _era_contrast_table(df: pd.DataFrame) -> None:
         cells = []
         for era in eras:
             e = sub[sub["era"] == era]
-            early = e.loc[e["week_bucket"] == EARLY, TRUE_COL].mean()
-            fin = e.loc[e["week_bucket"] == FINAL, TRUE_COL].mean()
+            early = e.loc[e["week_bucket"] == EARLY, ACTUAL].mean()
+            fin = e.loc[e["week_bucket"] == FINAL, ACTUAL].mean()
             cells.append(f"{(fin - early):>20.2f}" if not np.isnan(fin) else f"{'-':>20}")
         print(f"    {pos:<5}" + "".join(cells))
 
 
-def stage1_label_anomaly(splits_dir: str | Path, established_games: int) -> None:
+def stage1_label_anomaly(frames: list[pd.DataFrame], established_games: int) -> None:
     print("=" * 78)
     print("STAGE 1 - raw-label anomaly in the season's final weeks (no models)")
     print("  'final' = season-aware last week (17 for 2012-2020, 18 for 2021+).")
@@ -867,7 +774,7 @@ def stage1_label_anomaly(splits_dir: str | Path, established_games: int) -> None
     print("  DST absent) - K/DST get correct totals in model-error mode.")
     print("=" * 78)
 
-    all_df = assign_final_week_buckets(_load_split_subset(splits_dir, ("train", "val", "test")))
+    all_df = assign_final_week_buckets(pd.concat(frames, ignore_index=True))
     all_df = all_df[all_df["position"].isin(SKILL_POSITIONS)].copy()
     fw_by_season = all_df.groupby("season")["final_week"].first().to_dict()
     print("\n  Sanity - final (max) week by season:")
@@ -886,113 +793,14 @@ def stage1_label_anomaly(splits_dir: str | Path, established_games: int) -> None
     _player_relative_table(drops)
 
 
-def _week_bucket_eval(week: int) -> str:
-    if week <= 16:
-        return "wk1-16"
-    return "wk17" if week == 17 else "wk18"
-
-
-def _week_hit_spear(wdf: pd.DataFrame, pred_col: str, top_k: int) -> tuple[float, float] | None:
-    from scipy.stats import spearmanr
-
-    if len(wdf) < top_k:
-        return None
-    actual_top = set(wdf.nlargest(top_k, TRUE_COL)["player_id"])
-    pred_top = set(wdf.nlargest(top_k, pred_col)["player_id"])
-    hit = len(actual_top & pred_top) / top_k
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        corr, _ = spearmanr(wdf[pred_col], wdf[TRUE_COL])
-    return hit, corr
-
-
 def _avg_weekly_ranking(df: pd.DataFrame, pred_col: str, top_k: int) -> tuple[float, float]:
-    pairs = [hs for _w, wdf in df.groupby("week") if (hs := _week_hit_spear(wdf, pred_col, top_k))]
-    if not pairs:
+    """A cohort with no rankable weeks has no estimate of ranking quality."""
+    from src.shared.evaluation import compute_ranking_metrics
+
+    ranking = compute_ranking_metrics(df, pred_col, top_k=top_k)
+    if not ranking["weekly"]:
         return float("nan"), float("nan")
-    corrs = [c for _, c in pairs if not np.isnan(c)]
-    return (
-        float(np.mean([h for h, _ in pairs])),
-        float(np.mean(corrs)) if corrs else float("nan"),
-    )
-
-
-def _ranking_by_bucket(test_df: pd.DataFrame, pred_col: str, top_k: int) -> dict[str, dict]:
-    per: dict[str, list[tuple[float, float]]] = {}
-    for week, wdf in test_df.groupby("week"):
-        hs = _week_hit_spear(wdf, pred_col, top_k)
-        if hs is not None:
-            per.setdefault(_week_bucket_eval(int(week)), []).append(hs)
-    out = {}
-    for bucket, vals in per.items():
-        corrs = [c for _, c in vals if not np.isnan(c)]
-        out[bucket] = {
-            "hit": float(np.mean([h for h, _ in vals])),
-            "spear": float(np.mean(corrs)) if corrs else float("nan"),
-        }
-    return out
-
-
-def stage2_prediction_degradation(positions: list[str], top_k: int) -> None:
-    print("=" * 78)
-    print("STAGE 2 - does the final-week anomaly hurt PREDICTIONS? (production models)")
-    print("  Buckets: wk1-16 (baseline) | wk17 (championship) | wk18 (dead/rest)")
-    print("=" * 78)
-
-    buckets = ["wk1-16", "wk17", "wk18"]
-    for pos in positions:
-        print(f"\n### {pos}: running pipeline (trains models)...")
-        result = _run_position(pos, seed=42)
-        test_df = result["test_df"].copy()
-        if TRUE_COL not in test_df.columns:
-            print(f"  ! {pos}: no '{TRUE_COL}' in test_df; skipping.")
-            continue
-        test_df["wk_bucket"] = test_df["week"].map(_week_bucket_eval)
-        pred_cols = _prediction_columns(test_df)
-        if not pred_cols:
-            print(f"  ! {pos}: no prediction columns on test_df; skipping.")
-            continue
-
-        base_mask = test_df["wk_bucket"] == "wk1-16"
-        best = min(
-            pred_cols,
-            key=lambda n: compute_metrics(
-                test_df.loc[base_mask, TRUE_COL], test_df.loc[base_mask, pred_cols[n]]
-            )["mae"],
-        )
-
-        print(
-            f"  {'model':<14}{'bucket':<8}{'n':>6}{'MAE':>8}{'dMAE':>8}"
-            f"{'RMSE':>8}{'R2':>7}{'top' + str(top_k):>7}{'spear':>7}"
-        )
-        takeaways = {}
-        for name, col in pred_cols.items():
-            ranking = _ranking_by_bucket(test_df, col, top_k)
-            base_mae = compute_metrics(
-                test_df.loc[base_mask, TRUE_COL], test_df.loc[base_mask, col]
-            )["mae"]
-            star = " *" if name == best else ""
-            for bucket in buckets:
-                sub = test_df[test_df["wk_bucket"] == bucket]
-                if sub.empty:
-                    continue
-                m = compute_metrics(sub[TRUE_COL], sub[col])
-                rk = ranking.get(bucket, {"hit": float("nan"), "spear": float("nan")})
-                print(
-                    f"  {name + star:<14}{bucket:<8}{len(sub):>6}{m['mae']:>8.3f}"
-                    f"{(m['mae'] - base_mae):>8.3f}{m['rmse']:>8.3f}{m['r2']:>7.2f}"
-                    f"{rk['hit']:>7.2f}{rk['spear']:>7.2f}"
-                )
-                if name == best:
-                    takeaways[bucket] = (m["mae"] - base_mae, rk["hit"])
-
-        base_hit = takeaways.get("wk1-16", (0.0, float("nan")))[1]
-        d17 = takeaways.get("wk17", (float("nan"), float("nan")))
-        d18 = takeaways.get("wk18", (float("nan"), float("nan")))
-        print(
-            f"  -> best={best}: DeltaMAE wk17={d17[0]:+.3f} wk18={d18[0]:+.3f} | "
-            f"top{top_k} wk17={d17[1]:.2f} wk18={d18[1]:.2f} (base {base_hit:.2f})"
-        )
+    return ranking["season_avg_hit_rate"], ranking["season_avg_spearman"]
 
 
 def _drop_final_week(df: pd.DataFrame) -> pd.DataFrame:
@@ -1003,7 +811,6 @@ def _drop_final_week(df: pd.DataFrame) -> pd.DataFrame:
 def run_ablation(
     positions: list[str], splits_dir: str | Path, top_k: int, eval_max_week: int, seed: int = 42
 ) -> None:
-    from src.shared.pipeline import _read_split
     from src.shared.registry import get_runner
 
     print("=" * 78)
@@ -1013,9 +820,7 @@ def run_ablation(
     print("  Same seed. dMAE = CUT - KEEP: positive => cutting HURTS => keep the rows.")
     print("=" * 78)
 
-    train = _read_split(f"{splits_dir}/train.parquet")
-    val = _read_split(f"{splits_dir}/val.parquet")
-    test = _read_split(f"{splits_dir}/test.parquet")
+    train, val, test = read_splits(splits_dir)
     train_cut, val_cut = _drop_final_week(train), _drop_final_week(val)
     dropped = len(train) - len(train_cut)
     print(
@@ -1031,11 +836,11 @@ def run_ablation(
         res_cut = runner(train_cut, val_cut, test, seed=seed)
 
         tk, tc = res_keep["test_df"], res_cut["test_df"]
-        pred_cols = _prediction_columns(tk)
+        pred_cols = prediction_columns(tk)
         sub_k = tk[tk["week"] <= eval_max_week]
         sub_c = tc[tc["week"] <= eval_max_week]
         best = min(
-            pred_cols, key=lambda n: compute_metrics(sub_k[TRUE_COL], sub_k[pred_cols[n]])["mae"]
+            pred_cols, key=lambda n: compute_metrics(sub_k[ACTUAL], sub_k[pred_cols[n]])["mae"]
         )
         print(
             f"  eval weeks 1-{eval_max_week}: n_keep={len(sub_k)} n_cut={len(sub_c)} (should match)"
@@ -1044,14 +849,14 @@ def run_ablation(
             f"  {'model':<14}{'MAE_keep':>9}{'MAE_cut':>9}{'dMAE':>8}{'hit_keep':>9}{'hit_cut':>9}"
         )
         for name, col in pred_cols.items():
-            mk = compute_metrics(sub_k[TRUE_COL], sub_k[col])["mae"]
-            mc = compute_metrics(sub_c[TRUE_COL], sub_c[col])["mae"]
+            mk = compute_metrics(sub_k[ACTUAL], sub_k[col])["mae"]
+            mc = compute_metrics(sub_c[ACTUAL], sub_c[col])["mae"]
             hk = _avg_weekly_ranking(sub_k, col, top_k)[0]
             hc = _avg_weekly_ranking(sub_c, col, top_k)[0]
             star = " *" if name == best else ""
             print(f"  {name + star:<14}{mk:>9.3f}{mc:>9.3f}{(mc - mk):>+8.3f}{hk:>9.2f}{hc:>9.2f}")
-        bk = compute_metrics(sub_k[TRUE_COL], sub_k[pred_cols[best]])["mae"]
-        bc = compute_metrics(sub_c[TRUE_COL], sub_c[pred_cols[best]])["mae"]
+        bk = compute_metrics(sub_k[ACTUAL], sub_k[pred_cols[best]])["mae"]
+        bc = compute_metrics(sub_c[ACTUAL], sub_c[pred_cols[best]])["mae"]
         verdict = "KEEP better" if bc > bk else ("CUT better" if bc < bk else "tie")
         print(f"  -> best={best}: dMAE={bc - bk:+.4f} on wk1-{eval_max_week}  =>  {verdict}")
 
@@ -1409,122 +1214,63 @@ def label_trade_rows(df: pd.DataFrame) -> pd.Series:
     return pd.Series(tmp.sort_values("_pos")["_label"].to_numpy(), index=df.index, dtype=object)
 
 
-def label_suspension_return_rows(df: pd.DataFrame) -> pd.Series:
-    return pd.Series([UNKNOWN] * len(df), index=df.index, dtype=object)
-
-
-def _ctx_ascension(df: pd.DataFrame, _ctx: CohortContext) -> pd.Series:
-    return label_ascension_rows(df)
-
-
-def _ctx_rookie(df: pd.DataFrame, ctx: CohortContext) -> pd.Series:
-    return label_rookie_rows(
-        df, ctx.min_season if ctx.min_season is not None else pd.Series(), ctx.early_games
-    )
-
-
-def _ctx_injury_return(df: pd.DataFrame, _ctx: CohortContext) -> pd.Series:
-    return label_injury_return_rows(df)
-
-
-def _ctx_committee(df: pd.DataFrame, _ctx: CohortContext) -> pd.Series:
-    return label_committee_rows(df)
-
-
-def _ctx_trade(df: pd.DataFrame, _ctx: CohortContext) -> pd.Series:
-    return label_trade_rows(df)
-
-
-def _ctx_sparse_history(df: pd.DataFrame, _ctx: CohortContext) -> pd.Series:
-    return label_sparse_history_rows(df)
-
-
-def _ctx_late_week(df: pd.DataFrame, _ctx: CohortContext) -> pd.Series:
-    return label_late_week_rows(df)
-
-
-def _ctx_suspension(df: pd.DataFrame, _ctx: CohortContext) -> pd.Series:
-    return label_suspension_return_rows(df)
-
-
-def _ctx_scoring_tier(df: pd.DataFrame, ctx: CohortContext) -> pd.Series:
-    return label_scoring_tier_rows(df, ctx.prior_season_fp, top_n=ctx.tier_topn)
-
-
 COHORTS: dict[str, CohortSpec] = {
     "scoring_tier": CohortSpec(
         "scoring_tier",
         "A-priori elite/top-drafted slice: prior-season mean FP rank per (season, "
         "position) vs the veteran field. Diagnoses tail under-prediction.",
-        tuple(TIER_POSITIONS),
+        SKILL_POSITIONS,
         TIER_BUCKET,
-        TIER_ELITE,
-        _ctx_scoring_tier,
+        lambda df, ctx: label_scoring_tier_rows(df, ctx.prior_season_fp, top_n=ctx.tier_topn),
     ),
     "ascension": CohortSpec(
         "ascension",
         "RB backup-to-workhorse jump: prior-3 opportunities <=8 and current opportunities >=18.",
         ("RB",),
         ROLE_CHANGE,
-        ASCENSION,
-        _ctx_ascension,
+        lambda df, _: label_ascension_rows(df),
     ),
     "injury_return": CohortSpec(
         "injury_return",
         "Returning after an absence, using pipeline return/rest columns.",
-        tuple(DEFAULT_POSITIONS),
+        tuple(POSITIONS),
         INJURY_RETURN_BUCKET,
-        "returning",
-        _ctx_injury_return,
+        lambda df, _: label_injury_return_rows(df),
     ),
     "rookie": CohortSpec(
         "rookie",
         "First season in the split data, split into early/rest rookie games.",
-        tuple(DEFAULT_ROOKIE_POSITIONS),
+        SKILL_POSITIONS,
         ROOKIE_BUCKET,
-        ROOKIE_EARLY,
-        _ctx_rookie,
+        lambda df, ctx: label_rookie_rows(df, ctx.min_season, ctx.early_games),
     ),
     "committee": CohortSpec(
         "committee",
         "RB one-two-punch committee games with at least two mid-share backs.",
         ("RB",),
         "committee_bucket",
-        COMMITTEE,
-        _ctx_committee,
+        lambda df, _: label_committee_rows(df),
     ),
     "trade": CohortSpec(
         "trade",
         "Rows after a mid-season team change within the same test season.",
-        tuple(DEFAULT_ROOKIE_POSITIONS),
+        SKILL_POSITIONS,
         "trade_bucket",
-        TRADED,
-        _ctx_trade,
+        lambda df, _: label_trade_rows(df),
     ),
     "sparse_history": CohortSpec(
         "sparse_history",
         "In-season history-depth buckets; 0 means season opener.",
-        tuple(DEFAULT_POSITIONS),
+        tuple(POSITIONS),
         HISTORY_BUCKET,
-        "0",
-        _ctx_sparse_history,
+        lambda df, _: label_sparse_history_rows(df),
     ),
     "late_week": CohortSpec(
         "late_week",
         "Season-aware early/penultimate/final week buckets.",
-        tuple(DEFAULT_POSITIONS),
+        tuple(POSITIONS),
         "week_bucket",
-        FINAL,
-        _ctx_late_week,
-    ),
-    "suspension_return": CohortSpec(
-        "suspension_return",
-        "Infeasible: no nflverse suspension data source is available.",
-        tuple(),
-        "suspension_bucket",
-        SUSPENSION_RETURN,
-        _ctx_suspension,
-        feasible=False,
+        lambda df, _: label_late_week_rows(df),
     ),
 }
 
@@ -1538,7 +1284,7 @@ def _print_bucket_sizes(df: pd.DataFrame, spec: CohortSpec) -> None:
 
 
 def _print_uniform_model_report(pos: str, spec: CohortSpec, df: pd.DataFrame, top_k: int) -> None:
-    models = _prediction_columns(df)
+    models = prediction_columns(df)
     if not models:
         print(f"  ! {pos}/{spec.name}: no prediction columns; skipping.")
         return
@@ -1581,7 +1327,7 @@ def _print_tier_target_bias(pos: str, spec: CohortSpec, df: pd.DataFrame) -> Non
     the specific raw-stat head (e.g. passing_yards) and model that drive it, which
     is what scopes a Phase-2 loss/feature intervention.
     """
-    models = _prediction_columns(df)
+    models = prediction_columns(df)
     targets = _discover_targets(df)
     if not models or not targets or spec.label_col not in df.columns:
         return
@@ -1602,8 +1348,8 @@ def _print_tier_target_bias(pos: str, spec: CohortSpec, df: pd.DataFrame) -> Non
             print(f"  {name:<14}{target:<26}{elite:>+12.3f}{field:>+12.3f}")
 
 
-def _print_injury_detailed(pos: str, df: pd.DataFrame) -> dict:
-    models = _prediction_columns(df)
+def _print_injury_detailed(pos: str, df: pd.DataFrame) -> None:
+    models = prediction_columns(df)
     n_total = len(df)
     print(f"\n{'=' * 80}")
     print(
@@ -1621,7 +1367,7 @@ def _print_injury_detailed(pos: str, df: pd.DataFrame) -> dict:
         n = len(sub)
         pct = 100.0 * n / n_total if n_total else 0.0
         metrics = per_model_metrics(sub, models)
-        record[key] = {"label": label.strip(), "n": n, "pct": round(pct, 1), "models": metrics}
+        record[key] = {"n": n, "pct": pct, "models": metrics}
 
         print(f"\n--- {label}   (n={n}, {pct:.1f}% of test){_flag(n)} ---")
         if n == 0:
@@ -1630,11 +1376,6 @@ def _print_injury_detailed(pos: str, df: pd.DataFrame) -> dict:
         for name, m in metrics.items():
             print(f"    {name:14}{m['mae']:9.3f}{m['bias']:9.3f}{m['rmse']:9.3f}")
 
-    _print_injury_verdict(pos, record)
-    return record
-
-
-def _print_injury_verdict(pos: str, record: dict) -> None:
     g = record.get("global", {}).get("models", {})
     if not g:
         return
@@ -1654,42 +1395,8 @@ def _print_injury_verdict(pos: str, record: dict) -> None:
         )
 
 
-def analyze_position(pos: str) -> dict:
-    """Compatibility entry point for the old injury subgroup CLI."""
-    result = _run_position(pos, seed=42)
-    df = result["test_df"].copy()
-    record = _print_injury_detailed(pos, df)
-    return {
-        "position": pos,
-        "n_test": len(df),
-        "models_present": list(_prediction_columns(df)),
-        "subgroups": record,
-    }
-
-
-# --------------------------------------------------------------------------- #
-# Orchestration
-# --------------------------------------------------------------------------- #
-def _run_position(
-    pos: str,
-    *,
-    train_df: pd.DataFrame | None = None,
-    val_df: pd.DataFrame | None = None,
-    test_df: pd.DataFrame | None = None,
-    seed: int = 42,
-) -> dict:
-    from src.analysis.reused_run import run_position
-
-    frames = None if train_df is None else (train_df, val_df, test_df)
-    return run_position(pos, seed=seed, frames=frames)
-
-
-def _applicable_positions(spec: CohortSpec, requested: list[str]) -> list[str]:
-    return [p for p in requested if p in spec.positions]
-
-
 def _validate_positions(parser: argparse.ArgumentParser, positions: list[str]) -> list[str]:
-    out = [p.upper() for p in positions]
+    out = list(dict.fromkeys(p.upper() for p in positions))
     unknown = [p for p in out if p not in POSITIONS]
     if unknown:
         parser.error(f"unknown position(s) {unknown}; choose from {POSITIONS}")
@@ -1697,102 +1404,64 @@ def _validate_positions(parser: argparse.ArgumentParser, positions: list[str]) -
 
 
 def _selected_cohorts(parser: argparse.ArgumentParser, names: list[str]) -> list[CohortSpec]:
-    requested = names or [n for n, c in COHORTS.items() if c.feasible]
+    requested = names or list(COHORTS)
     unknown = [n for n in requested if n not in COHORTS]
     if unknown:
         parser.error(f"unknown cohort(s) {unknown}; choose from {sorted(COHORTS)}")
     return [COHORTS[n] for n in requested]
 
 
-def _load_context(
-    splits_dir: str | Path, early_games: int, tier_topn: int = DEFAULT_TIER_TOPN
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, CohortContext]:
-    train_df, val_df, test_df = _load_splits(splits_dir)
-    return (
-        train_df,
-        val_df,
-        test_df,
-        CohortContext(
-            min_season=player_min_season([train_df, val_df, test_df]),
-            early_games=early_games,
-            prior_season_fp=player_prior_season_fp([train_df, val_df, test_df]),
-            tier_topn=tier_topn,
-        ),
+def _report(args: argparse.Namespace, specs: list[CohortSpec], positions: list[str]) -> None:
+    # The standalone ascension report runs on raw weekly data without split files.
+    names = {spec.name for spec in specs}
+    if not args.with_model_error and names == {"ascension"}:
+        ascension_data_diagnostic(deep_dive=True)
+        return
+
+    frames = read_splits(args.splits_dir)
+    ctx = CohortContext(
+        min_season=player_min_season(frames) if "rookie" in names else None,
+        early_games=args.early_games,
+        prior_season_fp=player_prior_season_fp(frames) if "scoring_tier" in names else None,
+        tier_topn=args.tier_topn,
     )
+    predictions: dict[str, pd.DataFrame] = {}
+    if args.with_model_error:
+        from src.analysis.reused_run import run_position
 
-
-def _run_data_only(args: argparse.Namespace, specs: list[CohortSpec], positions: list[str]) -> None:
-    train_df = val_df = test_df = None
-    ctx = CohortContext(early_games=args.early_games, tier_topn=args.tier_topn)
-    needs_splits = any(s.name != "ascension" for s in specs)
-    if needs_splits:
-        train_df, val_df, test_df, ctx = _load_context(
-            args.splits_dir, args.early_games, args.tier_topn
-        )
+        # Run each position once and keep only the rows needed by the reports.
+        for pos in positions:
+            if any(pos in spec.positions for spec in specs):
+                print(f"\nRunning {pos} pipeline for cohort model error ...", flush=True)
+                predictions[pos] = run_position(pos, seed=args.seed, frames=frames)["test_df"]
 
     for spec in specs:
-        if not spec.feasible:
-            _hr(f"{spec.name}: infeasible")
-            print(
-                "  No nflverse suspension data source is available; cohort is intentionally unknown."
-            )
-            continue
-        if spec.name == "ascension":
-            ascension_data_diagnostic(deep_dive=args.deep_dive or len(specs) == 1)
-            continue
+        selected = [p for p in positions if p in spec.positions]
+        if spec.name == "ascension" and (args.deep_dive or not args.with_model_error):
+            ascension_data_diagnostic(deep_dive=args.deep_dive)
         if spec.name == "late_week" and args.deep_dive:
-            stage1_label_anomaly(args.splits_dir, args.established_games)
+            stage1_label_anomaly(frames, args.established_games)
+
+        if not args.with_model_error:
+            if spec.name == "ascension" or (spec.name == "late_week" and args.deep_dive):
+                continue
+            if spec.name == "rookie":
+                _print_cohort_sizes(frames[-1], ctx.min_season, selected, args.early_games)
+                continue
+            _hr(f"{spec.name}: data-only cohort sizes")
+            data = frames[-1]
+            if "position" in data.columns:
+                data = data[data["position"].isin(selected)]
+            data = data.copy()
+            data[spec.label_col] = spec.label_fn(data, ctx)
+            _print_bucket_sizes(data, spec)
             continue
-        if spec.name == "rookie":
-            _print_cohort_sizes(
-                test_df, ctx.min_season, _applicable_positions(spec, positions), args.early_games
-            )
-            continue
 
-        _hr(f"{spec.name}: data-only cohort sizes")
-        data = test_df.copy()
-        if "position" in data.columns:
-            data = data[data["position"].isin(_applicable_positions(spec, positions))].copy()
-        data[spec.label_col] = spec.label_fn(data, ctx)
-        _print_bucket_sizes(data, spec)
-
-
-def _run_model_reports(
-    args: argparse.Namespace, specs: list[CohortSpec], positions: list[str]
-) -> None:
-    train_df, val_df, test_df, ctx = _load_context(
-        args.splits_dir, args.early_games, args.tier_topn
-    )
-    needed_positions: list[str] = []
-    for spec in specs:
-        for pos in _applicable_positions(spec, positions):
-            if pos not in needed_positions:
-                needed_positions.append(pos)
-
-    results: dict[str, dict] = {}
-    for pos in needed_positions:
-        print(f"\nRunning {pos} pipeline for cohort model error ...", flush=True)
-        results[pos] = _run_position(
-            pos, train_df=train_df, val_df=val_df, test_df=test_df, seed=args.seed
-        )
-
-    for spec in specs:
-        if not spec.feasible:
-            _hr(f"{spec.name}: infeasible")
-            print(
-                "  No nflverse suspension data source is available; cohort is intentionally unknown."
-            )
-            continue
-        if spec.name == "ascension" and args.deep_dive:
-            ascension_data_diagnostic(deep_dive=True)
-        if spec.name == "late_week" and args.deep_dive:
-            stage1_label_anomaly(args.splits_dir, args.established_games)
-
-        for pos in _applicable_positions(spec, positions):
-            df = results[pos]["test_df"].copy()
+        for pos in selected:
+            df = predictions[pos].copy()
             df[spec.label_col] = spec.label_fn(df, ctx)
             if spec.name == "rookie":
-                _print_rookie_model_error(pos, df, ctx.min_season, args.early_games)
+                _print_rookie_model_error(pos, df)
             elif spec.name == "injury_return" and args.deep_dive:
                 _print_injury_detailed(pos, df)
             else:
@@ -1800,7 +1469,6 @@ def _run_model_reports(
 
             if spec.name == "scoring_tier" and args.deep_dive:
                 _print_tier_target_bias(pos, spec, df)
-
             if spec.name == "sparse_history" and pos == "RB" and args.deep_dive:
                 sparse_history_deep_dive(df, no_plots=args.no_plots)
 
@@ -1811,17 +1479,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "cohorts",
         nargs="*",
-        help=f"cohort names (default: all feasible). Choices: {', '.join(sorted(COHORTS))}",
+        help=f"cohort names (default: all). Choices: {', '.join(sorted(COHORTS))}",
     )
     parser.add_argument(
         "--with-model-error",
         action="store_true",
         help="run production pipelines and emit uniform per-model cohort error tables",
-    )
-    parser.add_argument(
-        "--no-model",
-        action="store_true",
-        help="force data-only mode (default unless --with-model-error is set)",
     )
     parser.add_argument(
         "--deep-dive", action="store_true", help="also print preserved bespoke sections"
@@ -1831,7 +1494,7 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="late_week only: train KEEP vs CUT(final week) and compare",
     )
-    parser.add_argument("--positions", nargs="*", default=DEFAULT_POSITIONS)
+    parser.add_argument("--positions", nargs="*", default=POSITIONS)
     parser.add_argument("--splits-dir", default=SPLITS_DIR)
     parser.add_argument("--established-games", type=int, default=DEFAULT_ESTABLISHED_GAMES)
     parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
@@ -1858,10 +1521,7 @@ def main(argv: list[str] | None = None) -> None:
         run_ablation(positions, args.splits_dir, args.top_k, args.eval_max_week, seed=args.seed)
         return
 
-    if args.with_model_error and not args.no_model:
-        _run_model_reports(args, specs, positions)
-    else:
-        _run_data_only(args, specs, positions)
+    _report(args, specs, positions)
 
 
 if __name__ == "__main__":

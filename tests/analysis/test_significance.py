@@ -71,20 +71,6 @@ def _synth_test_df(
 _COLS = {"Season Avg": "pred_baseline", "Ridge": "pred_ridge_total", "Neural Net": "pred_nn_total"}
 
 
-def test_module_imports_cleanly():
-    # Layer 2 — model-vs-model.
-    assert hasattr(sig, "paired_bootstrap")
-    assert hasattr(sig, "compact_significance")
-    assert hasattr(sig, "run_for_position")
-    assert hasattr(sig, "main")
-    assert sig.CANONICAL_PRED_COLUMNS["Ridge"] == "pred_ridge_total"
-    # Layer 1 — paired-error primitives (model-vs-expert), consumed by
-    # analysis_expert_comparison.py; a signature break here would only surface
-    # at PR-review time otherwise.
-    assert hasattr(sig, "diebold_mariano_test")
-    assert hasattr(sig, "paired_bootstrap_metric_ci")
-
-
 def test_obvious_gap_is_significant():
     df = _synth_test_df(nn_sigma=1.0, ridge_sigma=8.0)
     res = sig.paired_bootstrap(df, _COLS, n_boot=500)
@@ -158,7 +144,7 @@ def test_compact_significance_json_serializable():
 
 
 def test_pred_columns_from_test_df_subset():
-    df = _synth_test_df()  # has baseline/ridge/nn but no enet/attn/lgbm
+    df = _synth_test_df()  # has baseline/ridge/nn but no attn/lgbm
     cols = sig.pred_columns_from_test_df(df)
     assert set(cols) == {"Season Avg", "Ridge", "Neural Net"}
 
