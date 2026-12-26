@@ -70,6 +70,8 @@ FF_BATCH_AMI_ID="${FF_BATCH_AMI_ID:-}"
 WARM_AMI_LT_NAME="${FF_WARM_AMI_LT_NAME:-ff-warm-ami-lt}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../artifact-bucket.sh"
+# A typo must not replace the existing job policy with an unusable resource.
+aws s3api head-bucket --bucket "$S3_BUCKET" --region "$REGION"
 
 log() { echo "[batch-setup] $*"; }
 

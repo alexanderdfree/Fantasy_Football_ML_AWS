@@ -94,6 +94,42 @@ def test_provisioning_rejects_missing_or_unsafe_bucket_before_aws(tmp_path, scri
     assert not trace.exists()
 
 
+@pytest.mark.parametrize("entrypoint", ["setup", "image"])
+def test_batch_checks_bucket_access_before_publication(tmp_path, entrypoint):
+    trace = tmp_path / "aws-calls"
+    path = _stub_aws(
+        tmp_path,
+        "import json, pathlib, sys\n"
+        f"with pathlib.Path({str(trace)!r}).open('a') as f: print(json.dumps(sys.argv[1:]), file=f)\n"
+        "sys.exit(1)\n",
+    )
+    if entrypoint == "setup":
+        cmd = ["bash", str(_ROOT / "infra/batch/setup.sh")]
+    else:
+        doc = yaml.safe_load((_ROOT / ".github/workflows/batch-image.yml").read_text())
+        steps = doc["jobs"]["build-and-push"]["steps"]
+        preflight = next(s for s in steps if "head-bucket" in s.get("run", ""))
+        credentials = next(s for s in steps if "configure-aws-credentials" in s.get("uses", ""))
+        build = next(s for s in steps if s.get("id") == "build")
+        assert steps.index(credentials) < steps.index(preflight) < steps.index(build)
+        cmd = ["bash", "-e", "-c", preflight["run"]]
+    result = subprocess.run(
+        cmd,
+        cwd=tmp_path,
+        env={**os.environ, "PATH": path, "S3_BUCKET": "test-artifacts", "AWS_REGION": "us-east-1"},
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert json.loads(trace.read_text()) == [
+        "s3api",
+        "head-bucket",
+        "--bucket",
+        "test-artifacts",
+        "--region",
+        "us-east-1",
+    ]
+
+
 def test_maintenance_requires_an_explicit_artifact_bucket():
     parameter = yaml.safe_load((_ROOT / "infra/maintenance/template.yaml").read_text())[
         "Parameters"

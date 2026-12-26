@@ -33,7 +33,10 @@ test, local benchmark and retraining scopes. Keep its
 Set the Actions repository secret `S3_BUCKET` to the existing artifact bucket
 name, without a URI scheme or prefix. Training, publishing and refresh jobs
 read it from the environment. Callers of [the rollout workflow](../.github/workflows/_rollout.yml)
-must forward the secret. Use the same name locally for provisioning or pass
+must forward the secret. Batch setup and image publishing check bucket access
+with `HeadBucket` before changing the job role or publishing an image. The
+operator and build role need `s3:ListBucket` on that bucket.
+Use the same name locally for provisioning or pass
 the bucket explicitly to an operator CLI. Scope it to the command when local
 tuning should stay offline. [Batch launchers](../docs/batch_design.md#launcher-environment-variables-srcbatchlaunchpy)
 also accept `FF_S3_BUCKET`. Local benchmark uploads and [agent memory transfers](../SETUP.md#sync-agent-auto-memory-across-machines-owner-only)

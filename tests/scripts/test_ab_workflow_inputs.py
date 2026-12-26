@@ -158,7 +158,7 @@ def test_ec2_diagnostic_passes_pinned_image_and_release_to_worker(tmp_path, job)
     command = json.loads(params.read_text())["commands"][0]
     image = "registry.invalid/ff-training@sha256:" + "c" * 64
     assert f"docker pull {image}" in command
-    docker = command.split("docker run ", 1)[1].splitlines()[0]
+    docker = command.split("docker run ", 2)[2].splitlines()[0]
     options, args = docker.split(f" {image} ", 1)
     assert "-e S3_BUCKET=example-bucket" in options
     assert "-e FF_DATA_RELEASE=" + "b" * 64 in options
@@ -167,6 +167,34 @@ def test_ec2_diagnostic_passes_pinned_image_and_release_to_worker(tmp_path, job)
     assert "-e FF_TRAIN_GIT_SHA=" + "d" * 40 in options
     assert f"-e FF_TRAIN_IMAGE_ID={image}" in options
     assert ("--ablation rb-gate" if job == "ablate" else "-m src.tuning.tune_lgbm RB WR") in args
+
+
+@pytest.mark.parametrize("job", ["ablate", "retune"])
+def test_ec2_diagnostic_checks_baked_source_before_running(tmp_path, job):
+    import shlex
+
+    result, params, _ = _run_ec2_assembly(tmp_path, "42", job=job)
+    assert result.returncode == 0, result.stderr
+    command = json.loads(params.read_text())["commands"][0]
+    preflight = next(line for line in command.splitlines() if "image_source_sha" in line)
+    assert command.index("docker pull") < command.index(preflight) < command.index("flock -xn")
+    assert preflight.endswith(" || exit 1")
+    argv = shlex.split(preflight.removesuffix(" || exit 1"))
+    assert argv[:5] == ["docker", "run", "--rm", "--entrypoint", "python"]
+    assert argv[5] == "registry.invalid/ff-training@sha256:" + "c" * 64
+    assert argv[6] == "-c"
+    assert argv[8] == "d" * 40
+    # Execute the actual in-container comparison against synthetic image identities.
+    from unittest.mock import patch
+
+    for actual, expected in [("d" * 40, 0), ("e" * 40, "Pinned image source SHA mismatch")]:
+        with (
+            patch("src.artifacts.source.image_source_sha", return_value=actual),
+            patch.object(sys, "argv", argv[6::2]),
+            pytest.raises(SystemExit) as exit_info,
+        ):
+            exec(argv[7], {})
+        assert exit_info.value.code == expected
 
 
 @pytest.mark.parametrize("job", ["ablate", "retune"])

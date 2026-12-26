@@ -113,6 +113,9 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Check artifact bucket access before publishing images
+        run: aws s3api head-bucket --bucket "$S3_BUCKET" --region "$AWS_REGION"
+
       - name: Login to ECR
         id: login-ecr
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
