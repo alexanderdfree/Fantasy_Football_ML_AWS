@@ -50,7 +50,7 @@ production recipe (attention sizing, lr, batch, scheduler, AND the static
 backbone) at the position's POSITION_CONFIG. Isolating those two axes is
 deliberate: the history effects are small (~2-3%), and v1 — which co-tuned lr
 + sizing alongside them — let lr dominate the objective and swamp them
-(GH #1239). It lands in the separate ``history_v3_fp_rmse_ppr_v1`` study namespace and
+(GH #1239). It lands in the separate ``history_v4_fp_rmse_ppr_v1`` study namespace and
 supports QB/RB/WR/TE only. The Batch route carries it via ``FF_TUNE_SCOPE``
 (the fixed ENTRYPOINT can't take ``--scope``), set by ``launch_tune --scope``.
 
@@ -282,7 +282,7 @@ def _force_eager_for_concurrent_thread_trials(parallel_backend: str, n_jobs: int
     Deliberately overrides an explicit ``FF_CUDA_GRAPH=1`` (that is the exact
     config the measured job crashed under). Must run BEFORE
     ``_resolve_storage_version`` so the study lands in the eager namespace
-    (``scheduler_v3_fp_rmse_ppr_v1``) the trials will actually train under.
+    (``scheduler_v4_fp_rmse_ppr_v1``) the trials will actually train under.
     """
     if parallel_backend != _THREAD_BACKEND or n_jobs <= 1 or not _cuda_graph_enabled():
         return False
@@ -312,8 +312,8 @@ def _resolve_storage_version(
 ) -> tuple[str, bool, bool]:
     """Storage namespace for this run, plus the capture decision it keys on.
 
-    ``scope`` selects the search-space root (``scheduler_v3_fp_rmse_ppr_v1`` for full,
-    ``history_v3_fp_rmse_ppr_v1`` for ``--scope history``) so the two never share a study DB.
+    ``scope`` selects the search-space root (``scheduler_v4_fp_rmse_ppr_v1`` for full,
+    ``history_v4_fp_rmse_ppr_v1`` for ``--scope history``) so the two never share a study DB.
 
     Stacked trials always disable graphs; read-only lookups must use that same
     namespace even though they do not apply the ensemble training environment.
@@ -1329,7 +1329,7 @@ def main(argv=None):
             "recipe (attention sizing, lr, batch, scheduler, and the static "
             "backbone) at the position's config, so the small history effects "
             "aren't swamped by the lr/sizing nuisances that confounded v1. "
-            "History-scope studies live in the separate history_v3_fp_rmse_ppr_v1 namespace and "
+            "History-scope studies live in the separate history_v4_fp_rmse_ppr_v1 namespace and "
             "support QB/RB/WR/TE only (flat history). Pairs with stacked seeds for "
             "cheap seed-robust evaluation. Env default: FF_TUNE_SCOPE (the Batch route)."
         ),
