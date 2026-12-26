@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -11,87 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.scripts.hooks import bash as _bash
+from tests.scripts.hooks import git, git_worktree_pair, init_repo
+from tests.scripts.hooks import jq_available as _jq_available
+from tests.scripts.hooks import run_hook as _run_hook
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.unit
-
-
-def _bash() -> str:
-    return shutil.which("bash") or "/bin/bash"
-
-
-def _jq_available() -> bool:
-    for candidate in (
-        "jq",
-        "/usr/bin/jq",
-        "/usr/local/bin/jq",
-        "/opt/homebrew/bin/jq",
-        "/home/linuxbrew/.linuxbrew/bin/jq",
-    ):
-        if shutil.which(candidate):
-            return True
-    return False
-
-
-@pytest.fixture
-def git_worktree_pair(tmp_path: Path) -> tuple[Path, Path]:
-    main = tmp_path / "main"
-    worktree = tmp_path / "feature"
-
-    subprocess.run(["git", "init", "-b", "main", str(main)], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(main), "config", "user.email", "codex-hooks@example.test"],
-        check=True,
-    )
-    subprocess.run(["git", "-C", str(main), "config", "user.name", "Codex Hooks"], check=True)
-    # Temp repos must never sign commits — a global commit.gpgsign / signing
-    # server makes ``git commit`` fail (exit 128) in some CI/sandbox envs.
-    subprocess.run(["git", "-C", str(main), "config", "commit.gpgsign", "false"], check=True)
-    (main / "README.md").write_text("test repo\n")
-    subprocess.run(["git", "-C", str(main), "add", "README.md"], check=True)
-    subprocess.run(
-        ["git", "-C", str(main), "commit", "-m", "init"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(main), "worktree", "add", "-b", "feature", str(worktree)],
-        check=True,
-        capture_output=True,
-    )
-    return main, worktree
-
-
-def _run_hook(
-    script: str,
-    payload: dict[str, object],
-    cwd: Path,
-    extra_env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    if script in (".codex/hooks/post-pr-create.sh", ".codex/hooks/post-pr-merge.sh"):
-        # Codex 0.153.4 ExecCommandToolOutput sends raw stdout, without status.
-        payload = {"tool_response": "", **payload}
-    env = os.environ.copy()
-    for key in (
-        "CODEX_PROJECT_DIR",
-        "CLAUDE_PROJECT_DIR",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-    ):
-        env.pop(key, None)
-    if (cwd / ".test-gh/gh").exists():
-        env["PATH"] = str(cwd / ".test-gh") + os.pathsep + env.get("PATH", "")
-    if extra_env:
-        env.update(extra_env)
-    return subprocess.run(
-        [str(PROJECT_ROOT / script)],
-        input=json.dumps(payload),
-        text=True,
-        capture_output=True,
-        cwd=cwd,
-        env=env,
-        check=False,
-    )
 
 
 def _run_fresh_worktree(
@@ -116,96 +41,24 @@ def launcher_repo(tmp_path: Path) -> tuple[Path, Path]:
     main = tmp_path / "Final-Project"
     remote = tmp_path / "remote.git"
 
-    subprocess.run(["git", "init", "-b", "main", str(main)], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(main), "config", "user.email", "codex-hooks@example.test"],
-        check=True,
-    )
-    subprocess.run(["git", "-C", str(main), "config", "user.name", "Codex Hooks"], check=True)
-    # Temp repos must never sign commits — a global commit.gpgsign / signing
-    # server makes ``git commit`` fail (exit 128) in some CI/sandbox envs.
-    subprocess.run(["git", "-C", str(main), "config", "commit.gpgsign", "false"], check=True)
+    init_repo(main)
     (main / ".gitignore").write_text("data/raw/\ndata/splits/\n.venv/\n")
     (main / "README.md").write_text("test repo\n")
-    subprocess.run(["git", "-C", str(main), "add", ".gitignore", "README.md"], check=True)
-    subprocess.run(
-        ["git", "-C", str(main), "commit", "-m", "init"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(main), "remote", "add", "origin", str(remote)], check=True)
-    subprocess.run(
-        ["git", "-C", str(main), "push", "-u", "origin", "main"],
-        check=True,
-        capture_output=True,
-    )
+    git(main, "add", ".gitignore", "README.md")
+    git(main, "commit", "-m", "init")
+    git(tmp_path, "init", "--bare", str(remote))
+    git(main, "remote", "add", "origin", str(remote))
+    git(main, "push", "-u", "origin", "main")
     return main, remote
 
 
 def _add_codex_worktree(main: Path, codex_home: Path, short_id: str, branch: str) -> Path:
     worktree = codex_home / "worktrees" / short_id / "Final-Project"
-    subprocess.run(
-        ["git", "-C", str(main), "worktree", "add", "-b", branch, str(worktree), "main"],
-        check=True,
-        capture_output=True,
-    )
+    git(main, "worktree", "add", "-b", branch, str(worktree), "main")
     return worktree
 
 
-def _current_branch(path: Path) -> str:
-    return subprocess.run(
-        ["git", "-C", str(path), "branch", "--show-current"],
-        check=True,
-        text=True,
-        capture_output=True,
-    ).stdout.strip()
-
-
-def _head(path: Path) -> str:
-    return subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "HEAD"],
-        check=True,
-        text=True,
-        capture_output=True,
-    ).stdout.strip()
-
-
-@pytest.fixture
-def merge_scenario_codex(launcher_repo: tuple[Path, Path], tmp_path: Path) -> tuple[Path, Path]:
-    """launcher_repo (main + bare origin) + a feature worktree, with origin/main
-    advanced one commit beyond the parent — the post-pr-merge fast-forward case."""
-    main, remote = launcher_repo
-    worktree = tmp_path / "feature"
-    subprocess.run(
-        ["git", "-C", str(main), "worktree", "add", "-b", "feature", str(worktree), "main"],
-        check=True,
-        capture_output=True,
-    )
-    other = tmp_path / "other"
-    # -b main: origin/main exists (launcher_repo pushed it), but the bare's HEAD
-    # may be `master` in CI, which would otherwise leave `other` off `main`.
-    subprocess.run(
-        ["git", "clone", "-b", "main", str(remote), str(other)], check=True, capture_output=True
-    )
-    subprocess.run(
-        ["git", "-C", str(other), "config", "user.email", "codex-hooks@example.test"], check=True
-    )
-    subprocess.run(["git", "-C", str(other), "config", "user.name", "Codex Hooks"], check=True)
-    subprocess.run(["git", "-C", str(other), "config", "commit.gpgsign", "false"], check=True)
-    (other / "NEW.md").write_text("more\n")
-    subprocess.run(["git", "-C", str(other), "add", "NEW.md"], check=True)
-    subprocess.run(
-        ["git", "-C", str(other), "commit", "-m", "advance"], check=True, capture_output=True
-    )
-    subprocess.run(
-        ["git", "-C", str(other), "push", "origin", "main"], check=True, capture_output=True
-    )
-    _stub_merged_pr(worktree, _head(other))
-    return main, worktree
-
-
-def _stub_merged_pr(worktree: Path, merge_commit: str, *, state: str = "MERGED") -> Path:
+def _stub_open_pr(worktree: Path) -> Path:
     tools_dir = worktree / ".test-gh"
     tools_dir.mkdir()
     gh = tools_dir / "gh"
@@ -215,87 +68,14 @@ def _stub_merged_pr(worktree: Path, merge_commit: str, *, state: str = "MERGED")
     metadata.write_text(
         json.dumps(
             {
-                "state": state,
+                "state": "OPEN",
                 "baseRefName": "main",
-                "headRefOid": _head(worktree),
-                "mergeCommit": {"oid": merge_commit},
+                "headRefOid": git(worktree, "rev-parse", "HEAD"),
+                "mergeCommit": None,
             }
         )
     )
     return metadata
-
-
-def _matcher_result(command: str, fn: str = "codex_command_invokes_gh_pr_create") -> bool:
-    script = f'. "{PROJECT_ROOT / ".codex/hooks/lib.sh"}"; {fn} "$1"'
-    result = subprocess.run(
-        [_bash(), "-c", script, "codex-hook-test", command],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    return result.returncode == 0
-
-
-def _merge_matcher_result(command: str) -> bool:
-    return _matcher_result(command, "codex_command_invokes_gh_pr_merge")
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "gh pr create --fill",
-        "GH_TOKEN=example gh pr create --fill",
-        "env GH_TOKEN=example gh pr create --fill",
-        "git status --short && gh pr create --fill",
-        "/opt/homebrew/bin/gh pr create --fill",
-    ],
-)
-def test_pr_create_matcher_accepts_real_top_level_invocations(command: str):
-    assert _matcher_result(command)
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "echo gh pr create",
-        'rg -n "post-pr|gh pr create|codex review" .codex',
-        "rg -n 'gh pr create' .codex",
-        "# gh pr create\n git status --short",
-        "git status --short",
-        "bash -lc 'gh pr create --fill'",
-    ],
-)
-def test_pr_create_matcher_rejects_quoted_or_argument_text(command: str):
-    assert not _matcher_result(command)
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "gh pr merge 5 --squash",
-        "gh pr merge 12 --squash --admin",
-        "git status --short && gh pr merge 7 --squash",
-        "env GH_TOKEN=example gh pr merge 7 --squash",
-        "/opt/homebrew/bin/gh pr merge 7 --squash",
-    ],
-)
-def test_pr_merge_matcher_accepts_real_top_level_invocations(command: str):
-    assert _merge_matcher_result(command)
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "echo gh pr merge",
-        'rg -n "gh pr merge" .codex',
-        "# gh pr merge\n git status --short",
-        "git status --short",
-        "bash -lc 'gh pr merge 5 --squash'",
-        "gh pr create --fill",
-    ],
-)
-def test_pr_merge_matcher_rejects_quoted_or_argument_text(command: str):
-    assert not _merge_matcher_result(command)
 
 
 def test_post_pr_followup_merges_only_the_confirmed_head():
@@ -372,8 +152,8 @@ def test_codex_json_context_uses_resolved_jq_path(tmp_path: Path):
     fake_jq.chmod(0o755)
 
     script = (
-        f'. "{PROJECT_ROOT / ".codex/hooks/lib.sh"}"; '
-        f'codex_json_context "SessionStart" "ok" "{fake_jq}"'
+        f'. "{PROJECT_ROOT / "scripts/agent-hooks-lib.sh"}"; '
+        f'agent_hooks_json_context "SessionStart" "ok" "{fake_jq}"'
     )
     result = subprocess.run(
         [_bash(), "-c", script],
@@ -405,39 +185,6 @@ def _call_codex_lib(func_call: str, *args: str, env=None) -> subprocess.Complete
     )
 
 
-# The Codex worktree-guard must stay armed on a box without jq (parity with the
-# Claude guard's python3 fallback, #1232). These exercise the no-jq branch of the
-# extraction helpers directly (empty jq_bin -> python3), so they run even where jq
-# IS installed — codex_find_jq probes absolute paths that a PATH strip can't hide.
-@pytest.mark.skipif(shutil.which("python3") is None, reason="no-jq fallback needs python3")
-def test_codex_tool_paths_file_path_python3_fallback_without_jq():
-    payload = json.dumps(
-        {"tool_input": {"file_path": "/repo/src/x.py", "new_string": '{"file_path": "/evil"}'}}
-    )
-    # "" = empty jq_bin -> python3 branch; the JSON parse also resists a new_string
-    # that itself contains the text "file_path".
-    result = _call_codex_lib('codex_tool_paths "$2" ""', payload)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "/repo/src/x.py"
-
-
-@pytest.mark.skipif(shutil.which("python3") is None, reason="no-jq fallback needs python3")
-def test_codex_tool_paths_apply_patch_python3_fallback_without_jq():
-    patch = "*** Begin Patch\n*** Update File: /repo/src/x.py\n@@\n test\n*** End Patch\n"
-    payload = json.dumps({"tool_input": {"command": patch}})
-    result = _call_codex_lib('codex_tool_paths "$2" ""', payload)
-    assert result.returncode == 0, result.stderr
-    assert "/repo/src/x.py" in result.stdout.splitlines()
-
-
-@pytest.mark.skipif(shutil.which("python3") is None, reason="no-jq fallback needs python3")
-def test_codex_hook_command_python3_fallback_without_jq():
-    payload = json.dumps({"tool_input": {"command": "gh pr create --fill"}})
-    result = _call_codex_lib('codex_hook_command "$2" ""', payload)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "gh pr create --fill"
-
-
 @pytest.mark.parametrize(
     ("response", "success"),
     [
@@ -461,30 +208,25 @@ def test_codex_hook_allows_state_lookup_for_raw_stdout(response, success: bool):
     assert (result.returncode == 0) is success
 
 
-def test_codex_normalizes_native_windows_paths_for_shell_comparison(tmp_path: Path):
-    # Run the actual normalization code with ntpath's Windows semantics. The
-    # machine running pytest need not have a native Windows Python installed.
-    driver = tmp_path / "native_python.py"
-    driver.write_text(
-        'import ntpath, os, sys\nprogram = sys.argv[2]\nsys.argv = ["-c", *sys.argv[3:]]\n'
-        'sys.stdout.reconfigure(newline="\\r\\n")\n'
-        'if "os.path.realpath" in program:\n    os.path = ntpath\n    os.sep = "\\\\"\n'
-        "exec(program)\n"
+def test_native_windows_guard_compares_case_and_separator_aliases(monkeypatch, capsys):
+    from pathlib import PureWindowsPath
+
+    from scripts import agent_edit
+
+    class WindowsPath(PureWindowsPath):
+        def resolve(self):
+            return self
+
+    monkeypatch.setattr(agent_edit, "Path", WindowsPath)
+    monkeypatch.setattr(
+        agent_edit, "checkout", lambda *_: ("C:/WorkTree", "C:/WorkTree", "C:/Repo")
     )
-    python = tmp_path / "python3"
-    python.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(driver))} "$@"\n'
-    )
-    python.chmod(0o755)
-    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
-    result = _call_codex_lib(
-        'root=$(codex_abs_path "$2" .); target=$(codex_abs_path "$2" "src/new.py"); '
-        'printf "%s\\n" "$root" "$target"; case "$target" in "$root"/*) exit 0;; *) exit 1;; esac',
-        "C:/WorkTree",
-        env=env,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == ["c:/worktree", "c:/worktree/src/new.py"]
+    event = {"tool_input": {"file_path": r"c:\REPO\src\new.py"}}
+    monkeypatch.setattr(agent_edit.json, "load", lambda _: event)
+    assert agent_edit.main("codex", "guard") == 2
+    assert r"C:\WorkTree\src\new.py" in capsys.readouterr().err
+    event["tool_input"]["file_path"] = r"c:\worktree\src\new.py"
+    assert agent_edit.main("codex", "guard") == 0
 
 
 @pytest.mark.skipif(not _jq_available(), reason="Codex hooks need jq to parse hook JSON")
@@ -604,16 +346,7 @@ class TestCodexHooks:
             executable = shutil.which(name)
             if executable:
                 (tools / name).symlink_to(executable)
-        driver = tools / "native_python.py"
-        driver.write_text(
-            'import sys\nprogram = sys.argv[2]\nsys.argv = ["-c", *sys.argv[3:]]\n'
-            'sys.stdout.reconfigure(newline="\\r\\n")\nexec(program)\n'
-        )
-        python = tools / "python"
-        python.write_text(
-            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(driver))} "$@"\n'
-        )
-        python.chmod(0o755)
+        (tools / "python").symlink_to(sys.executable)
         target = (main if parent_edit else worktree) / "new.py"
         result = _run_hook(
             ".codex/hooks/guard-worktree-path.sh",
@@ -722,7 +455,7 @@ class TestCodexHooks:
         target = Path(result.stdout.strip())
         assert target.parent.parent == codex_home / "worktrees"
         assert target.name == "Final-Project"
-        assert re.fullmatch(r"codex/session-[0-9a-f]{4}", _current_branch(target))
+        assert re.fullmatch(r"codex/session-[0-9a-f]{4}", git(target, "branch", "--show-current"))
         assert (target / "data/raw").is_symlink()
         assert (target / "data/raw").resolve() == main / "data/raw"
         assert (target / "data/splits").is_symlink()
@@ -743,7 +476,7 @@ class TestCodexHooks:
         target = Path(result.stdout.strip())
         assert target != dirty_worktree
         assert target.parent.parent == codex_home / "worktrees"
-        assert re.fullmatch(r"codex/session-[0-9a-f]{4}", _current_branch(target))
+        assert re.fullmatch(r"codex/session-[0-9a-f]{4}", git(target, "branch", "--show-current"))
 
     def test_fresh_worktree_force_new_base_branch_no_fetch_print_path(
         self, launcher_repo: tuple[Path, Path], tmp_path: Path
@@ -770,7 +503,7 @@ class TestCodexHooks:
         target = Path(result.stdout.strip())
         assert target == codex_home / "worktrees" / "session-custom" / "Final-Project"
         assert target != clean_worktree
-        assert _current_branch(target) == "codex/session-custom"
+        assert git(target, "branch", "--show-current") == "codex/session-custom"
 
     def test_pre_pr_hook_ignores_non_pr_create_commands(self):
         for command in (
@@ -847,7 +580,7 @@ class TestCodexHooks:
         self, command: str, response: str, git_worktree_pair: tuple[Path, Path]
     ):
         _, worktree = git_worktree_pair
-        _stub_merged_pr(worktree, _head(worktree), state="OPEN")
+        _stub_open_pr(worktree)
         result = _run_hook(
             ".codex/hooks/post-pr-create.sh",
             {"cwd": str(worktree), "tool_input": {"command": command}, "tool_response": response},
@@ -872,7 +605,7 @@ class TestCodexHooks:
         self, git_worktree_pair: tuple[Path, Path], metadata
     ):
         _, worktree = git_worktree_pair
-        path = _stub_merged_pr(worktree, _head(worktree), state="OPEN")
+        path = _stub_open_pr(worktree)
         data = json.loads(path.read_text()) | metadata if metadata else {}
         path.write_text(json.dumps(data))
         result = _run_hook(
@@ -936,61 +669,6 @@ class TestCodexHooks:
             assert result.stdout == ""
             assert result.stderr == ""
 
-    def test_post_pr_merge_fast_forwards_clean_main_parent(
-        self, merge_scenario_codex: tuple[Path, Path]
-    ):
-        main, worktree = merge_scenario_codex
-        before = _head(main)
-        result = _run_hook(
-            ".codex/hooks/post-pr-merge.sh",
-            {"cwd": str(worktree), "tool_input": {"command": "gh pr merge 1 --squash"}},
-            worktree,
-        )
-
-        assert result.returncode == 0, result.stderr
-        context = json.loads(result.stdout)["hookSpecificOutput"]
-        assert context["hookEventName"] == "PostToolUse"
-        assert "fast-forwarded" in context["additionalContext"]
-        after = _head(main)
-        assert after != before
-        assert (
-            after
-            == subprocess.run(
-                ["git", "-C", str(main), "rev-parse", "origin/main"],
-                check=True,
-                text=True,
-                capture_output=True,
-            ).stdout.strip()
-        )
-
-    @pytest.mark.parametrize(
-        ("command", "response"),
-        [
-            ("gh pr merge 1 --squash", {"exit_code": 1}),
-            ("gh pr merge 1 --squash", None),
-            ("gh pr merge 1 --squash", {"session_id": 42}),
-            # The stubbed PR is MERGED, so only the matcher stops a usage call.
-            ("gh pr merge 1 --help", ""),
-        ],
-    )
-    def test_post_pr_merge_does_not_mutate_parent_after_failed_unknown_or_help_command(
-        self, merge_scenario_codex: tuple[Path, Path], command, response
-    ):
-        main, worktree = merge_scenario_codex
-        before = _head(main)
-        result = _run_hook(
-            ".codex/hooks/post-pr-merge.sh",
-            {
-                "cwd": str(worktree),
-                "tool_input": {"command": command},
-                "tool_response": response,
-            },
-            worktree,
-        )
-        assert result.returncode == 0, result.stderr
-        assert _head(main) == before
-        assert result.stdout == ""
-
     def test_post_pr_create_does_not_report_failed_creation(self):
         result = _run_hook(
             ".codex/hooks/post-pr-create.sh",
@@ -1003,57 +681,6 @@ class TestCodexHooks:
         )
         assert result.returncode == 0
         assert result.stdout == ""
-
-    @pytest.mark.parametrize(
-        "change", [{"state": "OPEN"}, {"headRefOid": "0" * 40}, {"baseRefName": "other"}]
-    )
-    def test_post_pr_merge_requires_this_head_merged_into_main(
-        self, merge_scenario_codex: tuple[Path, Path], change
-    ):
-        main, worktree = merge_scenario_codex
-        metadata = worktree / ".test-gh/pr.json"
-        metadata.write_text(json.dumps(json.loads(metadata.read_text()) | change))
-        before = _head(main)
-        result = _run_hook(
-            ".codex/hooks/post-pr-merge.sh",
-            {"cwd": str(worktree), "tool_input": {"command": "gh pr merge 1 --squash --auto"}},
-            worktree,
-        )
-        assert result.returncode == 0, result.stderr
-        assert _head(main) == before
-        assert result.stdout == ""
-
-    def test_post_pr_merge_skips_dirty_parent(self, merge_scenario_codex: tuple[Path, Path]):
-        main, worktree = merge_scenario_codex
-        (main / "README.md").write_text("dirty\n")
-        before = _head(main)
-        result = _run_hook(
-            ".codex/hooks/post-pr-merge.sh",
-            {"cwd": str(worktree), "tool_input": {"command": "gh pr merge 2 --squash"}},
-            worktree,
-        )
-
-        assert result.returncode == 0
-        context = json.loads(result.stdout)["hookSpecificOutput"]
-        assert "uncommitted changes" in context["additionalContext"]
-        assert _head(main) == before
-
-    def test_post_pr_merge_skips_non_main_parent(self, merge_scenario_codex: tuple[Path, Path]):
-        main, worktree = merge_scenario_codex
-        subprocess.run(
-            ["git", "-C", str(main), "checkout", "-b", "codex/wip"],
-            check=True,
-            capture_output=True,
-        )
-        result = _run_hook(
-            ".codex/hooks/post-pr-merge.sh",
-            {"cwd": str(worktree), "tool_input": {"command": "gh pr merge 3 --squash"}},
-            worktree,
-        )
-
-        assert result.returncode == 0
-        context = json.loads(result.stdout)["hookSpecificOutput"]
-        assert "not main" in context["additionalContext"]
 
 
 class TestMainWorktreePipefailSafe:

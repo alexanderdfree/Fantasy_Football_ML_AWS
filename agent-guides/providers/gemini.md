@@ -39,13 +39,13 @@ and put durable project rules in the relevant [guide](../README.md) or ADR.
 ## Hooks (`.gemini/hooks/` + `.gemini/settings.json`)
 
 [Local settings](../../.gemini/settings.json) register commands under
-`$GEMINI_PROJECT_DIR/.gemini/hooks/`. The [adapter](../../.gemini/hooks/lib.sh)
+`$GEMINI_PROJECT_DIR/.gemini/hooks/`. The [edit handler](../../scripts/agent_edit.py)
 reads both `TargetFile` and `file_path`. Check the configured matchers when
 adding a new tool name.
 
 - Before edits, the [worktree guard](../../.gemini/hooks/guard-worktree-path.sh)
-  blocks parent-checkout paths with exit code 2. If jq is unavailable, it
-  tries Python 3. With neither installed it warns and cannot check the path.
+  uses Python 3 to resolve paths and blocks edits to the parent checkout with
+  exit code 2. It runs without jq.
 - Before `run_command` or `run_shell_command`, the [pre-PR wrapper](../../.gemini/hooks/pre-pr.sh)
   delegates a top-level `gh pr create` to the [shared gate](../../.claude/hooks/pre-pr.sh).
   The wrapper requires jq. If the hook cannot run, perform the checks manually,

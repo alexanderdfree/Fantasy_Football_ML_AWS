@@ -8,7 +8,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.codex/hooks/lib.sh
 . "$script_dir/lib.sh"
 
-jq_bin="$(codex_find_jq)" || exit 0
+jq_bin="$(agent_hooks_find_jq)" || exit 0
 input="$(cat)"
 root="$(codex_project_root "$input" "$jq_bin")"
 

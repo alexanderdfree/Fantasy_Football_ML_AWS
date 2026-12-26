@@ -84,7 +84,7 @@ if [ -z "$current_root" ]; then
   exit 2
 fi
 
-main_worktree="$(codex_main_worktree "$current_root")"
+main_worktree="$(agent_hooks_main_worktree "$current_root")"
 if [ -z "$main_worktree" ]; then
   echo "could not resolve the main git worktree." >&2
   exit 2
@@ -121,14 +121,8 @@ else
   mkdir -p "$(dirname "$target")"
   git -C "$main_worktree" worktree add -b "$branch_name" "$target" "$base_ref" >/dev/null
 
-  for data_dir in raw splits; do
-    source_dir="$main_worktree/data/$data_dir"
-    dest_dir="$target/data/$data_dir"
-    if [ -e "$source_dir" ] && [ ! -e "$dest_dir" ]; then
-      mkdir -p "$target/data"
-      ln -s "$source_dir" "$dest_dir" || true
-    fi
-  done
+  agent_hooks_link_worktree_data "$target" >/dev/null
+
 fi
 
 if [ "$print_path" -eq 1 ]; then

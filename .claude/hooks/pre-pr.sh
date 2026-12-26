@@ -9,67 +9,25 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.claude/hooks/lib.sh
 . "$script_dir/lib.sh"
 
-# Resolve jq: prefer PATH, fall back to common absolute install locations so the
-# hook works whether or not jq lives at /usr/bin (WSL/dev boxes differ from CI).
-jq_bin=""
-for _c in jq /usr/bin/jq /usr/local/bin/jq /opt/homebrew/bin/jq /home/linuxbrew/.linuxbrew/bin/jq; do
-  if command -v "$_c" >/dev/null 2>&1; then jq_bin="$_c"; break; fi
-done
-[ -n "$jq_bin" ] || exit 0  # no jq → cannot parse; skip gate rather than block all Bash
-
-input=$(cat)
+jq_bin="$(agent_hooks_find_jq)" || exit 0
+input="$(cat)"
 cmd=$(printf '%s' "$input" | "$jq_bin" -r '.tool_input.command // empty')
-
-# Cheap pre-filter: any real `gh pr create` contains `gh`, so skip the O(n)
-# tokenizer for the ~all Bash commands that don't (parity with the post-pr hooks).
 case "$cmd" in *gh*) ;; *) exit 0 ;; esac
-
-# Only gate an ACTUAL `gh pr create` invocation. The shell-parser-aware matcher
-# strips quotes/heredocs/comments and splits on ; | & before testing each
-# segment, so the literal token sequence inside a quoted string or another
-# command's args does not trip the gate — a false positive here is a PreToolUse
-# blocker (exit 2) that wedges the session (#894).
-if ! claude_command_invokes_gh_pr_create "$cmd"; then
-  exit 0
-fi
+agent_hooks_command_invokes_gh_pr_subcommand create "$cmd" || exit 0
 
 cd "$CLAUDE_PROJECT_DIR"
 
-# --- Early bail: [docs-only] tag opts out of B1 (ruff/pytest) AND B2 (benchmark).
-# Mirrors tests.yml's detect job convention and batch-image.yml / _detect-positions.yml
-# tag-respect. CI's tests-pass already short-circuits on the same tag. Trust contract:
-# the author asserts the change is non-behavioral; CI does not verify. Saves the gate
-# from environmental flakes (xdist races, miniforge3 vs .venv) on PRs that don't need
-# pytest. Skip if no upstream ref can be resolved — better to run the gate than
-# silently skip on a fresh repo.
-
-# Subject-line scan only — keep awk to line 1 + `* `-prefixed bullets (squash-merge
-# constituent subjects). Flat grep against full %B false-positived on commits that
-# *described* the [docs-only] mechanism in prose body text. Per-commit iteration
-# (rather than catting the whole range into one stream) prevents a body line of
-# commit N+1 looking like a subject of commit N due to lack of separators in
-# `git log --format=%B`.
-docs_only_in_range() {
-  local range="$1"
-  local sha
-  for sha in $(git log --format=%H "$range" 2>/dev/null); do
-    if git log -1 --format=%B "$sha" 2>/dev/null | awk 'NR==1 || /^\* /' | grep -qF '[docs-only]'; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-docs_only_base=""
+# Use one merge base for the docs-only opt-out and benchmark scope.
+base=""
 for ref in origin/main main origin/master master; do
   if git rev-parse --verify --quiet "$ref" >/dev/null 2>&1; then
-    if docs_only_base=$(git merge-base "$ref" HEAD 2>/dev/null) && [ -n "$docs_only_base" ]; then
+    if base=$(git merge-base "$ref" HEAD 2>/dev/null) && [ -n "$base" ]; then
       break
     fi
-    docs_only_base=""
+    base=""
   fi
 done
-if [ -n "$docs_only_base" ] && docs_only_in_range "$docs_only_base..HEAD"; then
+if [ -n "$base" ] && bash scripts/docs-only.sh "$base..HEAD"; then
   echo "pre-pr hook: [docs-only] detected in BASE..HEAD commit subject lines — skipping ruff/pytest/benchmark gates" >&2
   exit 0
 fi
@@ -82,8 +40,7 @@ fi
 # feature checkout, so after the local `.venv` also probe the main worktree's
 # (resolved via `git worktree list`, whose first entry is always the main one).
 venv_roots=(".venv")
-main_wt=$(git worktree list --porcelain 2>/dev/null \
-  | awk 'NR==1 && /^worktree /{print substr($0, 10); exit}' | tr -d '\r')
+main_wt="$(agent_hooks_main_worktree)"
 if [ -n "$main_wt" ] && [ -d "$main_wt/.venv" ]; then
   venv_roots+=("$main_wt/.venv")
 fi
@@ -144,18 +101,6 @@ else
 fi
 
 # --- B2: metric-regression gate ---
-# Derive affected positions from committed branch changes. Pick the best
-# available base ref (origin/main → main → origin/master → master) and
-# diff via merge-base so committed work is detected, not just uncommitted.
-base=""
-for ref in origin/main main origin/master master; do
-  if git rev-parse --verify --quiet "$ref" >/dev/null 2>&1; then
-    if base=$(git merge-base "$ref" HEAD 2>/dev/null) && [ -n "$base" ]; then
-      break
-    fi
-    base=""
-  fi
-done
 if [ -n "$base" ]; then
   changed=$(git diff --name-only "$base" HEAD 2>/dev/null || true)
 else
@@ -290,10 +235,7 @@ is_additive_and_safe() {
 # All python output is CR-stripped: a native-Windows python emits CRLF, and a
 # stray \r would break both the grep -Fx inert matching and the PASS/FAIL parse
 # (same fix as the worktree-list capture above).
-py_bin=""
-for _p in python3 python; do
-  if command -v "$_p" >/dev/null 2>&1; then py_bin="$_p"; break; fi
-done
+py_bin="$(agent_hooks_find_python || true)"
 
 candidates=""
 for f in $changed; do

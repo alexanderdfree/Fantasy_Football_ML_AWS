@@ -7,7 +7,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.gemini/hooks/lib.sh
 . "$script_dir/lib.sh"
 
-jq_bin="$(gemini_find_jq || true)"
+jq_bin="$(agent_hooks_find_jq || true)"
 input="$(cat)"
 root="$(gemini_project_root "$input" "$jq_bin")"
 

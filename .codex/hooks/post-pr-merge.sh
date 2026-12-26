@@ -9,27 +9,12 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.codex/hooks/lib.sh
 . "$script_dir/lib.sh"
 
-jq_bin="$(codex_find_jq)" || exit 0
+jq_bin="$(agent_hooks_find_jq)" || exit 0
 input="$(cat)"
-cmd="$(codex_hook_command "$input" "$jq_bin")"
-
-# Cheap pre-filter: this hook fires on every Bash call; any real `gh pr ...`
-# invocation contains `gh`, so skip the O(n) tokenizer for the ~all commands that
-# don't. Behavior-preserving (parity with .claude/hooks/post-pr-merge.sh).
+cmd=$(printf '%s' "$input" | "$jq_bin" -r '.tool_input.CommandLine // .tool_input.command // empty')
 case "$cmd" in *gh*) ;; *) exit 0 ;; esac
-
-if ! codex_command_invokes_gh_pr_merge "$cmd"; then
-  exit 0
-fi
+agent_hooks_command_invokes_gh_pr_subcommand merge "$cmd" || exit 0
 codex_hook_can_verify_pr "$input" || exit 0
 
 root="$(codex_project_root "$input" "$jq_bin")"
-merged_commit="$(agent_hooks_merged_pr_commit "$root" "$jq_bin")" || exit 0
-status="$(
-  agent_hooks_refresh_parent_main "$root"
-  agent_hooks_promote_worktree_splits "$root" "$merged_commit"
-)"
-[ -n "$status" ] || exit 0
-
-codex_json_context "PostToolUse" "$status" "$jq_bin"
-exit 0
+agent_hooks_post_merge "$root" "$jq_bin"

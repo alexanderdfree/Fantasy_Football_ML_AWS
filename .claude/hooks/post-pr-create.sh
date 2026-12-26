@@ -16,27 +16,11 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.claude/hooks/lib.sh
 . "$script_dir/lib.sh"
 
-# Resolve jq via the shared helper (parity with .codex/hooks/post-pr-create.sh,
-# which already uses codex_find_jq). No jq → cannot parse/emit; skip injection.
-jq_bin="$(claude_find_jq)" || exit 0
-
-input=$(cat)
+jq_bin="$(agent_hooks_find_jq)" || exit 0
+input="$(cat)"
 cmd=$(printf '%s' "$input" | "$jq_bin" -r '.tool_input.command // empty')
-
-# Cheap pre-filter: this hook fires on EVERY Bash call, and the per-character
-# tokenizer below is the expensive part. Any real `gh pr ...` invocation contains
-# the substring `gh`, so skip the O(n) tokenizer for the ~all commands that don't
-# (ls, git, python, …). Behavior is unchanged — every command that survives this
-# gate is still decided by the tokenizer.
 case "$cmd" in *gh*) ;; *) exit 0 ;; esac
-
-# Only fire on an ACTUAL `gh pr create` invocation. The shell-parser-aware
-# matcher strips quotes/heredocs/comments and splits on ; | & before testing,
-# so quoting the literal text 'gh pr create' (a log grep, echoed release notes,
-# a `#` comment) no longer injects the post-PR workflow with no PR opened (#893).
-if ! claude_command_invokes_gh_pr_create "$cmd"; then
-  exit 0
-fi
+agent_hooks_command_invokes_gh_pr_subcommand create "$cmd" || exit 0
 
 # Detect a solve-issues autonomous-fix PR by its staging branch (`audit-NNN/tier-X`,
 # cut by the solve-issues wrapper/shared workflow). Those PRs must NOT auto-merge — they stop for
@@ -97,13 +81,4 @@ Separately: if this session had a non-routine moment — user corrected your app
 
 ctx="${ctx_head}${step6}${ctx_tail}"
 
-# Inject context via the PostToolUse hook protocol. Using --arg keeps the
-# multi-line payload readable here and lets jq handle JSON escaping.
-"$jq_bin" -n --arg ctx "$ctx" '{
-  hookSpecificOutput: {
-    hookEventName: "PostToolUse",
-    additionalContext: $ctx
-  }
-}'
-
-exit 0
+agent_hooks_json_context "PostToolUse" "$ctx" "$jq_bin"

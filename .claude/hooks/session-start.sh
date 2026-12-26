@@ -19,7 +19,7 @@ fi
 if [ -f "$repo_root/.claude/hooks/lib.sh" ]; then
   # shellcheck source=.claude/hooks/lib.sh
   . "$repo_root/.claude/hooks/lib.sh"
-  claude_link_worktree_data "$repo_root" || true
+  agent_hooks_link_worktree_data "$repo_root" || true
 
   # Canary: after the regenerate above, every topic file should be indexed. If this still warns,
   # the generator no-op'd (e.g. python3 missing) and the index is a synced/stale copy — see

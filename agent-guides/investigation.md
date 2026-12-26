@@ -30,8 +30,7 @@
 - **Check hook and skill triggers.** Verify the active runtime invokes the
   expected path. For a command parser that gates a PR or destructive action,
   document gaps such as heredoc bodies inline and add regression coverage in
-  the shared pytest shard. See the [Claude](../.claude/hooks/lib.sh) and
-  [Codex](../.codex/hooks/lib.sh) parsers (#893, #894), the
+  the shared pytest shard. See the [shared command parser](../scripts/agent-hooks-lib.sh) (#893, #894), the
   [tokenizer tests](../tests/hooks/test_pr_tokenizer.py) and
   [Codex hook tests](../tests/scripts/test_codex_hooks.py) (#1232, #1241).
 

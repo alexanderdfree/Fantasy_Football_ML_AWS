@@ -14,24 +14,11 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.claude/hooks/lib.sh
 . "$script_dir/lib.sh"
 
-jq_bin="$(claude_find_jq)" || exit 0  # no jq → cannot emit context; skip
-
-input=$(cat)
+jq_bin="$(agent_hooks_find_jq)" || exit 0
+input="$(cat)"
 cmd=$(printf '%s' "$input" | "$jq_bin" -r '.tool_input.command // empty')
-
-# Cheap pre-filter: this hook fires on EVERY Bash call, and the per-character
-# tokenizer below is the expensive part. Any real `gh pr ...` invocation contains
-# the substring `gh`, so skip the O(n) tokenizer for the ~all commands that don't.
-# Behavior is unchanged — the tokenizer still decides every command that survives.
 case "$cmd" in *gh*) ;; *) exit 0 ;; esac
-
-# Only fire on an ACTUAL `gh pr merge` invocation. The shell-parser-aware matcher
-# strips quotes/heredocs/comments and splits on ; | & before testing, so quoting
-# the literal text 'gh pr merge' (a log grep, an echo, a `#` comment) no longer
-# triggers a parent refresh.
-if ! claude_command_invokes_gh_pr_merge "$cmd"; then
-  exit 0
-fi
+agent_hooks_command_invokes_gh_pr_subcommand merge "$cmd" || exit 0
 
 # Run from a path inside the repo so `git worktree list` resolves the parent.
 cd "${CLAUDE_PROJECT_DIR:-.}" 2>/dev/null || true
@@ -44,19 +31,4 @@ printf '%s' "$input" | "$jq_bin" -e '
     (($r.exit_code // $r.exitCode // 0) == 0 and $r.interrupted != true and $r.is_error != true)
   else true end' >/dev/null || exit 0
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
-merged_commit="$(agent_hooks_merged_pr_commit "$root" "$jq_bin")" || exit 0
-status="$(
-  agent_hooks_refresh_parent_main "$root"
-  agent_hooks_promote_worktree_splits "$root" "$merged_commit"
-)"
-[ -n "$status" ] || exit 0
-
-# Surface the outcome to the turn that ran the merge.
-"$jq_bin" -n --arg ctx "$status" '{
-  hookSpecificOutput: {
-    hookEventName: "PostToolUse",
-    additionalContext: $ctx
-  }
-}'
-
-exit 0
+agent_hooks_post_merge "$root" "$jq_bin"
