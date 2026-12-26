@@ -31,7 +31,7 @@ from src.data.split import read_splits
 from src.shared.artifact_integrity import unwrap_state_dict
 from src.shared.comparison_scoring import comparison_actuals
 from src.shared.evaluation_cohorts import load_reference, reference_selection, regular_season_rows
-from src.shared.registry import INFERENCE_REGISTRY, get_config
+from src.shared.registry import get_config, get_inference_spec
 from src.training.context import RunContext, current_context
 from src.tuning.ab_harness import Variant, ab_main, default_metric_fn, run_ab
 
@@ -119,7 +119,7 @@ def metric_fn(result, position):
     # on every gated NB head (0 = legacy law, 1 = corrected ZTNB mean).
     model_dir = context.output_dir(position) / "models"
     checkpoint = torch.load(
-        model_dir / INFERENCE_REGISTRY[position]["attn_nn_file"],
+        model_dir / get_inference_spec(position)["attn_nn_file"],
         map_location="cpu",
         weights_only=True,
     )
