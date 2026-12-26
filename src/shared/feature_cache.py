@@ -26,7 +26,6 @@ import contextlib
 import hashlib
 import inspect
 import json
-import marshal
 import os
 import pickle
 import tempfile
@@ -39,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from src import config
+from src.training.reuse_identity import code_identity
 
 CACHE_ROOT = Path(".cache") / "features"
 _LRU_SIZE = 8
@@ -177,7 +177,9 @@ def _callable_fingerprint(fn: Callable) -> dict:
     return {
         "module": getattr(fn, "__module__", None),
         "name": getattr(fn, "__qualname__", repr(fn)),
-        "code": hashlib.sha256(marshal.dumps(code)).hexdigest() if code is not None else None,
+        # Marshal encodes interpreter bookkeeping that can change on the
+        # first instrumented call. Use the same semantic fields as fit reuse.
+        "code": code_identity(code) if code is not None else None,
         "defaults": getattr(fn, "__defaults__", None),
         "kwdefaults": getattr(fn, "__kwdefaults__", None),
         "closure": [cell.cell_contents for cell in (getattr(fn, "__closure__", None) or ())],
