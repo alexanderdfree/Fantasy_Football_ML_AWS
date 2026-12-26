@@ -1,17 +1,22 @@
 import SwiftUI
 
-/// Model Performance — overall metric cards, MAE/R²-by-position bars, weekly MAE
-/// line, and a per-position target breakdown.
+/// One error selection applies to the position, weekly and per-target views.
 struct PerformanceView: View {
     @Environment(AppState.self) private var app
     @State private var metrics = EndpointStore<MetricsResponse>()
     @State private var weekly = EndpointStore<WeeklyAccuracy>()
     @State private var details = EndpointStore<PositionDetailsResponse>()
     @State private var perfPosition: Position = .qb
+    @State private var metric: MetricKind = .defaultError
 
     var body: some View {
         ScrollView {
             VStack(spacing: FFSpacing.lg) {
+                Picker("Error metric", selection: $metric) {
+                    ForEach(MetricKind.errors) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+
                 LoadStateView(state: metrics.state, retry: { Task { await load(refresh: true) } }) { metrics in
                     VStack(spacing: FFSpacing.lg) {
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: FFSpacing.md) {
@@ -19,20 +24,21 @@ struct PerformanceView: View {
                                 MetricCard(model: model, overall: metrics[model.metricsDisplayName]?.overall)
                             }
                         }
-                        Card { PositionMetricBarChart(metrics: metrics, metric: .mae, title: "MAE by Position", caption: "Lower is better") }
+                        Card { PositionMetricBarChart(metrics: metrics, metric: metric, title: "\(metric.label) by Position", caption: "Lower is better") }
                         Card { PositionMetricBarChart(metrics: metrics, metric: .r2, title: "R² by Position", caption: "Higher is better") }
                         ModelLegend()
                     }
                 }
 
                 if let weekly = weekly.state.value {
-                    Card { WeeklyMaeLineChart(weekly: weekly) }
+                    Card { WeeklyErrorLineChart(weekly: weekly, metric: metric) }
                 }
 
                 if let details = details.state.value {
                     PositionBreakdownCard(
                         details: details,
                         position: $perfPosition,
+                        metric: metric,
                         scoring: app.scoring,
                         selectedModel: app.selectedModel
                     )

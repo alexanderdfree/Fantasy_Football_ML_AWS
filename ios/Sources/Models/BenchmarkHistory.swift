@@ -36,6 +36,17 @@ struct BenchmarkHistory: Codable, Sendable {
             }
         }
 
+        func targetKeys(for position: Position, metric: MetricKind) -> [String] {
+            var keys = Set<String>()
+            for model in PredictionModel.allCases {
+                let pill = pills(for: model).first { $0.position == position.rawValue }
+                if let values = pill?.perTargetMap(metric) {
+                    keys.formUnion(values.keys)
+                }
+            }
+            return keys.sorted()
+        }
+
         enum CodingKeys: String, CodingKey {
             case timestamp, positions, ridge, nn, lgbm
             case runID = "run_id"

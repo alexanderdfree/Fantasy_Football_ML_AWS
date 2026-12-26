@@ -12,6 +12,34 @@ from src.shared.comparison_truth import attach_comparison_actuals
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("upcoming", [False, True])
+def test_reduced_dst_totals_never_appear_as_full_forecasts(monkeypatch, upcoming):
+    from src.artifacts.snapshot_state import current_cache
+    from src.serving.app import create_app
+
+    frame = pd.DataFrame({"def_sacks": [1.0], "fantasy_points": [18.0]})
+    raw = {"def_sacks": np.array([2.0])}
+    totals = frames.score_formats("DST", raw, tuple(raw))
+    details = frames._details(
+        frame, {"ridge": raw}, {"ridge": totals}, 1, tuple(raw), position="DST"
+    )
+    prediction = frames.PositionPredictions(
+        frame, {"ridge": raw}, {"ridge": totals}, {}, details, {}
+    )
+    monkeypatch.setattr(frames, "predict_position", lambda *args, **kwargs: prediction)
+    results = frame.copy()
+    with create_app().app_context():
+        historical._apply_position_models(
+            frame, frame, frame, "DST", results, opponent_weekly=frame, upcoming=upcoming
+        )
+        if not upcoming:
+            metrics = current_cache()["position_details"]["DST"]["target_metrics"]
+            assert set(metrics) == {"def_sacks"}
+    assert results["pred_ridge_def_sacks"].tolist() == [2.0]
+    for fmt in totals:
+        assert results[f"ridge_pred_{fmt}"].isna().all()
+
+
 @pytest.mark.parametrize("scoring", ["ppr", "half_ppr", "standard"])
 def test_dst_rows_keep_native_bonus_and_shared_missingness_separate(monkeypatch, scoring):
     from src.serving.app import create_app

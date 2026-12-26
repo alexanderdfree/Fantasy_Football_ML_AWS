@@ -72,21 +72,27 @@ def _fake_run(position, seed, arm, season_mae):
     }
 
 
-def test_summarize_delta_and_walkforward():
+def test_summarize_delta_and_walkforward(capsys):
     runs = [
         _fake_run("QB", 42, "cold", {2024: 6.0, 2025: 6.0}),
         _fake_run("QB", 42, "warm", {2024: 6.0, 2025: 5.0}),  # warm better in 2025
     ]
+    # Cold wins on RMSE even though warm wins on MAE in 2025.
+    runs[1]["folds"][1]["rmse"] = 9.0
     summary = W._summarize(runs)
     qb = summary["QB"]
+    assert qb["per_season"]["2025"]["delta_rmse_warm_minus_cold"] == 2.0
+    assert qb["walkforward_rmse_over_origins"]["cold"]["mean"] == 7.0
+    assert qb["walkforward_rmse_over_origins"]["warm"]["mean"] == 8.0
     # 2024 identical -> delta 0; 2025 warm better -> negative delta.
     assert qb["per_season"]["2024"]["delta_mae_warm_minus_cold"] == 0.0
     assert qb["per_season"]["2025"]["delta_mae_warm_minus_cold"] == -1.0
     # walk-forward mean over origins: cold (6,6)->6.0, warm (6,5)->5.5
     assert qb["walkforward_mae_over_origins"]["cold"]["mean"] == 6.0
     assert qb["walkforward_mae_over_origins"]["warm"]["mean"] == 5.5
-    # _print_table must not raise on a well-formed summary.
     W._print_table(summary)
+    output = capsys.readouterr().out
+    assert "COLD RMSE" in output and "+2.000  (cold better)" in output
 
 
 def test_partial_seed_pairs_do_not_reverse_the_comparison():
@@ -113,6 +119,7 @@ def test_no_shared_seed_is_explicitly_unavailable():
     qb = W._summarize(runs)["QB"]
     result = qb["per_season"]["2023"]
     assert result["delta_mae_warm_minus_cold"] is None
+    assert result["delta_rmse_warm_minus_cold"] is None
     assert result["comparison"]["status"] == "unavailable"
     assert result["comparison"]["reason"] == "no_matched_seed_pairs"
     assert result["cold"]["mae"]["n"] == result["warm"]["mae"]["n"] == 0
@@ -210,5 +217,6 @@ def test_intentional_single_arm_still_reports_its_results(main_inputs, arm, mean
     assert len(result["runs"]) == 2
     season = result["summary"]["QB"]["per_season"]["2023"]
     assert season[arm]["mae"]["mean"] == mean
+    assert season[arm]["rmse"]["mean"] == mean + 1.0
     assert season["delta_mae_warm_minus_cold"] is None
     assert season["comparison"]["reason"] == "single_arm_selected"

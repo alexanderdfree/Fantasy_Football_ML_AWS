@@ -2,12 +2,11 @@
 benchmark-flat? (operator-only CLI).
 
 Companion to :mod:`src.analysis.cohort_analysis`. That script slices the
-*current* model's error by injury/return subgroup; this one trains each position
-twice — **with** and **without** the injury/return features — and reports the MAE
-delta both overall and *within the returning subgroup*. The subgroup delta is the
-point: per the draft-capital lesson (TODO.md ``[TESTED, REJECTED]``) a feature can
-be flat in overall MAE yet move a ~15%-of-rows subgroup, so an overall-only
-comparison can't settle "does it help".
+current model's error by injury and return subgroup. This ablation trains each
+position with and without the injury features. It ranks models by global RMSE
+on the first successful baseline seed, then reports RMSE and MAE changes for
+that model overall and within subgroups. Older MAE-only results keep their
+original ranking and error units.
 
 Features removed (whichever are present for the position; RB carries no
 ``is_returning_from_absence``):
@@ -39,6 +38,7 @@ Examples:
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any
 
 from src.analysis.cohort_analysis import SMALL_N, SUBGROUP_SPECS
@@ -216,31 +216,49 @@ def _result_map(
     return {(r.position, r.seed, r.variant): r for r in results if r.error is None}
 
 
-def _best_model_from_result(result: AblationResult) -> str:
-    """Best model by global MAE in a single result."""
-    g = result.metrics["subgroups"]["global"]["models"]
-    return min(g, key=lambda k: g[k]["mae"])
+def _report_metrics(result: AblationResult) -> tuple[str, ...]:
+    """A legacy baseline may carry only MAE. Use one ranking metric across models."""
+    models = result.metrics["subgroups"]["global"]["models"]
+    return tuple(key for key in ("rmse", "mae") if any(key in row for row in models.values()))
 
 
-def _subgroup_mae(result: AblationResult, subgroup_key: str, model: str) -> float | None:
-    sg = result.metrics.get("subgroups", {}).get(subgroup_key)
-    if not sg:
-        return None
-    return sg["models"].get(model, {}).get("mae")
-
-
-def _paired_subgroup_deltas(rmap, pos, seeds, subgroup, model):
-    deltas = []
+def _first_baseline(rmap, position, seeds):
     for seed in seeds:
-        baseline = rmap.get((pos, seed, VARIANT_WITH))
-        treatment = rmap.get((pos, seed, VARIANT_WITHOUT))
-        if baseline is None or treatment is None:
-            continue
-        before = _subgroup_mae(baseline, subgroup, model)
-        after = _subgroup_mae(treatment, subgroup, model)
-        if before is not None and after is not None:
-            deltas.append(after - before)
-    return deltas
+        if (position, seed, VARIANT_WITH) in rmap:
+            return rmap[(position, seed, VARIANT_WITH)]
+    return None
+
+
+def _best_model_from_result(result: AblationResult) -> str | None:
+    """Select among finite baseline scores without filling missing RMSE with MAE."""
+    models = result.metrics["subgroups"]["global"]["models"]
+    metrics = _report_metrics(result)
+    if not metrics:
+        return None
+    scores = {name: row.get(metrics[0]) for name, row in models.items()}
+    available = [
+        name for name, score in scores.items() if score is not None and math.isfinite(score)
+    ]
+    return min(available, key=scores.get, default=None)
+
+
+def _subgroup_values(rmap, pos, seeds, subgroup, model, metric):
+    """Summarize each arm separately and pair the change on common seeds only."""
+    values = {}
+    for variant in (VARIANT_WITH, VARIANT_WITHOUT):
+        observed = {}
+        for seed in seeds:
+            result = rmap.get((pos, seed, variant))
+            if result is None:
+                continue
+            group = result.metrics["subgroups"].get(subgroup, {})
+            score = group.get("models", {}).get(model, {}).get(metric)
+            if score is not None and math.isfinite(score):
+                observed[seed] = score
+        values[variant] = observed
+    baseline, treatment = values[VARIANT_WITH], values[VARIANT_WITHOUT]
+    deltas = [treatment[s] - baseline[s] for s in baseline if s in treatment]
+    return list(baseline.values()), list(treatment.values()), deltas
 
 
 def _print_position_table(
@@ -248,80 +266,42 @@ def _print_position_table(
     results: list[AblationResult],
     seeds: list[int],
 ) -> None:
-    """Print per-position Δ = without − with table (global all-models + best-model
-    by subgroup), averaged across seeds with mean±std formatting."""
-
+    """Report global and subgroup error changes for the same baseline model."""
     rmap = _result_map(results)
-    pos_results_with = [
-        rmap[(pos, s, VARIANT_WITH)] for s in seeds if (pos, s, VARIANT_WITH) in rmap
-    ]
-    if not pos_results_with:
+    baseline = _first_baseline(rmap, pos, seeds)
+    if baseline is None:
         print(f"\n[{pos}] No successful 'with' results — skipping table.")
         return
-
-    # Determine best model from the first successful 'with' result.
-    best = _best_model_from_result(pos_results_with[0])
+    metrics = _report_metrics(baseline)
+    best = _best_model_from_result(baseline)
+    if best is None:
+        print(f"\n[{pos}] No finite baseline scores — skipping table.")
+        return
 
     print(f"\n{'=' * 86}")
     print(f"{pos} injury/return ablation — Δ = without − with  (positive ⇒ features HELP)")
-    print(f"best model (baseline GLOBAL MAE): {best}")
+    print(f"Best model by global baseline {metrics[0].upper()} = {best}")
     print("=" * 86)
 
-    # 1) All models, GLOBAL — is removal benchmark-flat across the board?
-    print("\n  GLOBAL — every model (mean±std across seeds):")
-    print(f"    {'model':14}{'with':>18}{'without':>18}{'Δ (mean±std)':>18}")
+    groups = baseline.metrics["subgroups"]
+    for metric in metrics:
+        print(f"\n  GLOBAL {metric.upper()} — every model (mean±std across seeds)")
+        print(f"    {'model':14}{'with':>18}{'without':>18}{'Δ (mean±std)':>18}")
+        for model in groups["global"]["models"]:
+            values = _subgroup_values(rmap, pos, seeds, "global", model, metric)
+            print(f"    {model:14}" + "".join(f"{fmt_mean_std(v):>18}" for v in values))
 
-    # Collect model names from first with result.
-    all_models = list(pos_results_with[0].metrics["subgroups"]["global"]["models"])
-    for model_name in all_models:
-        with_maes: list[float] = []
-        without_maes: list[float] = []
-        for seed in seeds:
-            r_with = rmap.get((pos, seed, VARIANT_WITH))
-            r_without = rmap.get((pos, seed, VARIANT_WITHOUT))
-            if r_with is not None:
-                v = _subgroup_mae(r_with, "global", model_name)
-                if v is not None:
-                    with_maes.append(v)
-            if r_without is not None:
-                v = _subgroup_mae(r_without, "global", model_name)
-                if v is not None:
-                    without_maes.append(v)
-        deltas = _paired_subgroup_deltas(rmap, pos, seeds, "global", model_name)
-        print(
-            f"    {model_name:14}{fmt_mean_std(with_maes):>18}"
-            f"{fmt_mean_std(without_maes):>18}{fmt_mean_std(deltas):>18}"
-        )
-
-    # 2) Best model across subgroups — where (if anywhere) does it move?
-    print(f"\n  {best} — by subgroup (mean±std across seeds):")
-    print(f"    {'subgroup':28}{'n':>6}{'with':>18}{'without':>18}{'Δ (mean±std)':>18}")
-    for sg_key in _DELTA_SUBGROUPS:
-        # Use first with-result to check presence / n.
-        first_sg = pos_results_with[0].metrics["subgroups"].get(sg_key)
-        if not first_sg or first_sg["n"] == 0:
-            continue
-        with_maes = []
-        without_maes = []
-        for seed in seeds:
-            r_with = rmap.get((pos, seed, VARIANT_WITH))
-            r_without = rmap.get((pos, seed, VARIANT_WITHOUT))
-            if r_with is not None:
-                v = _subgroup_mae(r_with, sg_key, best)
-                if v is not None:
-                    with_maes.append(v)
-            if r_without is not None:
-                v = _subgroup_mae(r_without, sg_key, best)
-                if v is not None:
-                    without_maes.append(v)
-        deltas = _paired_subgroup_deltas(rmap, pos, seeds, sg_key, best)
-        n = first_sg["n"]
-        label = first_sg["label"][:28]
-        flag = f"  [small-n<{SMALL_N}]" if n < SMALL_N else ""
-        print(
-            f"    {label:28}{n:>6}{fmt_mean_std(with_maes):>18}"
-            f"{fmt_mean_std(without_maes):>18}{fmt_mean_std(deltas):>18}{flag}"
-        )
+        print(f"\n  {best} — {metric.upper()} by subgroup (mean±std across seeds)")
+        print(f"    {'subgroup':28}{'n':>6}{'with':>18}{'without':>18}{'Δ (mean±std)':>18}")
+        for key in _DELTA_SUBGROUPS:
+            group = groups.get(key)
+            if not group or not group["n"]:
+                continue
+            values = _subgroup_values(rmap, pos, seeds, key, best, metric)
+            n = group["n"]
+            flag = f"  [small-n<{SMALL_N}]" if n < SMALL_N else ""
+            cells = "".join(f"{fmt_mean_std(v):>18}" for v in values)
+            print(f"    {group['label'][:28]:28}{n:>6}{cells}{flag}")
 
 
 def _print_cross_summary(
@@ -329,49 +309,33 @@ def _print_cross_summary(
     positions: list[str],
     seeds: list[int],
 ) -> None:
-    """Cross-position summary: Δ(without − with) FP MAE, best model."""
-    print(f"\n{'=' * 78}")
-    print("CROSS-POSITION SUMMARY — Δ(without − with) FP MAE, best model")
-    print("positive Δ ⇒ removing the features RAISED MAE ⇒ the features HELP that slice")
-    print("=" * 78)
-    print(f"{'Pos':<5}{'model':12}{'global Δ':>18}{'returning Δ':>18}{'n_ret':>7}")
-    print("-" * 60)
+    """Show each measured error separately for the baseline model chosen above."""
+    print(f"\n{'=' * 86}")
+    print("CROSS-POSITION SUMMARY — Δ(without − with) for the best baseline model")
+    print("Positive Δ means removing the features raised the error on that slice")
+    print("=" * 86)
+    print(
+        f"{'Pos':<5}{'model':14}{'ranked by':>10}{'metric':>8}{'global Δ':>18}{'returning Δ':>18}{'n_ret':>7}"
+    )
+    print("-" * 80)
 
     rmap = _result_map(results)
     for pos in positions:
-        pos_with = [rmap[(pos, s, VARIANT_WITH)] for s in seeds if (pos, s, VARIANT_WITH) in rmap]
-        if not pos_with:
+        baseline = _first_baseline(rmap, pos, seeds)
+        if baseline is None:
             continue
-        best = _best_model_from_result(pos_with[0])
-
-        global_deltas: list[float] = []
-        ret_deltas: list[float] = []
-        n_ret = 0
-        for seed in seeds:
-            r_with = rmap.get((pos, seed, VARIANT_WITH))
-            r_without = rmap.get((pos, seed, VARIANT_WITHOUT))
-            if r_with is None or r_without is None:
-                continue
-            a_g = _subgroup_mae(r_with, "global", best)
-            b_g = _subgroup_mae(r_without, "global", best)
-            if a_g is not None and b_g is not None:
-                global_deltas.append(b_g - a_g)
-
-            a_r = _subgroup_mae(r_with, "returning", best)
-            b_r = _subgroup_mae(r_without, "returning", best)
-            if a_r is not None and b_r is not None:
-                ret_deltas.append(b_r - a_r)
-
-            # n_ret from the first seed's 'with' result (consistent across seeds).
-            if n_ret == 0:
-                sg = r_with.metrics["subgroups"].get("returning")
-                if sg:
-                    n_ret = sg["n"]
-
-        print(
-            f"{pos:<5}{best:12}{fmt_mean_std(global_deltas):>18}"
-            f"{fmt_mean_std(ret_deltas):>18}{n_ret:>7}"
-        )
+        best = _best_model_from_result(baseline)
+        if best is None:
+            continue
+        metrics = _report_metrics(baseline)
+        n_ret = baseline.metrics["subgroups"].get("returning", {}).get("n", 0)
+        for metric in metrics:
+            global_deltas = _subgroup_values(rmap, pos, seeds, "global", best, metric)[2]
+            ret_deltas = _subgroup_values(rmap, pos, seeds, "returning", best, metric)[2]
+            print(
+                f"{pos:<5}{best:14}{metrics[0].upper():>10}{metric.upper():>8}"
+                f"{fmt_mean_std(global_deltas):>18}{fmt_mean_std(ret_deltas):>18}{n_ret:>7}"
+            )
 
 
 # ---------------------------------------------------------------------------

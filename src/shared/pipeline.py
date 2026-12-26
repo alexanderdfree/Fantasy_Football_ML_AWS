@@ -68,6 +68,7 @@ from src.shared.neural_net import (
     build_multihead_net_with_nested_history,
     load_warm_start_state,
 )
+from src.shared.position_config import selection_metric_for
 from src.shared.training import MultiHeadTrainer, MultiTargetLoss, make_dataloaders
 from src.shared.utils import (
     cuda_enabled,
@@ -361,8 +362,13 @@ def _run_nn_training(
         epoch_callback=cfg.get("epoch_callback") if attention else None,
         # Nested kick attention remains eager even on graph-capable hosts.
         allow_cuda_graph=attention != "nested",
-        selection_metric=cfg.get("nn_selection_metric", "weighted_mae"),
+        selection_metric=selection_metric_for("nn", targets, cfg.get("nn_selection_metric")),
         use_amp=cfg.get("nn_use_amp", False),
+        require_checkpoint=(
+            not cfg.get("fit_without_score")
+            or cfg.get("_artifact_branch") == "nn"
+            or cfg.get("train_refit_policy", {}).get("role") == "forward"
+        ),
         **({"refit": True} if budget is not None else {}),
     )
     if budget is not None:
@@ -391,11 +397,13 @@ def _build_expanding_cv_folds(split_values, n_folds):
     return expanding_indices(split_values, n_folds)
 
 
-def _eval_alpha_cv(bases, target, alpha):
-    """Mean per-period MAE on each fold's own training-only projection."""
-    return np.mean(
-        [np.mean(np.abs(f.predict_ridge(target, alpha) - f.y_val[target])) for f in bases]
-    )
+def _eval_alpha_cv(bases, target, alpha, *, legacy_mae=False):
+    """Mean fold RMSE or legacy MAE on each training-only projection."""
+    scores = []
+    for fold in bases:
+        errors = fold.predict_ridge(target, alpha) - fold.y_val[target]
+        scores.append(np.mean(np.abs(errors)) if legacy_mae else np.sqrt(np.mean(errors**2)))
+    return np.mean(scores)
 
 
 def _tune_ridge_alphas_cv(
@@ -412,10 +420,12 @@ def _tune_ridge_alphas_cv(
     selection_info=None,
     fold_source=None,
 ):
-    """Per-target Ridge alpha tuning with expanding-window CV.
+    """Tune Ridge alphas with expanding-window CV.
 
-    Default (``cfg`` absent or ``ridge_selection_metric="raw_mae"``, every
-    production position): the independent per-target search below.
+    All six positions use joint out-of-fold PPR RMSE by default, including
+    special heads in every candidate's score. The independent search below
+    supports explicit legacy ``raw_mae`` and uses raw-stat RMSE when only a
+    subset of targets is available and no selector has been specified.
     Pass 1: coarse grid search across CV folds.
     Pass 2: fine refinement around the best coarse alpha.
 
@@ -427,12 +437,6 @@ def _tune_ridge_alphas_cv(
     best-alpha selection uses ``argmin``, so execution order is immaterial and
     output is numerically identical to the serial version.
 
-    ``ridge_selection_metric="fantasy_rmse_ppr"`` dispatches instead to
-    ``src.shared.model_selection.tune_ridge_ppr``: a bounded coordinate search
-    over cached coarse/refined candidates scored by joint out-of-fold PPR RMSE
-    (special heads included), recording its provenance in ``selection_info``.
-    Opt-in only (``src/tuning/ab_classical_selection.py``).
-
     Returns dict mapping each target name to its optimal alpha.
     """
     # Frame-based callers always supply a source. Index slicing is only for
@@ -442,7 +446,9 @@ def _tune_ridge_alphas_cv(
         if fold_source is not None
         else _build_expanding_cv_folds(split_values, n_cv_folds)
     )
-    if cfg is not None and cfg.get("ridge_selection_metric", "raw_mae") == "fantasy_rmse_ppr":
+    cfg = {"targets": targets, **(cfg or {})}
+    metric = selection_metric_for("ridge", cfg["targets"], cfg.get("ridge_selection_metric"))
+    if metric == "fantasy_rmse_ppr":
         from src.shared.model_selection import tune_ridge_ppr
 
         return tune_ridge_ppr(
@@ -457,7 +463,7 @@ def _tune_ridge_alphas_cv(
             n_jobs=n_jobs,
             selection_info=selection_info,
         )
-    if cfg is not None and cfg.get("ridge_selection_metric", "raw_mae") != "raw_mae":
+    if metric not in ("raw_rmse", "raw_mae"):
         raise ValueError("Unknown Ridge selection metric")
     if fold_source is None:
         folds = [
@@ -470,17 +476,23 @@ def _tune_ridge_alphas_cv(
             for tr, va in folds
         ]
     bases = [fold.ridge_basis(pca_n_components) for fold in folds]
+    legacy_mae = metric == "raw_mae"
+    label = "MAE" if legacy_mae else "RMSE"
     best_alphas = {}
+
+    def score_grid(target, candidates):
+        return Parallel(n_jobs=n_jobs, prefer="threads")(
+            delayed(_eval_alpha_cv)(bases, target, alpha, legacy_mae=legacy_mae)
+            for alpha in candidates
+        )
 
     for target in targets:
         grid = list(alpha_grids[target])
 
         # --- Pass 1: coarse search ---
-        coarse_maes = Parallel(n_jobs=n_jobs, prefer="threads")(
-            delayed(_eval_alpha_cv)(bases, target, alpha) for alpha in grid
-        )
-        best_idx = int(np.argmin(coarse_maes))
-        best_mae = float(coarse_maes[best_idx])
+        coarse_scores = score_grid(target, grid)
+        best_idx = int(np.argmin(coarse_scores))
+        best_score = float(coarse_scores[best_idx])
         best_alpha = grid[best_idx]
 
         # --- Pass 2: fine refinement ---
@@ -488,16 +500,14 @@ def _tune_ridge_alphas_cv(
             log_step = np.log10(grid[1]) - np.log10(grid[0])
             center = np.log10(best_alpha)
             fine_grid = list(np.logspace(center - log_step, center + log_step, refine_points))
-            fine_maes = Parallel(n_jobs=n_jobs, prefer="threads")(
-                delayed(_eval_alpha_cv)(bases, target, alpha) for alpha in fine_grid
-            )
-            fine_best = int(np.argmin(fine_maes))
-            if fine_maes[fine_best] < best_mae:
-                best_mae = float(fine_maes[fine_best])
+            fine_scores = score_grid(target, fine_grid)
+            fine_best = int(np.argmin(fine_scores))
+            if fine_scores[fine_best] < best_score:
+                best_score = float(fine_scores[fine_best])
                 best_alpha = fine_grid[fine_best]
 
         best_alphas[target] = round(best_alpha, 6)
-        print(f"  {target}: best alpha={best_alphas[target]:.4f} (CV MAE={best_mae:.3f})")
+        print(f"  {target}: best alpha={best_alphas[target]:.4f} (CV {label}={best_score:.3f})")
 
     return best_alphas
 
@@ -700,6 +710,17 @@ def build_train_matrix(
     return prepared.X_train, prepared.y_train, list(prepared.feature_columns)
 
 
+def _recipe_metrics(cfg, truth, predictions, *, gate_info=None):
+    """Score raw heads and use the weekly backtest's aggregator for totals."""
+    return compute_target_metrics(
+        truth,
+        predictions,
+        cfg["targets"],
+        gate_info=gate_info,
+        aggregate_fn=cfg.get("aggregate_fn"),
+    )
+
+
 def _train_nn(prepared, cfg, seed, *, validation=False):
     """Fit the dense NN and score either the CV validation fold or the holdout."""
     if not validation:
@@ -731,7 +752,7 @@ def _train_nn(prepared, cfg, seed, *, validation=False):
         return model, scaler, None, None, history
     preds = model.predict_numpy(scaled[-1], device)
     truth = prepared.y_val if validation else prepared.y_test
-    return model, scaler, preds, compute_target_metrics(truth, preds, targets), history
+    return model, scaler, preds, _recipe_metrics(cfg, truth, preds), history
 
 
 def _splits_stat_key() -> tuple:
@@ -901,7 +922,7 @@ def _train_attention_holdout(
         games, mask, *opponent = test
         predictions = model.predict_numpy(x_test, games, mask, device, *opponent)
     gates = build_gate_info(predictions, cfg.get("gated_targets") or [])
-    metrics = compute_target_metrics(prepared.y_test, predictions, targets, gate_info=gates)
+    metrics = _recipe_metrics(cfg, prepared.y_test, predictions, gate_info=gates)
     return model, scaler, predictions, metrics, history, columns
 
 
@@ -926,7 +947,7 @@ def _build_lgbm(targets, cfg, seed, n_jobs):
         min_child_samples=cfg.get("lgbm_min_child_samples", 20),
         min_split_gain=cfg.get("lgbm_min_split_gain", 0.0),
         objective=cfg.get("lgbm_objective", "huber"),
-        selection_metric=cfg.get("lgbm_selection_metric", "per_target"),
+        selection_metric=selection_metric_for("lgbm", targets, cfg.get("lgbm_selection_metric")),
         seed=seed,
         n_jobs=n_jobs,
         # Carry the per-head clamp set so the saved model persists it (predict()
@@ -1101,7 +1122,7 @@ def _reporting_baseline(report_frame):
     metrics = (
         compute_metrics(truth[valid], preds[valid])
         if valid.any()
-        else dict.fromkeys(("mae", "rmse", "r2"), float("nan"))
+        else dict.fromkeys(("rmse", "mae", "r2"), float("nan"))
     )
     return preds, {"total": metrics}
 
@@ -1110,13 +1131,18 @@ def _reporting_cohorts(position, report_frame, *, prior_frames):
     """Keep pre-fill availability visible in every mergeable cohort record."""
     regular = regular_season_rows(report_frame)
     available = regular["actual_projected_total"].notna()
+    # A reduced recipe can still have all raw actual columns. Do not let
+    # comparison_actuals reconstruct a broader total than the forecast.
+    metadata = report_frame.attrs.get(ACTUAL_METADATA) or {}
+    complete = set(scoring_components(position)).issubset(metadata.get("targets") or ())
     # Compute transitions and pregame membership on the original chronology.
     # Dropping a missing label first can turn a continuing starter into a
     # newly promoted one or promote the next player into an elite cohort.
-    cohorts = build_cohorts(
-        position, regular if available.any() else regular.iloc[:0], prior_frames=prior_frames
-    )
+    eligible = regular if complete and available.any() else regular.iloc[:0]
+    cohorts = build_cohorts(position, eligible, prior_frames=prior_frames)
     for cohort in cohorts.values():
+        if not complete:
+            cohort["reason"] = "shared_forecast_components_missing"
         cohort["evaluation_rows_total"] = int(len(regular))
         cohort["actual_rows_unavailable"] = int((~available).sum())
     return cohorts
@@ -1202,7 +1228,10 @@ def _report_predictions(
                 true_col="actual_projected_total",
             )
             for model_name, summary in sim_results["season_summary"].items():
-                print(f"  {model_name}: MAE={summary['mae']:.3f}, R2={summary['r2']:.3f}")
+                print(
+                    f"  {model_name}: RMSE={summary['rmse']:.3f}, "
+                    f"MAE={summary['mae']:.3f}, R2={summary['r2']:.3f}"
+                )
             result["sim_results"] = sim_results
     return result
 
@@ -1328,7 +1357,10 @@ def _fit_holdout(
     else:
         report_test = _reporting_frame(prepared.test, cfg, prepared.y_test, position=pos)
         baseline_preds, baseline_metrics = _reporting_baseline(report_test)
-        print(f"  Season Avg Baseline MAE: {baseline_metrics['total']['mae']:.3f}")
+        print(
+            f"  Season Avg Baseline RMSE: {baseline_metrics['total']['rmse']:.3f}, "
+            f"MAE: {baseline_metrics['total']['mae']:.3f}"
+        )
         # Preserve short-season players in the prior-year elite cohort when
         # validation becomes part of the refit's training window.
         prior = prepared.val
@@ -1338,7 +1370,7 @@ def _fit_holdout(
 
     def score(model, **kwargs):
         preds = model.predict(prepared.X_test, **kwargs)
-        return preds, compute_target_metrics(prepared.y_test, preds, targets)
+        return preds, _recipe_metrics(cfg, prepared.y_test, preds)
 
     def fit_cpu():
         ridge = lgbm = alphas = None
@@ -1422,8 +1454,8 @@ def _fit_holdout(
             result.update(cv_metrics=cv_metrics, best_cv_alphas=alphas)
         else:
             result["phase_seconds"] = phase_seconds
-            if attention is not None:
-                result["attn_history"] = attn_history
+        if attention is not None:
+            result["attn_history"] = attn_history
         if lgbm is not None or not cv:
             result["lgbm_selection"] = getattr(lgbm, "selection_info", None)
 
@@ -1519,9 +1551,7 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         source = LinearFoldSource(position, cfg, fold_train_df, _prepare_position_data)
         alphas, _ = _select_ridge(fold, cfg, source)
         ridge = _fit_ridge(fold, cfg, alphas)
-        fold_metrics["ridge"].append(
-            compute_target_metrics(fold.y_val, ridge.predict(fold.X_val), targets)
-        )
+        fold_metrics["ridge"].append(_recipe_metrics(cfg, fold.y_val, ridge.predict(fold.X_val)))
         _, _, _, metrics, _ = _train_nn(fold, cfg, seed, validation=True)
         fold_metrics["nn"].append(metrics)
         if "lgbm" in fold_metrics:
@@ -1529,29 +1559,30 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             preds = lgbm.predict(
                 fold.X_val, non_negative_targets=cfg.get("nn_non_negative_targets")
             )
-            fold_metrics["lgbm"].append(compute_target_metrics(fold.y_val, preds, targets))
+            fold_metrics["lgbm"].append(_recipe_metrics(cfg, fold.y_val, preds))
 
     print(f"\n{pos} Cross-Validation Results ({len(folds)} folds)")
     cv_metrics = {family: {} for family in fold_metrics}
     for model_name, fold_metrics_list in fold_metrics.items():
         for key in ["total"] + targets:
-            maes = [fm[key]["mae"] for fm in fold_metrics_list]
-            r2s = [fm[key]["r2"] for fm in fold_metrics_list]
-            cv_metrics[model_name][key] = {
-                "mae_mean": np.mean(maes),
-                "mae_std": np.std(maes),
-                "r2_mean": np.mean(r2s),
-                "r2_std": np.std(r2s),
-                "mae_per_fold": maes,
-                "r2_per_fold": r2s,
-            }
+            summary = {}
+            for metric in ("rmse", "mae", "r2"):
+                values = [fm[key][metric] for fm in fold_metrics_list]
+                summary[f"{metric}_mean"] = np.mean(values)
+                summary[f"{metric}_std"] = np.std(values)
+                summary[f"{metric}_per_fold"] = values
+            cv_metrics[model_name][key] = summary
 
-    print(f"\n{'Model':<12} {'MAE (mean +/- std)':>22} {'R2 (mean +/- std)':>22}")
-    print("-" * 58)
+    print(
+        f"\n{'Model':<12} {'RMSE (mean +/- std)':>22} "
+        f"{'MAE (mean +/- std)':>22} {'R2 (mean +/- std)':>22}"
+    )
+    print("-" * 81)
     for model_name in cv_metrics:
         m = cv_metrics[model_name]["total"]
         print(
-            f"{model_name.upper():<12} {m['mae_mean']:>8.3f} +/- {m['mae_std']:<8.3f} "
+            f"{model_name.upper():<12} {m['rmse_mean']:>8.3f} +/- {m['rmse_std']:<8.3f} "
+            f"{m['mae_mean']:>8.3f} +/- {m['mae_std']:<8.3f} "
             f"{m['r2_mean']:>8.3f} +/- {m['r2_std']:<8.3f}"
         )
 

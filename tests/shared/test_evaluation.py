@@ -424,7 +424,8 @@ def test_print_comparison_table_generic_no_position(capsys):
     out = capsys.readouterr().out
     assert "Ridge" in out
     assert "NN" in out
-    assert "MAE" in out
+    assert out.index("RMSE") < out.index("MAE")
+    assert out.index("7.100") < out.index("5.500")
     assert "R2" in out
 
 
@@ -448,7 +449,9 @@ def test_print_comparison_table_basic(capsys):
     out = capsys.readouterr().out
     assert "Ridge" in out
     assert "NN" in out
-    assert "Per-Target MAE" in out
+    assert out.index("RMSE") < out.index("MAE")
+    assert out.index("Per-Target RMSE") < out.index("Per-Target MAE")
+    assert out.index("40.000") < out.index("30.000")
     # No "Gated-Head Diagnostics" block because no model has gate_* keys
     assert "Gated-Head Diagnostics" not in out
 
@@ -478,6 +481,31 @@ def test_print_comparison_table_includes_gated_head_block_when_present(capsys):
     out = capsys.readouterr().out
     assert "Gated-Head Diagnostics" in out
     assert "Gate AUC" in out
+    assert out.index("Cond RMSE") < out.index("Cond MAE")
+    assert out.splitlines()[-1].split()[-2:] == ["0.600", "0.400"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("kwargs", "label", "value"), [({}, "RMSE", 4), ({"metric": "mae"}, "MAE", 3)]
+)
+def test_weekly_accuracy_plots_selected_metric(monkeypatch, kwargs, label, value):
+    from src.shared import backtest
+
+    sim = {
+        "weekly_metrics": {"NN": [{"week": 1, "rmse": 4, "mae": 3}]},
+        "weekly_ranking": {"NN": [{"week": 1, "top_k_hit_rate": 0.5}]},
+    }
+
+    captured = []
+
+    def capture_plot(*args, **kwargs):
+        ax = backtest.plt.gcf().axes[0]
+        captured.append((ax.get_ylabel(), ax.get_title(), list(ax.lines[0].get_ydata())))
+
+    monkeypatch.setattr(backtest.plt, "savefig", capture_plot)
+    backtest.plot_weekly_accuracy(sim, "QB", "weekly.png", **kwargs)
+    assert captured == [(label, f"QB Weekly {label} by Model", [value])]
 
 
 @pytest.mark.unit

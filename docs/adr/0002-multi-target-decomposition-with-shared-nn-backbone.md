@@ -54,12 +54,17 @@ RB/WR/TE, plus rushing TDs for RB. The reception gate followed the Variant C
 ablation (PR #96) because many WR/TE games have no receptions. QB, K and DST
 use no such gates.
 
-**Model selection.** [Production defaults](../../src/shared/position_config.py)
-use per-target CV MAE for Ridge (`raw_mae`), loss-weighted validation MAE
-for NN checkpoints (`weighted_mae`) and per-target early stopping for LightGBM
-(`per_target`). The [NN and LightGBM tuners](0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md)
-use validation PPR fantasy-point RMSE to compare trials. Selecting a model on
-that metric still leaves the raw-stat losses and scoring formats intact.
+**Model selection.** [All six positions](../../src/shared/position_config.py)
+default to `fantasy_rmse_ppr`. Score the predicted and observed raw stats
+with the same Full PPR rules. Minimizing validation RMSE gives large point
+errors more weight and aligns selection with [tuning](0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md).
+[Ridge](../../src/shared/model_selection.py) selects target-specific alphas
+jointly by mean fold RMSE. Both NNs use validation RMSE for early stopping
+and checkpoint selection. LightGBM selects tree counts jointly across heads.
+The raw-stat losses and plateau scheduler still use their original criteria.
+Keep [explicit legacy selectors](../../agent-guides/modeling.md#training-selection-and-tuning)
+for matched comparisons. Report RMSE and MAE on the protected cohorts before
+drawing conclusions about accuracy.
 
 **Backbone normalization.** The [shared backbone](../../src/shared/neural_net.py)
 uses `BatchNorm1d` on tabular features. The sequence encoder and per-target
@@ -99,6 +104,10 @@ was consolidated in `99d7086`. The backbone normalization ablation (`e7be5987e09
 wrote results to `benchmark_history/ablations/*_backbone_norm.json`.
 
 ## Changelog
+
+- 2026-12-26 · Default Ridge, both NNs and LightGBM to validation Full PPR
+  RMSE across [all six positions](../../tests/shared/test_model_selection.py).
+  Preserve the earlier selection policies for reproducible comparisons.
 
 - 2026-12-26 · [Training](../../src/shared/pipeline.py) now passes a prepared dataset
   to each family. CV retains its fold metrics and selected alphas and uses the

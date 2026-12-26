@@ -10,7 +10,7 @@ from typing import Any
 from src.config import MIN_GAMES_PER_SEASON
 from src.shared.aggregate_targets import aggregate_fn_for
 from src.shared.position import Position
-from src.shared.position_config import PositionConfig
+from src.shared.position_config import PositionConfig, position_targets, selection_metric_for
 
 # Required cfg keys that ``run_pipeline`` accesses unconditionally via
 # ``cfg["..."]`` — missing these crashes deep inside the pipeline.
@@ -169,6 +169,16 @@ _OPTIONAL_FIELDS = (
 )
 
 
+def resolve_selection_metrics(cfg: dict[str, Any], pos: str) -> None:
+    """Bind selection to the final position and heads, including runtime overrides."""
+    for family in ("ridge", "nn", "lgbm"):
+        key = f"{family}_selection_metric"
+        try:
+            cfg[key] = selection_metric_for(family, cfg["targets"], cfg.get(key), position=pos)
+        except ValueError as exc:
+            raise PipelineConfigError(str(exc)) from exc
+
+
 def build_pipeline_config(
     pos: str, position_config: PositionConfig, **overrides: Any
 ) -> dict[str, Any]:
@@ -180,7 +190,7 @@ def build_pipeline_config(
         if value is not None:
             cfg[key] = value
     cfg.update(build_position_callables(pos))
-    cfg["aggregate_fn"] = aggregate_fn_for(pos)
+    cfg["aggregate_fn"] = aggregate_fn_for(pos, targets=overrides.get("targets", pc.targets))
     cfg["min_games_per_season"] = (
         MIN_GAMES_PER_SEASON if pc.min_games_per_season is None else pc.min_games_per_season
     )
@@ -228,6 +238,30 @@ def build_pipeline_config(
             "gated_ordinal": pc.gated_ordinal_targets,
         }.get(pc.td_model_type, {})
 
+    # Subsetting production heads also subsets the inherited per-head
+    # settings. Apply explicit replacements afterwards, so resolve_recipe
+    # can still reject unknown targets in caller-supplied settings.
+    omitted = position_targets(pos) - set(overrides.get("targets", pc.targets))
+    if omitted:
+        for key in (
+            "ridge_alpha_grids",
+            "loss_weights",
+            "head_losses",
+            "huber_deltas",
+            "nn_head_hidden_overrides",
+            "two_stage_targets",
+            "classification_targets",
+        ):
+            if cfg.get(key):
+                cfg[key] = {t: value for t, value in cfg[key].items() if t not in omitted}
+        for key in ("gated_targets", "poisson_targets"):
+            if cfg.get(key):
+                cfg[key] = [t for t in cfg[key] if t not in omitted]
+        if cfg.get("nn_non_negative_targets"):
+            cfg["nn_non_negative_targets"] = set(cfg["nn_non_negative_targets"]) - omitted
     cfg.update(overrides)
+    # Resolve only after overrides so replacing the target list cannot
+    # silently force an incomplete raw-stat recipe through a PPR formula.
+    resolve_selection_metrics(cfg, pos)
     validate_pipeline_config(cfg, context=pos)
     return cfg

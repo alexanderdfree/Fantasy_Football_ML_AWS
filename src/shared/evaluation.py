@@ -1,6 +1,7 @@
 """Generic position evaluation utilities."""
 
 import warnings
+from collections.abc import Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -78,14 +79,15 @@ def compute_target_metrics(
     target_names: list[str],
     gate_info: dict | None = None,
     scoring_format: str = "ppr",
+    *,
+    aggregate_fn: Callable | None = None,
 ) -> dict:
     """Compute per-target and total metrics.
 
     Each entry gains a ``"unit"`` field (``"yds"``, ``"TDs"``, ``"pts"``, etc.)
-    pulled from ``TARGET_UNITS``. The ``"total"`` entry is computed on
-    fantasy-points aggregation via the per-position aggregator when the
-    position is recognized; otherwise it falls back to the plain sum of
-    per-target values.
+    pulled from ``TARGET_UNITS``. A supplied ``aggregate_fn`` scores just
+    the configured heads, including reduced recipes, on both sides. Standalone
+    callers without it use position inference or a plain sum for unknown sets.
 
     ``scoring_format`` selects the fantasy scoring weights used to aggregate
     the recognized-position ``"total"`` (e.g. ``"ppr"``, ``"half_ppr"``,
@@ -106,7 +108,11 @@ def compute_target_metrics(
     results = {}
 
     position = infer_position(target_names)
-    if position is not None:
+    if aggregate_fn is not None:
+        true_pts = aggregate_fn({t: y_true_dict[t] for t in target_names})
+        pred_pts = aggregate_fn({t: y_pred_dict[t] for t in target_names})
+        results["total"] = compute_metrics(true_pts, pred_pts)
+    elif position is not None:
         true_pts = predictions_to_fantasy_points(position, y_true_dict, scoring_format)
         pred_pts = predictions_to_fantasy_points(position, y_pred_dict, scoring_format)
         # MAE of the aggregated points is sourced from the shared
@@ -267,17 +273,17 @@ def print_comparison_table(
     - ``position is None``: generic table of ``{model_name: {mae, rmse, r2}}``,
       used by simple smoke runs / single-target callers (previously a dedicated
       metrics helper module, now consolidated here).
-    - ``position`` set: position-aware table with ``total``, per-target MAE,
+    - ``position`` set: position-aware table with ``total``, per-target RMSE and MAE,
       and optional gated-head diagnostics. ``target_names`` is required here.
     """
     if position is None:
         # Generic single-table form: results is {model_name: {mae, rmse, r2}}.
         print("\n" + "=" * 60)
-        print(f"{'Model':<25} {'MAE':>8} {'RMSE':>8} {'R2':>8}")
+        print(f"{'Model':<25} {'RMSE':>8} {'MAE':>8} {'R2':>8}")
         print("-" * 52)
         for model_name, metrics in results.items():
             print(
-                f"{model_name:<25} {metrics['mae']:>8.3f} {metrics['rmse']:>8.3f} {metrics['r2']:>8.3f}"
+                f"{model_name:<25} {metrics['rmse']:>8.3f} {metrics['mae']:>8.3f} {metrics['r2']:>8.3f}"
             )
         print("=" * 60)
         return
@@ -285,24 +291,25 @@ def print_comparison_table(
     print("\n" + "=" * 80)
     print(f"{position} Model Comparison -- Total Fantasy Points")
     print("=" * 80)
-    print(f"{'Model':<30} {'MAE':>8} {'RMSE':>8} {'R2':>8}")
+    print(f"{'Model':<30} {'RMSE':>8} {'MAE':>8} {'R2':>8}")
     print("-" * 56)
     for model_name, metrics in results.items():
         m = metrics["total"]
-        print(f"{model_name:<30} {m['mae']:>8.3f} {m['rmse']:>8.3f} {m['r2']:>8.3f}")
+        print(f"{model_name:<30} {m['rmse']:>8.3f} {m['mae']:>8.3f} {m['r2']:>8.3f}")
 
-    # Per-target MAE
     labels = {t: t.replace("_", " ").title() for t in target_names}
     header = "".join(f"{labels[t]:>12}" for t in target_names)
-    print(f"\n{'=' * 80}")
-    print(f"{position} Model Comparison -- Per-Target MAE")
-    print("=" * 80)
-    print(f"{'Model':<30} {header}")
-    print("-" * (30 + 12 * len(target_names)))
-    for model_name, metrics in results.items():
-        if target_names[0] in metrics:
-            vals = "".join(f"{metrics[t]['mae']:>12.3f}" for t in target_names)
-            print(f"{model_name:<30} {vals}")
+    for metric in ("rmse", "mae"):
+        print(f"\n{'=' * 80}")
+        print(f"{position} Model Comparison -- Per-Target {metric.upper()}")
+        print("=" * 80)
+        print(f"{'Model':<30} {header}")
+        print("-" * (30 + 12 * len(target_names)))
+        for model_name, metrics in results.items():
+            if target_names[0] in metrics:
+                values = (metrics[t].get(metric) for t in target_names)
+                vals = "".join(f"{v:>12.3f}" if v is not None else f"{'—':>12}" for v in values)
+                print(f"{model_name:<30} {vals}")
 
     # Gated-head diagnostics — only printed for models whose per-target metrics
     # contain gate_auc / gate_brier / cond_mae (attention NN with GatedHead).
@@ -317,7 +324,7 @@ def print_comparison_table(
         print(f"\n{'=' * 80}")
         print(f"{position} Gated-Head Diagnostics")
         print("=" * 80)
-        header = f"{'Model':<22}{'Target':<18}{'Gate AUC':>10}{'Brier':>10}{'Pos rate':>12}{'Pred pos':>12}{'Cond MAE':>12}{'Cond RMSE':>12}"
+        header = f"{'Model':<22}{'Target':<18}{'Gate AUC':>10}{'Brier':>10}{'Pos rate':>12}{'Pred pos':>12}{'Cond RMSE':>12}{'Cond MAE':>12}"
         print(header)
         print("-" * len(header))
         for model_name, target, tm in gated_entries:
@@ -332,7 +339,7 @@ def print_comparison_table(
                 f"{tm.get('gate_brier', float('nan')):>10.3f}"
                 f"{tm.get('positive_rate', float('nan')):>12.3f}"
                 f"{tm.get('predicted_positive_rate', float('nan')):>12.3f}"
-                f"{cond_mae_str}{cond_rmse_str}"
+                f"{cond_rmse_str}{cond_mae_str}"
             )
 
 

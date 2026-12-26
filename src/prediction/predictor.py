@@ -16,7 +16,7 @@ from src.features.engineer import (
     build_opp_defense_history_arrays,
 )
 from src.prediction.bundle import InputSchema, ModelBundle, read_bundle
-from src.shared.aggregate_targets import predictions_to_fantasy_points
+from src.shared.aggregate_targets import aggregate_fn_for
 from src.shared.artifact_integrity import assert_scaler_matches, read_scaler_meta, unwrap_state_dict
 from src.shared.feature_build import scale_and_clip
 from src.shared.models import LightGBMMultiTarget, RidgeMultiTarget
@@ -230,7 +230,7 @@ class Predictor:
         return self.model.predict_numpy(x, inputs.history, inputs.history_mask, self.device)
 
     def score(self, predictions, scoring="ppr"):
-        return predictions_to_fantasy_points(self.position, predictions, scoring_format=scoring)
+        return aggregate_fn_for(self.position, scoring, targets=self.schema.targets)(predictions)
 
     def inputs_from_frame(self, frame, *, kicks=None, opponent_weekly=None) -> PredictionInputs:
         values = frame[list(self.schema.features)].to_numpy(dtype=np.float32)

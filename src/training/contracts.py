@@ -94,7 +94,11 @@ def resolve_recipe(
     position: str, cfg: Mapping[str, Any], *, require_runtime: bool = True
 ) -> ResolvedRecipe:
     from src.shared.position_config import PositionConfig
-    from src.shared.position_pipeline import PipelineConfigError, validate_pipeline_config
+    from src.shared.position_pipeline import (
+        PipelineConfigError,
+        resolve_selection_metrics,
+        validate_pipeline_config,
+    )
 
     if isinstance(cfg, ResolvedRecipe):
         if cfg.position != position:
@@ -128,6 +132,7 @@ def resolve_recipe(
     for name, names in (("targets", targets), ("features", columns)):
         if not names or len(set(names)) != len(names):
             raise PipelineConfigError(f"{name} must be nonempty and unique")
+    resolve_selection_metrics(values, position)
     for key in ("loss_weights", "huber_deltas"):
         required = set(targets)
         if key == "huber_deltas":

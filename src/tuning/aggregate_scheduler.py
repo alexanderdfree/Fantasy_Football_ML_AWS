@@ -51,19 +51,20 @@ def _download(bucket: str, pos: str, local_dir: str, s3) -> dict | None:
 
 def _md_table(summaries: list[dict]) -> str:
     head = (
-        "| position | prod | "
+        "| position | prod | metric | "
         + " | ".join(SHORT[s] for s in SCHEDULERS)
         + " | winner | Δ vs prod | sentinel |"
     )
-    sep = "|" + "---|" * (5 + len(SCHEDULERS))
+    sep = "|" + "---|" * (6 + len(SCHEDULERS))
     lines = [head, sep]
     for sm in summaries:
         agg = sm["aggregated"]
+        metric = sm.get("primary_metric", "mae")
         cells = []
         for s in SCHEDULERS:
             if s in agg:
-                mean = agg[s]["attn_fp_mae_mean"]
-                std = agg[s]["attn_fp_mae_std"]
+                mean = agg[s][f"attn_fp_{metric}_mean"]
+                std = agg[s][f"attn_fp_{metric}_std"]
                 star = "*" if s == sm["production_type"] else ""
                 cells.append(f"{mean:.4f}±{std:.4f}{star}")
             else:
@@ -75,12 +76,11 @@ def _md_table(summaries: list[dict]) -> str:
         sentinel = "ok" if sm.get("sentinel_ok") else "**FAILED**"
         lines.append(
             f"| {sm['position']} | {SHORT.get(sm['production_type'], sm['production_type'])} | "
-            + " | ".join(cells)
-            + f" | {winner} | {mstr} | {sentinel} |"
+            f"{metric.upper()} | " + " | ".join(cells) + f" | {winner} | {mstr} | {sentinel} |"
         )
     note = (
-        "\n\n_`*` = production type. Δ vs prod = MAE(prod) − MAE(winner); + means the winner "
-        "beats production. attn FP MAE mean±std over seeds; eager (FF_CUDA_GRAPH=0) for "
+        "\n\n_`*` = production type. Δ vs prod = error(prod) − error(winner). Positive means "
+        "the winner beats production. Attention FP error is mean±std over seeds. Eager (FF_CUDA_GRAPH=0) for "
         "bit-comparability. An UNTUNED alternative beating tuned production is the strong signal._"
     )
     return "\n".join(lines) + note

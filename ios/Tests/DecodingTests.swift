@@ -86,7 +86,11 @@ final class DecodingTests: XCTestCase {
     }
 
     func testMetrics() throws {
+        XCTAssertEqual(MetricKind.defaultError, .rmse)
+        XCTAssertEqual(MetricKind.errors, [.rmse, .mae])
+        XCTAssertEqual(MetricKind.allCases, [.rmse, .mae, .r2])
         let metrics = try decode(MetricsResponse.self, "metrics")
+        XCTAssertNotNil(metrics[PredictionModel.ridge.metricsDisplayName]?.overall?.rmse)
         XCTAssertNotNil(metrics[PredictionModel.ridge.metricsDisplayName]?.overall?.mae)
         XCTAssertEqual(metrics[PredictionModel.attnNN.metricsDisplayName]?.byPosition.isEmpty, false)
     }
@@ -94,7 +98,43 @@ final class DecodingTests: XCTestCase {
     func testWeeklyAccuracy() throws {
         let weekly = try decode(WeeklyAccuracy.self, "weekly_accuracy")
         XCTAssertEqual(weekly.weeks.count, weekly.ridgeMAE.count)
-        XCTAssertEqual(weekly.series(for: .lgbm).count, weekly.weeks.count)
+        XCTAssertEqual(weekly.series(for: .lgbm, metric: .mae).count, weekly.weeks.count)
+    }
+
+    func testWeeklyAccuracyUsesPublishedRMSEAndPreservesMissingWeeks() throws {
+        let payload = """
+        {"weeks":[1,2], "ridge_rmse":[0,null], "nn_rmse":[3,4], "attn_nn_rmse":[5,6], "lgbm_rmse":[7,8],
+         "ridge_mae":[0,1], "nn_mae":[1,2], "attn_nn_mae":[3,4], "lgbm_mae":[5,6]}
+        """
+        let weekly = try JSONDecoder().decode(WeeklyAccuracy.self, from: Data(payload.utf8))
+        XCTAssertEqual(weekly.series(for: .ridge), [0, nil])
+        XCTAssertEqual(weekly.series(for: .nn), [3, 4])
+        XCTAssertEqual(weekly.series(for: .attnNN), [5, 6])
+        XCTAssertEqual(weekly.series(for: .lgbm), [7, 8])
+        XCTAssertEqual(weekly.series(for: .ridge, metric: .mae), [0, 1])
+
+        let legacy = #"{"weeks":[1],"ridge_mae":[1],"nn_mae":[1],"attn_nn_mae":[1],"lgbm_mae":[1]}"#
+        let old = try JSONDecoder().decode(WeeklyAccuracy.self, from: Data(legacy.utf8))
+        XCTAssertTrue(old.series(for: .nn).isEmpty)
+        XCTAssertEqual(old.series(for: .nn, metric: .mae), [1])
+    }
+
+    func testPositionErrorsKeepRMSEAndMAESeparate() throws {
+        let payload = """
+        {"passing_tds":{"ridge_rmse":0, "nn_rmse":null, "attn_nn_rmse":0.5, "lgbm_rmse":1, "nn_mae":0.4},
+         "total":{"ridge_mae":1, "ridge_rmse":2, "nn_rmse":3, "lgbm_mae":4}}
+        """
+        let rows = try JSONDecoder().decode([String: PositionDetail.TargetMetricRow].self, from: Data(payload.utf8))
+        let target = try XCTUnwrap(rows["passing_tds"])
+        XCTAssertEqual(target.value(.defaultError, for: .ridge), 0)
+        XCTAssertNil(target.value(.defaultError, for: .nn))
+        XCTAssertEqual(target.value(.mae, for: .nn), 0.4)
+        XCTAssertEqual(target.value(.defaultError, for: .attnNN), 0.5)
+        XCTAssertEqual(target.value(.defaultError, for: .lgbm), 1)
+        XCTAssertEqual(rows["total"]?.value(.defaultError, for: .ridge), 2)
+        XCTAssertEqual(rows["total"]?.value(.defaultError, for: .nn), 3)
+        XCTAssertNil(rows["total"]?.value(.defaultError, for: .lgbm))
+        XCTAssertEqual(rows["total"]?.value(.mae, for: .lgbm), 4)
     }
 
     func testPositionDetails() throws {
@@ -161,6 +201,7 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(qb.decidedWinner, "models")
         XCTAssertEqual(comparison.cell(subset: "all", position: "QB", source: "ridge")?.bias, 0)
         XCTAssertTrue(qb.verdict(.mae)?.hasPrefix("Models ahead") ?? false)
+        XCTAssertTrue(qb.verdict(.defaultError)?.hasSuffix("RMSE") ?? false)
         XCTAssertTrue(qb.verdict(.r2)?.hasSuffix("RMSE") ?? false)
         // The verdict grades the served model (ADR-0003 head selection), and only
         // that model's cell is highlighted; best of four is context beneath it.
@@ -329,6 +370,19 @@ final class DecodingTests: XCTestCase {
         """
         let decoded = try JSONDecoder().decode([BenchmarkHistory.Row].self, from: Data(rows.utf8))
         XCTAssertNotEqual(decoded[0].id, decoded[1].id)
+    }
+
+    func testHistoryDetailsUseSelectedMetricAcrossModels() throws {
+        let payload = """
+        {"training_skipped":false,"positions":["QB"],
+         "ridge":[{"position":"QB","per_target":{"interceptions":1}}],
+         "nn":[{"position":"QB","per_target_rmse":{"passing_yards":25}}],
+         "attn_nn":[{"position":"QB","per_target_rmse":{"passing_tds":0}}],"lgbm":[]}
+        """
+        let row = try JSONDecoder().decode(BenchmarkHistory.Row.self, from: Data(payload.utf8))
+        XCTAssertEqual(row.targetKeys(for: .qb, metric: .defaultError), ["passing_tds", "passing_yards"])
+        XCTAssertEqual(row.targetKeys(for: .qb, metric: .mae), ["interceptions"])
+        XCTAssertTrue(row.targetKeys(for: .te, metric: .defaultError).isEmpty)
     }
 
     func testSameTimestampBenchmarkRunsUseCanonicalIdentityAndIndependentDeltas() throws {

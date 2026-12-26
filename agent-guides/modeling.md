@@ -96,18 +96,24 @@ before changing head families.
 
 ### Training, selection and tuning
 
-Raw-stat losses train the models. Validation metrics choose model settings.
-The production defaults are [tested across all six positions](../tests/shared/test_model_selection.py).
+Fit raw NFL stats. [All six positions](../tests/shared/test_model_selection.py)
+default to `fantasy_rmse_ppr` for the three selectors below. Score the raw
+predictions and labels with Full PPR rules on validation rows only.
 
-| Production setting | Default | Selects |
+| Setting | Selection by PPR RMSE | Legacy override |
 |---|---|---|
-| `ridge_selection_metric` | `raw_mae` | Per-target alpha by cross-validation |
-| `nn_selection_metric` | `weighted_mae` | Checkpoint by weighted validation MAE |
-| `lgbm_selection_metric` | `per_target` | Early stopping per head |
+| `ridge_selection_metric` | Joint choice of alphas by mean fold RMSE | `raw_mae` |
+| `nn_selection_metric` | Early stopping and checkpoint selection for both NNs | `weighted_mae` |
+| `lgbm_selection_metric` | Joint choice of tree counts across heads | `per_target` |
+
+Resolve defaults after applying target overrides. Reduced raw-stat recipes
+use per-head RMSE for Ridge and LightGBM, and weighted raw RMSE for neural
+checkpoints. Explicit PPR selection requires a complete target set for the
+requested position. Reject nonfinite raw heads before scoring D/ST tiers.
 
 The [NN](../src/tuning/tune_nn.py) and [LightGBM](../src/tuning/tune_lgbm.py)
-tuners use PPR fantasy-point RMSE for trials. This does not change production
-selectors. Recheck both MAE and RMSE on matched seeds and protected cohorts
+tuners also use PPR RMSE. The NN plateau scheduler still follows validation
+loss. Recheck both RMSE and MAE on matched seeds and protected cohorts
 before changing a selector. See [ADR-0002](../docs/adr/0002-multi-target-decomposition-with-shared-nn-backbone.md)
 and [ADR-0015](../docs/adr/0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md).
 

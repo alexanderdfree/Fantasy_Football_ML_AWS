@@ -85,18 +85,22 @@ def test_make_cfg_swaps_scheduler_and_drops_other_type_keys():
     assert base["scheduler_type"] == "cosine_warm_restarts"
 
 
-def _fake_run_factory(attn_by_sched, ridge_by_sched=None):
+def _fake_run_factory(attn_by_sched, ridge_by_sched=None, rmse_by_sched=None):
     """Build a fake run_fn returning per-scheduler metrics in the pipeline shape."""
 
     def fake_run(*frames, seed=42, config=None):
         sched = config["scheduler_type"]
         targets = config["targets"]
         attn = attn_by_sched[sched]
+        rmse = (rmse_by_sched or {}).get(sched, attn + 1.5)
         ridge = (ridge_by_sched or {}).get(sched, 5.0)
         return {
-            "attn_nn_metrics": {"total": {"mae": attn}, **{t: {"mae": attn / 2} for t in targets}},
+            "attn_nn_metrics": {
+                "total": {"rmse": rmse, "mae": attn},
+                **{t: {"rmse": rmse / 2, "mae": attn / 2} for t in targets},
+            },
             "nn_metrics": {
-                "total": {"mae": attn + 0.05},
+                "total": {"rmse": rmse + 0.05, "mae": attn + 0.05},
                 **{t: {"mae": attn / 2} for t in targets},
             },
             "ridge_metrics": {"total": {"mae": ridge}},
@@ -117,6 +121,37 @@ def test_run_position_returns_summary_and_picks_best():
     assert summary["production_type"] == "cosine_warm_restarts"
     # Aggregated means recorded for each scheduler.
     assert summary["aggregated"]["onecycle"]["attn_fp_mae_mean"] == pytest.approx(4.2)
+
+
+def test_run_position_uses_rmse_when_mae_favors_production(capsys):
+    run_fn = _fake_run_factory(
+        {"onecycle": 4.0, "plateau": 4.2},
+        rmse_by_sched={"onecycle": 6.1, "plateau": 5.8},
+    )
+    result = ast.run_position(
+        "K", [42], ["onecycle", "plateau"], run_fn=run_fn, base_cfg=_onecycle_base()
+    )
+    summary = result["summary"]
+    assert summary["primary_metric"] == "rmse"
+    assert summary["aggregated"]["plateau"]["attn_targets_rmse_mean"]["a"] == pytest.approx(2.9)
+    verdict = summary["verdict"]
+    assert verdict["winner"] == "plateau"
+    assert verdict["winner_attn_fp_rmse"] == pytest.approx(5.8)
+    assert verdict["winner_attn_fp_mae"] == pytest.approx(4.2)
+    assert verdict["margin_vs_production"] == pytest.approx(0.3)
+
+    legacy_rows = [
+        {k: v for k, v in row.items() if not k.endswith("rmse")} for row in result["rows"]
+    ]
+    legacy = ast.print_position_summary("K", legacy_rows, "onecycle", ["a", "b"])
+    assert legacy["verdict"]["winner"] == "onecycle"
+    assert "winner_attn_fp_rmse" not in legacy["verdict"]
+    del legacy["primary_metric"]  # Prior uploads do not have a metric marker.
+    capsys.readouterr()
+    ast.print_cross_position([summary, legacy])
+    output = capsys.readouterr().out
+    assert "RMSE" in output and "6.1000" in output
+    assert "MAE" in output and "4.0000" in output
 
 
 def test_run_position_flags_alt_candidate_single_seed():
@@ -155,10 +190,35 @@ def test_scheduler_subset_without_complete_comparison_still_reports(only):
 
 
 def test_production_winner_noise_uses_alternative_dispersion():
-    agg = {"onecycle": {"attn": (4.0, 0.0)}, "plateau": {"attn": (4.1, 1.0)}}
-    result = ast._position_verdict("QB", agg, list(agg), "onecycle", True, True)
+    agg = {
+        "onecycle": {"attn_fp_rmse_mean": 4.0, "attn_fp_rmse_std": 0.0},
+        "plateau": {"attn_fp_rmse_mean": 4.1, "attn_fp_rmse_std": 1.0},
+    }
+    scores = {"onecycle": {1: 4.0, 2: 4.0, 3: 4.0}, "plateau": {1: 3.1, 2: 4.1, 3: 5.1}}
+    result = ast._position_verdict("QB", agg, list(agg), "onecycle", scores, True)
     assert result["pooled_std"] == pytest.approx(1.0)
+    assert result["paired_std"] == pytest.approx(1.0)
     assert result["note"] == "production_best_flat"
+
+
+def test_scheduler_verdict_pairs_correlated_scores_by_seed():
+    def run(*, seed, config):
+        scores = {"onecycle": float(seed), "plateau": seed - 0.1}
+        fake_run = _fake_run_factory(dict.fromkeys(scores, 3.0), rmse_by_sched=scores)
+        return fake_run(seed=seed, config=config)
+
+    result = ast.run_position(
+        "QB", [4, 5, 6], ["onecycle", "plateau"], run_fn=run, base_cfg=_onecycle_base()
+    )
+    # Reverse one arm to ensure matching by seed, never by row order.
+    rows = result["rows"][::2] + result["rows"][::-2]
+    verdict = ast.print_position_summary("QB", rows, "onecycle", ["a", "b"])["verdict"]
+    assert verdict["margin_vs_production"] == pytest.approx(0.1)
+    assert verdict["paired_n"] == 3
+    assert verdict["paired_std"] == pytest.approx(0.0)
+    assert verdict["note"] == "alt_candidate_multiseed"
+    incomplete = ast.print_position_summary("QB", rows[:-1], "onecycle", ["a", "b"])
+    assert incomplete["verdict"]["note"] == "incomplete"
 
 
 def test_result_is_json_serializable():

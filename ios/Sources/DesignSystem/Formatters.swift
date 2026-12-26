@@ -1,7 +1,7 @@
 import Foundation
 
 /// Number / delta / fantasy-point formatting — ports the helpers in app.js
-/// (`fmt`, `fmtDelta`, `pointEquivMultiplier`, `formatTargetMae`) so the iOS
+/// (`fmt`, `fmtDelta`, `pointEquivMultiplier`, per-target errors) so the iOS
 /// numbers read identically to the web dashboard.
 enum Fmt {
     /// `fmt(n, d)` — "--" for nil/NaN, else fixed `d` decimals (default 1).
@@ -45,7 +45,7 @@ enum Fmt {
     }
 
     /// "302.00 yds" or "0.40 TDs (2.40 pts)" — raw unit + implied FP delta.
-    static func targetMae(_ val: Double?, targetKey: String, unit: String?, scoring: ScoringFormat) -> String {
+    static func targetError(_ val: Double?, targetKey: String, unit: String?, scoring: ScoringFormat) -> String {
         guard let val else { return "--" }
         let raw = (unit?.isEmpty == false) ? "\(num(val, 2)) \(unit!)" : num(val, 2)
         if let mult = pointEquivMultiplier(targetKey, scoring) {

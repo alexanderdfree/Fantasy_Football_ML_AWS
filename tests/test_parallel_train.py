@@ -215,7 +215,7 @@ def test_single_split_worker_preserves_model_and_scores_once(tmp_path, monkeypat
         }
 
     monkeypatch.setattr(registry, "get_runner", lambda pos: run)
-    monkeypatch.setattr(benchmark, "_significance_block", lambda result: {"p": 0.1})
+    monkeypatch.setattr(benchmark, "_significance_block", lambda position, result: {"p": 0.1})
     flags = ["--significance"] if significance else []
     assert pt.main(["--worker", "QB", "--summary-out", "summary.json", *flags]) == 0
     assert model.read_text() == "new production model"

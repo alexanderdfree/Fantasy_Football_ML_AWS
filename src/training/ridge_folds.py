@@ -9,7 +9,7 @@ from functools import cached_property
 import numpy as np
 import pandas as pd
 
-from src.shared.models import RidgeModel
+from src.shared.models import RidgeModel, clamp_nonnegative_prediction
 
 
 def expanding_indices(split_values, n_folds):
@@ -45,7 +45,7 @@ class LinearFold:
         solver = RidgeModel(alpha=alpha).model
         solver.fit(self.X_train, self.y_train[target])
         prediction = solver.predict(self.X_val)
-        return np.maximum(prediction, 0) if nonnegative else prediction
+        return clamp_nonnegative_prediction(prediction) if nonnegative else prediction
 
 
 @dataclass

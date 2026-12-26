@@ -107,9 +107,7 @@ def record_benchmark_run(
         fingerprints = collect_code_fingerprints(eligible, repo_root=_REPO_ROOT, source="head")
         if fingerprints:
             entry = {**entry, "code_fingerprints": fingerprints}
-    print_comparison_table(
-        entry["results"], header="AWS Batch Benchmark Results (MAE / R2)", show_time=False
-    )
+    print_comparison_table(entry["results"], header="AWS Batch Benchmark Results", show_time=False)
     with open(os.path.join(_REPO_ROOT, RESULTS_FILE), "w") as file:
         json.dump(entry["results"], file, indent=2)
     path = append_to_history(

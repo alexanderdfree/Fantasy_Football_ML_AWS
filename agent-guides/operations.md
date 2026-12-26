@@ -202,8 +202,10 @@ good report while investigating.
 - For notable model releases, tuning waves or fleet retrains, update the
   [owner-curated changelog](../src/serving/release_changelog.json) from the
   corresponding [benchmark run](../benchmark_history). Include `version`,
-  ISO `date`, `family`, `model`, `title`, `summary` and `mae`, plus `r2`,
-  `prev_mae` and `pr` where available. [Timeline tests](../tests/test_app_timeline.py)
+  ISO `date`, `family`, `model`, `title`, `summary` and `rmse`. Add `mae`,
+  `r2` and `pr` when available. Use `prev_rmse` and `prev_mae` only for
+  comparable scores of the same metric. Keep older MAE-only releases intact.
+  [Timeline tests](../tests/test_app_timeline.py)
   check the schema. `/api/timeline` provides this log to **Project → Release
   notes** and computes comparisons for **Accuracy → Weekly accuracy**.
 
@@ -216,7 +218,7 @@ post-pipeline `result["test_df"]` for K/DST and the
 [comparison rules](validation.md#evaluation-cohorts) for cross-source scoring.
 
 The #623 return-from-absence analysis found overprediction after at least two
-weeks away. Check signed bias as well as MAE. Attention tied the plain NN on
+weeks away. Check RMSE, MAE and signed bias. Attention tied the plain NN on
 returners and LightGBM showed no reliable robustness advantage in that run.
 [Positional encoding](../src/shared/neural_net.py) uses slot indices, which
 alone do not encode elapsed weeks. Recheck current effects with the

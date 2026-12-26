@@ -504,17 +504,35 @@ class TestScoringFormats:
                 assert actual == pytest.approx(expected, rel=1e-3)
 
     @pytest.mark.parametrize("scoring", ["ppr", "half_ppr", "standard"])
-    def test_weekly_accuracy_uses_format_columns(self, client_with_data, scoring):
+    def test_weekly_accuracy_uses_format_columns(self, client_with_data, synthetic_cache, scoring):
         r = client_with_data.get(f"/api/weekly_accuracy?scoring={scoring}")
         assert r.status_code == 200
         body = r.get_json()
         assert body["scoring"] == scoring
-        keys = {"ridge_mae", "nn_mae", "attn_nn_mae", "lgbm_mae"}
+        models = ("ridge", "nn", "attn_nn", "lgbm")
+        keys = {f"{m}_{metric}" for m in models for metric in ("rmse", "mae")}
         assert set(body) == {"weeks", "scoring", *keys}
-        assert body["weeks"]
-        for key in keys:
-            assert len(body[key]) == len(body["weeks"])
-            assert all(v is None or (math.isfinite(v) and v >= 0) for v in body[key])
+        results = synthetic_cache["results"]
+        actual = "fantasy_points" if scoring == "ppr" else f"fantasy_points_{scoring}"
+        assert body["weeks"] == sorted(results.week.unique())
+        for model in models:
+            errors = results[f"{model}_pred_{scoring}"] - results[actual]
+            groups = errors.groupby(results.week)
+            assert body[f"{model}_rmse"] == [round(math.sqrt((e**2).mean()), 3) for _, e in groups]
+            assert body[f"{model}_mae"] == [round(e.abs().mean(), 3) for _, e in groups]
+
+    def test_weekly_accuracy_missing_forecasts_stay_null(
+        self, client_with_data, synthetic_cache, monkeypatch
+    ):
+        results = synthetic_cache["results"].copy()
+        results.loc[results.week.eq(1), "ridge_pred_ppr"] = np.nan
+        results = results.drop(columns=["nn_pred_ppr"])
+        monkeypatch.setattr(core, "_get_data", lambda _scoring: (results, {}))
+        body = client_with_data.get("/api/weekly_accuracy").get_json()
+        for metric in ("rmse", "mae"):
+            assert body[f"ridge_{metric}"][0] is None
+            assert body[f"ridge_{metric}"][1] > 0
+            assert body[f"nn_{metric}"] == [None] * len(body["weeks"])
 
     def test_metrics_endpoint_returns_format_specific_cache(self, client_with_data):
         ppr = client_with_data.get("/api/metrics?scoring=ppr").get_json()
@@ -541,9 +559,30 @@ class TestScoringFormats:
                 "standard": 4.5,
             }[scoring]
             assert target_metrics["total"]["ridge_mae"] == pytest.approx(expected_ridge)
+            assert target_metrics["total"]["ridge_rmse"] is None  # legacy metrics
             # total_by_format should be consumed by the endpoint and not
             # leaked back to clients.
             assert "total_by_format" not in target_metrics
+
+    def test_position_details_preserves_format_and_raw_stat_rmse(self, app_module, synthetic_cache):
+        metrics = synthetic_cache["position_details"]["WR"]["target_metrics"]
+        metrics["receiving_yards"] = {"unit": "yds", "ridge_rmse": 26.5, "ridge_mae": 18}
+        metrics["total_by_format"]["ppr"]["ridge_rmse"] = 7.5
+        metrics["total_by_format"]["standard"]["ridge_rmse"] = 6.25
+        del metrics["total_by_format"]["half_ppr"]
+        owner = app_module.app.extensions["ffp_state"]
+        owner.cache.update(synthetic_cache)
+        owner.publish()
+        with app_module.app.test_client() as client:
+            for scoring, expected in (("standard", 6.25), ("ppr", 7.5), ("half_ppr", None)):
+                body = client.get(f"/api/position_details?scoring={scoring}").get_json()
+                rows = body["WR"]["target_metrics"]
+                assert rows["total"]["ridge_rmse"] == expected
+                if scoring == "half_ppr":
+                    assert rows["total"].get("ridge_mae") is None
+                assert rows["receiving_yards"]["ridge_rmse"] == 26.5
+                assert rows["receiving_yards"]["nn_rmse"] is None
+        assert "nn_rmse" not in metrics["receiving_yards"]
 
 
 # ===========================================================================

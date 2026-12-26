@@ -229,6 +229,19 @@ def test_aggregator_works_on_torch_tensors():
     )
 
 
+@pytest.mark.parametrize("head", ["points_allowed", "yards_allowed"])
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
+def test_tier_bonus_never_masks_a_nonfinite_forecast(head, invalid):
+    preds = _dst_sample_preds_numpy()
+    preds[head][1] = invalid
+    result = predictions_to_fantasy_points("DST", preds)
+    np.testing.assert_allclose(result[[0, 2]], [27.0, 45.0])
+    assert not np.isfinite(result[1])
+    tensors = {key: torch.as_tensor(value) for key, value in preds.items()}
+    tensor_result = predictions_to_fantasy_points("DST", tensors)
+    assert torch.isfinite(tensor_result).tolist() == [True, False, True]
+
+
 def test_aggregator_tier_boundaries_vectorized():
     """Sweep PA/YA across every tier edge — must match the scalar helpers."""
     from src.dst.targets import _pts_allowed_to_bonus, _yds_allowed_to_bonus

@@ -313,6 +313,69 @@ def test_reduced_canonical_targets_keep_the_configured_basis():
     assert report.attrs[ACTUAL_METADATA]["targets"] == reduced["targets"]
 
 
+@pytest.mark.parametrize("position", POSITIONS)
+def test_complete_recipe_metrics_match_inferred_scoring(position):
+    _, truth, cfg = _case(position)
+    predictions = {name: values + 0.125 for name, values in truth.items()}
+    expected = p.compute_target_metrics(truth, predictions, cfg["targets"])
+    assert p._recipe_metrics(cfg, truth, predictions) == expected
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+def test_reduced_forecasts_do_not_enter_shared_component_cohorts(position):
+    frame, truth, cfg = _case(position)
+    lead = cfg["targets"][0]
+    pc = importlib.import_module(f"src.{position.lower()}.config").POSITION_CONFIG
+    reduced = build_pipeline_config(position, pc, targets=[lead])
+    # All raw actuals are still on the frame, including an omitted contribution.
+    frame[scoring_components(position)[1]] = 3.0
+    report = p._reporting_frame(frame, reduced, truth, position=position)
+    predictions = {lead: truth[lead]}
+    report["pred_nn_total"] = reduced["aggregate_fn"](predictions)
+    np.testing.assert_allclose(report["actual_projected_total"], report["pred_nn_total"])
+    assert p._recipe_metrics(reduced, truth, predictions)["total"]["rmse"] == 0
+    cohorts = p._reporting_cohorts(position, report, prior_frames=())
+    assert {"all", "weekly_depth_starters", "elite_top24", "weekly_actual_top24"} <= cohorts.keys()
+    for cohort in cohorts.values():
+        assert cohort["status"] == "unavailable"
+        assert cohort["reason"] == "shared_forecast_components_missing"
+        assert cohort["models"] == {}
+        assert cohort["evaluation_rows_total"] == len(frame)
+        assert cohort["actual_rows_unavailable"] == 0
+
+
+def test_reduced_replay_scores_yards_as_points_and_withholds_shared_scores(tmp_path):
+    from src.qb.config import POSITION_CONFIG
+    from src.training.contracts import resolve_recipe
+    from src.training.reuse import _replay
+
+    frame, truth, _ = _case("QB")
+    # Even a perfect yardage forecast cannot be graded against these touchdowns.
+    truth["passing_tds"] = np.full(len(frame), 3.0)
+    frame["passing_tds"] = truth["passing_tds"]
+    cfg = build_pipeline_config("QB", POSITION_CONFIG, targets=["passing_yards"])
+    recipe = resolve_recipe("QB", cfg, require_runtime=False)
+    payload = {
+        "prepared": SimpleNamespace(test=frame, y_test=truth, train=frame, val=frame),
+        "models": {},
+        "values": {
+            "per_target_preds": {
+                "ridge": {"passing_yards": truth["passing_yards"]},
+                "nn": {"passing_yards": truth["passing_yards"] + 100},
+            }
+        },
+    }
+    manifest = {"identity": {"execution": {"device": "cpu"}}, "key": "test", "source_run_id": "old"}
+    result = _replay(payload, tmp_path, recipe, RunContext.defaults(seed=42), manifest, 0.0)
+    assert result["ridge_metrics"]["total"]["rmse"] == 0
+    assert result["nn_metrics"]["passing_yards"]["rmse"] == 100
+    for metric in ("rmse", "mae"):
+        assert result["nn_metrics"]["total"][metric] == pytest.approx(4)
+        assert result["sim_results"]["season_summary"]["Neural Net"][metric] == pytest.approx(4)
+    assert result["cohorts"]["all"]["status"] == "unavailable"
+    assert result["cohorts"]["all"]["models"] == {}
+
+
 def test_certified_dst_truth_rescores_model_totals_without_points_allowed():
     frame, truth, cfg = _case("DST")
     report = p._reporting_frame(frame, cfg, truth, position="DST")

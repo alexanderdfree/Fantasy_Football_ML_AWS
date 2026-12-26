@@ -29,7 +29,7 @@ export function sizedHeadshot(url, size) {
 // Per-target fantasy-point-equivalent multipliers. Display-only, JS-local
 // (the Python POINT_EQUIVALENT_MULTIPLIER constant this once mirrored has been
 // removed); `receptions` depends on scoring format (1.0 / 0.5 / 0.0). Applied only to count-style
-// targets where the raw MAE would be dominated by the scoring coefficient
+// targets where the raw error would be dominated by the scoring coefficient
 // (e.g. 0.4 TDs = 2.4 points).
 const RECEPTION_WEIGHT = { ppr: 1.0, half_ppr: 0.5, standard: 0.0 };
 const BASE_POINT_EQUIVALENT = {
@@ -45,10 +45,10 @@ export function pointEquivMultiplier(targetKey, scoring) {
     return BASE_POINT_EQUIVALENT[targetKey];
 }
 
-// Format a per-target MAE with its raw unit, and — for targets with a known
+// Format a per-target error with its raw unit, and — for targets with a known
 // point-equivalent multiplier — also show the implied fantasy-point delta.
 // The API serializes a `unit` field per target (from shared/aggregate_targets.py:TARGET_UNITS).
-export function formatTargetMae(val, targetKey, unit, scoring) {
+export function formatTargetError(val, targetKey, unit, scoring) {
     if (val == null) return "--";
     const raw = unit ? `${fmt(val, 2)} ${unit}` : fmt(val, 2);
     const mult = pointEquivMultiplier(targetKey, scoring);

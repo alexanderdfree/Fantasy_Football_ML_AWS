@@ -40,6 +40,36 @@ def alpha_grid(low: float, high: float, n: int = 15) -> list[float]:
 
 DEFAULT_OPP_ATTN_MAX_SEQ_LEN: int = 17
 
+# Selection scores the combined PPR projection. The fitted targets and losses
+# remain raw NFL stats for every model family.
+DEFAULT_SELECTION_METRIC = "fantasy_rmse_ppr"
+
+
+def position_targets(position: str) -> set[str]:
+    from src.shared.aggregate_targets import DST_TARGETS, K_TARGETS, POSITION_TARGET_MAP
+
+    return set({"K": K_TARGETS, "DST": DST_TARGETS, **POSITION_TARGET_MAP}[position])
+
+
+def selection_metric_for(family: str, targets, requested: str | None, *, position=None) -> str:
+    """Resolve implicit selectors after target overrides, preserving explicit choices."""
+    from src.shared.aggregate_targets import infer_position
+
+    if position is None:
+        complete = infer_position(targets) is not None
+    else:
+        # WR and TE share a formula. A reduced RB recipe can also contain
+        # exactly those four receiving heads without being a complete RB.
+        complete = set(targets) == position_targets(position)
+    if requested == DEFAULT_SELECTION_METRIC and not complete:
+        raise ValueError(f"{family}_selection_metric requires a complete position target set")
+    if requested is not None:
+        return requested
+    if complete:
+        return DEFAULT_SELECTION_METRIC
+    return {"ridge": "raw_rmse", "nn": "weighted_rmse", "lgbm": "raw_rmse"}[family]
+
+
 # Default INCLUDE_FEATURES category whitelist for the attention NN's static
 # branch on QB / RB / WR / TE. Rolling / ewma / trend / share / specific
 # categories are intentionally excluded — the attention branch learns its own
@@ -124,10 +154,8 @@ class PositionConfig:
     ridge_pca_components: int | None = None
     ridge_cv_folds: int | None = None
     ridge_refine_points: int | None = None
-    # Ridge alpha selector: ``raw_mae`` (independent per-target CV MAE; every
-    # production position) or ``fantasy_rmse_ppr`` (joint out-of-fold PPR RMSE,
-    # opt-in via ``src/tuning/ab_classical_selection.py``).
-    ridge_selection_metric: str = "raw_mae"
+    # Joint out-of-fold PPR RMSE. Use ``raw_mae`` for independent legacy CV.
+    ridge_selection_metric: str | None = None
     cv_split_column: str | None = None
 
     # === Neural Net (core architecture) ===
@@ -140,14 +168,9 @@ class PositionConfig:
     nn_epochs: int = 250
     nn_batch_size: int = 128
     nn_patience: int = 30
-    # NN checkpoint selector (``MultiHeadTrainer.selection_metric``). Default
-    # ``weighted_mae`` is the long-standing loss-weighted validation MAE rule;
-    # ``weighted_rmse`` and ``fantasy_rmse_ppr`` (validation PPR fantasy-point
-    # RMSE through the canonical aggregator) are opt-in for matched A/Bs
-    # (``src/tuning/ab_checkpoint_metric.py``). Raw-stat head losses are
-    # unchanged by any choice. Flipping production requires the dual-metric +
-    # protected-cohort gate (ADR-0002 changelog, 2026-09-18).
-    nn_selection_metric: str = "weighted_mae"
+    # Early stopping and checkpoint selection use validation PPR RMSE.
+    # ``weighted_mae`` and ``weighted_rmse`` use loss-weighted raw-stat errors.
+    nn_selection_metric: str | None = None
     nn_head_hidden_overrides: dict[str, int] = field(default_factory=dict)
     # Replace StandardScaler's fitted stats for the bounded ordinal
     # injury-report flags (game_status / practice_status) so their semantic
@@ -266,11 +289,9 @@ class PositionConfig:
     lgbm_min_child_samples: int = 30
     lgbm_min_split_gain: float = 0.0
     lgbm_objective: str = "huber"
-    # LightGBM iteration selector: ``per_target`` (per-head early stopping on
-    # the raw-stat metric; every production position) or ``fantasy_rmse_ppr``
-    # (fit the full tree budget, then pick per-head prefixes jointly on
-    # validation PPR RMSE; opt-in A/B only).
-    lgbm_selection_metric: str = "per_target"
+    # Pick tree prefixes jointly on validation PPR RMSE. Use ``per_target``
+    # for legacy per-head early stopping on each raw-stat objective.
+    lgbm_selection_metric: str | None = None
 
     # === TabPFN (pretrained tabular transformer; 5th model variant) ===
     # Off by default — only positions that opt in run it (and the env must have

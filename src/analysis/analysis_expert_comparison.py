@@ -285,11 +285,11 @@ def _compare_one_position(
     )
 
     groups = joined["player_id"].to_numpy()
-    boot_mae = paired_bootstrap_metric_ci(
-        e_model, e_expert, metric="mae", groups=groups, n_boot=n_boot, seed=seed
-    )
     boot_rmse = paired_bootstrap_metric_ci(
         e_model, e_expert, metric="rmse", groups=groups, n_boot=n_boot, seed=seed
+    )
+    boot_mae = paired_bootstrap_metric_ci(
+        e_model, e_expert, metric="mae", groups=groups, n_boot=n_boot, seed=seed
     )
 
     return {
@@ -300,30 +300,30 @@ def _compare_one_position(
         "scoring_components": list(scoring_components(pos)),
         "model_col": model_col,
         "model": {
-            "mae": model_metrics["mae"],
             "rmse": model_metrics["rmse"],
+            "mae": model_metrics["mae"],
             "r2": model_metrics["r2"],
             "top_k_hit_rate": model_rank["season_avg_hit_rate"],
             "spearman": model_rank["season_avg_spearman"],
         },
         "expert": {
-            "mae": expert_metrics["mae"],
             "rmse": expert_metrics["rmse"],
+            "mae": expert_metrics["mae"],
             "r2": expert_metrics["r2"],
             "top_k_hit_rate": expert_rank["season_avg_hit_rate"],
             "spearman": expert_rank["season_avg_spearman"],
         },
         # delta = model - expert; negative ⇒ model better.
-        "delta_mae": {"value": boot_mae["delta"], "ci_lo": boot_mae["lo"], "ci_hi": boot_mae["hi"]},
         "delta_rmse": {
             "value": boot_rmse["delta"],
             "ci_lo": boot_rmse["lo"],
             "ci_hi": boot_rmse["hi"],
         },
-        "dm_mae": diebold_mariano_test(e_model, e_expert, power=1),
+        "delta_mae": {"value": boot_mae["delta"], "ci_lo": boot_mae["lo"], "ci_hi": boot_mae["hi"]},
         "dm_rmse": diebold_mariano_test(e_model, e_expert, power=2),
-        "bootstrap_mae": boot_mae,
+        "dm_mae": diebold_mariano_test(e_model, e_expert, power=1),
         "bootstrap_rmse": boot_rmse,
+        "bootstrap_mae": boot_mae,
         "wilcoxon_abs_error": _wilcoxon_abs_error(e_model, e_expert),
         "top_k": int(TOP_K_RANKING),
     }
@@ -345,12 +345,13 @@ def _print_expert_table(
     season_label = "+".join(str(s) for s in eval_seasons)
     print("\n" + "=" * 100)
     print(f"Model vs {label} — head-to-head ({scoring_format.upper()}, {season_label})")
-    print("  ΔMAE = model − expert (negative ⇒ model better); CI is a player-clustered bootstrap")
+    print("  Δ = model − expert. Negative values favor the model on that metric.")
+    print("  95% intervals use a player-clustered bootstrap.")
     if note:
         print(f"  note: {note}")
     print("=" * 100)
     header = (
-        f"{'Pos':<5}{'n':>6}{'M_MAE':>8}{'E_MAE':>8}{'ΔMAE':>8}"
+        f"{'Pos':<5}{'n':>6}{'Metric':>8}{'Model':>8}{'Expert':>8}{'Δ':>8}"
         f"{'[95% CI]':>18}{'DM_p':>8}{'M_top':>7}{'E_top':>7}{'M_ρ':>7}{'E_ρ':>7}"
     )
     print(header)
@@ -360,15 +361,20 @@ def _print_expert_table(
         if b.get("skipped") or "model" not in b:
             print(f"{pos:<5}{'(skipped)':>10}  {b.get('reason', '')}")
             continue
-        ci = f"[{b['delta_mae']['ci_lo']:.2f},{b['delta_mae']['ci_hi']:.2f}]"
-        print(
-            f"{pos:<5}{b['n_matched']:>6d}"
-            f"{_fmt(b['model']['mae'])}{_fmt(b['expert']['mae'])}"
-            f"{_fmt(b['delta_mae']['value'])}{ci:>18}"
-            f"{_fmt(b['dm_mae']['p_value'])}"
+        rankings = (
             f"{_fmt(b['model']['top_k_hit_rate'], 7)}{_fmt(b['expert']['top_k_hit_rate'], 7)}"
             f"{_fmt(b['model']['spearman'], 7)}{_fmt(b['expert']['spearman'], 7)}"
         )
+        for metric in ("rmse", "mae"):
+            delta = b[f"delta_{metric}"]
+            ci = f"[{delta['ci_lo']:.2f},{delta['ci_hi']:.2f}]"
+            dm_p = b[f"dm_{metric}"]["p_value"]
+            print(
+                f"{pos:<5}{b['n_matched']:>6d}{metric.upper():>8}"
+                f"{_fmt(b['model'][metric])}{_fmt(b['expert'][metric])}"
+                f"{_fmt(delta['value'])}{ci:>18}{_fmt(dm_p)}"
+                f"{rankings if metric == 'rmse' else ''}"
+            )
     print("=" * 100)
 
 
@@ -459,7 +465,7 @@ def main(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Head-to-head: our model vs RotoWire, FFToday and ESPN — MAE/RMSE + ranking + paired significance"
+        description="Our model vs RotoWire, FFToday and ESPN — RMSE/MAE + ranking + paired significance"
     )
     parser.add_argument(
         "--seasons",

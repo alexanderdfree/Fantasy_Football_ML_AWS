@@ -1,12 +1,13 @@
 import { useMemo, useState } from "react";
 import { contract } from "../api-contract.js";
-import { formatTargetMae } from "../lib/format.js";
+import { formatTargetError } from "../lib/format.js";
 import { MODEL_COLUMNS, SOURCE_LABELS } from "../lib/predictionFilters.js";
 import { modelColors } from "../lib/chartTheme.js";
 import { useChart } from "../hooks/useChart.js";
 import { useJSON } from "../hooks/useJSON.js";
-import { PillGroup, PosBadge } from "../components/common.jsx";
+import { DEFAULT_ERROR_METRIC, ERROR_METRICS, PillGroup, PosBadge } from "../components/common.jsx";
 
+const CARD_METRICS = [...ERROR_METRICS, { value: "r2", label: "R²" }];
 const POSITION_OPTIONS = contract.positions.map(v => ({ value: v, label: v }));
 // /api/metrics indexes results by display name; other endpoints use model IDs.
 const METRIC_NAMES = { ridge: "Ridge Regression", nn: "Neural Network", attn_nn: "Attention NN", lgbm: "LightGBM" };
@@ -16,9 +17,9 @@ function MetricCard({ title, prefix, overall }) {
         <div className="metric-card">
             <div className="metric-card-header">{title}</div>
             <div className="metric-card-body" id={`${prefix}-metrics`}>
-                {["mae", "rmse", "r2"].map(key => (
+                {CARD_METRICS.map(({ value: key, label }) => (
                     <div key={key} className="metric-row">
-                        <span className="metric-label">{key === "r2" ? "R²" : key.toUpperCase()}</span>
+                        <span className="metric-label">{label}</span>
                         <span className="metric-value" id={`${prefix}-${key}`}>{overall?.[key]?.toFixed(3) ?? "--"}</span>
                     </div>
                 ))}
@@ -27,13 +28,15 @@ function MetricCard({ title, prefix, overall }) {
     );
 }
 
-/* Per-position model detail card (target MAE table, feature badges, NN arch). */
-function PositionModelDetail({ pos, detail, scoring }) {
+/* Per-position model detail card (target error table, feature badges, NN arch). */
+function PositionModelDetail({ pos, detail, scoring, metric }) {
     if (!detail) {
         return <p className="pos-model-empty">Loading...</p>;
     }
     const d = detail;
     const tm = d.target_metrics || {};
+    const hasMaeOnly = metric === "rmse" && Object.values(tm).some(row =>
+        MODEL_COLUMNS.some(({ key }) => row?.[`${key}_mae`] != null && row[`${key}_rmse`] == null));
 
     // Total row is always in fantasy points (aggregator output), so no unit formatting.
     const totalM = tm["total"] || {};
@@ -51,27 +54,28 @@ function PositionModelDetail({ pos, detail, scoring }) {
             </div>
 
             <div className="pos-model-section-label">Raw-Stat Targets</div>
+            {hasMaeOnly && <p className="results-info">Some results only include MAE. Select MAE to view those values.</p>}
             <div className="table-container pos-model-table-wrap">
                 <table className="pos-model-table">
                     <thead>
                         <tr>
                             <th>Target</th>
                             <th>Formula</th>
-                            {MODEL_COLUMNS.map(({ key, label }) => <th key={key}>{label} MAE</th>)}
+                            {MODEL_COLUMNS.map(({ key, label }) => <th key={key}>{label} {metric.toUpperCase()}</th>)}
                         </tr>
                     </thead>
                     <tbody>
                         {(d.targets || []).map((t) => {
-                            // Per-target rows render MAE in the target's native unit
+                            // Per-target rows render error in the target's native unit
                             // (yards / TDs / receptions), plus a fantasy-point
-                            // equivalent for count-style targets (formatTargetMae).
+                            // equivalent for count-style targets (formatTargetError).
                             const m = tm[t.key] || {};
                             return (
                                 <tr key={t.key}>
                                     <td className="tm-name">{t.label}</td>
                                     <td className="tm-formula">{t.formula}</td>
                                     {MODEL_COLUMNS.map(({ key }) => (
-                                        <td className="tm-val" key={key}>{formatTargetMae(m[`${key}_mae`], t.key, m.unit, scoring)}</td>
+                                        <td className="tm-val" key={key}>{formatTargetError(m[`${key}_${metric}`], t.key, m.unit, scoring)}</td>
                                     ))}
                                 </tr>
                             );
@@ -79,7 +83,7 @@ function PositionModelDetail({ pos, detail, scoring }) {
                         <tr className="tm-total-row">
                             <td className="tm-name"><strong>Total (fantasy points)</strong></td>
                             <td className="tm-formula">{d.adjustments || ""}</td>
-                            {MODEL_COLUMNS.map(({ key }) => <td className="tm-val" key={key}>{totalCell(totalM[`${key}_mae`])}</td>)}
+                            {MODEL_COLUMNS.map(({ key }) => <td className="tm-val" key={key}>{totalCell(totalM[`${key}_${metric}`])}</td>)}
                         </tr>
                     </tbody>
                 </table>
@@ -98,7 +102,7 @@ function PositionModelDetail({ pos, detail, scoring }) {
 
 /* Collect every position that appears in any model's by_position — union so
  * charts render the full set even if one model is missing a row. */
-function buildPositionChartData(metrics) {
+function buildPositionChartData(metrics, metric) {
     const colors = modelColors();
     const series = contract.model_sources.map(key => {
         const rows = metrics[METRIC_NAMES[key]]?.by_position ?? [];
@@ -113,7 +117,7 @@ function buildPositionChartData(metrics) {
         borderWidth: 1.5,
     }));
 
-    return { positions, maeDatasets: buildDatasets("mae"), r2Datasets: buildDatasets("r2") };
+    return { positions, errorDatasets: buildDatasets(metric), r2Datasets: buildDatasets("r2") };
 }
 
 function PositionBarChart({ id, labels, datasets, title, theme }) {
@@ -132,53 +136,55 @@ function PositionBarChart({ id, labels, datasets, title, theme }) {
     return <canvas ref={canvasRef} id={id} />;
 }
 
-function WeeklyChart({ weekly, theme }) {
+function WeeklyChart({ weekly, theme, metric }) {
+    const label = metric.toUpperCase();
+    const sources = contract.model_sources.filter(key => {
+        const series = weekly?.[`${key}_${metric}`];
+        return Array.isArray(series) && series.some(Number.isFinite);
+    });
     const canvasRef = useChart((palette) => {
         if (!Array.isArray(weekly?.weeks)) return null;
         const colors = modelColors();
-        const datasets = contract.model_sources
-            .filter(key => {
-                const series = weekly[`${key}_mae`];
-                return Array.isArray(series) && series.some(v => v != null);
-            })
-            .map(key => ({
-                label: `${SOURCE_LABELS[key]} MAE`,
-                data: weekly[`${key}_mae`],
-                borderColor: colors[key],
-                backgroundColor: colors[`${key}Bg`],
-                fill: false,
-                tension: 0.3,
-                pointRadius: 3,
-                pointHoverRadius: 5,
-                spanGaps: true,
-            }));
+        const datasets = sources.map(key => ({
+            label: `${SOURCE_LABELS[key]} ${label}`,
+            data: weekly[`${key}_${metric}`],
+            borderColor: colors[key],
+            backgroundColor: colors[`${key}Bg`],
+            fill: false,
+            tension: 0.3,
+            pointRadius: 3,
+            pointHoverRadius: 5,
+            spanGaps: false,
+        }));
         return {
             type: "line",
             data: { labels: weekly.weeks.map((w) => `Wk ${w}`), datasets },
             options: {
                 responsive: true,
                 plugins: {
-                    title: { display: true, text: "Weekly MAE Across the Test Season · development backtest (Lower is Better)", color: palette.heading },
+                    title: { display: true, text: `Weekly ${label} Across the Test Season · development backtest (Lower is Better)`, color: palette.heading },
                 },
                 scales: {
-                    y: { beginAtZero: true, grid: { color: palette.grid }, title: { display: true, text: "MAE", color: palette.text } },
+                    y: { beginAtZero: true, grid: { color: palette.grid }, title: { display: true, text: label, color: palette.text } },
                     x: { grid: { color: palette.grid } },
                 },
             },
         };
-    }, [weekly, theme]);
-    return <canvas ref={canvasRef} id="weekly-mae-chart" />;
+    }, [weekly, theme, metric]);
+    if (weekly && !sources.length) return <p className="results-info">Weekly {label} is unavailable for this snapshot.</p>;
+    return <canvas ref={canvasRef} id={`weekly-${metric}-chart`} />;
 }
 
 export function ModelPerformanceView({ scoring, theme }) {
     const [position, setPosition] = useState("QB");
+    const [metric, setMetric] = useState(DEFAULT_ERROR_METRIC);
     const overall = useJSON(`/api/metrics?scoring=${scoring}`);
     const accuracy = useJSON(`/api/weekly_accuracy?scoring=${scoring}`);
     const details = useJSON(`/api/position_details?scoring=${scoring}`);
     const error = overall.error || accuracy.error || details.error;
     const ready = overall.data && accuracy.data && details.data;
     const metrics = ready && overall.data;
-    const chartData = useMemo(() => (metrics ? buildPositionChartData(metrics) : null), [metrics]);
+    const chartData = useMemo(() => (metrics ? buildPositionChartData(metrics, metric) : null), [metrics, metric]);
 
     return (
         <section id="view-model-performance" className="view active">
@@ -193,10 +199,13 @@ export function ModelPerformanceView({ scoring, theme }) {
 
             <div className="section-header">Position Model Breakdown</div>
             <div className="pos-model-section">
-                <PillGroup id="perf-position-filter" options={POSITION_OPTIONS} value={position} onChange={setPosition} />
+                <div className="accuracy-controls">
+                    <PillGroup id="perf-position-filter" options={POSITION_OPTIONS} value={position} onChange={setPosition} />
+                    <PillGroup id="perf-metric-toggle" options={ERROR_METRICS} value={metric} onChange={setMetric} />
+                </div>
                 <div id="pos-model-detail" className="pos-model-detail">
                     {!error && (
-                        <PositionModelDetail pos={position} detail={ready && details.data[position]} scoring={scoring} />
+                        <PositionModelDetail metric={metric} pos={position} detail={ready && details.data[position]} scoring={scoring} />
                     )}
                 </div>
             </div>
@@ -205,10 +214,10 @@ export function ModelPerformanceView({ scoring, theme }) {
             <div className="charts-row">
                 <div className="chart-box">
                     <PositionBarChart
-                        id="position-mae-chart"
+                        id={`position-${metric}-chart`}
                         labels={chartData && chartData.positions}
-                        datasets={chartData && chartData.maeDatasets}
-                        title="MAE by Position (Lower is Better)"
+                        datasets={chartData && chartData.errorDatasets}
+                        title={`${metric.toUpperCase()} by Position (Lower is Better)`}
                         theme={theme}
                     />
                 </div>
@@ -225,7 +234,7 @@ export function ModelPerformanceView({ scoring, theme }) {
 
             <div className="section-header">Weekly error by model · full fantasy points</div>
             <div className="chart-box wide">
-                <WeeklyChart weekly={ready && accuracy.data} theme={theme} />
+                <WeeklyChart metric={metric} weekly={ready && accuracy.data} theme={theme} />
             </div>
         </section>
     );

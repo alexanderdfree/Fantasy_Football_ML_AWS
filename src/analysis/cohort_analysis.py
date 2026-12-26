@@ -37,7 +37,6 @@ from src.evaluation.metrics import (
     best_model,
     bias_corrected_mae,
     bucket_model_table,
-    compute_metrics,
     per_model_metrics,
     prediction_columns,
 )
@@ -580,9 +579,9 @@ def rookie_cohort_model_table(
                     "model": name,
                     "bucket": str(r[ROOKIE_BUCKET]),
                     "n": int(r["n"]),
+                    "rmse": r["rmse"],
                     "mae": r["mae"],
                     "mae_corr": float(corr.get(r[ROOKIE_BUCKET], float("nan"))),
-                    "rmse": r["rmse"],
                     "bias": r["bias"],
                 }
             )
@@ -645,14 +644,14 @@ def _print_rookie_model_error(pos: str, df: pd.DataFrame) -> None:
 
     models = available_models(df)
     tbl = rookie_cohort_model_table(df, models)
-    print(f"\n  {'model':<14}{'bucket':<13}{'N':>5}{'MAE':>8}{'MAEbc':>8}{'RMSE':>8}{'bias':>8}")
+    print(f"\n  {'model':<14}{'bucket':<13}{'N':>5}{'RMSE':>8}{'MAE':>8}{'MAEbc':>8}{'bias':>8}")
     for _, r in tbl.sort_values(["model", "bucket"]).iterrows():
         print(
             f"  {r['model']:<14}{r['bucket']:<13}{int(r['n']):>5}"
-            f"{r['mae']:>8.3f}{r['mae_corr']:>8.3f}{r['rmse']:>8.3f}{r['bias']:>+8.3f}"
+            f"{r['rmse']:>8.3f}{r['mae']:>8.3f}{r['mae_corr']:>8.3f}{r['bias']:>+8.3f}"
         )
 
-    best_name, best_mae = best_model(df, models)
+    best_name, best_rmse = best_model(df, models)
     if best_name is not None:
         r_mae, v_mae, e_mae = rookie_gap(df, models[best_name])
         e_corr = float(
@@ -661,8 +660,8 @@ def _print_rookie_model_error(pos: str, df: pd.DataFrame) -> None:
             )
         )
         print(
-            f"\n  => best model = {best_name} (overall MAE {best_mae:.3f}); "
-            f"rookie {r_mae:.3f} vs veteran {v_mae:.3f} (Delta {r_mae - v_mae:+.3f}); "
+            f"\n  => best model = {best_name} (overall RMSE {best_rmse:.3f})\n"
+            f"  rookie MAE {r_mae:.3f} vs veteran MAE {v_mae:.3f} (Delta {r_mae - v_mae:+.3f})\n  "
             f"rookie_early MAE {e_mae:.3f} -> {e_corr:.3f} bias-corrected "
             f"({e_mae - e_corr:+.3f} recoverable by calibration)."
         )
@@ -818,7 +817,7 @@ def run_ablation(
     print("ABLATION - does the season's FINAL WEEK in TRAINING help or hurt?")
     print("  KEEP = train on all weeks | CUT = drop each season's final week (train+val).")
     print(f"  Both eval on the SAME test set, weeks 1-{eval_max_week} (deployment-relevant).")
-    print("  Same seed. dMAE = CUT - KEEP: positive => cutting HURTS => keep the rows.")
+    print("  Same seed. Positive dRMSE or dMAE (CUT - KEEP) means a larger error after cutting.")
     print("=" * 78)
 
     train, val, test = read_splits(splits_dir)
@@ -840,26 +839,32 @@ def run_ablation(
         pred_cols = prediction_columns(tk)
         sub_k = tk[tk["week"] <= eval_max_week]
         sub_c = tc[tc["week"] <= eval_max_week]
-        best = min(
-            pred_cols, key=lambda n: compute_metrics(sub_k[ACTUAL], sub_k[pred_cols[n]])["mae"]
-        )
+        if sub_k.empty or sub_c.empty:
+            print("  No comparison available for the selected weeks.")
+            continue
+        keep = per_model_metrics(sub_k, pred_cols)
+        cut = per_model_metrics(sub_c, pred_cols)
+        best = min(pred_cols, key=lambda name: keep[name]["rmse"])
         print(
             f"  eval weeks 1-{eval_max_week}: n_keep={len(sub_k)} n_cut={len(sub_c)} (should match)"
         )
         print(
-            f"  {'model':<14}{'MAE_keep':>9}{'MAE_cut':>9}{'dMAE':>8}{'hit_keep':>9}{'hit_cut':>9}"
+            f"  {'model':<14}{'RMSE_keep':>10}{'RMSE_cut':>9}{'dRMSE':>8}"
+            f"{'MAE_keep':>9}{'MAE_cut':>9}{'dMAE':>8}{'hit_keep':>9}{'hit_cut':>9}"
         )
         for name, col in pred_cols.items():
-            mk = compute_metrics(sub_k[ACTUAL], sub_k[col])["mae"]
-            mc = compute_metrics(sub_c[ACTUAL], sub_c[col])["mae"]
+            rk, rc = keep[name]["rmse"], cut[name]["rmse"]
+            mk, mc = keep[name]["mae"], cut[name]["mae"]
             hk = _avg_weekly_ranking(sub_k, col, top_k)[0]
             hc = _avg_weekly_ranking(sub_c, col, top_k)[0]
             star = " *" if name == best else ""
-            print(f"  {name + star:<14}{mk:>9.3f}{mc:>9.3f}{(mc - mk):>+8.3f}{hk:>9.2f}{hc:>9.2f}")
-        bk = compute_metrics(sub_k[ACTUAL], sub_k[pred_cols[best]])["mae"]
-        bc = compute_metrics(sub_c[ACTUAL], sub_c[pred_cols[best]])["mae"]
+            print(
+                f"  {name + star:<14}{rk:>10.3f}{rc:>9.3f}{rc - rk:>+8.3f}"
+                f"{mk:>9.3f}{mc:>9.3f}{mc - mk:>+8.3f}{hk:>9.2f}{hc:>9.2f}"
+            )
+        bk, bc = keep[best]["rmse"], cut[best]["rmse"]
         verdict = "KEEP better" if bc > bk else ("CUT better" if bc < bk else "tie")
-        print(f"  -> best={best}: dMAE={bc - bk:+.4f} on wk1-{eval_max_week}  =>  {verdict}")
+        print(f"  -> best={best}: dRMSE={bc - bk:+.4f} on wk1-{eval_max_week}  =>  {verdict}")
 
 
 # --------------------------------------------------------------------------- #
@@ -916,7 +921,7 @@ def history_depth_table(
     models: dict[str, str] | None = None,
     buckets: list[tuple[int, int, str]] | None = None,
 ) -> pd.DataFrame:
-    """Per-model MAE and bias within each in-season history-depth bucket."""
+    """Per-model RMSE, MAE and bias within each in-season history-depth bucket."""
     models = models or available_models(df)
     buckets = buckets or HISTORY_DEPTH_BUCKETS
     rows = []
@@ -928,6 +933,7 @@ def history_depth_table(
             "avg_actual": sub[ACTUAL].mean() if len(sub) else float("nan"),
         }
         for name, m in per_model_metrics(sub, models).items():
+            row[f"{name} RMSE"] = m["rmse"]
             row[f"{name} MAE"] = m["mae"]
             row[f"{name} bias"] = m["bias"]
         rows.append(row)
@@ -937,9 +943,9 @@ def history_depth_table(
 def _print_metric_table(title: str, metrics: dict[str, dict[str, float]]) -> None:
     n = next(iter(metrics.values()))["n"] if metrics else 0
     print(f"\n=== {title}  (n={n}) ===")
-    print(f"{'model':14} {'MAE':>8} {'bias':>8} {'RMSE':>8}")
+    print(f"{'model':14} {'RMSE':>8} {'MAE':>8} {'bias':>8}")
     for name, m in metrics.items():
-        print(f"{name:14} {m['mae']:8.3f} {m['bias']:8.3f} {m['rmse']:8.3f}")
+        print(f"{name:14} {m['rmse']:8.3f} {m['mae']:8.3f} {m['bias']:8.3f}")
 
 
 def _make_plots(df: pd.DataFrame, gap: pd.Series, outdir: str) -> None:
@@ -1002,22 +1008,15 @@ def _make_plots(df: pd.DataFrame, gap: pd.Series, outdir: str) -> None:
     if "n_prior_games" in df.columns:
         depths = list(range(0, 13))
         fig, ax = plt.subplots(figsize=(6, 5))
-        for name, col in models.items():
-            maes = []
-            for d in depths:
-                sub = df[df["n_prior_games"] == d]
-                maes.append(
-                    np.mean(np.abs(sub[col].to_numpy() - sub[ACTUAL].to_numpy()))
-                    if len(sub)
-                    else np.nan
-                )
-            ax.plot(depths, maes, marker="o", label=name)
+        by_depth = history_depth_table(df, models, [(d, d, str(d)) for d in depths])
+        for name in models:
+            ax.plot(depths, by_depth[f"{name} RMSE"], marker="o", label=name)
         ax.set_xlabel("in-season games played before this week")
-        ax.set_ylabel("MAE (fantasy points)")
-        ax.set_title("RB MAE by in-season history depth")
+        ax.set_ylabel("RMSE (fantasy points)")
+        ax.set_title("RB RMSE by in-season history depth")
         ax.legend()
         fig.tight_layout()
-        p3 = os.path.join(outdir, "rb_mae_by_history_depth.png")
+        p3 = os.path.join(outdir, "rb_rmse_by_history_depth.png")
         fig.savefig(p3, dpi=120)
         plt.close(fig)
         written.append(p3)
@@ -1071,26 +1070,26 @@ def sparse_history_deep_dive(df: pd.DataFrame, *, no_plots: bool = False) -> Non
 
     g = per_model_metrics(df, models)
     cls = per_model_metrics(df[hi_mask], models)
-    lgbm_best_global = min(g, key=lambda k: g[k]["mae"]) == LGBM
-    lgbm_best_class = bool(cls) and min(cls, key=lambda k: cls[k]["mae"]) == LGBM
+    lgbm_best_global = min(g, key=lambda k: g[k]["rmse"]) == LGBM
+    lgbm_best_class = min(cls, key=lambda k: cls[k]["rmse"]) == LGBM
     print("\n" + "-" * 72)
-    if lgbm_best_global and lgbm_best_class:
-        print(
-            "VERDICT: EXPECTED behaviour, not a bug. LightGBM has the lowest MAE "
-            "overall and on the exact disagreement class."
-        )
+    if not hi_mask.any():
+        print("No rows met the disagreement threshold.")
+    elif lgbm_best_global and lgbm_best_class:
+        print("LightGBM has the lowest RMSE overall and on the disagreement class.")
     else:
-        print("VERDICT: NEEDS REVIEW - LightGBM is not most accurate on the disagreement class.")
+        print("Review the global and disagreement-class RMSE rankings for LightGBM.")
     print("-" * 72)
 
     print("\n" + "=" * 72)
     print("PART 2 - NN & attention NN by in-season history depth")
     print("=" * 72)
     hdt = history_depth_table(df, models)
-    mae_cols = ["npg", "n", "avg_actual"] + [f"{n} MAE" for n in models]
+    for metric in ("RMSE", "MAE"):
+        cols = ["npg", "n", "avg_actual"] + [f"{n} {metric}" for n in models]
+        print(f"\n{metric} by history depth (n_prior_games == attention seq length)")
+        print(hdt[cols].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     bias_cols = ["npg"] + [f"{n} bias" for n in models]
-    print("\nMAE by history depth (n_prior_games == attention seq length):")
-    print(hdt[mae_cols].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     print("\nbias (pred - actual) by history depth:")
     print(hdt[bias_cols].to_string(index=False, float_format=lambda v: f"{v:+.3f}"))
 
@@ -1106,19 +1105,15 @@ def sparse_history_deep_dive(df: pd.DataFrame, *, no_plots: bool = False) -> Non
             per_model_metrics(df[sparse & ~hot], models),
         )
 
-    attn_best_buckets = sum(
-        1
-        for lo, hi, _ in HISTORY_DEPTH_BUCKETS
-        if (m := per_model_metrics(df[df["n_prior_games"].between(lo, hi)], models))
-        and min(m, key=lambda k: m[k]["mae"]) == "Attention NN"
-    )
+    rmse_by_bucket = hdt.loc[hdt["n"] > 0, [f"{n} RMSE" for n in models]]
+    attn_best_buckets = (rmse_by_bucket.idxmin(axis=1) == "Attention NN RMSE").sum()
     opener = per_model_metrics(df[df["n_prior_games"] == 0], models)
     attn_opener_bias = opener.get("Attention NN", {}).get("bias", float("nan"))
     lgbm_opener_bias = opener.get(LGBM, {}).get("bias", float("nan"))
     print("\n" + "-" * 72)
     print(
-        f"VERDICT (Part 2): attention NN is best in {attn_best_buckets}/"
-        f"{len(HISTORY_DEPTH_BUCKETS)} history-depth buckets. Season-opener bias: "
+        f"Attention NN has the lowest RMSE in {attn_best_buckets}/"
+        f"{len(rmse_by_bucket)} history-depth buckets. Season-opener bias: "
         f"Attn {attn_opener_bias:+.2f} vs LGBM {lgbm_opener_bias:+.2f}."
     )
     print("-" * 72)
@@ -1297,11 +1292,14 @@ def _print_uniform_model_report(pos: str, spec: CohortSpec, df: pd.DataFrame, to
     _print_bucket_sizes(df, spec)
 
     tbl = bucket_model_table(df, spec.label_col, models)
-    print(f"\n  {'model':<14}{'bucket':<18}{'N':>6}{'MAE':>9}{'dMAE':>9}{'RMSE':>9}{'bias':>9}")
+    print(
+        f"\n  {'model':<14}{'bucket':<18}{'N':>6}{'RMSE':>9}{'dRMSE':>9}{'MAE':>9}{'dMAE':>9}{'bias':>9}"
+    )
     for _, r in tbl.sort_values(["model", "bucket"]).iterrows():
         print(
             f"  {r['model']:<14}{r['bucket']:<18}{int(r['n']):>6}"
-            f"{r['mae']:>9.3f}{r['dmae']:>+9.3f}{r['rmse']:>9.3f}{r['bias']:>+9.3f}"
+            f"{r['rmse']:>9.3f}{r['drmse']:>+9.3f}"
+            f"{r['mae']:>9.3f}{r['dmae']:>+9.3f}{r['bias']:>+9.3f}"
         )
 
     if {"week", "player_id", spec.label_col} <= set(df.columns):
@@ -1373,26 +1371,26 @@ def _print_injury_detailed(pos: str, df: pd.DataFrame) -> None:
         print(f"\n--- {label}   (n={n}, {pct:.1f}% of test){_flag(n)} ---")
         if n == 0:
             continue
-        print(f"    {'model':14}{'MAE':>9}{'bias':>9}{'RMSE':>9}")
+        print(f"    {'model':14}{'RMSE':>9}{'MAE':>9}{'bias':>9}")
         for name, m in metrics.items():
-            print(f"    {name:14}{m['mae']:9.3f}{m['bias']:9.3f}{m['rmse']:9.3f}")
+            print(f"    {name:14}{m['rmse']:9.3f}{m['mae']:9.3f}{m['bias']:9.3f}")
 
     g = record.get("global", {}).get("models", {})
     if not g:
         return
-    best = min(g, key=lambda k: g[k]["mae"])
-    g_mae = g[best]["mae"]
-    print(f"\n  -> best model (lowest GLOBAL MAE): {best} = {g_mae:.3f}")
+    best = min(g, key=lambda k: g[k]["rmse"])
+    g_rmse = g[best]["rmse"]
+    print(f"\n  -> best model (lowest GLOBAL RMSE): {best} = {g_rmse:.3f}")
     for key, name in [("returning", "returning"), ("questionable", "Questionable")]:
         sub = record.get(key)
         if not sub or sub["n"] == 0:
             continue
-        bm = sub["models"][best]["mae"]
+        bm = sub["models"][best]["rmse"]
         tag = _flag(sub["n"]).strip()
         tag = f"  {tag}" if tag else ""
         print(
-            f"    {best} MAE on {name:12}: {bm:7.3f}  "
-            f"(Delta vs global {bm - g_mae:+.3f}, n={sub['n']}, {sub['pct']:.1f}% of test){tag}"
+            f"    {best} RMSE on {name:12}: {bm:7.3f}  "
+            f"(Delta vs global {bm - g_rmse:+.3f}, n={sub['n']}, {sub['pct']:.1f}% of test){tag}"
         )
 
 

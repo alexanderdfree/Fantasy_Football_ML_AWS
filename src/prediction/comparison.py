@@ -248,8 +248,8 @@ def _accuracy_block(actual, prediction):
     metrics = compute_metrics(actual, prediction)
     residual = np.asarray(prediction, dtype=float) - np.asarray(actual, dtype=float)
     return {
-        "mae": round(float(metrics["mae"]), 4),
         "rmse": round(float(metrics["rmse"]), 4),
+        "mae": round(float(metrics["mae"]), 4),
         "r2": round(float(metrics["r2"]), 4) if np.isfinite(metrics["r2"]) else None,
         # pred - actual: positive over-predicts. MAE rewards median-like forecasts
         # on right-skewed points, so bias is shown beside MAE and RMSE.
@@ -294,6 +294,7 @@ def _quartile_bias_from_results(sub, scoring):
             resid = pred[mask].astype(float) - actual[mask].astype(float)
             out[q][prefix] = {
                 "n": n,
+                "rmse": round(float(np.sqrt(np.mean(resid**2))), 4),
                 "mae": round(float(np.mean(np.abs(resid))), 4),
                 "bias": round(float(np.mean(resid)), 4),
             }

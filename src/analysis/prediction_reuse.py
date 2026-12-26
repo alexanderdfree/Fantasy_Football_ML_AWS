@@ -9,13 +9,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from src.training.context import RunContext, current_context
-from src.training.result_store import ResultStore
+from src.training.result_store import ResultStore, file_digest
 from src.training.reuse import fresh_requested
 from src.training.reuse_identity import (
     data_identity,
     digest,
     execution_identity,
-    fingerprint_file,
     source_identity,
     stable,
 )
@@ -36,8 +35,10 @@ def predict_reusing(
             "schema": 2,
             "kind": "prediction",
             "position": position,
+            # Check the weights themselves before reusing predictions. Two
+            # equal-sized checkpoints can share inode and file timestamps.
             "models": {
-                str(path.relative_to(directory)): fingerprint_file(path)
+                str(path.relative_to(directory)): file_digest(path)
                 for path in sorted(directory.rglob("*"))
                 if path.is_file()
             },
@@ -62,13 +63,16 @@ def predict_reusing(
             if prediction.errors or identity() != before:
                 raise ValueError("Incomplete or changed prediction generation")
             # Totals/metrics belong to this evaluation, never to a cached report.
+            # predict_position requires identical ordered heads across bundles.
+            # A saved experiment can differ from today's production registry.
+            targets = (
+                next(iter(prediction.bundles.values())).inputs.targets
+                if prediction.bundles
+                else spec["targets"]
+            )
+            signs = None if prediction.bundles else spec.get("target_signs")
             totals = {
-                family: score_formats(
-                    position,
-                    raw,
-                    spec["targets"],
-                    legacy_signs=None if family in prediction.bundles else spec.get("target_signs"),
-                )
+                family: score_formats(position, raw, targets, legacy_signs=signs)
                 for family, raw in prediction.raw.items()
             }
             details = _details(
@@ -76,7 +80,9 @@ def predict_reusing(
                 prediction.raw,
                 totals,
                 prediction.details["n_features"],
-                spec["targets"],
+                targets,
+                position=position,
+                legacy_signs=signs,
             )
             prediction = replace(prediction, totals=totals, details=details)
             prediction.frame.attrs["reuse"] = {

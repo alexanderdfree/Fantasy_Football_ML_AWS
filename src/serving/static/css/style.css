@@ -1192,10 +1192,6 @@ tbody tr:last-child td {
     margin-bottom: 28px;
 }
 
-.pos-model-section > .pill-group {
-    margin-bottom: 16px;
-}
-
 .pos-model-detail {
     min-height: 100px;
 }
@@ -1663,7 +1659,7 @@ tbody tr:last-child td {
 #history-table .col-history-pr { white-space: nowrap; width: 90px; }
 #history-table .col-history-ts { white-space: nowrap; width: 150px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 #history-table .col-history-time { white-space: nowrap; width: 110px; font-variant-numeric: tabular-nums; }
-#history-table .col-history-mae { vertical-align: top; }
+#history-table .col-history-error { vertical-align: top; }
 
 .history-pill {
     display: inline-flex;
@@ -2122,13 +2118,17 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
 }
 .season-controls { margin-bottom: 16px; }
 .season-controls .pill.active { color: #83b7ff; }
-#season-summary {
+#season-source-filter { flex-basis: 100%; margin-bottom: 4px; }
+#season-summary, .season-unavailable {
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     background: var(--bg-secondary);
     padding: 18px 20px 0;
     margin-bottom: 24px;
 }
+.season-unavailable { padding-bottom: 18px; }
+.season-unavailable p { margin-top: 6px; color: var(--text-secondary); }
+.season-unavailable a { color: #83b7ff; }
 .season-heading h3 { font-size: var(--font-size-h3); }
 .season-heading span, #season-summary p, .season-coverage, .season-method p {
     font-size: 13px;
@@ -2140,6 +2140,13 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
     grid-template-columns: repeat(4, minmax(0, 1fr));
     margin: 20px 0 14px;
     gap: 12px;
+}
+.season-models > div:only-child {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    align-items: baseline;
 }
 .season-models dt {
     display: flex;
@@ -2234,7 +2241,9 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
         font-size: 11px;
     }
     .season-week-row > td:nth-child(3) { grid-column: span 2; }
+    #season-weeks:not([data-source="models"]) .season-week-row,
     .season-games tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #season-weeks:not([data-source="models"]) .season-week-row > td:nth-child(3) { grid-column: auto; }
     .season-games caption { display: block; padding: 10px 12px 0; }
     .season-games .season-status { grid-area: 1 / 2; }
 }
@@ -2243,6 +2252,7 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
     .season-models { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 16px 0; }
     .season-value { font-size: 22px; }
     .season-controls .pill { padding: 6px 10px; }
+    #season-source-filter { display: grid; grid-template-columns: 3fr 2fr; }
     #season-metric-filter { margin-left: auto; }
 }
 
@@ -2262,6 +2272,7 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
 }
 .timeline-track-card .meta-badge { margin-left: auto; }
 
+.accuracy-controls,
 .release-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: var(--space-4); }
 .release-list { margin-bottom: var(--space-7); }
 .release-item {

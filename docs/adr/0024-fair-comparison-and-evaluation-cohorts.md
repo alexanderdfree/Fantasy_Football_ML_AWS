@@ -73,12 +73,13 @@ a served-model result the snapshot carries no verdict. The minimum over all
 four models is context only, even when recomputed on every draw, because the
 model family gets four chances.
 
-The [paired bootstrap](../../src/shared/comparison_uncertainty.py) resamples
+Default to RMSE for display and retain MAE alongside it. The
+[paired bootstrap](../../src/shared/comparison_uncertainty.py) resamples
 whole players with their weeks together. Each of 2,000 seeded replicates
 recomputes all sources and selects the best expert for each metric. A row
 names a winner and highlights one cell only when the 95% intervals for the
 served model minus the best expert exclude zero in the same direction for
-**both MAE and RMSE**. Otherwise the result is a statistical tie. MAE rewards
+**both RMSE and MAE**. Otherwise the result is a statistical tie. MAE rewards
 median forecasts and RMSE rewards mean forecasts. Those can differ for
 right-skewed fantasy scores. Report signed bias without ranking it.
 
@@ -111,23 +112,26 @@ source or week is missing; an unavailable source never relaxes the comparison.
 The selected season is explicit. Missing position-weeks remain unavailable entries
 when that week exists elsewhere in the season's cached slate.
 
-Every model retains its own weekly errors, edges, and season record. A model's
-edge is the minimum of expert MAE minus its own MAE on the common rows. A positive
-edge requires beating every expert in the group. Unevaluable weeks are excluded
-from the win denominator, and ties are not wins. These decisions use unrounded
-errors; only display formatting rounds them. Season MAE pools player-week errors
-rather than averaging differently sized weekly means. No weekly winner or
-season-selected champion supplies an aggregate performance claim. Each model's
-season edge carries the same paired bootstrap interval on MAE (best expert chosen
-per replicate); an edge whose interval spans zero is reported as a tie.
+Every model retains its own weekly errors, edges and season record.
+The [dashboard](../../src/serving/frontend/src/views/Timeline.jsx) explicitly
+requests `/api/timeline?metric=rmse` by default. The [API](../../src/serving/routes.py)
+returns both errors and applies the requested metric to edges, week counts
+and intervals together. Requests with `metric=mae` or no `metric` use MAE
+so older dashboards that always label these records MAE remain accurate.
+Edge equals the lowest expert error minus the model's
+error on the common rows. Count a win only for a strictly positive unrounded
+edge. Exclude unevaluable weeks from the denominator. Compute season errors
+over all matched player-weeks, taking the square root after pooling squared
+errors for RMSE. Each model's season interval reselects the best expert on
+each draw. It describes that metric alone. **Models vs experts** retains the
+two-metric verdict rule above.
 
 The API reports the actual basis, components, source set, position scope, common
 sample size, pre-intersection coverage, and unavailable/excluded-source reasons.
 The web UI renders all four fixed model series, leaves gaps for unavailable weeks,
-and keys requests by scoring, group, and season. This is retrospective evaluation
+and keys requests by metric, scoring, group and season. This is retrospective evaluation
 of the current cached forecasts, separate from the dated release changelog.
-Timeline schema v2 replaces the old winner/edge summary with per-model records;
-its web consumer and committed bundle ship together.
+Older schema v2 responses without a `metric` field describe MAE only.
 
 Expert comparison totals must continue to use the declared component contract.
 Preserving additional raw expert stats or full-fantasy forecast totals for another
@@ -268,6 +272,10 @@ to the corrected primary metric without rerunning their evaluation.
 
 - 2026-12-26 · Build and validate reference slates for every rolling origin.
   Preserve the two documented ESPN gaps in preflight and grading.
+
+- 2026-12-26 · Default [weekly comparisons](../../tests/test_app_timeline.py)
+  to RMSE and retain MAE. Headline expert verdicts still require both paired
+  intervals to exclude zero in the same direction on eligible cohorts.
 
 - 2026-12-26 · [Comparison scoring](../../src/shared/comparison_scoring.py)
   governs the remaining diagnostic joins. Retire the standalone NFL.com

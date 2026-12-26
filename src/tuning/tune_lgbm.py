@@ -33,6 +33,7 @@ from src.data.split import rolling_origin_folds
 from src.shared.evaluation import compute_ranking_metrics, compute_target_metrics
 from src.shared.models import LightGBMMultiTarget
 from src.shared.pipeline import _prepare_position_data, _reporting_frame, _reporting_scored
+from src.shared.position_config import DEFAULT_SELECTION_METRIC
 from src.shared.registry import get_config
 from src.tuning import search_protocol
 from src.tuning._execution import ensure_data_from_s3
@@ -387,19 +388,15 @@ def _run_comparison(
     prepared = _prepare_position_data(pos, cfg, train_df, val_df, test_df)
     feature_cols = list(prepared.feature_columns)
 
-    # --- Old params (from config) ---
-    old_params = {
-        k.replace("lgbm_", ""): v
-        for k, v in cfg.items()
-        if k.startswith("lgbm_") and k != "lgbm_objective"
+    # Both development finalists keep the configured loss and tree selector.
+    # The inner search always uses PPR RMSE, even for a legacy comparison.
+    fixed = {
+        "objective": cfg.get("lgbm_objective", "huber"),
+        "selection_metric": cfg.get("lgbm_selection_metric", DEFAULT_SELECTION_METRIC),
     }
-    old_params["objective"] = cfg.get("lgbm_objective", "huber")
-    # The loss family is fixed during tuning, so it is absent from trial.params.
-    # Preserve it when rebuilding the tuned model for the development comparison.
-    # Evaluate only the sampled hyperparameter changes. Both finalists use
-    # the same configured production tree selector, even when it differs
-    # from the inner search policy.
-    new_params = {**old_params, **best_params}
+    old_params = {k.removeprefix("lgbm_"): v for k, v in cfg.items() if k.startswith("lgbm_")}
+    old_params.update(fixed)
+    new_params = {**old_params, **best_params, **fixed}
 
     agg = cfg.get("aggregate_fn")
 
@@ -537,7 +534,7 @@ def _run_comparison(
 
     return {
         "seeds": list(seeds),
-        "tree_selection": old_params.get("selection_metric", "per_target"),
+        "tree_selection": fixed["selection_metric"],
         "development_season": origin,
         "per_seed": per_seed,
         "aggregate": aggregate,

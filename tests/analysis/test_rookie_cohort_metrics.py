@@ -122,11 +122,16 @@ def test_bias_corrected_mae_isolates_systematic_error():
     assert corr["veteran"] == pytest.approx(0.5)
 
 
-def test_best_model_picks_lowest_overall_mae():
-    # Hand-checked overall MAE: LightGBM 0.667 < Ridge 1.333 < NN 2.5 < Attn 2.667.
-    name, mae = a.best_model(_test_df())
+def test_rookie_report_selects_by_rmse_and_labels_mae_diagnostics(capsys):
+    df = _test_df()
+    df[a.ROOKIE_BUCKET] = a.label_rookie_rows(df, _min_season())
+    name, rmse = a.best_model(df)
     assert name == "LightGBM"
-    assert mae == pytest.approx(4 / 6)
+    assert rmse == pytest.approx(np.sqrt(4 / 6))
+    a._print_rookie_model_error("QB", df)
+    out = capsys.readouterr().out
+    assert "LightGBM (overall RMSE 0.816)" in out
+    assert "rookie MAE 0.750 vs veteran MAE 0.500" in out
 
 
 def test_rookie_gap_quantifies_the_selected_models_cohort_delta():

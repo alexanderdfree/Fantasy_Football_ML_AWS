@@ -43,14 +43,17 @@ uses NVIDIA MPS processes, bounded by available CPUs and container memory.
 The thread backend shares one runtime. See [tune_nn.py](../../src/tuning/tune_nn.py)
 for the backend and CUDA graph checks.
 
-**Validation objective.** Each trial sets `nn_selection_metric="fantasy_rmse_ppr"`.
-The objective is the minimum validation PPR fantasy-point RMSE across epochs.
-The attention epoch callback feeds the same quantity to Hyperband
-(`min_resource=8`), without using test metrics. Stacked trials compute each
-member's RMSE over all validation rows, average those RMSEs at each epoch,
-then minimize across epochs. Batch defaults to stacked seeds for QB/RB/WR/TE
-and eager trials for K/DST. Validate candidate settings against an eager
-production baseline before adopting them.
+**Validation objective.** [Training](0002-multi-target-decomposition-with-shared-nn-backbone.md)
+and tuning use Full PPR fantasy-point RMSE. Eager trials score the retained
+checkpoint with the lowest validation RMSE. Eager studies reject the test-only
+`FF_NN_FIXED_EPOCHS` override before loading data or a study. An individual
+trial with no finite validation score is pruned. Inconsistent selection
+metadata remains an error. Stacked trials minimize
+the epoch mean of member RMSEs, each computed over all validation rows.
+Hyperband receives the validation score each epoch. LightGBM tuning averages
+RMSE across seeds and folds. Keep [search and final selection seasons](0001-temporal-split.md)
+separate. Batch defaults to stacked seeds for QB/RB/WR/TE and eager trials
+for K/DST. Recheck candidates against an eager production baseline.
 
 **Study identity and restart.** [Storage naming](../../src/tuning/tune_nn_storage.py)
 separates full and history objectives, reception expectation, execution
@@ -102,10 +105,17 @@ PR #272 added Batch fan-out, checkpointing and the workflow. Extending
 
 ## Changelog
 
+- 2026-12-26 · Keep test-only fixed epochs out of persistent eager studies
+  and isolate divergent trials without discarding other results (#1695).
+
 - **2026-12-26** — Start separate full and history studies for the corrected
   reception expectation in RB, WR and TE (#1608). The selection objective
   remains validation PPR RMSE. Local and Batch runs resolve study names by
   position, as does result collection.
+
+- 2026-12-26 · Score eager [NN trials](../../src/tuning/tune_nn.py) by the
+  retained checkpoint's validation PPR RMSE. Preserve the stacked objective
+  and the separation of eager and stacked studies.
 
 - **2026-12-26** — Bump both NN study roots to v4 for Torch 2.16 and CUDA
   13.2. Preserve v3 databases and results. Completed trials on the previous

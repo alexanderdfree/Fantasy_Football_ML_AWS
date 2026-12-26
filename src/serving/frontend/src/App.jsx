@@ -42,7 +42,7 @@ const GROUPS = [
     { label: "Accuracy", pages: [
         {
             id: "season-accuracy", title: "2026 season tracker", View: SeasonAccuracyView,
-            description: "Compare pregame forecasts with points earned from the stats each position predicts during the 2026 regular season.",
+            description: "Track the 2026 regular-season forecasts we published before kickoff. Choose a source to see its scores and game coverage.",
             scoring: true, related: "model-guide",
         },
         {

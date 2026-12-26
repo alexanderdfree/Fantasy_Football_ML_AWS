@@ -141,7 +141,8 @@ def test_tiers_use_shared_actuals_and_identical_sources(capsys):
     assert "elite_top_drafted  (n=1)" in output
     assert "3 common / 4 covered / 4 actual rows" in output
     assert "1000.000" not in output
-    assert output.count("0.000") == 12
+    # Three sources across two tiers, each with zero RMSE, MAE and bias.
+    assert output.count("0.000") == 18
 
 
 @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE"])

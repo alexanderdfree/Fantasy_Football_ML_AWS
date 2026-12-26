@@ -809,7 +809,7 @@ def aggregate(spec: Spec, results: list[dict]) -> dict:
                 table[pos][v][model] = {}
                 for mn in metric_names:
                     vals = [
-                        idx[(pos, v, s)]["metrics"][model][mn]
+                        idx[(pos, v, s)]["metrics"][model].get(mn)
                         for s in spec.seeds
                         if idx.get((pos, v, s)) and model in idx[(pos, v, s)]["metrics"]
                     ]
@@ -882,7 +882,7 @@ def _fmt(mean: float, std: float) -> str:
     return f"{mean:7.3f}±{std:5.3f}"
 
 
-def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "mae") -> None:
+def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "rmse") -> None:
     split = agg["evaluation_splits"][spec.baseline]
     print(f"Evaluation role = {split['role']} · baseline season = {split['season']}")
     table = agg["table"]
@@ -893,11 +893,21 @@ def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "mae") -> N
         models = list({m for v in table[pos].values() for m in v})
         models.sort()
         for model in models:
-            print(f"\n  [{model}]  metric={primary}")
-            print(f"    {'variant':22}{primary + ' (mean±std)':>20}{'Δ vs base':>14}")
+            # Keep the baseline and all measured arms in one set of units.
+            # Older variants or individual seeds can have MAE alone.
+            arms = [row[model] for row in table[pos].values() if row.get(model)]
+            metric = primary
+            if (
+                primary == "rmse"
+                and all(arm.get("mae", {}).get("n") for arm in arms)
+                and any(arm.get("rmse", {}).get("n", 0) < arm["mae"]["n"] for arm in arms)
+            ):
+                metric = "mae"
+            print(f"\n  [{model}]  metric={metric}")
+            print(f"    {'variant':22}{metric + ' (mean±std)':>20}{'Δ vs base':>14}")
             print("    " + "-" * 56)
             for v in spec.variants:
-                cell = table[pos].get(v, {}).get(model, {}).get(primary)
+                cell = table[pos].get(v, {}).get(model, {}).get(metric)
                 if not cell:
                     continue
                 label = spec.variants[v].label or v

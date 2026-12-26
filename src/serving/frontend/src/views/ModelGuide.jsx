@@ -124,18 +124,18 @@ export function ModelGuideView({ activateView }) {
                     <p>Select a column header to sort by a specific model. The Ridge column appears when you filter to K or DST.</p>
                 </details>
                 <details>
-                    <summary>Where do ESPN, NFL.com and RotoWire fit in?</summary>
-                    <p>These are outside forecasts. Coverage varies by week and position. A dash means a value is missing.
-                        NFL.com’s archived offensive forecasts duplicate RotoWire’s, so the comparison excludes NFL.com on offense.</p>
-                    <p>
-                        <PageLink view="comparison" activateView={activateView}>Models vs experts</PageLink> scores only shared stats on matching player-weeks, so those totals can differ from full fantasy scores.</p>
+                    <summary>Where do ESPN, Sleeper and NFL.com fit in?</summary>
+                    <p>The <PageLink view="season-accuracy" activateView={activateView}>2026 season tracker</PageLink> grades ESPN and Sleeper (RotoWire) forecasts separately.
+                        Each covers offensive players and uses its own scoring rules. The 2026 archive has no independent NFL.com forecast.</p>
+                    <p>For historical comparisons, <PageLink view="comparison" activateView={activateView}>Models vs experts</PageLink> scores only shared stats on matching player-weeks.
+                        The comparison excludes NFL.com on offense because its archived offensive forecasts duplicate RotoWire’s.</p>
                 </details>
                 <details>
-                    <summary>How do I read Err, MAE, RMSE and R²?</summary>
+                    <summary>How do I read Err, RMSE, MAE and R²?</summary>
                     <p>In <PageLink view="predictions" activateView={activateView}>Past results</PageLink>, Err is the forecast minus the actual score.
                         A projection of 11 against 9 actual points gives +2. A negative number means the forecast was too low.</p>
-                    <p>In <PageLink view="model-performance" activateView={activateView}>Model accuracy</PageLink>, MAE is the average size of a miss.
-                        RMSE gives larger misses more weight. Lower is better for both. R² measures improvement over always predicting the average.
+                    <p>In <PageLink view="model-performance" activateView={activateView}>Model accuracy</PageLink>, the default metric is RMSE (root mean squared error).
+                        It gives larger misses more weight. MAE (mean absolute error) is the average size of a miss. Lower is better for both. R² measures improvement over always predicting the average.
                         Higher is better, and a negative value means the average did better.</p>
                 </details>
             </section>

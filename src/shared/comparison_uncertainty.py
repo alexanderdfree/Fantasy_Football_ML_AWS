@@ -51,8 +51,8 @@ METHOD = {
     "metrics": list(METRICS),
     "gap": "best_model_minus_best_expert_minimum_within_replicate",
 }
-# The Comparison tab's verdict policy. The Timeline reports per-model MAE-only
-# edges and must not inherit this block.
+# The Timeline reports per-model edges for one selected metric at a time.
+# Only the Comparison tab makes the paired two-metric verdict below.
 VERDICT_POLICY = {
     "headline_gap": "served_model_minus_best_expert",
     "winner_rule": (

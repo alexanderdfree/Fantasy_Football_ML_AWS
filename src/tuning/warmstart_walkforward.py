@@ -216,15 +216,16 @@ def _summarize(runs, *, positions=None, test_seasons=None, requested_arms=("cold
                 selected = paired if compare else sorted(available[arm])
                 entry[arm] = {
                     metric: _agg([by_arm[arm][seed][season][metric] for seed in selected])
-                    for metric in ("mae", "rmse", "r2")
+                    for metric in ("rmse", "mae", "r2")
                 }
             entry["comparison"] = comparison(paired, available)
-            entry["delta_mae_warm_minus_cold"] = _agg(
-                [
-                    by_arm["warm"][seed][season]["mae"] - by_arm["cold"][seed][season]["mae"]
-                    for seed in paired
-                ]
-            )["mean"]
+            for metric in ("rmse", "mae"):
+                entry[f"delta_{metric}_warm_minus_cold"] = _agg(
+                    [
+                        by_arm["warm"][seed][season][metric] - by_arm["cold"][seed][season][metric]
+                        for seed in paired
+                    ]
+                )["mean"]
             per_season[str(season)] = entry
 
         # Average the same origins for each matched seed before aggregating seeds.
@@ -233,16 +234,17 @@ def _summarize(runs, *, positions=None, test_seasons=None, requested_arms=("cold
             for seed in sorted(set(by_arm["cold"]) & set(by_arm["warm"]))
         }
         paired_origins = {seed: years for seed, years in paired_origins.items() if years}
-        walkforward = {}
+        walkforward = {"rmse": {}, "mae": {}}
         for arm in arms:
-            seed_means = []
             selected = paired_origins if compare else by_arm[arm]
-            for seed in selected:
-                years = paired_origins[seed] if compare else by_arm[arm][seed]
-                fold_maes = [by_arm[arm][seed][year]["mae"] for year in years]
-                if fold_maes:
-                    seed_means.append(statistics.fmean(fold_maes))
-            walkforward[arm] = _agg(seed_means)
+            for metric in walkforward:
+                walkforward[metric][arm] = _agg(
+                    [
+                        statistics.fmean(by_arm[arm][seed][year][metric] for year in years)
+                        for seed, years in selected.items()
+                        if years
+                    ]
+                )
         walkforward_comparison = comparison(
             sorted(paired_origins) if compare else [],
             {arm: set(by_arm[arm]) for arm in arms},
@@ -253,7 +255,8 @@ def _summarize(runs, *, positions=None, test_seasons=None, requested_arms=("cold
 
         summary[position] = {
             "per_season": per_season,
-            "walkforward_mae_over_origins": walkforward,
+            "walkforward_rmse_over_origins": walkforward["rmse"],
+            "walkforward_mae_over_origins": walkforward["mae"],
             "walkforward_comparison": walkforward_comparison,
         }
     return summary
@@ -261,16 +264,16 @@ def _summarize(runs, *, positions=None, test_seasons=None, requested_arms=("cold
 
 def _print_table(summary):
     print(f"\n{'=' * 78}")
-    print("  WARM-START vs COLD (from-scratch) — total fantasy-point MAE")
+    print("  WARM-START vs COLD (from-scratch) — total fantasy-point RMSE")
     print(f"{'=' * 78}")
     for position, s in summary.items():
         print(f"\n{position}")
-        print(f"  {'test season':<14}{'COLD mae':>12}{'WARM mae':>12}{'Δ (warm-cold)':>16}")
+        print(f"  {'test season':<14}{'COLD RMSE':>12}{'WARM RMSE':>12}{'Δ (warm-cold)':>16}")
         print(f"  {'-' * 52}")
         for season, e in s["per_season"].items():
-            cold = e["cold"]["mae"]["mean"]
-            warm = e["warm"]["mae"]["mean"]
-            delta = e["delta_mae_warm_minus_cold"]
+            cold = e["cold"]["rmse"]["mean"]
+            warm = e["warm"]["rmse"]["mean"]
+            delta = e["delta_rmse_warm_minus_cold"]
             cold_s = f"{cold:.3f}" if cold is not None else "—"
             warm_s = f"{warm:.3f}" if warm is not None else "—"
             delta_s = f"{delta:+.3f}" if delta is not None else "—"
@@ -285,12 +288,12 @@ def _print_table(summary):
                 print(f"    paired seeds: {comparison['paired_seeds']}")
                 if any(comparison["unpaired_seeds"].values()):
                     print(f"    excluded unpaired seeds: {comparison['unpaired_seeds']}")
-        wf = s["walkforward_mae_over_origins"]
+        wf = s["walkforward_rmse_over_origins"]
         for arm in ("cold", "warm"):
             a = wf[arm]
             if a["mean"] is not None:
                 print(
-                    f"  walk-forward {arm.upper():<5} mae (origins averaged per seed): "
+                    f"  walk-forward {arm.upper():<5} RMSE (origins averaged per seed): "
                     f"{a['mean']:.3f} ± {a['std']:.3f}  (n_seeds={a['n']})"
                 )
 

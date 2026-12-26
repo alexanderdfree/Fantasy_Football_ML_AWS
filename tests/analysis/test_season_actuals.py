@@ -10,6 +10,8 @@ from src.data.dst_scoring import PBP_COLUMNS
 
 pytestmark = pytest.mark.unit
 
+_SLEEPER_COLUMNS = ["sleeper_actual_ppr", "sleeper_actual_half_ppr", "sleeper_actual_standard"]
+
 
 @pytest.fixture
 def schedule(monkeypatch):
@@ -173,6 +175,9 @@ def test_regular_schedule_preserves_local_kickoff_and_partial_week(schedule):
     assert dates.at["played", "away_team"] == "LA"
     assert dates.completed.tolist() == [True, True, False, False]
     assert tracker.load_actuals(2026, schedule[~schedule.completed]).empty
+    pending = tracker.load_actuals(2026, schedule[~schedule.completed], include_experts=True)
+    assert pending.empty
+    assert pending.columns[-3:].tolist() == _SLEEPER_COLUMNS
 
 
 def test_pinned_season_identities_replace_provider_calls(schedule, sources, monkeypatch):
@@ -216,6 +221,40 @@ def test_scores_all_positions_without_counting_absences_as_zero(schedule, source
     # 10 (shutout) + 5 (99 net yards) + 3 sacks + 2 INT + 2 recovery + 1 forced
     # + 2 safety + 6 special-teams TD + 6 for three blocked attempts.
     assert scores.loc["SEA", ["ppr", "half_ppr", "standard"]].tolist() == [37, 37, 37]
+
+
+def test_sleeper_scores_all_offensive_components_and_preserves_model_results(schedule, sources):
+    baseline = tracker.load_actuals(2026, schedule)
+    result = tracker.load_actuals(2026, schedule, include_experts=True)
+    pd.testing.assert_frame_equal(result.drop(columns=_SLEEPER_COLUMNS), baseline)
+    scores = result.set_index("player_id")[_SLEEPER_COLUMNS]
+    assert scores.loc["q"].tolist() == [24, 24, 24]
+    assert scores.loc["b"].tolist() == [7.5, 7, 6.5]
+    # The WR's 99 rushing yards contribute 9.9 points to the published scoring basis.
+    assert scores.loc["w"].tolist() == pytest.approx([13.9, 12.9, 11.9])
+    assert scores.loc["t"].tolist() == [0, 0, 0]  # verified snap-only appearance
+    assert scores.loc[["k", "SEA", "LA"]].isna().all().all()
+
+
+def test_sleeper_requires_observed_components_even_outside_model_targets(schedule, sources):
+    weekly = sources["weekly_data"]
+    weekly["fantasy_points_ppr"] = 99
+    weekly.loc[weekly.player_id.eq("q"), "receptions"] = np.nan
+    weekly["rushing_yards"] = weekly.rushing_yards.astype(float)
+    weekly.loc[weekly.player_id.eq("w"), "rushing_yards"] = np.inf
+    weekly.loc[weekly.player_id.eq("b"), "passing_tds"] = np.nan
+    result = tracker.load_actuals(2026, schedule, include_experts=True).set_index("player_id")
+    assert result.loc[["q", "w", "b"], "ppr"].tolist() == [24, 4, 7.5]
+    # Receptions must be known even for standard scoring, where they have zero weight.
+    assert result.loc[["q", "w", "b"], _SLEEPER_COLUMNS].isna().all().all()
+    assert result.at["t", "sleeper_actual_ppr"] == 0
+
+
+def test_missing_offensive_column_does_not_make_partial_sleeper_scores(schedule, sources):
+    del sources["weekly_data"]["interceptions"]
+    result = tracker.load_actuals(2026, schedule, include_experts=True)
+    assert set(result.player_id) == {"b", "w", "t", "k", "SEA", "LA"}
+    assert result[_SLEEPER_COLUMNS].isna().all().all()
 
 
 def test_missing_observations_never_become_scores(schedule, sources):

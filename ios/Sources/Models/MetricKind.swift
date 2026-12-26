@@ -1,11 +1,13 @@
 import Foundation
 
-/// The accuracy metric selected by the Comparison / History toggles and used by
-/// the Performance charts. Lower is better for MAE/RMSE; higher for R².
+/// Lower is better for RMSE and MAE. Higher is better for R².
 enum MetricKind: String, CaseIterable, Identifiable, Sendable {
-    case mae
     case rmse
+    case mae
     case r2
+
+    static let defaultError: MetricKind = .rmse
+    static let errors: [MetricKind] = [.rmse, .mae]
 
     var id: String { rawValue }
 

@@ -116,6 +116,19 @@ def test_history_depth_table_buckets():
     assert tbl["npg"].tolist() == ["0", "1"]
     # npg==0: A-2024-w1, A-2025-w1, B-2025-w1 (3) ; npg==1: A-2024-w2, A-2025-w3 (2)
     assert tbl["n"].tolist() == [3, 2]
-    # LGBM predicts the actual exactly -> MAE 0 in every bucket.
+    # LGBM predicts the actual exactly in every bucket.
+    assert tbl["LightGBM RMSE"].tolist() == pytest.approx([0.0, 0.0])
     assert tbl["LightGBM MAE"].tolist() == pytest.approx([0.0, 0.0])
     assert "Attention NN bias" in tbl.columns
+
+
+def test_sparse_history_uses_rmse_with_uneven_errors(capsys):
+    df = _history_frame()
+    # The attention model has RMSE 0.2 in each bucket, while LightGBM
+    # has lower MAE but higher RMSE in the three season openers.
+    df.loc[df["player_id"] == "B", "pred_lgbm_total"] += 0.5
+    ad.sparse_history_deep_dive(df, no_plots=True)
+    out = capsys.readouterr().out
+    assert out.index("RMSE by history depth") < out.index("MAE by history depth")
+    assert "Attention NN has the lowest RMSE in 1/2" in out
+    assert "No rows met the disagreement threshold." in out

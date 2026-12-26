@@ -17,7 +17,8 @@ capture. Differences vs the LightGBM tuner:
 * Search space targets the **attention NN** (architecture + optimizer + scheduler knobs).
 * Pruner is HyperbandPruner, fed by the `epoch_callback` hook on
   `MultiHeadTrainer` — kills clearly-bad trials at low epoch counts.
-* Trial objective is the minimum observed validation PPR RMSE trajectory.
+* Eager trials use the retained checkpoint's validation PPR RMSE. Stacked
+  trials use the lowest mean validation PPR RMSE across epochs.
 * For development origin T, train through T−3 and prune/select on T−2.
   Reserve T−1 for finalist checkpointing. No score frame enters any trial.
 
@@ -81,6 +82,7 @@ import contextlib
 import copy
 import itertools
 import json
+import math
 import multiprocessing as mp
 import os
 import shutil
@@ -167,6 +169,9 @@ _PARALLEL_BACKENDS = (_THREAD_BACKEND, _MPS_BACKEND, _AUTO_BACKEND)
 # rather than the configured epoch ceiling.
 _HYPERBAND_MIN_RESOURCE = 8
 _HYPERBAND_REDUCTION_FACTOR = 3
+# MPS budgets count completed trials. Bound repeated numerical failures even
+# without a wall-clock deadline, without limiting ordinary Hyperband pruning.
+_MAX_DIVERGENT_TRIALS = 5
 # Per-process trial-data memo, injected into each trial's cfg AFTER the
 # per-trial deepcopy (never put it in base_cfg — entries hold large numpy
 # arrays/frames that must not be deepcopied). The pipeline consults it via
@@ -375,8 +380,28 @@ def _study_state_counts(study: optuna.Study) -> dict[str, int]:
     return counts
 
 
+def _finite_completed_trials(study: optuna.Study) -> list[optuna.trial.FrozenTrial]:
+    """Older studies can contain COMPLETE trials with infinite objectives."""
+    return [
+        trial
+        for trial in study.trials
+        if trial.state == optuna.trial.TrialState.COMPLETE
+        and trial.value is not None
+        and math.isfinite(trial.value)
+    ]
+
+
 def _completed_trials(study: optuna.Study) -> int:
-    return _study_state_counts(study).get("complete", 0)
+    return len(_finite_completed_trials(study))
+
+
+def _best_finite_trial(study: optuna.Study, pos: str) -> optuna.trial.FrozenTrial:
+    trials = _finite_completed_trials(study)
+    if not trials:
+        raise RuntimeError(
+            f"{pos}: no completed trial with finite validation RMSE: {_study_state_counts(study)}"
+        )
+    return min(trials, key=lambda trial: (trial.value, trial.number))
 
 
 def _current_cpu_ids() -> list[int]:
@@ -820,6 +845,19 @@ def _search_runner(pos, base_cfg, origin):
     return run
 
 
+class _DivergentTrial(optuna.TrialPruned):
+    """No finite validation score was available for this configuration."""
+
+
+def _require_eager_early_stopping(stacked_n: int) -> None:
+    """Eager studies share an early-stopping policy. Stacks key their epoch budget separately."""
+    fixed = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()
+    if stacked_n < 2 and fixed.isdigit() and int(fixed) > 0:
+        raise ValueError(
+            "Unset the test-only FF_NN_FIXED_EPOCHS override before tuning an eager NN study"
+        )
+
+
 def _make_objective(
     pos: str,
     base_cfg: dict,
@@ -836,6 +874,7 @@ def _make_objective(
     the mean across members at each epoch under a fixed epoch budget. Keep the
     two regimes in separate studies, with the same validation and pruning rules.
     """
+    _require_eager_early_stopping(stacked_n)
     if stacked_n >= 2:
         [(_, train, val)], base_cfg = search_protocol.search_folds(pos, base_cfg, origin, count=1)
     else:
@@ -853,6 +892,10 @@ def _make_objective(
 
         def epoch_callback(epoch: int, validation_rmse: float) -> None:
             captured.append(float(validation_rmse))
+            if not math.isfinite(validation_rmse):
+                # Do not let Hyperband classify an all-invalid trajectory as
+                # an ordinary prune before we can diagnose the divergence.
+                return
             trial.report(float(validation_rmse), epoch)
             if trial.should_prune():
                 raise optuna.TrialPruned()
@@ -876,14 +919,32 @@ def _make_objective(
                     epoch_callback=epoch_callback,
                 )
                 result = runner(seed=seed, config=cfg)
+                history = result.get("attn_history") or {}
+                selection = history.get("checkpoint_selection")
+                if selection is not None:
+                    if (
+                        selection.get("metric") != OBJECTIVE_METRIC
+                        or selection.get("scoring_format", "ppr") != "ppr"
+                        or selection.get("fixed_epochs")
+                        or "score" not in selection
+                    ):
+                        raise RuntimeError(f"{pos}: invalid {OBJECTIVE_METRIC} checkpoint score")
+                    # A divergent trial has no valid retained score. Prune only
+                    # this trial, including under thread and MPS optimization.
+                    score = selection["score"]
+                    if score is None or not math.isfinite(score):
+                        raise _DivergentTrial(f"{pos}: no finite checkpoint RMSE")
+                    return float(score)
                 if not captured:
-                    history = result.get("attn_history") or {}
                     captured.extend(history.get("val_fantasy_rmse_ppr") or [])
         if not captured:
             raise RuntimeError(
                 f"{pos}: no validation RMSE trajectory captured for trial {trial.number}"
             )
-        return float(min(captured))
+        finite = [score for score in captured if score is not None and math.isfinite(score)]
+        if not finite:
+            raise _DivergentTrial(f"{pos}: no finite validation RMSE")
+        return float(min(finite))
 
     return objective
 
@@ -1165,6 +1226,7 @@ def _mps_worker_entry(
     origin: int = search_protocol.DEFAULT_ORIGIN,
 ) -> None:
     os.environ.update(env_overrides)
+    _require_eager_early_stopping(stacked_n)
     os.environ[_CORE_POOL_POS_ENV] = f"{pos}-tune-{worker_idx}"
     for key in (
         "OMP_NUM_THREADS",
@@ -1187,6 +1249,17 @@ def _mps_worker_entry(
         origin=origin,
     )
 
+    divergent = 0
+    completed = 0
+
+    def worker_objective(trial):
+        nonlocal divergent
+        try:
+            return objective(trial)
+        except _DivergentTrial:
+            divergent += 1
+            raise
+
     for iteration in itertools.count():
         study = _create_or_load_study(
             pos,
@@ -1196,14 +1269,24 @@ def _mps_worker_entry(
             sampler_seed=_worker_sampler_seed(worker_idx, iteration),
             max_resource=stacked_epochs if stacked_n >= 2 else None,
         )
-        if _completed_trials(study) >= target_completed_trials:
+        observed = _completed_trials(study)
+        if observed >= target_completed_trials:
             return
+        if observed > completed:
+            # Any worker making progress on this shared study breaks the streak.
+            completed = observed
+            divergent = 0
+        if divergent >= _MAX_DIVERGENT_TRIALS:
+            raise RuntimeError(
+                f"{pos}: {divergent} numerically divergent trials on worker {worker_idx} "
+                "without a completed trial"
+            )
         timeout = None
         if deadline_epoch is not None:
             timeout = max(0.0, deadline_epoch - time.time())
             if timeout <= 0:
                 return
-        study.optimize(objective, n_trials=1, timeout=timeout, show_progress_bar=False)
+        study.optimize(worker_objective, n_trials=1, timeout=timeout, show_progress_bar=False)
         # Release the finished trial's CUDA-graph private pools + allocator
         # slack between trials — graph captures otherwise ratchet
         # reserved memory across a worker's sequential trials (gate-v
@@ -1552,6 +1635,12 @@ def main(argv=None):
                 flush=True,
             )
             stacked_n = 0
+    if not args.print_best:
+        # Validate after K/DST fallback, before data, SQLite or S3 study access.
+        try:
+            _require_eager_early_stopping(stacked_n)
+        except ValueError as exc:
+            parser.error(str(exc))
     if stacked_n and not args.print_best:
         from src.tuning.ab_ensemble_seeds import apply_ensemble_env
 
@@ -1600,10 +1689,11 @@ def main(argv=None):
                     study_name=study_name,
                     storage=_make_storage(db_path, args.sqlite_timeout),
                 )
-                best = _trial_to_params(study.best_trial, scope, pos)
+                winner = _best_finite_trial(study, pos)
+                best = _trial_to_params(winner, scope, pos)
                 print(
-                    f"\n{pos} best trial #{study.best_trial.number} "
-                    f"(validation PPR RMSE = {study.best_value:.4f}):"
+                    f"\n{pos} best trial #{winner.number} "
+                    f"(validation PPR RMSE = {winner.value:.4f}):"
                 )
                 print(_format_config_lines(pos, best))
             except Exception as e:
@@ -1641,7 +1731,7 @@ def main(argv=None):
         if parallel_backend == _MPS_BACKEND:
             _configure_sqlite_for_parallel(db_path, args.sqlite_timeout)
 
-        completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
+        completed = _completed_trials(study)
         remaining = max(0, args.n_trials - completed)
 
         from src.tuning.resource_probe import ResourceProbe
@@ -1725,18 +1815,17 @@ def main(argv=None):
 
         resources = probe.stop()
         elapsed = time.time() - t0
-        best = _trial_to_params(study.best_trial, scope, pos)
         state_counts = _study_state_counts(study)
+        winner = _best_finite_trial(study, pos)
+        best = _trial_to_params(winner, scope, pos)
         print(f"\n{pos} tuning complete in {elapsed:.0f}s")
-        print(
-            f"  Best trial #{study.best_trial.number}: validation PPR RMSE = {study.best_value:.4f}"
-        )
+        print(f"  Best trial #{winner.number}: validation PPR RMSE = {winner.value:.4f}")
         print(f"  Trial states: {state_counts}")
         print(f"\n{_format_config_lines(pos, best)}")
 
         all_results[pos] = {
-            "best_trial": study.best_trial.number,
-            "best_validation_rmse": study.best_value,
+            "best_trial": winner.number,
+            "best_validation_rmse": winner.value,
             "objective_metric": OBJECTIVE_METRIC,
             "scoring_format": "ppr",
             "best_params": best,

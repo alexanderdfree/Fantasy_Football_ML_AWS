@@ -139,15 +139,30 @@ def _tier_bonuses(values, boundaries: list[int], bonuses: list[int]):
     if torch is not None and isinstance(values, torch.Tensor):
         b = torch.tensor(boundaries, dtype=values.dtype, device=values.device)
         bns = torch.tensor(bonuses, dtype=values.dtype, device=values.device)
-        clamped = torch.clamp(values.detach(), min=0)
+        raw = values.detach()
+        clamped = torch.clamp(raw, min=0)
         idx = torch.bucketize(clamped, b, right=True)
-        return bns[idx]
-    arr = np.clip(np.asarray(values, dtype=np.float64), 0, None)
-    idx = np.digitize(arr, boundaries, right=False)
-    return np.asarray(bonuses, dtype=np.float64)[idx]
+        return torch.where(torch.isfinite(raw), bns[idx], raw)
+    raw = np.asarray(values, dtype=np.float64)
+    idx = np.digitize(np.clip(raw, 0, None), boundaries, right=False)
+    # Invalid raw forecasts have no tier, even outside model selection.
+    # Preserve their missingness for weekly, snapshot and cached scoring.
+    return np.where(np.isfinite(raw), np.asarray(bonuses, dtype=np.float64)[idx], np.nan)
 
 
-def _dst_predictions_to_fantasy_points(preds_dict: dict):
+_DST_LINEAR_WEIGHTS = {
+    "def_sacks": 1,
+    "def_ints": 2,
+    "def_fumble_rec": 2,
+    "def_fumbles_forced": 1,
+    "def_safeties": 2,
+    "def_tds": 6,
+    "special_teams_tds": 6,
+    "def_blocked_kicks": 2,
+}
+
+
+def _dst_predictions_to_fantasy_points(preds_dict: dict, *, targets=DST_TARGETS):
     """Aggregate the 10 DST raw-stat predictions into fantasy points.
 
     Must match ``src.dst.targets.compute_targets``'s ``fantasy_points``
@@ -158,22 +173,19 @@ def _dst_predictions_to_fantasy_points(preds_dict: dict):
     case a caller wants gradients through the aggregator). The return type
     mirrors the input type.
     """
-    linear = (
-        preds_dict["def_sacks"] * 1
-        + preds_dict["def_ints"] * 2
-        + preds_dict["def_fumble_rec"] * 2
-        + preds_dict["def_fumbles_forced"] * 1
-        + preds_dict["def_safeties"] * 2
-        + preds_dict["def_tds"] * 6
-        + preds_dict["special_teams_tds"] * 6
-        + preds_dict["def_blocked_kicks"] * 2
+    # Skipping an omitted tier is different from scoring a shutout. A
+    # missing value for a configured head must still raise.
+    total = sum(
+        preds_dict[name] * weight for name, weight in _DST_LINEAR_WEIGHTS.items() if name in targets
     )
-    pa_bonus = _tier_bonuses(preds_dict["points_allowed"], _PA_BOUNDARIES, _PA_BONUSES)
-    ya_bonus = _tier_bonuses(preds_dict["yards_allowed"], _YA_BOUNDARIES, _YA_BONUSES)
-    return linear + pa_bonus + ya_bonus
+    if "points_allowed" in targets:
+        total = total + _tier_bonuses(preds_dict["points_allowed"], _PA_BOUNDARIES, _PA_BONUSES)
+    if "yards_allowed" in targets:
+        total = total + _tier_bonuses(preds_dict["yards_allowed"], _YA_BOUNDARIES, _YA_BONUSES)
+    return total
 
 
-def _k_predictions_to_fantasy_points(preds_dict: dict):
+def _k_predictions_to_fantasy_points(preds_dict: dict, *, targets=K_TARGETS):
     """Aggregate K's 4 raw-stat predictions into fantasy points.
 
     Sign vector ``[+1, +1, -1, -1]`` over
@@ -185,11 +197,10 @@ def _k_predictions_to_fantasy_points(preds_dict: dict):
     exactly. Works on numpy arrays and torch Tensors; the return type
     mirrors the input type.
     """
-    return (
-        preds_dict["fg_yard_points"]
-        + preds_dict["pat_points"]
-        - preds_dict["fg_misses"]
-        - preds_dict["xp_misses"]
+    return sum(
+        preds_dict[name] * sign
+        for name, sign in zip(K_TARGETS, (1, 1, -1, -1), strict=True)
+        if name in targets
     )
 
 
@@ -239,8 +250,17 @@ def predictions_to_fantasy_points(
     return total
 
 
-def aggregate_fn_for(pos: str, scoring_format: str = "ppr"):
+def aggregate_fn_for(pos: str, scoring_format: str = "ppr", *, targets=None):
     """Return a callable `aggregate_fn(preds_dict) -> np.ndarray` bound to one position."""
+    if targets and pos in ("K", "DST"):
+        canonical = K_TARGETS if pos == "K" else DST_TARGETS
+        if set(targets) < set(canonical):
+            score = (
+                _k_predictions_to_fantasy_points
+                if pos == "K"
+                else _dst_predictions_to_fantasy_points
+            )
+            return partial(score, targets=tuple(targets))
     return partial(predictions_to_fantasy_points, pos, scoring_format=scoring_format)
 
 

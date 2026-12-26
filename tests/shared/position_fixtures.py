@@ -178,11 +178,14 @@ def check_cross_validation(position, cfg, splits, workdir):
         models.append("lgbm")
     for model in models:
         cv = result["cv_metrics"][model]["total"]
-        for stat in ("mae_mean", "mae_std", "r2_mean", "r2_std"):
-            assert np.isfinite(cv[stat])
-        assert len(cv["mae_per_fold"]) == len(cv["r2_per_fold"]) == 4
         holdout = result[f"{model}_metrics"]["total"]
-        assert np.isfinite(holdout["mae"]) and np.isfinite(holdout["r2"])
+        for metric in ("rmse", "mae", "r2"):
+            values = cv[f"{metric}_per_fold"]
+            assert len(values) == 4
+            assert np.isfinite(values).all()
+            assert cv[f"{metric}_mean"] == pytest.approx(np.mean(values))
+            assert cv[f"{metric}_std"] == pytest.approx(np.std(values))
+            assert np.isfinite(holdout[metric])
         assert 0 <= result[f"{model}_ranking"]["season_avg_hit_rate"] <= 1
 
     # RB's gated-ordinal TD heads don't use Ridge alpha selection.

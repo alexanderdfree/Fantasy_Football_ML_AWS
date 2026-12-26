@@ -99,9 +99,36 @@ def test_injury_table_deltas_match_seeds_when_one_arm_is_missing(capsys):
         }
         rows.append(AblationResult("QB", seed, variant, {"subgroups": subgroups}, {}, {}))
     aif._print_position_table("QB", rows, [42, 43])
+    aif._print_cross_summary(rows, ["QB"], [42, 43])
     output = capsys.readouterr().out
+    assert "Best model by global baseline MAE = NN" in output
+    assert "RMSE" not in output
     assert "1.0000±0.0000" in output
     assert "-97.0000" not in output
+
+
+def test_injury_tables_select_by_rmse_and_keep_mae_separate(capsys):
+    from src.tuning.ablation_runner import AblationResult
+
+    rows = []
+    for variant, rmse, mae in [("with", 4.0, 3.0), ("without", 4.5, 2.0)]:
+        models = {"NN": {"rmse": rmse, "mae": mae}, "Ridge": {"rmse": 5.0, "mae": 1.0}}
+        groups = {
+            "global": {"n": 50, "label": "global", "models": models},
+            "returning": {"n": 10, "label": "returning", "models": {"NN": {"mae": mae}}},
+        }
+        rows.append(AblationResult("RB", 42, variant, {"subgroups": groups}, {}, {}))
+
+    aif._print_position_table("RB", rows, [42])
+    output = capsys.readouterr().out
+    assert "Best model by global baseline RMSE = NN" in output
+    assert output.index("GLOBAL RMSE") < output.index("GLOBAL MAE")
+    aif._print_cross_summary(rows, ["RB"], [42])
+    lines = [line.split() for line in capsys.readouterr().out.splitlines() if line.startswith("RB")]
+    assert lines == [
+        ["RB", "NN", "RMSE", "RMSE", "0.5000±0.0000", "n/a", "10"],
+        ["RB", "NN", "RMSE", "MAE", "-1.0000±0.0000", "-1.0000±0.0000", "10"],
+    ]
 
 
 def test_dropped_summary_empty_when_no_injury_features_present():

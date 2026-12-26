@@ -270,6 +270,7 @@ def test_summarize_minimal_ridge_plus_nn():
     assert s["ridge_mae"] == 5.0
     assert s["nn_mae"] == 4.5
     assert s["nn_wins_mae"] is True
+    assert "nn_wins_rmse" not in s
     assert "yards" in s["nn_per_target"]
     assert s["nn_top12"] == 0.48
     assert s["nn_n"] is None
@@ -358,6 +359,7 @@ def test_summarize_includes_cv_block():
     assert s["cv_ridge_mae_mean"] == 5.1
     assert s["cv_ridge_mae_std"] == 0.25
     assert s["cv_nn_mae_mean"] == 4.6
+    assert "cv_ridge_rmse_mean" not in s
     assert s["best_cv_alphas"] == {"passing_yards": 10.0, "passing_tds": 1.0}
 
 
@@ -380,6 +382,16 @@ def test_summarize_omits_rmse_when_metrics_lack_it():
     assert "ridge_rmse" not in s
     assert "nn_rmse" not in s
     assert "rmse" not in s["ridge_per_target"]["yards"]
+
+
+@pytest.mark.unit
+def test_summarize_unavailable_rmse_keeps_independent_mae():
+    result = _result_with_rmse()
+    result["nn_metrics"]["total"]["rmse"] = float("nan")
+    summary = summarize_pipeline_result("QB", result)
+    assert "nn_rmse" not in summary
+    assert "nn_wins_rmse" not in summary
+    assert summary["nn_wins_mae"] is True
 
 
 @pytest.mark.unit
@@ -465,6 +477,36 @@ def test_print_comparison_ridge_only(capsys):
     assert "Top-12" in out
     assert "Per-Target MAE" in out
     assert "Per-Target R" in out  # unicode R²
+
+
+@pytest.mark.unit
+def test_print_comparison_leads_with_lower_rmse_and_keeps_mae(capsys):
+    result = _result_with_rmse()
+    result["nn_metrics"]["total"]["rmse"] = 7.2
+    result["nn_metrics"]["yards"]["rmse"] = 30.0
+    result["cv_metrics"] = {
+        "ridge": {"total": {"rmse_mean": 6.45, "rmse_std": 0.2, "mae_mean": 5.1, "mae_std": 0.25}},
+        "nn": {"total": {"rmse_mean": 7.25, "rmse_std": 0.4, "mae_mean": 4.6, "mae_std": 0.3}},
+        "lgbm": {"total": {"rmse_mean": 6.55, "rmse_std": 0.1, "mae_mean": 4.7, "mae_std": 0.2}},
+    }
+    result["best_cv_alphas"] = {"yards": 1.0}
+    row = summarize_pipeline_result("QB", result)
+    assert row["nn_wins_rmse"] is False
+    assert row["nn_wins_mae"] is True
+    assert row["cv_ridge_rmse_mean"] == 6.45
+    assert row["cv_nn_rmse_std"] == 0.4
+    assert row["cv_lgbm_rmse_mean"] == 6.55
+    print_comparison_table([row], header="Errors", show_time=False)
+    out = capsys.readouterr().out
+    totals = [line.split() for line in out.splitlines() if line.startswith("QB")]
+    assert totals[0] == ["QB", "6.400", "7.200", "Ridge"]
+    assert totals[1] == ["QB", "5.000", "4.500", "NN"]
+    targets = [line.split() for line in out.splitlines() if line.startswith("  yards")]
+    assert targets[0] == ["yards", "27.000", "30.000", "Ridge"]
+    assert targets[1] == ["yards", "20.000", "18.000", "NN"]
+    assert out.index("Ridge RMSE") < out.index("Ridge MAE")
+    assert out.index("LGBM RMSE") < out.index("LGBM MAE")
+    assert out.index("6.450") < out.index("5.100")
 
 
 @pytest.mark.unit
@@ -580,11 +622,14 @@ def test_history_comparison_prints_per_position_tables(tmp_path, capsys):
         )
     )
 
-    new = _canned_summary("QB", attn_nn_mae=4.3, lgbm_mae=4.6)
+    new = _canned_summary("QB", ridge_rmse=6.4, attn_nn_mae=4.3, lgbm_mae=4.6)
     print_history_comparison(str(history_dir), [new], exclude_path=str(new_path), last_n=5)
     out = capsys.readouterr().out
     assert "QB history" in out
     assert "prior run" in out
+    assert "Ridge RMSE/MAE" in out
+    assert "—" in next(line for line in out.splitlines() if "prior run" in line)
+    assert "6.400/ 5.000" in " ".join(out.split())
     assert "> NEW" in out
     # The excluded run's note must not appear as a historical row.
     assert "new" not in out.replace("> NEW", "")

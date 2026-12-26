@@ -2,7 +2,7 @@
 
 Each comparison group has a fixed source set matching the Comparison tab's
 graded sources, so both surfaces grade one regular-season player-week
-intersection on shared-component actuals for every MAE and per-model edge.
+intersection on shared-component actuals for RMSE, MAE and per-model edges.
 Models retain their own records throughout the season; no outcome-selected
 winner is used to construct a track record. Each season edge carries a paired,
 player-clustered bootstrap interval, so a positive point edge inside noise is
@@ -27,11 +27,12 @@ from src.shared.comparison_scoring import (
     score_actual_components,
     scoring_components,
 )
-from src.shared.comparison_uncertainty import INFORMATION_SET_NOTE, group_gap_intervals
+from src.shared.comparison_uncertainty import INFORMATION_SET_NOTE, METRICS, group_gap_intervals
 from src.shared.comparison_uncertainty import METHOD as UNCERTAINTY_METHOD
 from src.shared.evaluation_cohorts import regular_season_rows
 from src.shared.expert_eligibility import eligible_forecast_rows
 
+DEFAULT_METRIC = "rmse"
 TIMELINE_GROUPS = {
     "offense": {
         "label": "Offense",
@@ -68,7 +69,7 @@ MODEL_LABELS = {
 }
 
 _RELEASE_CHANGELOG_PATH = os.path.join(os.path.dirname(__file__), "release_changelog.json")
-_RELEASE_REQUIRED_KEYS = {"version", "date", "family", "model", "title", "summary", "mae"}
+_RELEASE_REQUIRED_KEYS = {"version", "date", "family", "model", "title", "summary"}
 
 
 @cache
@@ -79,11 +80,18 @@ def load_release_changelog() -> list[dict]:
             raw = json.load(fh)
     except (OSError, json.JSONDecodeError):
         return []
-    entries = [e for e in raw if isinstance(e, dict) and _RELEASE_REQUIRED_KEYS.issubset(e)]
+    # Dated releases may record only MAE. Never infer one error from the other.
+    entries = [
+        e
+        for e in raw
+        if isinstance(e, dict)
+        and _RELEASE_REQUIRED_KEYS.issubset(e)
+        and any(isinstance(e.get(metric), int | float) for metric in METRICS)
+    ]
     return sorted(entries, key=lambda e: str(e["date"]), reverse=True)
 
 
-def _matched_metrics(frame, scoring, sources, experts):
+def _matched_metrics(frame, scoring, sources, experts, metric):
     """Reduce a single common row set, retaining unrounded errors for win counts."""
     actual = _actual_col(scoring)
     columns = {source: _pred_col(source, scoring) for source in sources}
@@ -98,14 +106,17 @@ def _matched_metrics(frame, scoring, sources, experts):
         source: int((values[col].notna() & values[actual].notna()).sum())
         for source, col in columns.items()
     }
-    maes = {
-        source: float((common[col] - common[actual]).abs().mean()) if len(common) else None
-        for source, col in columns.items()
-    }
-    edges = {
-        model: min(maes[expert] - maes[model] for expert in experts) if len(common) else None
-        for model in _MODEL_PRED_PREFIXES
-    }
+    scores = {name: dict.fromkeys(sources) for name in METRICS}
+    edges = dict.fromkeys(_MODEL_PRED_PREFIXES)
+    if not common.empty:
+        truth = common[actual].to_numpy(dtype=float)
+        for source, col in columns.items():
+            error = common[col].to_numpy(dtype=float) - truth
+            scores["rmse"][source] = float(np.sqrt(np.mean(error**2)))
+            scores["mae"][source] = float(np.mean(np.abs(error)))
+        selected = scores[metric]
+        best_expert = min(selected[expert] for expert in experts)
+        edges = {model: best_expert - selected[model] for model in _MODEL_PRED_PREFIXES}
     unavailable = [source for source, n in source_n.items() if not n]
     reason = None
     if frame.empty:
@@ -122,13 +133,13 @@ def _matched_metrics(frame, scoring, sources, experts):
         "unavailable_sources": unavailable,
         "status": "available" if len(common) else "unavailable",
         "reason": reason,
-        "mae": maes,
+        **scores,
         "edges": edges,
     }
 
 
-def _season_edge_intervals(frame, scoring, sources, experts) -> dict:
-    """Each model's season edge (best expert MAE minus model MAE) with a paired CI.
+def _season_edge_intervals(frame, scoring, sources, experts, metric) -> dict:
+    """Each model's season edge (best expert error minus model error) with a paired CI.
 
     The best expert is chosen inside every bootstrap replicate, matching the
     edge definition. ``verdict`` is ``model`` only when the whole interval is
@@ -142,13 +153,15 @@ def _season_edge_intervals(frame, scoring, sources, experts) -> dict:
         return {}
     verdicts = {"models": "model", "experts": "experts", "tie": "tie"}
     out = {}
-    for model, cell in gaps["mae"]["models"].items():
+    for model, cell in gaps[metric]["models"].items():
         low, high = cell["ci"]
         out[model] = {"ci": [round(-high, 4), round(-low, 4)], "verdict": verdicts[cell["verdict"]]}
     return out
 
 
-def compute_timeline(scoring: str, group: str = "offense", season: int | None = None) -> dict:
+def compute_timeline(
+    scoring: str, group: str = "offense", season: int | None = None, metric: str = DEFAULT_METRIC
+) -> dict:
     """One season and compatible position/source group; never mix their records."""
     results, _ = core._get_data(scoring)
     results = regular_season_rows(results)
@@ -188,16 +201,17 @@ def compute_timeline(scoring: str, group: str = "offense", season: int | None = 
     wins = dict.fromkeys(_MODEL_PRED_PREFIXES, 0)
     for week in weeks:
         frame = results.loc[results["week"].eq(week)]
-        metrics = _matched_metrics(frame, scoring, sources, config["experts"])
+        metrics = _matched_metrics(frame, scoring, sources, config["experts"], metric)
         for model, edge in metrics["edges"].items():
             wins[model] += int(edge is not None and edge > 0)
         weekly.append({"week": int(week), **metrics})
-    summary = _matched_metrics(results, scoring, sources, config["experts"])
+    summary = _matched_metrics(results, scoring, sources, config["experts"], metric)
     summary["total_weeks"] = len(weekly)
     summary["evaluated_weeks"] = sum(w["status"] == "available" for w in weekly)
-    intervals = _season_edge_intervals(results, scoring, sources, config["experts"])
+    intervals = _season_edge_intervals(results, scoring, sources, config["experts"], metric)
     summary["models"] = {
         model: {
+            "rmse": summary["rmse"][model],
             "mae": summary["mae"][model],
             "edge": summary["edges"][model],
             "edge_ci": intervals.get(model, {}).get("ci"),
@@ -209,6 +223,7 @@ def compute_timeline(scoring: str, group: str = "offense", season: int | None = 
     }
     return {
         "schema_version": 2,
+        "metric": metric,
         "weekly": weekly,
         "summary": summary,
         "scoring": scoring,
@@ -225,16 +240,16 @@ def compute_timeline(scoring: str, group: str = "offense", season: int | None = 
         "excluded_sources": config["excluded_sources"],
         "sample_basis": "shared_player_weeks",
         "edge_basis": "common_rows_per_model",
-        # Per-model MAE-only season edges; the Comparison tab's served-model
-        # verdict policy does not apply here.
+        # These intervals describe each model separately. The Comparison tab
+        # alone adjudicates a winner under the paired, two-metric policy.
         "edge_uncertainty": {
             **UNCERTAINTY_METHOD,
-            "metrics": ["mae"],
+            "metrics": [metric],
             "gap": "best_expert_minus_model_minimum_within_replicate",
             "winner_rule": (
-                "Each model's season edge is decided on MAE alone: 'model' when its 95% "
-                "interval is wholly positive, 'experts' when it is wholly negative, "
-                "otherwise a tie."
+                f"Each model's {metric.upper()} edge is labelled 'model' when its 95% "
+                "interval is wholly positive, 'experts' when wholly negative and 'tie' "
+                "otherwise. These labels describe interval direction only."
             ),
         },
         # The configured test season is the season A/B decisions are judged on.

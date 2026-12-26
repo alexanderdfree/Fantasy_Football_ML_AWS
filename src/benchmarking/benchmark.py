@@ -80,7 +80,7 @@ def score_single_split(position, *, significance=False):
         result = get_runner(position)()
     summary = summarize_pipeline_result(position, result)
     if significance:
-        block = _significance_block(result)
+        block = _significance_block(position, result)
         if block is not None:
             summary["significance"] = block
     return summary
@@ -111,27 +111,17 @@ def upload_history(local_path: str, *, strict: bool = False) -> None:
         print(f"WARNING: benchmark S3 sync failed ({exc}); local JSON kept at {local_path}")
 
 
-def _significance_block(result):
-    """Compact within-season bootstrap CI on the best model's MAE gaps, for history fold-in.
+def _significance_block(position, result):
+    """Compact within-season bootstrap CI on the best model's RMSE gaps, for history fold-in.
 
     Schema-safe: the website History tab (``src/serving/benchmark_history.py::_benchmark_row``) and
     ``print_history_comparison`` read only known keys, so this extra ``significance`` key is
-    ignored by old readers. Returns None if the result lacks per-row test predictions.
+    ignored by old readers. Skip results without matching forecasts and reporting actuals.
     """
-    test_df = result.get("test_df")
-    if test_df is None:
-        return None
-    from src.analysis.significance import (
-        compact_significance,
-        paired_bootstrap,
-        pred_columns_from_test_df,
-    )
+    from src.analysis.significance import bootstrap_pipeline_result, compact_significance
 
-    pred_cols = pred_columns_from_test_df(test_df)
-    if "Ridge" not in pred_cols:
-        return None
-    boot = paired_bootstrap(test_df, pred_cols, n_boot=2000)
-    return compact_significance(boot)
+    boot = bootstrap_pipeline_result(position, result)
+    return compact_significance(boot) if boot is not None else None
 
 
 _RO_METRICS = ("rmse", "mae", "bias", "r2", "top12", "top24_lineup_regret")
@@ -452,7 +442,7 @@ def _record_and_sync(
     if rolling_origin:
         _print_rolling_origin_table(summaries)
     print_comparison_table(
-        summaries, header="MAE comparison (historical regression)", show_time=True
+        summaries, header="Model comparison (historical regression)", show_time=True
     )
     with open(RESULTS_FILE, "w") as f:
         json.dump(summaries, f, indent=2)
@@ -508,7 +498,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--significance",
         action="store_true",
-        help="Attach a within-season paired-bootstrap CI on the best model's MAE gap vs Ridge "
+        help="Attach a within-season paired-bootstrap CI on the best model's RMSE gap vs Ridge "
         "and vs the baseline (src/analysis/significance.py). Single-split only.",
     )
     parser.add_argument(

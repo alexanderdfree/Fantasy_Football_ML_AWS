@@ -69,7 +69,7 @@ def save_figures(
         plot_training_curves(
             attention_history, targets, str(destination / f"{prefix}_attention_training_curves.png")
         )
-    plot_weekly_accuracy(simulation, position, str(destination / f"{prefix}_weekly_mae.png"))
+    plot_weekly_accuracy(simulation, position, str(destination / f"{prefix}_weekly_rmse.png"))
     plot_pred_vs_actual(
         truth,
         predictions,

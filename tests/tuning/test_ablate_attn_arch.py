@@ -255,6 +255,26 @@ def test_print_summary_verdict_single_seed_note(capsys):
     aaa.print_summary(results, targets, ["baseline", "alibi"])
     out = capsys.readouterr().out
     assert "Directional only" in out
+    assert "PROMISING" not in out
+
+
+def test_verdict_counts_finite_pairs_for_each_variant(capsys):
+    results = [_make_result("baseline", seed, 4.5, 4.0, 4.72) for seed in (42, 43, 44)]
+    results.extend(
+        [
+            _make_result("alibi", 42, 4.1, 4.0, 4.72),
+            _make_result("alibi", 43, 4.1, 4.0, 4.72, attn_rmse=float("nan")),
+            _make_result("temp", 42, 4.3, 4.0, 4.72),
+            _make_result("temp", 43, 4.3, 4.0, 4.72),
+        ]
+    )
+    aaa.print_summary(results, ["rushing_yards"], ["baseline", "alibi", "temp"])
+    verdict = capsys.readouterr().out.split("VERDICT")[-1]
+    alibi = next(line for line in verdict.splitlines() if line.strip().startswith("alibi"))
+    temp = next(line for line in verdict.splitlines() if line.strip().startswith("temp"))
+    assert "n=1" in alibi and "Directional only" in alibi
+    assert "n=2" in temp and "PROMISING" in temp
+    assert "confirm ['temp']" in verdict
 
 
 def test_print_summary_errors_are_skipped(capsys):
@@ -278,6 +298,31 @@ def test_print_summary_errors_are_skipped(capsys):
     assert ok is True
 
 
+def test_per_target_deltas_pair_successful_seeds_for_each_metric(capsys):
+    baseline = _make_result("baseline", 42, 4.5, 4.0, 4.72, {"rushing_yards": 8.0})
+    variant = _make_result("alibi", 42, 4.5, 4.0, 4.72, {"rushing_yards": 9.0})
+    baseline.metrics["attn_targets_rmse"] = {"rushing_yards": 10.0, "rushing_tds": 1.2}
+    variant.metrics["attn_targets_rmse"] = {"rushing_yards": 11.0, "rushing_tds": None}
+    second = _make_result("baseline", 43, 4.5, 4.0, 4.72, {"rushing_yards": 12.0})
+    partial = _make_result("alibi", 43, 4.5, 4.0, 4.72, {"rushing_yards": 7.0})
+    second.metrics["attn_targets_rmse"] = {"rushing_yards": 20.0}
+    partial.metrics["attn_targets_rmse"] = {"rushing_tds": 1.3, "rushing_yards": float("nan")}
+    results = [
+        baseline,
+        variant,
+        second,
+        partial,
+        _make_result("baseline", 44, 4.5, 4.0, 4.72, {"rushing_yards": 22.0}),
+        AblationResult("RB", 44, "alibi", {}, {}, {}, error="failed"),
+    ]
+    aaa.print_summary(results, ["rushing_yards", "rushing_tds"], ["baseline", "alibi"])
+    output = capsys.readouterr().out
+    rmse, mae = output.split("Per-target attention-NN MAE")
+    assert "rushing_yards=+1.0000" in rmse  # Only seed 42 has both RMSE values.
+    assert "rushing_yards=-2.0000" in mae  # Seeds 42 and 43 have both MAE values.
+    assert "rushing_tds=" not in output  # No shared seed.
+
+
 def test_print_summary_shows_rmse_row(capsys):
     """The RMSE headline row appears when results carry ``attn_fp_rmse`` — a flag
     can be MAE-flat but RMSE-better (the condq case), which only RMSE surfaces."""
@@ -290,7 +335,9 @@ def test_print_summary_shows_rmse_row(capsys):
     ]
     aaa.print_summary(results, targets, ["baseline", "condq"])
     out = capsys.readouterr().out
-    assert "FP RMSE" in out
+    assert out.index("FP RMSE") < out.index("FP MAE")
+    assert "VERDICT (attention NN FP RMSE, headline)" in out
+    assert "PROMISING" in out
 
 
 def test_print_summary_tolerates_missing_rmse(capsys):
@@ -311,3 +358,4 @@ def test_print_summary_tolerates_missing_rmse(capsys):
     out = capsys.readouterr().out
     assert "FP MAE" in out
     assert "FP RMSE" not in out  # skipped gracefully
+    assert "VERDICT (attention NN FP MAE, headline)" in out

@@ -126,10 +126,10 @@ def regen(pos: str, seed: int = 42) -> None:
     os.rename(staging, served)
     if os.path.isdir(backup):
         shutil.rmtree(backup)
-    ridge_mae = blob["ridge_metrics"].get("total", {}).get("mae")
+    ridge_total = blob["ridge_metrics"].get("total", {})
     print(
         f"[regen] {pos}: promoted {producer} -> {served}; wrote benchmark_metrics.json "
-        f"(ridge total MAE={ridge_mae}). Verify: "
+        f"(ridge total RMSE={ridge_total.get('rmse')}, MAE={ridge_total.get('mae')}). Verify: "
         f"`python -m src.analysis.artifact_eval --positions {pos} --validate`."
     )
 

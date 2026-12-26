@@ -301,6 +301,11 @@ separate checkout if you need to preserve the current models.
 python -m src.benchmarking.benchmark RB --no-sync
 ```
 
+The [default selectors](agent-guides/modeling.md#training-selection-and-tuning)
+use validation Full PPR RMSE for Ridge alphas, neural checkpoints and
+LightGBM tree counts. Compare RMSE and MAE on the same scoring components
+and player-weeks. Keep historical runs under their recorded settings.
+
 Each run updates `benchmark_results.json` and writes
 `benchmark_history/{run_id}.json` with the source revision, timestamp,
 position configurations and metrics. To exercise the full dashboard, train

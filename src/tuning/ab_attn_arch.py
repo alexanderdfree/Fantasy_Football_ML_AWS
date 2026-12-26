@@ -22,7 +22,7 @@ Scope vs the eager script (which stays for the per-target table and the dropped 
 * **Attention-only by construction**: every flag feeds the NN only, so each arm is
   ``expect_ridge_identical=True`` (the harness Ridge sentinel must stay byte-identical across
   arms; a moved Ridge proves the flag leaked into the shared Ridge/LGBM/NN-static data path).
-* **Judge on overall fantasy-point MAE Δ-vs-baseline** (the default metric the harness prints).
+* **Judge on overall fantasy-point RMSE Δ-vs-baseline** (the default metric the harness prints).
   The legacy per-target attention-MAE table is diagnostic, not the verdict — and the per-target
   arrays aren't surfaced under stacking (only ``pred_attn_nn_total`` reaches the metric).
 

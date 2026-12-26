@@ -32,7 +32,6 @@
     const sources = [...models, "espn"];
     const example = past.ppr.filter((row) => row.position === "QB");
     const average = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
-    const errors = keyed(sources, (model) => example.map((row) => row[model + "_pred"] - row.actual));
     function measure(rows, model) {
         const mean = average(rows.map((row) => row.actual));
         const variance = average(rows.map((row) => (row.actual - mean) ** 2));
@@ -50,6 +49,14 @@
         }));
     }
     const metrics = keyed(sources, (model) => measure(example, model));
+    const weeklyErrors = weeks.map((week) => {
+        const rows = past.ppr.filter((row) => row.week === week);
+        const scores = keyed(sources, (model) => measure(rows, model));
+        return { rmse: keyed(sources, (m) => scores[m].rmse), mae: keyed(sources, (m) => scores[m].mae) };
+    });
+    const errorFields = (value) => Object.fromEntries(models.flatMap((m) =>
+        ["rmse", "mae"].map((metric) => [`${m}_${metric}`, value(m, metric)])));
+
     const targets = { QB: "passing_yards", RB: "rushing_yards", WR: "receiving_yards",
         TE: "receiving_yards", K: "extra_points", DST: "sacks" };
     const comparison = keyed(positions, () => metrics);
@@ -67,44 +74,60 @@
     // Use the same four illustrative weeks as Past results. These are fictional
     // matchups and times, so there is no production artifact identifier.
     function seasonTracker(scoring) {
-        const rows = past[scoring];
+        const rows = past[scoring].map(row => ({ ...row, sleeper_pred: row.espn_pred + 0.5 }));
+        const providers = ["espn", "sleeper", "nflcom"];
         const stats = (group) => keyed(["ALL", ...positions], (position) => {
             const selected = position === "ALL" ? group : group.filter((row) => row.position === position);
-            return { n: selected.length, projected: selected.length, models: keyed(models, (model) => {
-                const { mae, rmse, bias } = measure(selected, model);
-                return { mae, rmse, bias };
-            }) };
+            const offense = selected.filter(row => ["QB", "RB", "WR", "TE"].includes(row.position));
+            const metrics = (sample, source) => {
+                if (!sample.length) return { rmse: null, mae: null, bias: null };
+                const { rmse, mae, bias } = measure(sample, source);
+                return { rmse, mae, bias };
+            };
+            return {
+                n: selected.length, projected: selected.length,
+                models: keyed(models, model => metrics(selected, model)),
+                experts: keyed(providers, source => {
+                    const sample = source === "nflcom" ? [] : offense;
+                    return { n: sample.length, projected: sample.length, ...metrics(sample, source) };
+                }),
+            };
         });
         return {
             schema_version: 1, season: 2026, scoring, as_of: "2026-10-06T12:00:00Z", summary: stats(rows),
             weeks: weeks.map((week, i) => {
                 const date = new Date(Date.UTC(2026, 8, 13 + i * 7)).toISOString().slice(0, 10);
                 const group = rows.filter((row) => row.week === week);
-                return { week, by_position: stats(group), games: [{
+                const by_position = stats(group);
+                return { week, by_position, games: [{
                     game_id: `sample-${week}`, away_team: "West", home_team: "East",
                     kickoff: `${date}T17:00:00Z`, generated_at: `${date}T16:25:00Z`, published_at: `${date}T16:30:00Z`,
                     completed: true, status: "graded", n: group.length, projected: group.length,
+                    experts: keyed(providers, source => {
+                        const { n, projected } = by_position.ALL.experts[source];
+                        return { n, projected };
+                    }),
                     revision: "sample", sha256: null,
                 }] };
             }),
         };
     }
 
-    function timeline(group) {
+    function timeline(group, metric) {
         const selected = group === "k" ? ["K"] : group === "dst" ? ["DST"] : positions.slice(0, 4);
         const coverage = (n) => ({ n, actual_n: n, cohort_n: n, source_n: keyed(sources, () => n) });
         const weekly = weeks.map((week, i) => {
-            const mae = keyed(sources, (m) => Math.abs(errors[m][i]));
-            return { week, ...coverage(selected.length), mae, edges: keyed(models, (m) => mae.espn - mae[m]) };
+            const scores = weeklyErrors[i][metric];
+            return { week, ...coverage(selected.length), ...weeklyErrors[i], edges: keyed(models, (m) => scores.espn - scores[m]) };
         });
         return {
-            schema_version: 2, releases, positions: selected, experts: ["espn"], sources,
+            schema_version: 2, metric, releases, positions: selected, experts: ["espn"], sources,
             model_labels: { ...labels, espn: "ESPN" }, scoring_components: {}, excluded_sources: {},
             weekly,
             summary: {
                 ...coverage(selected.length * weeks.length), evaluated_weeks: weeks.length, total_weeks: weeks.length,
                 models: keyed(models, (m) => ({
-                    mae: metrics[m].mae, beat_experts: weekly.filter((w) => w.edges[m] > 0).length, evaluated_weeks: weeks.length,
+                    rmse: metrics[m].rmse, mae: metrics[m].mae, beat_experts: weekly.filter((w) => w.edges[m] > 0).length, evaluated_weeks: weeks.length,
                 })),
             },
         };
@@ -118,13 +141,13 @@
         },
         "/api/predictions/breakdown": { unavailable: true, components: [] },
         "/api/weekly_accuracy": {
-            weeks, ...keyed(models.map((m) => m + "_mae"), (_, i) => errors[models[i]].map(Math.abs)),
+            weeks, ...errorFields((m, metric) => weeklyErrors.map((week) => week[metric][m])),
         },
         "/api/position_details": keyed(positions, (position) => ({
             label: position, n_features: 2, n_samples_test: weeks.length,
             specific_features: ["prior_games", "home_game"],
             targets: [{ key: targets[position], label: targets[position].replaceAll("_", " ") }],
-            target_metrics: { total: keyed(models.map((m) => m + "_mae"), (_, i) => metrics[models[i]].mae) },
+            target_metrics: { total: errorFields((m, metric) => metrics[m][metric]) },
             architecture: { backbone: [32], head_hidden: 8 },
         })),
         "/api/model_architecture": { positions: keyed(positions, (position) => ({
@@ -147,7 +170,7 @@
         let body = reports[pathname];
         if (pathname === "/api/metrics") body = modelMetrics(past[searchParams.get("scoring") || "ppr"]);
         if (pathname === "/api/season_accuracy") body = seasonTracker(searchParams.get("scoring") || "ppr");
-        if (pathname === "/api/timeline") body = timeline(searchParams.get("group"));
+        if (pathname === "/api/timeline") body = timeline(searchParams.get("group"), searchParams.get("metric") || "mae");
         if (pathname.startsWith("/api/player/")) {
             const rows = past[searchParams.get("scoring") || "ppr"];
             const weekly = rows.filter((row) => row.player_id === pathname.split("/").pop());

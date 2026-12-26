@@ -12,17 +12,6 @@ from src.analysis.analysis_expert_comparison import _EXPERT_PRED_COL, ExpertSour
 pytestmark = pytest.mark.unit
 
 
-def test_mae_bias_basic_and_empty():
-    actual = np.array([10.0, 20.0])
-    pred = np.array([8.0, 25.0])
-    mae, bias, n = tec._mae_bias(actual, pred)
-    assert mae == pytest.approx((2.0 + 5.0) / 2)
-    assert bias == pytest.approx((-2.0 + 5.0) / 2)
-    assert n == 2
-    mae, bias, n = tec._mae_bias(np.array([]), np.array([]))
-    assert np.isnan(mae) and np.isnan(bias) and n == 0
-
-
 def _fake_expert():
     def _project(raw, pos, scoring_format):
         return raw.rename(columns={"proj": _EXPERT_PRED_COL})
@@ -70,3 +59,14 @@ def test_compare_position_slices_by_tier_and_includes_all_models(capsys):
     assert "field  (n=2)" in out
     # All present models plus the expert are reported.
     assert "Ridge" in out and "Attention NN" in out and "Fake" in out
+    assert out.index("RMSE") < out.index("MAE") < out.index("bias")
+    ridge = next(
+        line for line in out.splitlines() if line.strip().startswith("Ridge ") and "/" not in line
+    )
+    assert ridge.split()[1:] == ["4.528", "4.500", "-4.500"]
+
+    # No elite rows if every eligible player lacks a prior-season score.
+    tec.compare_position("WR", test_df, prior_fp * np.nan, [], {}, tier_topn=2)
+    unavailable = capsys.readouterr().out
+    assert "elite_top_drafted  (n=0)" in unavailable
+    assert "unavailable" in unavailable

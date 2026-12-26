@@ -13,6 +13,9 @@ import pandas as pd
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.preprocessing import StandardScaler
 
+from src.shared.aggregate_targets import infer_position
+from src.shared.position_config import DEFAULT_SELECTION_METRIC
+
 
 # LightGBM thread count for tree learning. Default ``1`` (single-threaded).
 # Override via ``LGBM_N_JOBS`` env var — typically set to ``-1`` only on the
@@ -32,6 +35,11 @@ from sklearn.preprocessing import StandardScaler
 # override — module-import-time reads would freeze the value at first import.
 def _lgbm_n_jobs() -> int:
     return int(os.environ.get("LGBM_N_JOBS", "1"))
+
+
+def clamp_nonnegative_prediction(values):
+    """Clamp finite head values only, so selection can still reject negative infinity."""
+    return np.where(np.isfinite(values), np.maximum(values, 0), values)
 
 
 class RidgeModel:
@@ -507,7 +515,7 @@ class RidgeMultiTarget:
         for name, model in self._models.items():
             pred = model.predict(X)
             if name in self.non_negative_targets:
-                pred = np.maximum(pred, 0)
+                pred = clamp_nonnegative_prediction(pred)
             preds[name] = pred
         return preds
 
@@ -596,10 +604,19 @@ class LightGBMMultiTarget:
         seed=42,
         n_jobs=None,
         non_negative_targets: set | None = None,
-        selection_metric="per_target",
+        selection_metric=None,
     ):
         self.target_names = target_names
-        if selection_metric not in ("per_target", "fantasy_rmse_ppr"):
+        # A standalone fit may omit validation entirely. Production passes
+        # its selector explicitly. Fixed refits have a frozen tree budget.
+        self._select_when_validated = (
+            selection_metric is None and infer_position(target_names) is not None
+        )
+        if selection_metric is None:
+            selection_metric = (
+                DEFAULT_SELECTION_METRIC if self._select_when_validated else "raw_rmse"
+            )
+        if selection_metric not in ("per_target", "raw_rmse", "fantasy_rmse_ppr"):
             raise ValueError(f"Unknown LightGBM selection metric: {selection_metric}")
         self.selection_metric = selection_metric
         self.selected_iterations = {}
@@ -629,6 +646,10 @@ class LightGBMMultiTarget:
             n_jobs=_lgbm_n_jobs() if n_jobs is None else int(n_jobs),
             verbosity=-1,
         )
+        # A partial raw-stat recipe has no joint PPR score. Monitor each
+        # head's RMSE without changing the underlying regression objective.
+        if selection_metric == "raw_rmse":
+            self._params["metric"] = "rmse"
         self._models = {name: lgb.LGBMRegressor(**self._params) for name in target_names}
         self._feature_names = None
 
@@ -664,6 +685,10 @@ class LightGBMMultiTarget:
                 for count in fixed_iterations.values()
             ):
                 raise ValueError("Invalid fixed LightGBM tree budget")
+        elif self._select_when_validated:
+            self.selection_metric = (
+                "per_target" if X_val is None and y_val_dict is None else DEFAULT_SELECTION_METRIC
+            )
         joint = fixed_iterations is None and self.selection_metric == "fantasy_rmse_ppr"
         if joint:
             from src.shared.model_selection import selection_position
@@ -745,7 +770,9 @@ class LightGBMMultiTarget:
                 num_threads=booster.params.get("num_threads", 1),
             )
             predicted = (
-                np.maximum(cumulative, 0) if name in self.non_negative_targets else cumulative
+                clamp_nonnegative_prediction(cumulative)
+                if name in self.non_negative_targets
+                else cumulative
             )
             yield index + 1, predicted
 
@@ -828,7 +855,7 @@ class LightGBMMultiTarget:
             )
             pred = model.predict(X_in, **kwargs)
             if name in clamp_set:
-                pred = np.maximum(pred, 0)
+                pred = clamp_nonnegative_prediction(pred)
             preds[name] = pred
         return preds
 
@@ -866,11 +893,11 @@ class LightGBMMultiTarget:
             # calls predict() without the kwarg). Sets aren't JSON-serializable.
             "non_negative_targets": sorted(self.non_negative_targets),
         }
-        if self.selected_iterations:
-            # Joint-prefix artifacts only: a per-target (legacy) fit keeps the
-            # exact meta layout main wrote, and ``load`` defaults the absent
-            # keys back to the per-target contract.
+        # Raw RMSE uses head-local early stopping without joint prefixes.
+        # Preserve the existing metadata layout for legacy fits and fixed refits.
+        if self.selection_metric != "per_target" or self.selected_iterations:
             meta["selection_metric"] = self.selection_metric
+        if self.selected_iterations:
             meta["selected_iterations"] = self.selected_iterations
             meta["selection_info"] = self.selection_info
         if self._feature_names is not None:
@@ -885,6 +912,7 @@ class LightGBMMultiTarget:
         self.target_names = meta["target_names"]
         self._feature_names = meta.get("feature_names")
         self._params = meta.get("params", self._params)
+        self._select_when_validated = False
         self.selection_metric = meta.get("selection_metric", "per_target")
         self.selected_iterations = meta.get("selected_iterations", {})
         self.selection_info = meta.get("selection_info")

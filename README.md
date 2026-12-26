@@ -51,9 +51,10 @@ attention variant that reads game histories, and LightGBM. The
    information. Build features and split by season. A
    [data release](docs/adr/0026-coherent-training-data-releases.md) ties the
    inputs and split files together.
-2. **Train and evaluate.** Each position defines its own targets, features and
-   model settings. The pipeline fits each model, scores its predictions and
-   records both per-stat errors and fantasy-point metrics.
+2. **Train and evaluate.** Fit each model to raw stats. Use validation Full
+   PPR root mean squared error (RMSE) to [select Ridge penalties, neural
+   checkpoints and LightGBM tree counts](agent-guides/modeling.md#training-selection-and-tuning).
+   Record both per-stat errors and fantasy-point metrics.
 3. **Publish projections.** After model validation, an offline builder generates
    predictions for the dashboard. The [serving image](Dockerfile) reads verified
    snapshots with runtime inference disabled. A local checkout can also run
@@ -105,30 +106,35 @@ coverage. A game can have results for only some projected players. Scores
 use the player-weeks shared by all four models, including genuine zeroes.
 See the [selection and grading rules](docs/adr/0018-live-upcoming-week-predictions-espn.md#published-forecast-tracker).
 
-The [default split](src/config.py) uses 2012 for historical context, trains
-on 2013–2023, validates on 2024 and tests on 2025. The project also used 2025
-for A/B decisions, so the results describe a **development-season backtest**.
+Accuracy reports default to **RMSE**. A miss of ten points contributes four
+times as much squared error as a miss of five points. Mean absolute error
+(MAE) gives that larger miss twice the weight. Both are in fantasy points,
+and lower is better.
+
+The [regression benchmark](src/config.py) uses 2012 for historical context,
+trains on 2013–2023 (2015–2023 for kickers), validates on 2024 and scores 2025.
+Earlier A/B decisions used 2025 outcomes. See [training policy comparisons](SETUP.md#compare-training-policies)
+for the separate development and confirmation seasons.
 
 The [October 19, 2026 Batch run](benchmark_history/2026-10-19T07-05-04_ffeb32a_train-39212097772-1.json)
-at `ffeb32a` gives one example. Its `elite_top24` cohort selects up to 24 players
-or team defenses per position by their **prior season's mean points** on the
+at `ffeb32a` predates the RMSE selection defaults. Its `elite_top24` cohort
+selects up to 24 players or defenses per position by their **prior season's mean points** on the
 shared scoring components. Each row shows the number of regular-season
-player-weeks (team-weeks for D/ST) and mean absolute error (MAE) in Full PPR
-points. Lower is better.
+player-weeks (team-weeks for D/ST) and **RMSE in Full PPR points**.
 
 | Position | Observations | Ridge | Neural net | Attention net | LightGBM |
 |---|---:|---:|---:|---:|---:|
-| QB | 280 | 6.19 | 6.07 | 6.14 | 6.08 |
-| RB | 347 | 6.64 | 6.17 | 6.12 | 6.04 |
-| WR | 325 | 6.41 | 6.31 | 6.37 | 6.36 |
-| TE | 337 | 5.07 | 5.00 | 4.93 | 5.00 |
-| K | 305 | 3.99 | 4.18 | 4.11 | 4.01 |
-| D/ST | 408 | 4.36 | 4.30 | 4.22 | 4.37 |
+| QB | 280 | 7.66 | 7.50 | 7.65 | 7.57 |
+| RB | 347 | 8.79 | 8.25 | 8.14 | 8.11 |
+| WR | 325 | 8.20 | 8.05 | 8.07 | 8.04 |
+| TE | 337 | 6.82 | 6.89 | 6.83 | 6.75 |
+| K | 305 | 5.22 | 5.48 | 5.35 | 5.21 |
+| D/ST | 408 | 5.47 | 5.47 | 5.40 | 5.50 |
 
-In this run, the attention model's MAE was 0.52 points lower than Ridge's for
-running backs and 0.12 points higher for kickers. The JSON includes
-root mean squared error (RMSE), signed bias, sample counts and scoring
-components under `results[].cohorts.elite_top24`. The older
+In this run, the attention model's RMSE was 0.65 points lower than Ridge's
+for running backs and 0.13 points higher for kickers. The JSON includes
+MAE, signed bias, sample counts and scoring components under
+`results[].cohorts.elite_top24`. The older
 [July 4](benchmark_history/2026-07-04T22-33-39_6590a2a.json) and
 [July 13](benchmark_history/2026-07-13T10-49-31_40b08a1.json) runs predate the
 current comparison rules and use different evaluation populations.
@@ -144,7 +150,7 @@ performance, so the forecasts being graded cannot select their own sample.
 duplicates RotoWire at inconsistent capture times, and its kicker projections
 lack the necessary components. The verdict compares the model used to rank
 players in [Upcoming projections](src/contracts/api.py) with the best expert. Both
-player-clustered 95% intervals for the paired differences in MAE and RMSE
+player-clustered 95% intervals for the paired differences in RMSE and MAE
 must exclude zero in the same direction. The best of the four models is
 shown for context. Season leaders and the expert-selected reference have
 no verdict. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md)

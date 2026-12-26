@@ -9,8 +9,8 @@ These tests exercise:
   * Unsupported positions (K, DST) are rejected at the CLI boundary.
   * MultiHeadTrainer.train()'s epoch_callback propagates raised exceptions
     (i.e. optuna.TrialPruned would bubble out of trainer.train()).
-  * The objective wrapper consumes a stubbed runner end-to-end and returns
-    min(captured_val_losses) without touching real data.
+  * The objective returns selected validation RMSE, falling back to the
+    captured trajectory for runners without checkpoint metadata.
 """
 
 from __future__ import annotations
@@ -744,6 +744,179 @@ def test_objective_returns_min_of_captured_val_losses(monkeypatch, pos):
     assert study.best_value == pytest.approx(0.6)
 
 
+def test_objective_scores_the_retained_checkpoint(monkeypatch):
+    selected = {"metric": "fantasy_rmse_ppr", "score": 1.234567891, "fixed_epochs": False}
+
+    def fake_runner(seed, config):
+        config["epoch_callback"](0, 0.8)
+        config["epoch_callback"](1, selected["score"])
+        return {"attn_history": {"checkpoint_selection": selected}}
+
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
+    objective = tune_nn._make_objective("RB", {}, seed=42)
+    study = optuna.create_study(direction="minimize")
+    assert objective(study.ask()) == selected["score"]
+
+    selected["metric"] = "weighted_mae"
+    with pytest.raises(RuntimeError, match="invalid fantasy_rmse_ppr checkpoint score"):
+        objective(study.ask())
+
+
+@pytest.mark.parametrize(
+    "pos,backend,width", [("QB", "thread", 0), ("RB", "mps", 0), ("K", "auto", 24)]
+)
+def test_eager_study_rejects_fixed_epochs_before_storage(monkeypatch, capsys, pos, backend, width):
+    # K must check the actual eager fallback, even on a CUDA host.
+    monkeypatch.setenv("FF_NN_FIXED_EPOCHS", " 7 ")
+    monkeypatch.delenv("FF_TUNE_STACKED_SEEDS", raising=False)
+    monkeypatch.setattr(
+        "src.tuning.ab_ensemble_seeds.resolve_default_stacked_seeds", lambda _: width
+    )
+    monkeypatch.setattr(tune_nn, "ensure_data_from_s3", lambda: pytest.fail("hydrated data"))
+    with pytest.raises(SystemExit):
+        tune_nn.main([pos, "--parallel-backend", backend, "--checkpoint-s3"])
+    assert "FF_NN_FIXED_EPOCHS" in capsys.readouterr().err
+
+
+def test_eager_worker_rejects_fixed_epochs_before_sqlite(monkeypatch):
+    monkeypatch.setenv("FF_NN_FIXED_EPOCHS", "0")
+    monkeypatch.setattr(
+        tune_nn, "_configure_sqlite_for_parallel", lambda *_: pytest.fail("opened SQLite")
+    )
+    with pytest.raises(ValueError, match="FF_NN_FIXED_EPOCHS"):
+        tune_nn._mps_worker_entry("QB", 0, 2, 42, "test", 60, None, {"FF_NN_FIXED_EPOCHS": "9"})
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_mps_worker_bounds_divergence_without_counting_hyperband(monkeypatch, recover):
+    monkeypatch.setattr(os, "environ", dict(os.environ, FF_NN_FIXED_EPOCHS="0"))
+    monkeypatch.setattr(tune_nn, "_MAX_DIVERGENT_TRIALS", 2)
+    monkeypatch.setattr(tune_nn, "_study_db_path", lambda *_: "unused")
+    monkeypatch.setattr(tune_nn, "_configure_sqlite_for_parallel", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    study = optuna.create_study(pruner=optuna.pruners.NopPruner())
+    study.add_trial(optuna.trial.create_trial(value=float("inf")))
+    monkeypatch.setattr(tune_nn, "_create_or_load_study", lambda *a, **kw: study)
+    attempts = iter([None, "prune", "prune", 0.75 if recover else None, None, 0.5])
+
+    def fake_runner(seed, config):
+        score = next(attempts)
+        if score == "prune":
+            raise optuna.TrialPruned()
+        selected = {"metric": tune_nn.OBJECTIVE_METRIC, "score": score}
+        return {"attn_history": {"checkpoint_selection": selected}}
+
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
+    monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *_: _base_valid_overrides())
+    args = ("QB", 0, 2, 42, "test", 60, None, {})
+    if recover:
+        tune_nn._mps_worker_entry(*args)
+        assert study.best_value == 0.5
+        assert len(study.trials) == 7
+    else:
+        with pytest.raises(RuntimeError, match="2 numerically divergent trials"):
+            tune_nn._mps_worker_entry(*args)
+        assert len(study.trials) == 5
+
+
+def test_persisted_divergence_does_not_consume_budget_or_win(monkeypatch, tmp_path, capsys):
+    study = optuna.create_study()
+    for value in (float("inf"), float("-inf"), 2.0):
+        study.add_trial(optuna.trial.create_trial(value=value))
+    assert tune_nn._completed_trials(study) == 1
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tune_nn, "_create_or_load_study", lambda *a, **kw: study)
+    monkeypatch.setattr(tune_nn, "ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr(tune_nn.search_protocol, "dataset_identity", lambda: "a" * 64)
+    monkeypatch.setattr("src.tuning.resource_probe.ResourceProbe", MagicMock())
+    monkeypatch.setattr(tune_nn, "_make_objective", lambda *a, **kw: lambda trial: 0.5)
+    monkeypatch.setattr(tune_nn, "_trial_to_params", lambda trial, *_: {"id": trial.number})
+    monkeypatch.setattr(tune_nn, "_format_config_lines", lambda *_: "")
+    history = MagicMock()
+    monkeypatch.setattr(tune_nn, "append_tuning_run", history)
+    args = ["QB", "--stacked-seeds", "0", "--n-trials", "2", "--n-jobs", "1"]
+    tune_nn.main(args)
+    assert [t.value for t in study.trials] == [float("inf"), float("-inf"), 2.0, 0.5]
+    result = history.call_args.args[1]["QB"]
+    assert result["best_trial"] == 3
+    assert result["best_validation_rmse"] == 0.5
+    assert result["trial_state_counts"]["complete"] == 4  # Raw historical states stay intact.
+    monkeypatch.setattr(tune_nn, "_make_storage", lambda *_: None)
+    monkeypatch.setattr(optuna, "load_study", lambda **kw: study)
+    tune_nn.main([*args, "--print-best"])
+    assert "QB best trial #3 (validation PPR RMSE = 0.5000)" in capsys.readouterr().out
+
+
+def test_persisted_nonfinite_only_has_no_winner():
+    study = MagicMock()
+    study.trials = [
+        MagicMock(state=optuna.trial.TrialState.COMPLETE, value=value)
+        for value in (float("nan"), float("inf"), float("-inf"), None)
+    ]
+    assert tune_nn._completed_trials(study) == 0
+    with pytest.raises(RuntimeError, match="no completed trial with finite validation RMSE"):
+        tune_nn._best_finite_trial(study, "QB")
+
+
+def test_thread_study_fails_clearly_without_a_valid_trial(monkeypatch):
+    study = optuna.create_study()
+    monkeypatch.setattr(tune_nn, "_create_or_load_study", lambda *a, **kw: study)
+    monkeypatch.setattr(tune_nn, "ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr(tune_nn.search_protocol, "dataset_identity", lambda: "a" * 64)
+    monkeypatch.setattr("src.tuning.resource_probe.ResourceProbe", MagicMock())
+    monkeypatch.setattr(
+        tune_nn,
+        "_search_runner",
+        lambda *_: lambda **kw: {"attn_history": {"val_fantasy_rmse_ppr": [float("inf")]}},
+    )
+    monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *_: _base_valid_overrides())
+    with pytest.raises(RuntimeError, match="no completed trial with finite validation RMSE"):
+        tune_nn.main(["QB", "--stacked-seeds", "0", "--n-trials", "2", "--n-jobs", "1"])
+    assert len(study.trials) == 2
+
+
+@pytest.mark.parametrize("bad_score", [None, float("inf"), float("nan")])
+def test_divergent_checkpoint_prunes_only_that_trial(monkeypatch, bad_score):
+    scores = iter([bad_score, 0.75])
+
+    def fake_runner(seed, config):
+        score = next(scores)
+        config["epoch_callback"](0, float("inf") if score is None else score)
+        selected = {"metric": tune_nn.OBJECTIVE_METRIC, "score": score}
+        return {"attn_history": {"checkpoint_selection": selected}}
+
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
+    monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *_: _base_valid_overrides())
+    study = optuna.create_study(pruner=optuna.pruners.NopPruner())
+    study.optimize(tune_nn._make_objective("QB", {}, 42), n_trials=2)
+    assert [t.state for t in study.trials] == [
+        optuna.trial.TrialState.PRUNED,
+        optuna.trial.TrialState.COMPLETE,
+    ]
+    assert study.best_value == 0.75
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"metric": "weighted_mae", "score": None},
+        {"metric": tune_nn.OBJECTIVE_METRIC},
+        {"metric": tune_nn.OBJECTIVE_METRIC, "score": 1.0, "scoring_format": "standard"},
+        {"metric": tune_nn.OBJECTIVE_METRIC, "score": 1.0, "fixed_epochs": True},
+    ],
+)
+def test_checkpoint_metadata_errors_do_not_become_pruning(monkeypatch, selection):
+    monkeypatch.setattr(
+        tune_nn,
+        "_search_runner",
+        lambda *_: lambda **kw: {"attn_history": {"checkpoint_selection": selection}},
+    )
+    monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *_: _base_valid_overrides())
+    objective = tune_nn._make_objective("QB", {}, 42)
+    with pytest.raises(RuntimeError, match="invalid fantasy_rmse_ppr checkpoint score"):
+        objective(optuna.create_study().ask())
+
+
 def test_objective_validates_overrides_before_training(monkeypatch):
     def fail_runner(seed, config):  # pragma: no cover - assertion is that this is never called
         raise AssertionError("runner should not be called for invalid overrides")
@@ -844,6 +1017,20 @@ def test_objective_falls_back_to_attn_history_when_callback_unused(monkeypatch):
     objective = tune_nn._make_objective("QB", base_cfg, seed=42)
     study.optimize(objective, n_trials=1)
     assert study.best_value == pytest.approx(1.1)
+
+
+def test_objective_prunes_only_fully_nonfinite_fallback_trajectories(monkeypatch):
+    curves = iter([[None, float("inf")], [float("nan"), 0.75]])
+
+    def fake_runner(seed, config):
+        return {"attn_history": {"val_fantasy_rmse_ppr": next(curves)}}
+
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
+    monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *_: _base_valid_overrides())
+    study = optuna.create_study()
+    study.optimize(tune_nn._make_objective("QB", {}, 42), n_trials=2)
+    assert study.trials[0].state == optuna.trial.TrialState.PRUNED
+    assert study.best_value == 0.75
 
 
 def test_objective_raises_when_no_val_loss_anywhere(monkeypatch):
@@ -1183,6 +1370,8 @@ def test_stacked_objective_reports_mean_trajectory_and_returns_min(monkeypatch):
         tune_nn.search_protocol, "search_folds", lambda *a, **kw: ([(0, "train", "val")], {})
     )
 
+    # This separately versioned regime sets its own fixed budget.
+    monkeypatch.setenv("FF_NN_FIXED_EPOCHS", "3")
     objective = tune_nn._make_objective("RB", {}, 42, stacked_n=4, stacked_epochs=3)
     study = optuna.create_study(direction="minimize")
     study.optimize(objective, n_trials=1)

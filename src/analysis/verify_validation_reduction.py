@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 
 
@@ -32,12 +33,13 @@ def _check_metrics(trainer, history, callbacks):
     _require(
         trainer.scheduler.best == expected["val_loss"], "Plateau scheduler lost the sample mean"
     )
-    # The pruner follows the checkpoint metric, (2 * 3.25 + 0.5 * 6.5) / 2.5.
+    # For synthetic heads without PPR scoring, the pruner follows weighted RMSE.
+    weighted_rmse = (2 * math.sqrt(25.75) + 0.5 * math.sqrt(103.0)) / 2.5
     _require(callbacks == list(enumerate(history["val_selection_metric"])), "Wrong callback scores")
     scores = [trainer.best_val_metric, *history["val_selection_metric"]]
     _require(
-        len(scores) == 3 and all(abs(v - 3.9) < 1e-6 for v in scores),
-        "Weighted-MAE selection changed",
+        len(scores) == 3 and all(abs(v - weighted_rmse) < 1e-6 for v in scores),
+        "Weighted-RMSE selection changed",
     )
 
 

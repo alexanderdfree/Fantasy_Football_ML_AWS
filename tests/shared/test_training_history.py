@@ -10,6 +10,7 @@ import torch
 
 from src.shared import pipeline
 from src.shared.neural_net import MultiHeadNetWithHistory
+from src.shared.registry import get_config
 from src.shared.training import (
     MultiHeadTrainer,
     MultiTargetDataset,
@@ -24,11 +25,14 @@ LOSS_WEIGHTS = {"rushing_yards": 1.0, "receiving_yards": 1.0, "rushing_tds": 1.0
 
 @pytest.mark.unit
 @pytest.mark.parametrize("attention", [None, "flat", "nested"])
-def test_fit_selects_attention_settings_and_eager_nested_policy(monkeypatch, attention):
+@pytest.mark.parametrize("complete", [False, True])
+def test_fit_selects_attention_settings_and_eager_nested_policy(monkeypatch, attention, complete):
     def capture(**kwargs):
         return SimpleNamespace(train=lambda *args, **options: kwargs)
 
     monkeypatch.setattr(pipeline, "MultiHeadTrainer", capture)
+    position = "K" if attention == "nested" else "QB"
+    targets = get_config(position)["targets"] if complete else ["a"]
     cfg = dict(
         nn_lr=0.01,
         nn_weight_decay=0.1,
@@ -40,26 +44,28 @@ def test_fit_selects_attention_settings_and_eager_nested_policy(monkeypatch, att
         scheduler_type="plateau",
         plateau_patience=1,
         plateau_factor=0.5,
-        loss_weights={"a": 1},
+        loss_weights=dict.fromkeys(targets, 1),
         huber_deltas={},
-        gated_targets=["a"],
+        gated_targets=targets[:1],
         attn_gate_weight=0.25,
         epoch_callback=lambda *args: None,
     )
     fit = pipeline._run_nn_training(
-        model=torch.nn.Linear(3, 1),
+        model=torch.nn.Linear(3, len(targets)),
         train_loader=[],
         val_loader=[],
         cfg=cfg,
-        targets=["a"],
+        targets=targets,
         attention=attention,
     )
     group = fit["optimizer"].param_groups[0]
     assert group["lr"] == (0.02 if attention else 0.01)
     assert group["weight_decay"] == (0.3 if attention else 0.1)
     assert fit["patience"] == (4 if attention else 2)
+    assert fit["selection_metric"] == ("fantasy_rmse_ppr" if complete else "weighted_rmse")
+    assert fit["require_checkpoint"] is True
     assert fit["epoch_callback"] is (cfg["epoch_callback"] if attention else None)
-    assert fit["criterion"].gated_targets == (["a"] if attention else [])
+    assert fit["criterion"].gated_targets == (targets[:1] if attention else [])
     assert fit["criterion"].gate_weight == (0.25 if attention else 1.0)
     assert fit["allow_cuda_graph"] == (attention != "nested")
 

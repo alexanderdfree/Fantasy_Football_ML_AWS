@@ -121,11 +121,13 @@ def test_actual_trainer_history_callback_and_plateau_use_sample_mean(kind, batch
     for i, target in enumerate(weights):
         assert history[f"val_loss_{target}"] == pytest.approx([25.75 * (i + 1) ** 2])
         assert history[f"val_mae_{target}"] == pytest.approx([3.25 * (i + 1)])
-    weighted_mae = sum(weight * 3.25 * (i + 1) for i, weight in enumerate(weights.values()))
-    assert trainer.best_val_metric == pytest.approx(weighted_mae / sum(weights.values()))
-    # The pruning callback receives the checkpoint-selection score (the default
-    # loss-weighted validation MAE, also a per-observation mean), not the loss.
-    assert callbacks == [(0, pytest.approx(weighted_mae / sum(weights.values())))]
+        assert history[f"val_rmse_{target}"] == pytest.approx([np.sqrt(25.75) * (i + 1)])
+    weighted_rmse = sum(
+        weight * np.sqrt(25.75) * (i + 1) for i, weight in enumerate(weights.values())
+    )
+    assert trainer.best_val_metric == pytest.approx(weighted_rmse / sum(weights.values()))
+    # The pruning callback receives the same score used for checkpoint selection.
+    assert callbacks == [(0, pytest.approx(weighted_rmse / sum(weights.values())))]
 
 
 @pytest.mark.parametrize("batch_size", [2, 3, 4])
@@ -169,7 +171,7 @@ def test_empty_validation_preserves_ordinary_and_stacked_contracts():
     history = trainer.train(_loader([0, 0], 2), val, 1)
     assert history["val_loss"] == history["val_loss_a"] == [0.0]
     assert np.isinf(history["val_mae_a"][0])
-    # The selection score (weighted validation MAE) is infinite without rows,
+    # The selection score (weighted validation RMSE) is infinite without rows,
     # and that is what the pruning callback now receives.
     assert callbacks == [(0, float("inf"))]
     template, params, buffers = stack_models([_ProbeModel()], torch.device("cpu"))

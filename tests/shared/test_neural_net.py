@@ -1037,6 +1037,17 @@ class TestApplyNonNegative:
         out = apply_non_negative(val, "yards", {"yards"})
         assert torch.equal(out, torch.tensor([0.0, 0.0, 0.0, 0.5, 2.0]))
 
+    def test_tier_heads_cannot_hide_divergence_in_the_output_clamp(self):
+        val = torch.tensor([-torch.inf, -2.0, 0.0, 1.0, torch.inf, torch.nan], requires_grad=True)
+        out = apply_non_negative(val, "points_allowed", {"points_allowed"})
+        torch.testing.assert_close(
+            out, torch.tensor([-torch.inf, 0.0, 0.0, 1.0, torch.inf, torch.nan]), equal_nan=True
+        )
+        finite = val[1:4].detach().requires_grad_()
+        out[1:4].sum().backward()
+        torch.clamp(finite, min=0.0).sum().backward()
+        torch.testing.assert_close(val.grad[1:4], finite.grad)
+
     def test_passes_through_when_name_not_in_set(self):
         val = torch.tensor([-3.0, 0.0, 2.0])
         out = apply_non_negative(val, "bonus", {"yards"})

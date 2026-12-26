@@ -462,7 +462,7 @@ def extract_variant_seed_metric(
     results: list[dict],
     position: str,
     model: str,
-    metric: str = "mae",
+    metric: str = "rmse",
 ) -> dict[str, dict[int, float]]:
     """Pull ``{variant: {seed: value}}`` for one (position, model, metric) from a
     harness/launch_ab per-cell results list (the shape ``collect_results``

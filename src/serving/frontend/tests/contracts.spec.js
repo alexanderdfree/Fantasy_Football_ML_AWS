@@ -318,6 +318,9 @@ test("comparison displays shared components, cohorts, ESPN and partial reference
     await expect(page.locator("#comparison-all-body .comparison-gap-context").first()).toContainText("best of four − best expert");
     // Only the served model's cell is highlighted, never the whole model group.
     const qbRow = page.locator("#comparison-all-body tr").first();
+    const toggle = page.locator("#comparison-metric-toggle");
+    await expect(toggle.locator(".active")).toHaveText("RMSE");
+    await expect(qbRow.locator(".comparison-gap").first()).toContainText("RMSE");
     await expect(qbRow.locator(".comparison-best")).toHaveCount(1);
     await expect(qbRow.locator("td").nth(3)).toHaveClass(/comparison-best/); // Attention NN column
     // WR: Ridge (exact) wins best of four, but the served LightGBM loses to both
@@ -333,6 +336,9 @@ test("comparison displays shared components, cohorts, ESPN and partial reference
     await expect(page.locator("#comparison-weekly-top24 .comparison-gap")).toHaveCount(0);
     await expect(page.locator("#comparison-notes")).toContainText("Backtest inputs.");
     await expect(page.locator("#comparison-notes")).toContainText("QB: Attention NN");
+    await toggle.getByRole("button", { name: "MAE" }).click();
+    await expect(qbRow.locator(".comparison-gap").first()).toContainText("MAE");
+    await expect(qbRow.locator("td").nth(3)).toHaveClass(/comparison-best/);
 });
 
 test("a snapshot without a served-model block gets no verdict and no highlight", async ({ page }) => {
@@ -453,6 +459,8 @@ for (const [experts, names] of [
         }));
         await page.goto("/#timeline");
         await expect(page.locator("#view-timeline")).toContainText(`${names} · 24 common player-weeks`);
+        await expect(page.locator("#view-timeline")).toContainText("This report only includes MAE.");
+        await expect(page.locator(".timeline-track-card")).toContainText("Ridge · MAE");
         await expect(page.locator(".timeline-track-card")).toContainText(`Beat ${experts.length > 1 ? "every expert" : names}: 1 / 1 weeks`);
         if (experts.includes("custom")) await expect(page.locator("#view-timeline")).toContainText("custom 24");
     });
@@ -491,6 +499,9 @@ test("history deltas skip missing runs and details follow the selected metric", 
     }));
     await page.goto("/#history");
     const latest = page.locator("#history-body > tr").first();
+    await expect(page.locator("#history-metric-toggle .active")).toHaveText("RMSE");
+    await expect(latest.locator(".history-pill-record")).toContainText("4.00");
+    await page.getByRole("button", { name: "MAE" }).click();
     await expect(latest.locator(".history-pill-regress")).toHaveAttribute("title", "+2.00 vs prev run");
     await expect(page.locator("#history-body .history-pill-record")).toContainText("1.00");
     await page.locator("#history-detailed-toggle").check();

@@ -67,16 +67,37 @@ def test_metric_by_averages_over_seeds():
     assert qb_attn["std"].iloc[0] == pytest.approx(0.0, abs=1e-9)
 
 
-def test_attn_vs_best_peer_flags_win_and_loss():
+def test_attn_vs_best_peer_reports_point_differences():
     df = _synthetic()
-    agg = awa._metric_by(df, ["position"], "mae")
+    agg = awa._metric_by(df, ["position"])
     cmp = awa._attn_vs_best_peer(agg, "position")
-    # QB: ATTN (0.5) beats best peer (LightGBM 1.5) -> win, negative delta.
-    assert bool(cmp.loc["QB", "attn_wins"]) is True
-    assert cmp.loc["QB", "attn_minus_peer"] < 0
-    # RB: ATTN (3.0) loses to best peer (LightGBM 1.5) -> no win.
-    assert bool(cmp.loc["RB", "attn_wins"]) is False
+    assert cmp.loc["QB", "attn_minus_peer"] == pytest.approx(-1.0)
+    assert cmp.loc["RB", "attn_minus_peer"] == pytest.approx(1.5)
     assert cmp.loc["RB", "best_peer"] == "LightGBM"
+
+
+def test_weekly_position_and_phase_use_same_rmse_peer_for_mae():
+    df = _synthetic().query('position == "QB"').copy()
+    # LightGBM's MAE is lower than NN's, but its RMSE is higher.
+    df["pred_lgbm_total"] = df["fantasy_points"] + np.tile([0, 0, 0, 6], len(df) // 4)
+    out = []
+    awa._section_overall(df, out)
+    awa._section_attn_position(df, out)
+    awa._section_weekly(df, out, figdir=None)
+    awa._section_week_phase(df, out)
+    text = "\n".join(out)
+    assert "| ALL | RMSE | 4.000 | 2.000 | 0.500 | 3.000 |" in text
+    assert "| ALL | MAE | 4.000 | 2.000 | 0.500 | 1.500 |" in text
+    for label in ["QB", "1", "QB | early (W1-4)"]:
+        assert f"| {label} | 0.500 | NN | 2.000 | -1.500 | 0.500 | 2.000 |" in text
+    assert "ATTN wins" not in text and "beats" not in text
+
+
+def test_default_rmse_takes_root_within_each_seed():
+    df = _synthetic().query('position == "QB"').copy()
+    df["pred_nn_total"] = df["fantasy_points"] + np.where(df.seed.eq(42), 1.0, 3.0)
+    agg = awa._metric_by(df, [])
+    assert agg.set_index("model").loc["NN", "mean"] == pytest.approx(2.0)
 
 
 def test_fmt_handles_nan():
@@ -136,18 +157,42 @@ def test_metric_by_accepts_explicit_expert_models():
     assert sleeper["mean"].iloc[0] == pytest.approx(0.2, abs=1e-9)
 
 
-def test_experts_section_ranks_sources_on_matched_subset():
+def test_experts_section_ranks_matched_sources_by_rmse(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+
     df = _synthetic_with_experts()
+    # ESPN has higher MAE (5 vs 3), but lower RMSE (5 vs 6).
+    df["pred_rotowire_total"] = df["fantasy_points"] + np.tile([0, 0, 0, 12], len(df) // 4)
+    missing = df.iloc[[0]].assign(pred_espn_total=np.nan, pred_rotowire_total=1000.0)
+    df = pd.concat([df, missing], ignore_index=True)
+    figures = []
+    monkeypatch.setattr(Figure, "savefig", lambda fig, *a, **kw: figures.append(fig))
     out: list[str] = []
-    awa._section_experts_weekly(df, out, figdir=None)
+    awa._section_experts_weekly(df, out, figdir=tmp_path)
     text = "\n".join(out)
-    assert "ESPN" in text and "RotoWire" in text
-    # In the season-long ranking, RotoWire (+0.2) outranks ESPN (+5.0); both
-    # names also appear in the header, so compare their last (ranking) positions.
-    assert text.rfind("RotoWire") < text.rfind("ESPN")
+    assert text.index("### Per-week RMSE") < text.index("### Per-week MAE")
+    assert text.index("| ESPN *(expert)* | 5.000 | 5.000 |") < text.index(
+        "| RotoWire *(expert)* | 6.000 | 3.000 |"
+    )
+    assert "| best |" not in text
+    assert "without paired confidence intervals" in text
+    chart = figures[0].axes[0]
+    assert "RMSE" in chart.get_title() and "RMSE" in chart.get_ylabel()
+    rotowire = next(line for line in chart.lines if line.get_label() == "RotoWire")
+    np.testing.assert_allclose(rotowire.get_ydata(), 6.0)
 
 
 def test_experts_section_handles_missing_columns():
     out: list[str] = []
     awa._section_experts_weekly(_synthetic(), out, figdir=None)
     assert "run with `--experts`" in "\n".join(out)
+
+
+def test_missing_model_does_not_create_a_comparison():
+    df = _synthetic_with_experts().drop(columns=[awa.MODELS[awa.ATTN]])
+    out = []
+    awa._section_attn_position(df, out)
+    awa._section_experts_weekly(df, out, figdir=None)
+    text = "\n".join(out)
+    assert "No comparison available" in text
+    assert "No player-weeks with all model" in text

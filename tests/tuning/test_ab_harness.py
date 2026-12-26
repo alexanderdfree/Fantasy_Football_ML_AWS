@@ -501,17 +501,43 @@ def test_print_report_runs(capsys):
         positions=("K",),
         seeds=(1,),
     )
-    agg = H.aggregate(
-        spec,
-        [
-            _cell_result("K", "baseline", 1, 5.0, lgbm_mae=4.0),
-            _cell_result("K", "v", 1, 5.0, lgbm_mae=3.9),
-        ],
-    )
+    baseline = _cell_result("K", "baseline", 1, 5.0, lgbm_mae=4.0)
+    variant = _cell_result("K", "v", 1, 5.0, lgbm_mae=3.9)
+    variant["metrics"]["LightGBM"]["rmse"] = 4.25
+    agg = H.aggregate(spec, [baseline, variant])
     H.print_report(spec, agg, jobs=2)
     out = capsys.readouterr().out
+    assert "[LightGBM]  metric=rmse" in out and "+0.250" in out
     assert "Ridge-invariance sentinel" in out
     assert "feature cache DISABLED" in out
+    H.print_report(spec, agg, jobs=2, primary="mae")
+    out = capsys.readouterr().out
+    assert "[LightGBM]  metric=mae" in out and "-0.100" in out
+
+    for result in (baseline, variant):
+        del result["metrics"]["LightGBM"]["rmse"]
+    H.print_report(spec, H.aggregate(spec, [baseline, variant]), jobs=2)
+    out = capsys.readouterr().out
+    assert "[LightGBM]  metric=mae" in out and "[Ridge]  metric=rmse" in out
+
+
+@pytest.mark.parametrize("legacy", ["baseline", "v"])
+def test_report_chooses_common_metric_across_variants_and_seeds(capsys, legacy):
+    spec = _spec([Variant("baseline"), Variant("v")], seeds=(1, 2))
+    rows = []
+    for seed in spec.seeds:
+        for variant, mae in [("baseline", 4.0), ("v", 3.9)]:
+            result = _cell_result("K", variant, seed, 5.0, lgbm_mae=mae)
+            if variant == legacy:
+                del result["metrics"]["LightGBM"]["rmse"]
+                if seed == 1:
+                    del result["metrics"]["Ridge"]["rmse"]
+            rows.append(result)
+    H.print_report(spec, H.aggregate(spec, rows), jobs=1)
+    output = capsys.readouterr().out
+    assert "[LightGBM]  metric=mae" in output and "-0.100" in output
+    assert "4.000±0.000" in output and "3.900±0.000" in output
+    assert "[Ridge]  metric=mae" in output
 
 
 def test_cli_list_mode(capsys):

@@ -187,7 +187,7 @@ def metric_fn(result, position):
 
     out: dict = {}
     for name, col in models.items():
-        row = {"mae": float(overall[name]["mae"]), "bias": float(overall[name]["bias"])}
+        row = {key: float(overall[name][key]) for key in ("rmse", "mae", "bias")}
         for k, cut in cuts.items():
             row[f"{k}_bias"] = float(sub[k][name]["bias"])
             row[f"{k}_mae"] = float(sub[k][name]["mae"])
