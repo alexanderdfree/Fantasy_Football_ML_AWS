@@ -17,7 +17,9 @@ only when the known teams agree. When a missing statistical row has several
 possible clubs, require an independent, unique weekly roster match before
 restoring the appearance. Normalize historical roster aliases before checking
 uniqueness. Blank club names and missing opponents in duplicate records cannot
-erase a uniquely identified matchup (11706879). Match the normalized team and
+erase a uniquely identified matchup (11706879). A restored appearance requires
+a positive count attached to the club. Check the opponent against the weekly
+matchup before restoring the row (940ec182). Match the normalized team and
 reject conflicting rates for the same key. The release replay tests check
 that Morgan and Carter retain separate games, observed zero remains zero,
 and ambiguous evidence leaves a missing rate.
@@ -86,7 +88,7 @@ observations (64cdb5cd). The older data-quality counts did not reproduce.
 
 #### Paired pipeline validation
 
-Production fits used seeds 42, 123 and 7, eager CPU, PPR scoring after raw-stat prediction, and the same Python 3.12 environment on both arms. The source release was `f7741440e29e476a69cee673d988cb21e94c8e6464395015b9444c25dda90f5c`. The control regenerated splits with e7be5987. The candidate corrected snap identity and join cardinality and added the verified 2012 observations. These comparisons describe their combined effect. They cannot isolate a contribution from one change.
+Production fits used seeds 42, 123 and 7, eager CPU, PPR scoring after raw-stat prediction, and the same Python 3.12 environment on both arms. The source release was `f7741440e29e476a69cee673d988cb21e94c8e6464395015b9444c25dda90f5c`. The control regenerated splits with the historical loader at #1589. The candidate corrected snap identity and join cardinality and added the verified 2012 observations. These comparisons describe their combined effect. They cannot isolate a contribution from one change.
 
 The A/B harness fitted each position with its production configuration. QB and RB metrics came from saved fits after matching all bundle IDs. WR and TE used new fits on the completed builds because the initial runs overlapped source prewarming. Scoring uses the same components in actuals and predictions through the pipeline’s reporting path.
 
@@ -94,7 +96,7 @@ Both arms used pandas 3.0.6, NumPy 2.5.3 and scikit-learn 1.9.1. Main advanced d
 
 Each group reports mean MAE for the original and corrected fits across three seeds. Deltas are corrected minus original, with the sample standard deviation of paired differences. Positive error deltas indicate worse performance. Each comparison matched the sorted player, season, week and actual fantasy total across arms and seeds. No model was selected using these results.
 
-The [separate CPU benchmark](../../benchmark_history/2026-12-26T05-57-19_11706879.json)
+The [separate CPU benchmark](../../benchmark_history/2026-12-26T06-02-53_85d44c2d.json)
 uses the updated project pins and the consolidated pipeline on the same
 corrected splits. After #1682 the raw, team and preprocessed frames matched
 exactly. The recorded MAE, RMSE and R² also matched for all four positions

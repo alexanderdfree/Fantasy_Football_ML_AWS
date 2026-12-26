@@ -11,7 +11,10 @@ scale doubled. A fresh run correctly doubled those predictions. Also,
 
 **Fix** — Execute unsupported runtime callables and rebound estimator classes afresh, while retaining
 ordinary and recipe-bound reuse. Restore the previous environment on success
-and failure. Include the position bound to the shared receiver feature builder.
+and failure. Include the position bound to the shared receiver feature builder
+in both the fit and prepared-frame identities (`src/shared/feature_cache.py`,
+85d44c2d). The regression test checks the actual WR and TE columns on memory
+and disk cache reads after the binding changes.
 
 Review reproduced the collision with a generated class exported under the
 original estimator name. Validate the declaring import against its actual

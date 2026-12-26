@@ -1,7 +1,7 @@
 {
-  "run_id": "2026-12-26T05:57:19_11706879",
-  "timestamp": "2026-12-26T05:57:19",
-  "git_hash": "11706879",
+  "run_id": "2026-12-26T06:02:53_85d44c2d",
+  "timestamp": "2026-12-26T06:02:53",
+  "git_hash": "85d44c2d",
   "note": "CPU validation after #1672 on regenerated snap-history splits",
   "positions": [
     "QB",
@@ -515,16 +515,16 @@
       },
       "lgbm_top12": 0.519,
       "phase_seconds": {
-        "prepare_data": 4.6,
-        "ridge_tune": 2.1,
-        "ridge_fit": 0.0,
-        "lgbm_train": 3.4,
-        "nn_train": 35.6,
-        "attn_nn_train": 25.0,
-        "train_models_total": 60.6,
-        "backtest": 0.5,
-        "save_artifacts": 0.3,
-        "figures": 7.0
+        "prepare_data": 10.4,
+        "ridge_tune": 2.9,
+        "ridge_fit": 0.1,
+        "lgbm_train": 5.7,
+        "nn_train": 40.7,
+        "attn_nn_train": 19.6,
+        "train_models_total": 60.3,
+        "backtest": 0.4,
+        "save_artifacts": 0.1,
+        "figures": 4.4
       },
       "cohorts": {
         "week1": {
@@ -1023,21 +1023,21 @@
           }
         },
         "evaluation_data_id": "a19c7c71ed09dd8e2d2172bbf8127bdd5dbef39fe2ab33f68aa1ff1c05d0ec85",
-        "training_data_id": "b06b80e0c3db089816a529ab4ba5bc6908758fc601da8670989f27422e8a4f98",
+        "training_data_id": "2216a7706f1c051b1bb98fee9a20d97c44f1d10990baff1bea0c12fdd1555cf3",
         "dataset_id": null,
         "model_bundle_ids": {
-          "attn_nn": "f1561c0d27782052c551bf1abd09b76e4847d398da587b75adefde427a86ecc3",
-          "lgbm": "f3e1e6780420630371b63e12cc7982be5307d0b3374fd71ff8a88f263e2d6e13",
-          "nn": "30d1f06d96b7a60745462139bd1e9cbec091418652632bef2db83788d9cc187c",
-          "ridge": "203a288615fcbaff296cdc7a2c0c7bb55f322830097adf31f12edb9b9b948158"
+          "attn_nn": "6f3b297326b1d739d51a0eac42969d81924a7bf17757275562e700dc5538ccce",
+          "lgbm": "6d0d769ef890af15a29daac70d4d1f598178f4288fdba980672f92dd29dcaf79",
+          "nn": "304ac9e43cba49352f776e44e55e37b3630e08e9fb119921280b2c269f0c53bb",
+          "ridge": "ef5e095cf568c8bbc74b24366875c9413130371c722982bba7d44a01c400aa44"
         },
         "execution_regime": "eager",
-        "run_id": "bd107466326d465a8b07a63d7613e4cc",
+        "run_id": "d6f3e01dd0d74f6dafc9154d7d5ca137",
         "build_plan_id": null,
         "code_id": null,
         "schema_version": 1
       },
-      "elapsed_sec": 79.6
+      "elapsed_sec": 85.6
     },
     {
       "position": "RB",
@@ -1290,16 +1290,16 @@
       },
       "lgbm_top12": 0.481,
       "phase_seconds": {
-        "prepare_data": 19.1,
-        "ridge_tune": 7.6,
-        "ridge_fit": 1.3,
-        "lgbm_train": 6.4,
-        "nn_train": 33.3,
-        "attn_nn_train": 46.9,
-        "train_models_total": 80.2,
+        "prepare_data": 32.6,
+        "ridge_tune": 7.9,
+        "ridge_fit": 1.0,
+        "lgbm_train": 4.8,
+        "nn_train": 25.8,
+        "attn_nn_train": 42.5,
+        "train_models_total": 68.4,
         "backtest": 0.6,
-        "save_artifacts": 0.3,
-        "figures": 5.0
+        "save_artifacts": 0.2,
+        "figures": 6.2
       },
       "cohorts": {
         "week1": {
@@ -1798,21 +1798,21 @@
           }
         },
         "evaluation_data_id": "b0306374ce20c01e924b883afae035f3735ae250675f5609976eccf1cfece9e1",
-        "training_data_id": "0440e94f0b1cf31565dc0a85356526bd29d3dc07930f422e41ab17b41a7978c7",
+        "training_data_id": "d2affd796961c70b22f9c5e6d60e2ba322aef04890c1929fed0ad4d947b4ad58",
         "dataset_id": null,
         "model_bundle_ids": {
-          "attn_nn": "49cc3c949117c6b2f955cbc0b8c653a375b2f35ac24af6eec6decc4c37e8afd6",
-          "lgbm": "74ce79ae8e5534343d6fb08ab3c8754d68292bf9cc83d17f3e21887ed1254b44",
-          "nn": "98c26d0fe0c179904d8a978273955a286be60804db23707316c763177cc37f9c",
-          "ridge": "1bfb3e15616e444a8ff9e10c08486bca0c90cf1d6fb31fc92ea2f978a3664d8f"
+          "attn_nn": "ba81c9d0e7858d483c0bbd5dcf590bd29dc0e6c4a41869c77f8e516c019cbc10",
+          "lgbm": "4eafa0a7bca6563fea6c5d4d946f868f420446fc66a98cb24bbeffff4f63b221",
+          "nn": "ed45a43899b02dd61eeb543abd319bb6adea2acbe001a27c7d600c0a7d2fd7d8",
+          "ridge": "b4919b8164165d1b07441576579f0192809997c3fb1367bce62c8cad951680bb"
         },
         "execution_regime": "eager",
-        "run_id": "eedaca1af2c7475c9491aa6bef36a02a",
+        "run_id": "8e259d70767b4a2e90c271c006433423",
         "build_plan_id": null,
         "code_id": null,
         "schema_version": 1
       },
-      "elapsed_sec": 111.3
+      "elapsed_sec": 118.8
     },
     {
       "position": "WR",
@@ -2027,16 +2027,16 @@
       },
       "lgbm_top12": 0.333,
       "phase_seconds": {
-        "prepare_data": 17.7,
-        "ridge_tune": 8.7,
+        "prepare_data": 30.9,
+        "ridge_tune": 8.5,
         "ridge_fit": 0.2,
-        "lgbm_train": 6.3,
-        "nn_train": 29.2,
-        "attn_nn_train": 60.5,
-        "train_models_total": 89.7,
-        "backtest": 0.4,
-        "save_artifacts": 0.1,
-        "figures": 3.2
+        "lgbm_train": 4.4,
+        "nn_train": 24.2,
+        "attn_nn_train": 56.2,
+        "train_models_total": 80.4,
+        "backtest": 0.7,
+        "save_artifacts": 0.3,
+        "figures": 8.5
       },
       "cohorts": {
         "week1": {
@@ -2503,21 +2503,21 @@
           }
         },
         "evaluation_data_id": "2eb2b84e83c085305b7dfd604d9ed8a607d02da44f22793c4a8f3d57e6be7671",
-        "training_data_id": "c3aea9c8ecf6424ec14d034084fe4e869e8e8ce4bd8e18cd47913aca3eb1c2ef",
+        "training_data_id": "0583d44a760b84e58b84eeb5c583b7a7a874bd2d5be5a9ecacb3be217d001fa2",
         "dataset_id": null,
         "model_bundle_ids": {
-          "attn_nn": "4de37972ce6e763acd4a318c9f24b0f98333532b92016254e16365b710fa7dc1",
-          "lgbm": "9a43529be8b38c436626b41a02319880c70b2d838897ca0c0082129068f09a8a",
-          "nn": "a1f5f573f3300f8b6ac6da7ec5bddb23c27f1d05fdb68790906f1e0278c2a15e",
-          "ridge": "9dd1da7a8bdcaf788a710151ab8da3cde50bf22e8825266e1282a6b5f815ccd7"
+          "attn_nn": "5e6dab137d5c933358f7bf35fa84df326581da396a252017158b4ab31307e8af",
+          "lgbm": "4376ddb4c31b434d8ca318a8cae93536ae56d34387f0c7f30031ac967b8306bf",
+          "nn": "051ca6fdf4b9ec688a15d67403928dacc4da710828f40ea7f996695324297883",
+          "ridge": "c12c8196fb336da9709843ea6b289bff9d3e48171cc641ddb447cd1aa5346c65"
         },
         "execution_regime": "eager",
-        "run_id": "20dfc543c781480b9c516210013cd10d",
+        "run_id": "4b082195b343494390b063282e616266",
         "build_plan_id": null,
         "code_id": null,
         "schema_version": 1
       },
-      "elapsed_sec": 117.3
+      "elapsed_sec": 132.4
     },
     {
       "position": "TE",
@@ -2751,16 +2751,16 @@
       },
       "lgbm_top12": 0.458,
       "phase_seconds": {
-        "prepare_data": 11.0,
-        "ridge_tune": 2.6,
+        "prepare_data": 22.1,
+        "ridge_tune": 4.3,
         "ridge_fit": 0.1,
-        "lgbm_train": 1.4,
-        "nn_train": 22.5,
-        "attn_nn_train": 58.0,
-        "train_models_total": 80.5,
-        "backtest": 0.3,
-        "save_artifacts": 0.2,
-        "figures": 4.4
+        "lgbm_train": 2.0,
+        "nn_train": 24.3,
+        "attn_nn_train": 48.5,
+        "train_models_total": 72.8,
+        "backtest": 0.4,
+        "save_artifacts": 0.1,
+        "figures": 5.8
       },
       "cohorts": {
         "week1": {
@@ -3227,28 +3227,28 @@
           }
         },
         "evaluation_data_id": "de6073343a9013ab94878fe2ca6e13a1c53bd3cc88a30ef65b2581624221304a",
-        "training_data_id": "39c2a5fab2aaf529224f335cb5ed0942058200253e9b3527774249fa76b918d6",
+        "training_data_id": "6423ac79a4f5f703911c0bd76316e0a0f0c63f4748397efe52a45caeb1247555",
         "dataset_id": null,
         "model_bundle_ids": {
-          "attn_nn": "291f03ac0a39f3f9681d812f7cbf77d0fc00336dcf69b653208bf0687a59bef0",
-          "lgbm": "6cac038c54a5769a585dd164288d2cec4325ee56f845a5bcf5db5b9f14a0c2fd",
-          "nn": "ec4d4f72779cb996e74599ead5e05438ec231121db8826f46a72208ce9902a7d",
-          "ridge": "fd19aa585dd1b0edb3afe29825d30fca128ead9a306a6c6752e69c796347fdf1"
+          "attn_nn": "f3e4d48c06685d50e1bb38260c33f2661118a589301475caf2428ba9766b9c3c",
+          "lgbm": "f5a73a44e86d4a309863652a7f387683e54cfdf0e6027fd6554bb92c863d2e34",
+          "nn": "162b53da00b0940d77664aa330f26ada50b3e38de1be301f53c79475dee30d89",
+          "ridge": "7de12458796326664535c21e5b1782fc1e131d844f5f20a7b37a1ddf703fd383"
         },
         "execution_regime": "eager",
-        "run_id": "eaf9298d28614ba6842b52a428c1e928",
+        "run_id": "904b268d463b49b292804ca70c4111b7",
         "build_plan_id": null,
         "code_id": null,
         "schema_version": 1
       },
-      "elapsed_sec": 103.7
+      "elapsed_sec": 111.8
     }
   ],
-  "total_wall_sec": 117.4,
+  "total_wall_sec": 132.5,
   "code_fingerprints": {
-    "QB": "e3cb260cd7619e5b02676acf56df1d0c8f0aed90a3c041a60dcd57f232445477",
-    "RB": "94a7631cfea24b90de0efc409858ceacc6a3d3c20fb3f101b39dcb6e766ab23d",
-    "WR": "eaf7c793743b22aeb94c644df68942d75b906938a799f9336a7d2a14d9150d0f",
-    "TE": "35881eeee8e7c11d0e13687b1386c9c05090f703af91c374b579ad58d03b8885"
+    "QB": "f373f9d1cab3209e3c1d4167e777769b7acd3ab7cd0840894d708c97d2df484d",
+    "RB": "984bdb026e9d6d6785ec91a3b65e9d3a4bd157d948a2b15c6c37fec0eb299f52",
+    "WR": "7769d37245380a27a6cd67d9fbfbd76ace5f8e33d6f4424dffd3d15571c6e4da",
+    "TE": "0cdcf1db231c99999101beffec4a7e2d0520590547e7daccd9106bd089c4922a"
   }
 }
