@@ -9,6 +9,15 @@
 ### [FIXED] Public examples and research records exposed private deployment details
 [Read the incident record](fixed-archive/public-deployment-identifiers-2026-12.md).
 
+### [FIXED] Snap history conflated players and lacked the available 2012 season
+[Read the incident record](fixed-archive/snap-history-2026-12.md).
+
+### [FIXED] Source gaps displaced forecasts and serving mixed generations
+[Read the incident record](fixed-archive/forecast-publication-2026-12.md).
+
+### [FIXED] Experiment reuse missed runtime replacements and leaked command settings
+[Read the incident record](fixed-archive/experiment-inputs-2026-12.md).
+
 ### [FIXED] Mid-week completed games froze upcoming refreshes and Week 16 live source gaps degraded coverage
 [Read the incident record](fixed-archive/live-midweek-inactives-coverage-2026-12.md).
 

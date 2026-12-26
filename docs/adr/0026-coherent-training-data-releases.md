@@ -68,14 +68,26 @@ caches with network fallback forbidden.
 
 ## Completeness and identity
 
-An absent upstream season is recorded in coverage metadata. Both upstream 2012
-snap-count formats were empty during the 2026-09-10 audit; those counts cannot
-be reconstructed by assuming zero participation. The configured 2012 context
-year remains available for other statistics, with unknown snap coverage.
+An absent upstream season is recorded in coverage metadata. The legacy 2012
+snap-count releases are empty. A fresh build missing that year can supplement
+it from the [verified 2012 release](https://github.com/nflverse/nflverse-data/releases/download/snap_counts/snap_counts_new_2012.parquet).
+The producer checks the file digest before admission, captures the response
+with its native identities and uses the legacy columns for the combined frame.
+Later years retain their existing source. An unavailable or changed supplement
+leaves 2012 coverage unknown. Sealed inputs replay exactly as captured.
+The [reconciliation record](../../todo/fixed-archive/snap-history-2026-12.md)
+documents the checks required before accepting another version.
 
 Invalid player IDs are excluded before roster merges and feature engineering.
-Participation first uses the fantasy ID crosswalk, then unambiguous roster
-PFR/ESPN identities and exact normalized team-season names. NFL-documented name
+Participation first uses unambiguous fantasy ID crosswalk pairs, then unique
+roster PFR/ESPN identities and exact normalized team-season names. A conflicting
+PFR mapping cannot serve as its own corroboration through the ESPN column.
+When several teams claim a player-week with no statistical row, only a
+unique weekly roster match can identify the club for a restored game.
+The weekly join uses normalized team when supplied. Missing duplicates do
+not erase a measured rate. Repeated identical rates count once and conflicting
+observed rates remain unknown. Confirmed participation survives a disputed
+rate when every observation has a positive offensive snap count. NFL-documented name
 variants provide a final conservative bridge; ambiguous names stay unresolved.
 The one additional Nathan/Nate Carter alias is tied to his GSIS identity and
 roster context, with the official Falcons source recorded in the helper.
@@ -100,6 +112,8 @@ Identity sources are part of the release rather than a per-run network lookup.
 - [Training-data audit incident](../../todo/fixed-archive/training-data-audit-remediation-2026-09.md)
 
 ## Changelog
+
+- **2026-12-26** — Recover verified 2012 participation for new releases and prevent conflicting snap identities from multiplying player-weeks. (PR #1681.)
 
 - 2026-12-26 · [Expert sources](../../src/data/expert_sources.py) share
   cache, identity matching and retry rules. The reference builder reads its

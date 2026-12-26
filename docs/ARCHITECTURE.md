@@ -31,8 +31,8 @@ Three constraints shape the design.
 - **Time matters.** The [configured split](../src/config.py) uses 2012 for
   context, 2013–2023 for training, 2024 for validation and 2025 for testing.
   Repeated use of 2025 for development makes it a backtest. Live inputs for
-  later weeks leave these season boundaries intact. The 2026-09-10 source
-  audit found an empty 2012 snap feed. [Coverage](adr/0026-coherent-training-data-releases.md)
+  later weeks leave these season boundaries intact. New releases can recover
+  2012 snap history from a verified supplement. [Coverage](adr/0026-coherent-training-data-releases.md)
   distinguishes missing observations from zero participation.
 - **Positions have different signals and limited histories.** Each has its own
   feature lists, training eligibility and targets. The models predict component

@@ -149,6 +149,17 @@ def test_frame_order_and_dtype_are_part_of_identity():
     assert digest(stable(frame)) != digest(stable(frame.astype("float32")))
 
 
+def test_receiver_feature_partial_binds_position_in_source_identity(monkeypatch):
+    from src.training.reuse_identity import source_identity
+    from src.wr import features
+
+    original = source_identity("WR")
+    monkeypatch.setattr(
+        features, "_compute_features", partial(features.compute_receiver_features, position="TE")
+    )
+    assert source_identity("WR") != original
+
+
 def test_unavailable_cache_does_not_hide_real_fit_failures(environment):
     @training_entrypoint
     def fail(position, cfg, seed=42, *, context=None):
