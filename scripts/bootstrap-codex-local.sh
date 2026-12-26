@@ -36,7 +36,7 @@ done
 
 if [ "$WITH_MEMORY_SYNC" -eq 1 ]; then
   echo "[bootstrap] doing an initial Codex memory pull from S3 (best-effort)..."
-  bash "$repo_root/scripts/codex-memory-sync.sh" pull || true
+  bash "$repo_root/scripts/agent-memory-sync.sh" codex pull || true
 fi
 
 cat <<EOF

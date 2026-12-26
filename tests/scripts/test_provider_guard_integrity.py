@@ -97,7 +97,36 @@ def test_guards_compare_resolved_paths(repos, tmp_path, provider, case):
     assert result.returncode == expected, result.stderr
 
 
-def _merge_hook(worktree, metadata, response=None):
+@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
+def test_formatter_handles_spaces_and_skips_symlink_escape(repos, provider):
+    main, worktree = repos
+    target = worktree / "my file.py"
+    target.write_text("x=1")
+    (main / "outside.py").write_text("x=1")
+    (worktree / "escape.py").symlink_to(main / "outside.py")
+    ruff = main / ".venv/Scripts/ruff.exe"
+    ruff.parent.mkdir(parents=True)
+    ruff.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> calls\n')
+    ruff.chmod(0o755)
+    key = "TargetFile" if provider == "gemini" else "file_path"
+    for path in ["escape.py", target.name]:
+        result = subprocess.run(
+            ["bash", str(ROOT / f".{provider}/hooks/ruff-format.sh")],
+            input=json.dumps({"cwd": str(worktree), "tool_input": {key: path}}),
+            env={
+                **os.environ,
+                "CLAUDE_PROJECT_DIR": str(worktree),
+                "GEMINI_PROJECT_DIR": str(worktree),
+            },
+            cwd=worktree,
+            text=True,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr
+    assert (worktree / "calls").read_text().splitlines() == ["format", "--no-cache", str(target)]
+
+
+def _merge_hook(provider, worktree, metadata, response):
     stub = worktree / ".test-gh"
     stub.mkdir(exist_ok=True)
     (stub / "pr.json").write_text(json.dumps(metadata))
@@ -105,12 +134,11 @@ def _merge_hook(worktree, metadata, response=None):
     (stub / "gh").chmod(0o755)
     event = {
         "tool_input": {"command": "gh pr merge 1 --auto --squash"},
-        "tool_response": response
-        if response is not None
-        else {"stdout": "merge queued", "stderr": "", "interrupted": False},
+        "cwd": str(worktree),
+        "tool_response": response,
     }
     return subprocess.run(
-        ["bash", str(ROOT / ".claude/hooks/post-pr-merge.sh")],
+        ["bash", str(ROOT / f".{provider}/hooks/post-pr-merge.sh")],
         input=json.dumps(event),
         text=True,
         capture_output=True,
@@ -123,11 +151,43 @@ def _merge_hook(worktree, metadata, response=None):
     )
 
 
+@pytest.mark.parametrize("provider", ["claude", "codex"])
 @pytest.mark.parametrize(
-    "case", ["queued", "wrong_head", "wrong_base", "no_merge", "failed", "newer_main", "matching"]
+    "case",
+    [
+        "queued",
+        "wrong_head",
+        "wrong_base",
+        "no_merge",
+        "failed",
+        "newer_main",
+        "offline",
+        "matching",
+        "symlink",
+        "docs",
+        "sealed_parent",
+        "sealed_worktree",
+    ],
 )
-def test_only_matching_completed_merge_promotes_splits(repos, case):
+def test_only_matching_completed_merge_promotes_splits(repos, provider, case):
     main, worktree = repos
+    if case == "docs":
+        (main / "README.md").write_text("docs")
+        _git(main, "add", "README.md")
+        _git(main, "commit", "-m", "documentation only")
+        _git(main, "push", "origin", "main")
+        _git(worktree, "merge", "--ff-only", "main")
+    elif case == "offline":
+        _git(main, "remote", "set-url", "origin", str(main / "missing-remote.git"))
+    elif case == "symlink":
+        shutil.rmtree(worktree / "data/splits")
+        (worktree / "data/splits").symlink_to(main / "data/splits")
+    elif case == "sealed_parent":
+        (main / "data/splits/release-inputs.json").write_text("{}")
+    elif case == "sealed_worktree":
+        (worktree / "data/raw").mkdir()
+        (worktree / "data/raw/.release.json").write_text("{}")
+
     head = _git(worktree, "rev-parse", "HEAD")
     metadata = {
         "state": "MERGED",
@@ -135,7 +195,7 @@ def test_only_matching_completed_merge_promotes_splits(repos, case):
         "headRefOid": head,
         "mergeCommit": {"oid": head},
     }
-    response = None
+    response = "" if provider == "codex" else {"stdout": "merge queued", "interrupted": False}
     if case == "queued":
         (worktree / "unmerged.py").write_text("VALUE = 2\n")
         _git(worktree, "add", "unmerged.py")
@@ -156,9 +216,22 @@ def test_only_matching_completed_merge_promotes_splits(repos, case):
         _git(main, "add", ".")
         _git(main, "commit", "-m", "later fixture")
         _git(main, "push", "origin", "main")
-    result = _merge_hook(worktree, metadata, response)
+    result = _merge_hook(provider, worktree, metadata, response)
     assert result.returncode == 0, result.stderr
     expected = "candidate" if case == "matching" else "approved"
     assert {
         (main / f"data/splits/{split}.parquet").read_text() for split in ["train", "val", "test"]
     } == {expected}
+    if case == "matching":
+        assert (
+            "splits promote: copied"
+            in json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        )
+    else:
+        assert "splits promote: copied" not in result.stdout
+    if case == "newer_main":
+        assert "verified merge" in result.stderr
+    elif case == "offline":
+        assert "could not refresh main" in result.stderr
+    elif case.startswith("sealed"):
+        assert "sealed data" in result.stderr

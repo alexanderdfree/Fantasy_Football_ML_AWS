@@ -56,13 +56,6 @@ ALLOWED_AUDIT_LABELS = {"claude-audit", "codex-audit"}
 HOOK_DIRS = {"claude": ".claude/hooks", "codex": ".codex/hooks", "gemini": ".gemini/hooks"}
 GUARDRAIL_HOOKS = ("guard-worktree-path", "pre-pr", "ruff-format")
 
-# Provider -> thin memory-sync wrapper over scripts/agent-memory-sync.sh (audit P3).
-MEMORY_SYNC_WRAPPERS = {
-    "claude": "scripts/claude-memory-sync.sh",
-    "codex": "scripts/codex-memory-sync.sh",
-    "gemini": "scripts/gemini-memory-sync.sh",
-}
-
 # Provider-specific authority pointers that must NOT appear in the shared,
 # provider-neutral instruction files (finding F3). The neutral homes for the
 # tier-by-risk consolidation pattern and the pre-PR rule are agent-guides/delivery.md
@@ -201,28 +194,6 @@ def test_guardrail_hook_exists(provider: str, hook: str) -> None:
     assert (PROJECT_ROOT / rel).is_file(), (
         f"{provider} is missing the '{hook}' guardrail hook (expected {rel}). "
         "All three providers wire guard-worktree-path + pre-pr + ruff-format."
-    )
-
-
-@pytest.mark.parametrize("provider", sorted(HOOK_DIRS))
-def test_ruff_format_hook_disables_cache(provider: str) -> None:
-    # Ruff's mtime+size cache false-skips a same-size rewrite landing in the
-    # same mtime tick, so a cached per-file format hook can silently leave a
-    # file unformatted. The behavioral hook tests only catch this when two
-    # writes straddle an mtime tick, so pin the flag by content.
-    rel = f"{HOOK_DIRS[provider]}/ruff-format.sh"
-    text = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
-    assert "format --no-cache" in text, (
-        f"{rel} must invoke `ruff format --no-cache` (see the same-mtime-tick "
-        "false-skip note in the hook)."
-    )
-
-
-@pytest.mark.parametrize("provider", sorted(MEMORY_SYNC_WRAPPERS))
-def test_memory_sync_wrapper_exists(provider: str) -> None:
-    rel = MEMORY_SYNC_WRAPPERS[provider]
-    assert (PROJECT_ROOT / rel).is_file(), (
-        f"{provider} is missing its memory-sync wrapper (expected {rel})."
     )
 
 
