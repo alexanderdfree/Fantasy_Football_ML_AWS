@@ -47,6 +47,18 @@ The launcher requires `FF_JOB_DEFINITION_CPU` and `FF_JOB_QUEUE_CPU` for
 split jobs. The workflow supplies these and pins separate CPU and GPU
 job-definition revisions.
 
+For automatic runs an already published descendant may cover the requested
+positions. The [submission guard](../../src/orchestration/coalesce_batch.py)
+checks ancestry, data, execution settings, publication evidence and the
+approved snapshot before skipping any compute. Manual runs remain independent.
+
+Workers avoid disposable local cache writes. With optional prepared-frame
+sharing, the CPU branch can publish the three prepared frames before fitting.
+NN makes one lookup and validates the immutable plan, data, recipe, payload
+and local inputs. Any miss or rejected handoff retains local preparation.
+The merge dependency and publication checks are unchanged. See the
+[resource controls](../../infra/batch/RESOURCES.md) for rollout and rollback.
+
 ## Consequences
 
 - GPU jobs spend their time on NN work. The [CPU pool](../../infra/batch/setup.sh)
@@ -70,6 +82,11 @@ job-definition revisions.
   smoke-test contracts expect a complete per-position artifact directory.
 
 ## Changelog
+
+- 2026-12-26 · Add verified supersession checks, per-attempt resource
+  measurements and single-use cache defaults. Make prepared-frame reuse
+  and the smaller merge request independent opt-ins. Keep multi-position
+  GPU packing isolated to the benchmark until the native gates pass.
 
 - 2026-07-13 · **Split branches now report `*_ranking`** (top-12 hit rate /
   Spearman): the branch short-circuit in `src/shared/pipeline.py` skipped

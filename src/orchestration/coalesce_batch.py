@@ -1,0 +1,175 @@
+"""Let a newer automatic main build cover a pending Batch submission.
+
+The dataset gate can release several commits together, newest first. Advertise
+each automatic plan *after* that gate. This index is only a discovery hint:
+skip requires a verified successor that already published all requested models,
+the serving generation and the normal training success marker. Never cancel an
+in-flight job or count a skipped run as having published anything.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import time
+from datetime import UTC, datetime, timedelta
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+from src.artifacts import serving_snapshot
+from src.artifacts.model_sync import load_manifest_snapshot
+from src.artifacts.receipts import load_receipt
+from src.artifacts.source import read_source
+from src.orchestration.build_plan import load_plan
+from src.orchestration.datasets import (
+    DATA_RELEASE_FORMAT,
+    _missing,
+    content_id,
+    read_json,
+)
+
+_MAX_AGE = timedelta(minutes=30)
+_WAIT_SECONDS = 600
+_EXECUTION_ENV = (
+    "FF_CUDA_GRAPH",
+    "FF_CUDA_GRAPH_FULL",
+    "FF_BATCH_SHARED_PREPARED",
+    "FF_BATCH_COMPACT_MERGE",
+    "FF_FEATURE_CACHE_DISABLE",
+    "FF_FEATHER_CACHE_DISABLE",
+)
+
+
+def _covers(plan, candidate):
+    return (
+        candidate["git_sha"] != plan["git_sha"]
+        and candidate["model_prefix"] == "models"
+        and candidate["data_format"] == DATA_RELEASE_FORMAT
+        and candidate["dataset_id"] == plan["dataset_id"]
+        and candidate["source_id"] == plan["source_id"]
+        and candidate["seed"] == plan["seed"]
+        and candidate["job_definitions"].keys() == plan["job_definitions"].keys()
+        and set(plan["positions"]).issubset(candidate["positions"])
+        and all(
+            candidate["publication_revisions"][pos] == plan["publication_revisions"][pos]
+            for pos in plan["positions"]
+        )
+    )
+
+
+def _successor(s3, bucket, plan_id, plan):
+    # Distinct execution regimes are separate production runs. Manual experiments
+    # do not advertise or consult this index. Expired hints cannot cause waits.
+    regime = content_id({key: os.getenv(key, "") for key in _EXECUTION_ENV})
+    prefix = f"train-candidates/v1/{plan['dataset_id']}/{regime}/"
+    s3.put_object(Bucket=bucket, Key=prefix + plan_id, Body=b"")
+    cutoff = datetime.now(UTC) - _MAX_AGE
+    lineage = read_source(s3, bucket, "models", plan["git_sha"])["lineage"]
+    best = None
+    newest = len(lineage)
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    for page in pages:
+        for item in page.get("Contents", []):
+            other_id = item["Key"].removeprefix(prefix)
+            if other_id == plan_id or item["LastModified"] < cutoff:
+                continue
+            candidate = load_plan(s3, bucket, other_id)
+            if not _covers(plan, candidate):
+                continue
+            # The local checkout may predate the newer image. Use its registered
+            # first-parent chain, never workflow start order or downstream SHA.
+            other = read_source(s3, bucket, "models", candidate["git_sha"])["lineage"]
+            if len(other) > newest and other[-len(lineage) :] == lineage:
+                newest = len(other)
+                best = other_id, candidate
+    return best
+
+
+def _marked(s3, bucket, plan_id, plan):
+    # The success marker is written only after verifying receipts, building the
+    # snapshot and pushing history. Its metadata distinguishes workflow retries.
+    try:
+        marker = s3.get_object(Bucket=bucket, Key=f"train-success-markers/{plan['git_sha']}.txt")
+    except ClientError as error:
+        if _missing(error):
+            return False
+        raise
+    return (
+        marker.get("Metadata", {}).get("build-plan-id") == plan_id
+        and marker["Body"].read().decode().strip() == plan["run_id"].split("-")[0]
+    )
+
+
+def _published(s3, bucket, plan_id, plan, positions):
+    pointer, snapshot = serving_snapshot.verify_remote(
+        s3, bucket, expected_dataset_id=plan["dataset_id"]
+    )
+    if snapshot["build_plan_id"] != plan_id:
+        return False
+    for pos in positions:
+        receipt = load_receipt(s3, bucket, plan_id, pos)
+        manifest, _ = load_manifest_snapshot(s3, bucket, "models", pos)
+        if (
+            not manifest
+            or manifest.get("promotion_mode") != "automatic"
+            or manifest.get("rollback_epoch") != plan["publication_revisions"][pos]
+            or manifest.get("intent_frontier") != plan["intents"][pos]
+            or manifest.get("stable") != receipt
+            or snapshot["models"][pos] != receipt["key"]
+        ):
+            return False
+    return read_json(s3, bucket, "models/predictions_cache/current.json") == pointer
+
+
+def coalesce(s3, bucket, plan_id, *, clock=time.monotonic, sleep=time.sleep):
+    """Return the covering plan ID, or None to proceed with normal validation."""
+    plan = load_plan(s3, bucket, plan_id)
+    if plan["model_prefix"] != "models" or plan.get("data_format") != DATA_RELEASE_FORMAT:
+        return None
+    try:
+        successor = _successor(s3, bucket, plan_id, plan)
+        if not successor:
+            return None
+        other_id, candidate = successor
+        print(f"Checking newer plan {other_id} for up to {_WAIT_SECONDS}s", flush=True)
+        deadline = clock() + _WAIT_SECONDS
+        while not _marked(s3, bucket, other_id, candidate):
+            remaining = deadline - clock()
+            if remaining <= 0:
+                print("No verified covering publication in time. Submitting the original plan.")
+                return None
+            sleep(min(15, remaining))
+        if _published(s3, bucket, other_id, candidate, plan["positions"]):
+            return other_id
+        print("Covering plan is no longer current. Submitting the original plan.")
+        return None
+    except (
+        BotoCoreError,
+        ClientError,
+        RuntimeError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as e:
+        # Advisory only. The launcher and workers still enforce every existing
+        # contract, even when the index is unavailable or a candidate is corrupt.
+        print(f"::warning::Cannot prove Batch supersession ({type(e).__name__}). Proceeding.")
+        return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bucket", required=True)
+    parser.add_argument("--plan-id", required=True)
+    args = parser.parse_args(argv)
+    successor = coalesce(boto3.client("s3"), args.bucket, args.plan_id)
+    if successor:
+        print(f"Skipping duplicate work. Plan {args.plan_id} was covered by {successor}.")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"superseded_by={successor}", file=output)
+
+
+if __name__ == "__main__":
+    main()

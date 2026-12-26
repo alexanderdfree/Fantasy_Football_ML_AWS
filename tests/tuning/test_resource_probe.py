@@ -6,7 +6,9 @@ import builtins
 import importlib.util
 import json
 import time
+from io import StringIO
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -36,8 +38,7 @@ def test_probe_reports_usage_fields_and_is_serializable():
 
 
 def test_probe_is_fail_open_off_cgroup():
-    # On macOS/CI there is no cgroup file: the sampler thread never starts and
-    # cgroup_peak_gb degrades to None instead of raising.
+    # The CPU and filesystem sampler is independent of cgroup availability.
     out = ResourceProbe(interval_sec=0.05).start().stop()
     assert "cgroup_peak_gb" in out
 
@@ -73,3 +74,64 @@ def test_unavailable_rss_does_not_abort_probe(monkeypatch):
     out = ResourceProbe().start().stop()
     assert out["peak_rss_self_gb"] is None
     assert out["peak_rss_children_gb"] is None
+
+
+def test_probe_tracks_window_io_cpu_and_memory_peaks(monkeypatch):
+    gib = 1024**3
+    io = Mock(
+        side_effect=[{"read_bytes": 10, "write_bytes": 50}, {"read_bytes": 31, "write_bytes": 67}]
+    )
+    disk = Mock(
+        side_effect=[
+            SimpleNamespace(used=3 * gib, free=gib),
+            SimpleNamespace(used=gib, free=3 * gib),
+        ]
+    )
+    monkeypatch.setattr(resource_probe, "_storage_io", io)
+    monkeypatch.setattr(resource_probe, "shutil", SimpleNamespace(disk_usage=disk))
+    monkeypatch.setattr(resource_probe, "_first_counter", Mock(side_effect=[gib, 2 * gib, 3 * gib]))
+    monkeypatch.setattr(
+        resource_probe,
+        "time",
+        SimpleNamespace(
+            monotonic=Mock(side_effect=[0, 0.1, 1, 1]), process_time=Mock(side_effect=[0, 0, 2.25])
+        ),
+    )
+    # Synchronous initial/final samples, independent of test runner load.
+    monkeypatch.setattr(resource_probe, "threading", SimpleNamespace(Event=Mock(), Thread=Mock()))
+    result = ResourceProbe(reset_gpu_peak=False).start().stop()
+    assert result["disk_read_bytes"] == 21
+    assert result["disk_write_bytes"] == 17
+    assert result["filesystem_peak_used_gb"] == 3
+    assert result["filesystem_min_free_gb"] == 1
+    assert result["cgroup_peak_gb"] == 2
+    assert result["cgroup_lifetime_peak_gb"] == 3
+    assert result["cpu_peak_self_cores"] == 2.25
+    assert result["cpu_sec_total"] >= 0
+
+
+def test_probe_reports_unavailable_counters_as_null(monkeypatch):
+    monkeypatch.setattr(resource_probe, "open", Mock(side_effect=OSError), raising=False)
+    monkeypatch.setattr(
+        resource_probe, "shutil", SimpleNamespace(disk_usage=Mock(side_effect=OSError))
+    )
+    result = ResourceProbe(reset_gpu_peak=False).start().stop()
+    for key in (
+        "disk_read_bytes",
+        "disk_write_bytes",
+        "filesystem_peak_used_gb",
+        "filesystem_min_free_gb",
+        "cgroup_peak_gb",
+        "cgroup_lifetime_peak_gb",
+    ):
+        assert result[key] is None
+
+
+def test_linux_storage_io_excludes_buffered_counters(monkeypatch):
+    monkeypatch.setattr(
+        resource_probe,
+        "open",
+        lambda _: StringIO("rchar: 52\nwchar: 10\nread_bytes: 9\nwrite_bytes: 2\n"),
+        raising=False,
+    )
+    assert resource_probe._storage_io() == {"read_bytes": 9, "write_bytes": 2}

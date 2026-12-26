@@ -231,6 +231,78 @@ class TestSubmitJob:
         assert env["FF_CPU_BRANCH_CORES"] == "4"
         assert env["FF_DEVICE"] == "cpu"
 
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_split_resource_controls(self, monkeypatch, enabled):
+        from src.batch import launch
+
+        monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu")
+        monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", "cpu-def")
+        monkeypatch.setenv("FF_BATCH_COMPACT_MERGE", "1" if enabled else "")
+        monkeypatch.setenv("FF_BATCH_SHARED_PREPARED", "1")
+        monkeypatch.setenv("FF_FEATURE_CACHE_DISABLE", "0")
+        monkeypatch.setenv("FF_FEATHER_CACHE_DISABLE", "1")
+        batch = mock.Mock()
+        batch.submit_job.side_effect = [{"jobId": b} for b in ("nn", "cpu", "merge")]
+        launch._submit_split_for_position(
+            "RB", 42, "split-test", batch, binding=_verified_binding()
+        )
+        nn, cpu, merge = [c.kwargs["containerOverrides"] for c in batch.submit_job.call_args_list]
+        for trainer in nn, cpu:
+            env = {i["name"]: i["value"] for i in trainer["environment"]}
+            assert env["FF_FEATURE_CACHE_DISABLE"] == "0"
+            assert env["FF_FEATHER_CACHE_DISABLE"] == "1"
+            assert "FF_BATCH_SHARED_PREPARED" not in env  # legacy request
+            assert "resourceRequirements" not in trainer
+        env = {i["name"]: i["value"] for i in merge["environment"]}
+        assert "FF_FEATURE_CACHE_DISABLE" not in env
+        if enabled:
+            assert env["LOKY_MAX_CPU_COUNT"] == env["FF_CPU_BRANCH_CORES"] == "2"
+            assert merge["resourceRequirements"] == [
+                {"type": "VCPU", "value": "2"},
+                {"type": "MEMORY", "value": "3584"},
+            ]
+        else:
+            assert "resourceRequirements" not in merge
+
+    @pytest.mark.parametrize("switch", ["", "0", "1"])
+    def test_pinned_split_offers_prepared_handoff_to_trainers_only(self, monkeypatch, switch):
+        from src.batch import launch
+        from src.orchestration import build_plan
+
+        monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu")
+        monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", "cpu-def")
+        monkeypatch.delenv("FF_LEGACY_RUN_ID")
+        monkeypatch.setenv("FF_TRAIN_GIT_SHA", "a" * 40)
+        monkeypatch.setenv("FF_BUILD_PLAN_ID", "b" * 64)
+        monkeypatch.setenv("FF_DATA_RELEASE", "c" * 64)
+        monkeypatch.setenv("FF_DATASET_ID", "c" * 64)
+        monkeypatch.setenv("FF_BATCH_SHARED_PREPARED", switch)
+        plan = {
+            "schema_version": 2,
+            "data_format": "data-release-v1",
+            "git_sha": "a" * 40,
+            "dataset_id": "c" * 64,
+            "seed": 42,
+            "positions": ["RB"],
+            "job_definitions": {
+                role: {"arn": role + ":2", "image": role + ":" + "a" * 40}
+                for role in ("gpu", "cpu")
+            },
+        }
+        monkeypatch.setattr(launch.boto3, "client", mock.Mock())
+        monkeypatch.setattr(build_plan, "load_plan", mock.Mock(return_value=plan))
+        batch = mock.Mock()
+        batch.submit_job.side_effect = [{"jobId": b} for b in ("nn", "cpu", "merge")]
+        launch._submit_split_for_position("RB", 42, "split-test", batch)
+        for call, role in zip(batch.submit_job.call_args_list, ["gpu", "cpu", "cpu"], strict=True):
+            overrides = call.kwargs["containerOverrides"]
+            env = {i["name"]: i["value"] for i in overrides["environment"]}
+            assert env["FF_TRAIN_IMAGE_ID"] == plan["job_definitions"][role]["image"]
+            if "merge" in overrides["command"]:
+                assert "FF_BATCH_SHARED_PREPARED" not in env
+            else:
+                assert env["FF_BATCH_SHARED_PREPARED"] == (switch or "0")
+
     def test_submit_split_for_position_adds_merge_dependencies(self):
         import src.batch.launch as mod
 
@@ -347,6 +419,48 @@ class TestBatchLifecycle:
     (which shrinks the queue_provision span) is measured against.
     """
 
+    def test_split_dependency_wait_and_real_wall(self, capsys):
+        from src.batch.launch import _emit_batch_lifecycle_ledger, _job_lifecycle
+
+        rows = {
+            ("RB", "nn"): _job_lifecycle("RB/nn", "SUCCEEDED", 0, 90000, 120000),
+            ("RB", "cpu"): _job_lifecycle("RB/cpu", "SUCCEEDED", 500, 50000, 100000),
+            ("RB", "merge"): _job_lifecycle("RB/merge", "SUCCEEDED", 1000, 123000, 127000),
+        }
+        _emit_batch_lifecycle_ledger(rows)
+        assert rows["RB", "merge"]["dependency_wait_s"] == 119
+        assert rows["RB", "merge"]["ready_to_start_s"] == 3
+        assert "observed_span_s=127.0 last_stop=RB/merge" in capsys.readouterr().out
+
+    def test_image_pull_samples_distinguish_zero_missing_and_failed_clusters(self, monkeypatch):
+        from src.batch import launch
+
+        start = datetime.datetime(2026, 12, 25, tzinfo=datetime.UTC)
+        tasks = {k: f"arn:aws:ecs:us-east-1:123:task/a/{k}" for k in ("cold", "warm", "missing")}
+        tasks.update(short="arn:aws:ecs:us-east-1:123:task/abc", failed="arn:ecs:task/b/id")
+        rows = {key: {} for key in tasks}
+        ecs = mock.Mock()
+        ecs.describe_tasks.side_effect = [
+            {
+                "tasks": [
+                    {
+                        "taskArn": tasks[key],
+                        "pullStartedAt": start,
+                        "pullStoppedAt": start + datetime.timedelta(seconds=duration),
+                    }
+                    for key, duration in (("cold", 71.125), ("warm", 0))
+                ]
+                + [{"taskArn": tasks["missing"]}]
+            },
+            RuntimeError("no permission"),
+        ]
+        monkeypatch.setattr(launch.boto3, "client", mock.Mock(return_value=ecs))
+        launch._record_image_pulls(rows, tasks)
+        assert ecs.describe_tasks.call_count == 2
+        assert rows["cold"]["image_pull_s"] == 71.125
+        assert rows["warm"]["image_pull_s"] == 0
+        assert rows["missing"] == rows["failed"] == rows["short"] == {}
+
     def test_job_lifecycle_span_math(self):
         from src.batch.launch import _job_lifecycle
 
@@ -357,6 +471,45 @@ class TestBatchLifecycle:
         assert entry["run_s"] == 30.0
         assert entry["total_s"] == 150.0
         assert entry["status"] == "SUCCEEDED"
+
+    def test_timeout_marks_partial_ledger_and_preserves_retry_evidence(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        import json
+
+        from src.batch import launch
+
+        path = tmp_path / "lifecycle.json"
+        monkeypatch.setenv("FF_BATCH_LIFECYCLE_FILE", str(path))
+        batch = mock.Mock()
+        batch.describe_jobs.return_value = {
+            "jobs": [
+                {
+                    "jobId": "job-1",
+                    "status": "SUCCEEDED",
+                    "createdAt": 1000,
+                    "startedAt": 5000,
+                    "stoppedAt": 8000,
+                    "attempts": [
+                        {"container": {"exitCode": 137}, "statusReason": "Host EC2 reclaimed"},
+                        {"container": {"exitCode": 0}, "startedAt": 5000, "stoppedAt": 8000},
+                    ],
+                },
+                {"jobId": "job-2", "status": "RUNNABLE"},
+            ]
+        }
+        with (
+            mock.patch.object(launch.time, "monotonic", side_effect=[0, 1, 20]),
+            mock.patch.object(launch.time, "sleep"),
+        ):
+            launch.wait_for_jobs({"RB": "job-1", "TE": "job-2"}, 10, batch)
+        ledger = json.loads(path.read_text())
+        assert ledger["TE"]["status"] == "TIMED_OUT"
+        assert ledger["TE"]["job_id"] == "job-2"
+        attempts = ledger["RB"]["attempts"]
+        assert [r["exit_code"] for r in attempts] == [137, 0]
+        assert attempts[0]["reason"] == "Host EC2 reclaimed"
+        assert "partial=true" in capsys.readouterr().out
 
     def test_job_lifecycle_none_safe(self):
         from src.batch.launch import _job_lifecycle
