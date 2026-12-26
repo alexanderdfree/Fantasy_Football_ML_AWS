@@ -201,7 +201,9 @@ def shift_report_for_position(
 
     Replicates the pipeline's train preparation exactly (filter -> min-games filter ->
     compute targets -> ``build_position_features``) so the standardized values match what the
-    NN's scaler sees. Requires ``data/splits/{train,val,test}.parquet``.
+    NN's scaler sees. Requires ``data/splits/{train,val,test}.parquet`` for
+    QB/RB/WR/TE; K and DST load their native frames through
+    ``src.shared.position_data.load_position_frames``.
     """
     from src.data.split import read_splits
     from src.shared.feature_build import build_position_features
@@ -211,7 +213,14 @@ def shift_report_for_position(
     allowlist = allowlist if allowlist is not None else DEFAULT_ALLOWLIST.get(position, set())
     cfg = get_config(position)
 
-    train_df, val_df, test_df = read_splits(splits_dir)
+    if position in ("K", "DST"):
+        # K/DST run() never reads the skill-position parquet splits; their
+        # native builders produce the frames the production pipeline sees.
+        from src.shared.position_data import load_position_frames
+
+        train_df, val_df, test_df = load_position_frames(position)
+    else:
+        train_df, val_df, test_df = read_splits(splits_dir)
 
     pos_train = cfg["filter_fn"](train_df)
     pos_val = cfg["filter_fn"](val_df)

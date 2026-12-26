@@ -19,7 +19,7 @@ import argparse
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -808,57 +808,97 @@ def _drop_final_week(df: pd.DataFrame) -> pd.DataFrame:
     return df[df["week"] != fw].copy()
 
 
+def _ablation_pair(pos, keep, cut, eval_max_week):
+    """Compare the same player-weeks and projected components in both arms."""
+    from src.analysis.comparison_frames import comparison_actuals
+    from src.shared.evaluation_cohorts import KEYS
+
+    def scored(frame):
+        result = comparison_actuals(frame, pos)
+        return result[result["week"] <= eval_max_week].sort_values(KEYS).reset_index(drop=True)
+
+    left, right = scored(keep), scored(cut)
+    truth = [*KEYS, ACTUAL]
+    if not left[truth].equals(right[truth]):
+        raise ValueError(f"{pos} KEEP and CUT differ in evaluation player-weeks or actuals")
+    models = prediction_columns(left)
+    if not models or models != prediction_columns(right):
+        raise ValueError(f"{pos} KEEP and CUT must report the same nonempty set of models")
+    cols = list(models.values())
+    paired = np.isfinite(left[cols]).all(axis=1) & np.isfinite(right[cols]).all(axis=1)
+    return left[paired], right[paired]
+
+
 def run_ablation(
     positions: list[str], splits_dir: str | Path, top_k: int, eval_max_week: int, seed: int = 42
 ) -> None:
+    from functools import partial
+
+    from src.shared.pipeline import run_pipeline
+    from src.shared.position_data import prepare_native_ablation
     from src.shared.registry import get_runner
+    from src.training.context import resolve_context, use_context
 
     print("=" * 78)
     print("ABLATION - does the season's FINAL WEEK in TRAINING help or hurt?")
     print("  KEEP = train on all weeks | CUT = drop each season's final week (train+val).")
     print(f"  Both eval on the SAME test set, weeks 1-{eval_max_week} (deployment-relevant).")
-    print("  Same seed. dMAE = CUT - KEEP: positive => cutting HURTS => keep the rows.")
+    print("  Same seed. Error deltas are CUT minus KEEP on shared scoring components.")
     print("=" * 78)
 
-    train, val, test = read_splits(splits_dir)
-    train_cut, val_cut = _drop_final_week(train), _drop_final_week(val)
-    dropped = len(train) - len(train_cut)
-    print(
-        f"\n  train rows: keep={len(train)} cut={len(train_cut)} "
-        f"(-{dropped}, {100 * dropped / len(train):.1f}%) | val: keep={len(val)} cut={len(val_cut)}"
-    )
-
+    ordinary_splits = None
     for pos in positions:
-        runner = get_runner(pos)
-        print(f"\n### {pos}: training KEEP (all weeks)...")
-        res_keep = runner(train, val, test, seed=seed)
-        print(f"### {pos}: training CUT (no final week)...")
-        res_cut = runner(train_cut, val_cut, test, seed=seed)
+        if pos in ("K", "DST"):
+            # Native runners self-load and cannot take KEEP/CUT frames; hand
+            # their prepared frames and config (K's kick history included)
+            # to the shared pipeline directly.
+            frames, cfg = prepare_native_ablation(pos)
+            runner = partial(run_pipeline, pos, cfg)
+        else:
+            if ordinary_splits is None:
+                ordinary_splits = read_splits(splits_dir)
+            frames = ordinary_splits
+            runner = get_runner(pos)
+        train, val, test = frames
+        train_cut, val_cut = _drop_final_week(train), _drop_final_week(val)
+        dropped = len(train) - len(train_cut)
+        print(
+            f"\n  {pos} train rows: keep={len(train)} cut={len(train_cut)} "
+            f"(-{dropped}, {100 * dropped / len(train):.1f}%) | "
+            f"val: keep={len(val)} cut={len(val_cut)}"
+        )
+        # A diagnostic must never replace the local producer's artifacts
+        # or reports with the CUT model. Preserve the caller's data roots.
+        context = replace(resolve_context(None, seed=seed), artifact_sink=None, report_sink=None)
+        with use_context(context):
+            print(f"\n### {pos}: training KEEP (all weeks)...")
+            res_keep = runner(train, val, test, seed=seed)
+            print(f"### {pos}: training CUT (no final week)...")
+            res_cut = runner(train_cut, val_cut, test, seed=seed)
 
         tk, tc = res_keep["test_df"], res_cut["test_df"]
-        pred_cols = prediction_columns(tk)
-        sub_k = tk[tk["week"] <= eval_max_week]
-        sub_c = tc[tc["week"] <= eval_max_week]
-        best = min(
-            pred_cols, key=lambda n: compute_metrics(sub_k[ACTUAL], sub_k[pred_cols[n]])["mae"]
-        )
+        sub_k, sub_c = _ablation_pair(pos, tk, tc, eval_max_week)
         print(
-            f"  eval weeks 1-{eval_max_week}: n_keep={len(sub_k)} n_cut={len(sub_c)} (should match)"
+            f"  eval weeks 1-{eval_max_week}: KEEP={tk.week.le(eval_max_week).sum()} "
+            f"CUT={tc.week.le(eval_max_week).sum()} paired={len(sub_k)}"
         )
+        if sub_k.empty:
+            print("  Unavailable — no player-weeks with complete actuals and forecasts.")
+            continue
         print(
-            f"  {'model':<14}{'MAE_keep':>9}{'MAE_cut':>9}{'dMAE':>8}{'hit_keep':>9}{'hit_cut':>9}"
+            f"{'model':<14}{'MAE_keep':>9}{'MAE_cut':>9}{'dMAE':>8}"
+            f"{'RMSE_keep':>11}{'RMSE_cut':>10}{'dRMSE':>8}{'hit_keep':>9}{'hit_cut':>9}"
         )
-        for name, col in pred_cols.items():
-            mk = compute_metrics(sub_k[ACTUAL], sub_k[col])["mae"]
-            mc = compute_metrics(sub_c[ACTUAL], sub_c[col])["mae"]
+        for name, col in prediction_columns(sub_k).items():
+            mk = compute_metrics(sub_k[ACTUAL], sub_k[col])
+            mc = compute_metrics(sub_c[ACTUAL], sub_c[col])
             hk = _avg_weekly_ranking(sub_k, col, top_k)[0]
             hc = _avg_weekly_ranking(sub_c, col, top_k)[0]
-            star = " *" if name == best else ""
-            print(f"  {name + star:<14}{mk:>9.3f}{mc:>9.3f}{(mc - mk):>+8.3f}{hk:>9.2f}{hc:>9.2f}")
-        bk = compute_metrics(sub_k[ACTUAL], sub_k[pred_cols[best]])["mae"]
-        bc = compute_metrics(sub_c[ACTUAL], sub_c[pred_cols[best]])["mae"]
-        verdict = "KEEP better" if bc > bk else ("CUT better" if bc < bk else "tie")
-        print(f"  -> best={best}: dMAE={bc - bk:+.4f} on wk1-{eval_max_week}  =>  {verdict}")
+            print(
+                f"{name:<14}{mk['mae']:>9.3f}{mc['mae']:>9.3f}{mc['mae'] - mk['mae']:>+8.3f}"
+                f"{mk['rmse']:>11.3f}{mc['rmse']:>10.3f}{mc['rmse'] - mk['rmse']:>+8.3f}"
+                f"{hk:>9.2f}{hc:>9.2f}"
+            )
 
 
 # --------------------------------------------------------------------------- #
