@@ -182,7 +182,10 @@ def prepare_release(s3, bucket, request, *, root=Path("."), run=subprocess.run):
     if any((root / "data" / name).exists() for name in ("raw", "splits")):
         raise ValueError("Historical rebuild requires a clean task filesystem")
     env = os.environ.copy()
-    env.pop("FF_DATA_RELEASE", None)
+    # src.data.build owns provider capture. Inherited release aliases would
+    # select replay before the new producer has fetched its first input.
+    for name in ("FF_DATA_RELEASE", "FF_DATASET_ID", "FF_DATA_FORMAT"):
+        env.pop(name, None)
     env.update(GITHUB_SHA=request["source_sha"], NFLREADPY_CACHE="off")
     run([sys.executable, "-m", "src.data.build"], env=env, check=True)
     # No current/index pointer moves until cache validation and compatible activation.
@@ -190,7 +193,6 @@ def prepare_release(s3, bucket, request, *, root=Path("."), run=subprocess.run):
     # build_snapshot materializes the sealed release before calling any loader.
     hydrate_models(s3, bucket, request["models"], root)
     staging = root / "maintenance-cache"
-    env.pop("FF_CAPTURE_PROVIDER_SOURCES")
     env.update(FF_MODEL_S3_BUCKET=bucket, FF_DATA_RELEASE=selected, FF_DEVICE="cpu")
     with tempfile.TemporaryDirectory(prefix="weekly-pins-") as directory:
         pins = Path(directory) / "models.json"

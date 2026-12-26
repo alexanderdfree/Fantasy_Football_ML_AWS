@@ -2,7 +2,7 @@
 
 **File(s)** — [train-batch.yml](../../.github/workflows/train-batch.yml),
 [coalesce_batch.py](../../src/orchestration/coalesce_batch.py), commit
-`3ce648cd` on the implementation branch.
+`413106f4` on the implementation branch.
 
 **What** — The immutable data gate released two six-position plans for the
 same dataset on December 26 UTC. The [older source](https://github.com/owner/Fantasy_Football_ML_AWS/actions/runs/51890291357)

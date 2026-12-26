@@ -581,7 +581,7 @@ def test_snapshot_response_uses_verified_bytes_without_reopening_the_file(tmp_pa
 
 def test_snapshot_etag_hashes_once_and_conditional_requests_still_verify(tmp_path, monkeypatch):
     generation = _write_generation(tmp_path, _cache(1))
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     client = create_app(config={"ALLOW_RUNTIME_INFERENCE": False}).test_client()
     directory = tmp_path / "generations" / generation
     body = (directory / "snapshot.json").read_bytes()

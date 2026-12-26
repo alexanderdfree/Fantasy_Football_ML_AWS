@@ -113,11 +113,11 @@ def test_weekly_worker_fetches_each_pinned_archive_once_in_builder(builder, monk
     def run(cmd, *, env, check):
         assert check
         if cmd[2] == "src.data.build":
+            assert not {"FF_DATA_RELEASE", "FF_DATASET_ID", "FF_DATA_FORMAT"} & env.keys()
             calls.append("production")
             return
         assert cmd[2] == "src.prediction.build_snapshot"
         assert env["FF_DATA_RELEASE"] == dataset
-        assert "FF_CAPTURE_PROVIDER_SOURCES" not in env
         pins = Path(cmd[cmd.index("--stage-model-pins") + 1])
         assert json.loads(pins.read_bytes()) == request["models"]
         assert build_snapshot.main(cmd[3:]) == 0
