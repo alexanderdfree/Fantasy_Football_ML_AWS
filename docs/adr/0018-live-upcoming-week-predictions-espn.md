@@ -215,13 +215,13 @@ development backtest and a prospective study of one frozen model.
 
 ## Changelog
 
-- 2026-12-26 · Add the 2026 regular-season tracker using original production
-  publications, scheduled kickoff cutoffs and matched observed results.
-
 - **2026-12-25** — Scope `build_upcoming_week_frame` history checks strictly to `week < target_week` so early-window same-week games do not block mid-week refreshes before nightly box scores publish; add official NFL.com 90-minute gameday inactives (`src/data/official_inactives.py`) with `INA` role-inheritance parity and `:47` gameday refresh ticks; repair Atlanta (`event-detail-info--container`) and Indianapolis (`nfl-c-custom-promo__body`) roof HTML parsers; add `espn_id`-bound crosswalk name aliases, explicit `rosters_weekly` `espn_id` corroboration for ESPN DOB typos, and `verify_report_identity` for unprojected practice-report identities; auto-close stale `[refresh-splits]` alert issues on green recovery. (PR pending.)
 - **2026-12-26** — Retire the unused standalone K/DST weather lookup. All six
   positions share the verified schedule. A single validated ESPN injury report
   supplies both vacancies and game status.
+
+- **2026-12-26** — Add the 2026 regular-season tracker using original production
+  publications, scheduled kickoff cutoffs and matched observed results (#1684).
 
 - **2026-12-25** — Require corroborated dates of birth for active fallback identities and verify both directions of a weekly ID link for inactive exceptions. Report missing gameday lists by kickoff window. Follow-up to #1670.
 
