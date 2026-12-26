@@ -48,7 +48,7 @@ Resources:
             - {Name: injury_status, Type: string}
             - {Name: inactive, Type: boolean}
             - {Name: depth_rank, Type: double}
-            - {Name: eligible, Type: boolean}
+            - {Name: modeled_roster_member, Type: boolean}
             - {Name: season, Type: bigint}
             - {Name: week, Type: bigint}
   Transactions:

@@ -200,6 +200,7 @@ def _load_history(
                         ("weekly_rosters", f"rosters_weekly_{season}_{season}.parquet"),
                         ("seasonal_rosters", f"rosters_{season}_{season}.parquet"),
                         ("crosswalk", "player_id_bridge_v2.parquet"),
+                        ("player_metadata", "player_metadata_v1.parquet"),
                     ):
                         atomic_write_parquet(
                             roster_tables[key], os.path.join(fresh_cache, filename)

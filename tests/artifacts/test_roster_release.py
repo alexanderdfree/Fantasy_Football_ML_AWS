@@ -35,7 +35,7 @@ def snapshot(minutes=5):
                 "injury_status": None,
                 "depth_rank": 1 if n else None,
                 "birth_date": "1999-01-01",
-                "eligible": n != 0,
+                "modeled_roster_member": n != 0,
             }
             for n in range(64)
         ]

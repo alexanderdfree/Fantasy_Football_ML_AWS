@@ -5,14 +5,17 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from tempfile import TemporaryDirectory
 
 import boto3
 import pandas as pd
 
 from src.contracts import upcoming_status
 from src.data import espn_live, nfl_source, official_inactives, roster_identity
+from src.data.identity import load_player_metadata
 from src.data.official_rosters import OfficialRosterVerifier
 from src.data.providers.snapshot import live_provider_sources
+from src.data.release import live_source_cache
 from src.data.source_result import SourceResult
 
 _TEAMS = frozenset(
@@ -173,7 +176,7 @@ def _enrich(directory, active, mapped, depth, injuries, inactives):
     directory["player_id"] = directory["espn_id"].map(mapped)
     if directory["player_id"].dropna().duplicated().any():
         raise ValueError("Conflicting GSIS assignments in league roster")
-    directory["eligible"] = directory["espn_id"].isin(active["espn_id"])
+    directory["modeled_roster_member"] = directory["espn_id"].isin(active["espn_id"])
     rank = depth.groupby(["team", "espn_id"])["depth_rank"].min()
     directory["depth_rank"] = rank.reindex(
         pd.MultiIndex.from_frame(directory[["team", "espn_id"]])
@@ -192,7 +195,7 @@ def _enrich(directory, active, mapped, depth, injuries, inactives):
     # athlete on an incomplete list is unknown, even for a covered team.
     if inactives.metadata["status"] == "available":
         covered = directory["team"].isin(inactives.metadata["covered_teams"])
-        directory.loc[covered & directory["eligible"], "inactive"] = False
+        directory.loc[covered & directory["modeled_roster_member"], "inactive"] = False
     directory.loc[directory["player_id"].isin(inactives.inactive_ids), "inactive"] = True
 
 
@@ -200,6 +203,24 @@ def collect(season: int, week: int) -> tuple[dict[str, pd.DataFrame], dict]:
     """Build a replayable live bundle without opening or changing historical inputs."""
     with live_provider_sources():
         return _collect(season, week)
+
+
+def _scheduled_metadata(active, teams):
+    """Keep omissions on byes or completed games out of forecast quality warnings."""
+    source = active.attrs["source_metadata"]
+    unresolved = [p for p in source["unresolved_players"] if p["recent_team"] in teams]
+    excluded = [p for p in source["verified_exclusions"] if p["team"] in teams]
+    scheduled = active.loc[active["recent_team"].isin(teams)]
+    return {
+        **source,
+        "status": "partial" if unresolved else "available",
+        "parsed_players": len(scheduled) + len(unresolved) + len(excluded),
+        "mapped_players": len(scheduled),
+        "recovered_players": int(scheduled["espn_id"].isin(active.attrs["recovered_ids"]).sum()),
+        "unresolved_players": unresolved,
+        "verified_exclusions": excluded,
+        "covered_teams": sorted(teams),
+    }
 
 
 def _collect(season, week):
@@ -222,12 +243,18 @@ def _collect(season, week):
     weekly = nfl_source.rosters_weekly([season])
     seasonal = nfl_source.rosters([season])
     crosswalk = nfl_source.player_ids()
+    # Snap reconciliation can need additional name variants even when the ID
+    # crosswalk is complete. Capture the loader's exact columns in isolation.
+    with TemporaryDirectory(prefix="ff-live-names-") as cache, live_source_cache(cache):
+        player_metadata = load_player_metadata(cache)
     # The historical loader treats invalid caches as a request to fetch live.
     # Reject malformed inputs before they can enter an otherwise pinned release.
     required = {"season", "team", "player_id", "position"}
     if (
         not required.issubset(seasonal)
-        or not (required | {"week", "status"}).issubset(weekly)
+        or not (required | {"week", "status", "game_type"}).issubset(weekly)
+        or not {"gsis_id", "display_name", "last_name"}.issubset(player_metadata)
+        or player_metadata[["gsis_id", "display_name", "last_name"]].dropna().empty
         or not {"espn_id", "gsis_id", "pfr_id"}.issubset(crosswalk)
         or any(frame.empty or not frame["season"].eq(season).all() for frame in (seasonal, weekly))
     ):
@@ -248,6 +275,7 @@ def _collect(season, week):
     mapped.update(active.attrs["recovered_ids"])
     roster_meta = active.attrs["source_metadata"]
     roster_meta["weekly_reference_available"] = bool(roster_meta["identity_reference_rows"])
+    scheduled_meta = _scheduled_metadata(active, set(scheduled.values()))
     active.attrs.clear()
     charts = espn_live.fetch_depth_charts(season, teams)
     depth_fetched_at = datetime.now(UTC).isoformat()
@@ -281,7 +309,11 @@ def _collect(season, week):
         rosters_df=weekly,
         schedule_rows=schedule,
     )
-    _enrich(directory, active, mapped, depth, injuries, inactives)
+    # A prior-season fallback is usable by the model only. It cannot establish
+    # a current directory rank or a prospective depth cohort observation.
+    _enrich(
+        directory, active, mapped, depth.loc[depth["source_season"].eq(season)], injuries, inactives
+    )
     missing = int(directory["player_id"].isna().sum())
     _directory_ids(directory, weekly, crosswalk, season, week)
     unresolved = int(directory["player_id"].isna().sum())
@@ -297,6 +329,7 @@ def _collect(season, week):
         "weekly_rosters": weekly,
         "seasonal_rosters": seasonal,
         "crosswalk": crosswalk,
+        "player_metadata": player_metadata,
         "active_rosters": active,
         "depth_charts": depth,
         "injuries": injuries,
@@ -307,6 +340,7 @@ def _collect(season, week):
     period = {"season": season, "week": week}
     sources = {
         "roster": {"provider": "ESPN", **roster_meta, "covered_teams": sorted(teams.values())},
+        "scheduled_roster": {"provider": "ESPN", **scheduled_meta},
         "injuries": injury_report.metadata,
         "inactives": inactives.metadata,
         "depth_charts": {
@@ -319,7 +353,13 @@ def _collect(season, week):
             ),
         },
     }
-    for table in ("weekly_rosters", "seasonal_rosters", "crosswalk", "player_ids"):
+    for table in (
+        "weekly_rosters",
+        "seasonal_rosters",
+        "crosswalk",
+        "player_metadata",
+        "player_ids",
+    ):
         sources[table] = SourceResult.capture(
             tables[table],
             provider="nflverse" if table != "player_ids" else "nflverse + ESPN",
@@ -372,6 +412,7 @@ def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
             "weekly_rosters",
             "seasonal_rosters",
             "crosswalk",
+            "player_metadata",
             "player_ids",
             "depth_charts",
             "injuries",
@@ -426,7 +467,7 @@ def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
         active,
         tables["weekly_rosters"],
         ids,
-        dict(sources["roster"]),
+        dict(sources["scheduled_roster"]),
         espn_live.InjuryReport(vacancies, statuses, injuries),
         official_inactives.InactivesReport(
             set(inactive_rows["player_id"]), inactive_rows, inactive_meta

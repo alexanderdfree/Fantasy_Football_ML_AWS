@@ -68,8 +68,10 @@ provider IDs before enabling production reads.
 | `active` | `active` | Publish and verify the roster before resolving models for inference, including after a weekly correction. |
 
 When enabled, the state machines run the worker, publication and verification
-states once per job. A roster job uses its own request and receipt. Upon
-re-entry, the controller pins the exact verified roster ID for inference.
+states once per job. A roster job records its own `verified.json` only after
+verification succeeds. Before starting inference, the controller checks
+that the verified release is still current. A retry replays the roster phase
+if verification never completed. Start a fresh run if a newer release won.
 The inference role can create immutable files under `football/releases/`
 and `football/raw/` in active mode. The control role alone advances
 `football/current.json` under the publication lease. A model failure leaves

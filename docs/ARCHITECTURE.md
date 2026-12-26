@@ -74,10 +74,12 @@ Historical sources → verified data release → position training
    eligible runs. Batch can split CPU and NN work, then validate the merge.
    Both paths pin data and verify the run's own output receipts. See the
    [build-plan runbook](training-build-plans.md) for plan and standalone identities.
-4. **Build two outputs.** The [historical builder](../src/prediction/build_snapshot.py)
+4. **Build prediction and roster artifacts.** The [historical builder](../src/prediction/build_snapshot.py)
    publishes predictions, metrics, fingerprint and browser snapshot together.
    The [upcoming-week builder](../src/prediction/upcoming.py) combines historical
-   data with an isolated live overlay. The [refresh workflow](../.github/workflows/refresh-upcoming-week.yml)
+   data with an isolated live overlay. In active mode it pins a verified
+   [league roster](adr/0031-versioned-nfl-rosters.md) that also supplies the
+   player directory. The [refresh workflow](../.github/workflows/refresh-upcoming-week.yml)
    yields to [scheduled AWS maintenance](adr/0028-scheduled-data-maintenance.md)
    when configured. Check the effective flags and artifacts before describing
    a deployment.
@@ -124,6 +126,7 @@ determine which paths ran for a particular release.
 | D28 | [Scheduled data maintenance and inference](adr/0028-scheduled-data-maintenance.md) | Accepted, opt-in |
 | D29 | [Synthetic player-history diagnostics](adr/0029-synthetic-player-history-diagnostics.md) | Accepted |
 | D30 | [Exact experiment result reuse](adr/0030-exact-experiment-result-reuse.md) | Accepted |
+| D31 | [Versioned NFL rosters](adr/0031-versioned-nfl-rosters.md) | Accepted, opt-in |
 
 ## 4. Cross-Cutting Consequences
 

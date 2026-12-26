@@ -39,6 +39,7 @@ TABLES = frozenset(
         "weekly_rosters",
         "seasonal_rosters",
         "crosswalk",
+        "player_metadata",
         "active_rosters",
     }
 )

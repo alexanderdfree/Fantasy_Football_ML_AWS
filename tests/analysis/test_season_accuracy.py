@@ -119,6 +119,7 @@ def test_split_kickoffs_use_latest_whole_versions_and_one_read_per_snapshot():
     assert snapshots[START].version_id == "early"
     assert snapshots[noon] is snapshots[START + DAY]
     assert snapshots[noon].version_id == "late"
+    snapshots[noon].data["roster_release_id"] = "b" * 64
     reports, rows = tracker.build_report(
         pd.DataFrame([game(kickoff=noon)]),
         actuals((1, "withdrawn", "NE", 40), (1, "late", "NE", 0)),
@@ -126,9 +127,31 @@ def test_split_kickoffs_use_latest_whole_versions_and_one_read_per_snapshot():
         START + DAY,
     )
     assert rows.player_id.tolist() == ["late"]
+    assert rows.forecast_roster_release.tolist() == ["b" * 64]
     assert reports["ppr"]["summary"]["ALL"]["models"]["ridge"]["mae"] == 8
     assert reports["ppr"]["weeks"][0]["games"][0]["sha256"] == snapshots[noon].sha256
     assert "version_id" not in json.dumps(reports)
+
+
+def test_actuals_pin_season_rosters_independently_of_pregame_publication(monkeypatch):
+    from src.artifacts import roster_release
+
+    s3, frames = Mock(), {}
+    release = "c" * 64
+    load = Mock(return_value=(frames, {"season": 2026, "release_id": release}))
+    monkeypatch.setattr(roster_release, "load_frames", load)
+    monkeypatch.setenv("FF_ROSTER_MODE", "shadow")
+    assert tracker._roster_inputs(s3, "archive") == (None, None)
+    load.assert_not_called()
+    monkeypatch.setenv("FF_ROSTER_MODE", "active")
+    monkeypatch.setenv("FF_ROSTER_RELEASE", release)
+    assert tracker._roster_inputs(s3, "archive") == (frames, release)
+    load.assert_called_once_with(
+        s3, "archive", release, names={"weekly_rosters", "seasonal_rosters", "crosswalk"}
+    )
+    load.return_value = frames, {"season": 2025, "release_id": release}
+    with pytest.raises(ValueError, match="evaluation season"):
+        tracker._roster_inputs(s3, "archive")
 
 
 def test_deleted_ambiguous_or_unversioned_publications_are_not_reconstructed():

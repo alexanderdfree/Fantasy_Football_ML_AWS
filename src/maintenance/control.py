@@ -98,6 +98,15 @@ def _game_day_refresh_due(s3, bucket):
     )
 
 
+def _verify_current_roster(s3, bucket, receipt):
+    from src.artifacts.roster_release import current_manifest
+
+    if receipt["mode"] == "active" and receipt["roster_release_id"] is not None:
+        manifest = current_manifest(s3, bucket)
+        if not manifest or manifest["release_id"] != receipt["roster_release_id"]:
+            raise RuntimeError("Roster publication was superseded or is missing")
+
+
 def begin(s3, ecs, settings, event, metadata):
     from src.data.release import resolve_release
 
@@ -155,7 +164,7 @@ def begin(s3, ecs, settings, event, metadata):
     if kind == "inference" and roster_mode != "off":
         roster_id = content_id(["roster", run_id])
         roster_receipt, _ = get_json(
-            s3, settings["bucket"], run_key(roster_id, "published.json"), optional=True
+            s3, settings["bucket"], run_key(roster_id, "verified.json"), optional=True
         )
         if roster_only or not roster_receipt:
             return _save_request(
@@ -174,8 +183,16 @@ def begin(s3, ecs, settings, event, metadata):
                     "created_at": now_iso(),
                 },
             )
-        if roster_receipt["run_id"] != roster_id or roster_receipt["mode"] != roster_mode:
+        if (
+            not roster_receipt.get("verified_at")
+            or roster_receipt["run_id"] != roster_id
+            or roster_receipt["mode"] != roster_mode
+            or roster_receipt["kind"] != "roster"
+        ):
             raise ValueError("Roster receipt does not match the inference request")
+        # Verification and a retry of Begin can be separated by another
+        # publication. An existing inference request retains its original pin.
+        _verify_current_roster(s3, settings["bucket"], roster_receipt)
     live, container = service_state(ecs, settings["cluster"], settings["service"])
     env = {x["name"]: x["value"] for x in container.get("environment", [])}
     selected = env.get("FF_DATA_RELEASE")
@@ -624,12 +641,7 @@ def verify(s3, ecs, settings, run_id, *, fetcher=fetch_public):
     receipt, _ = get_json(s3, settings["bucket"], run_key(run_id, "published.json"))
     if receipt["mode"] == "active":
         if receipt["kind"] == "roster":
-            from src.artifacts.roster_release import current_manifest
-
-            if receipt["roster_release_id"] is not None:
-                manifest = current_manifest(s3, settings["bucket"])
-                if not manifest or manifest["release_id"] != receipt["roster_release_id"]:
-                    raise RuntimeError("Roster publication was superseded or is missing")
+            _verify_current_roster(s3, settings["bucket"], receipt)
         elif receipt["kind"] == "weekly":
             live, container = service_state(ecs, settings["cluster"], settings["service"])
             env = {x["name"]: x["value"] for x in container.get("environment", [])}
@@ -657,6 +669,8 @@ def verify(s3, ecs, settings, run_id, *, fetcher=fetch_public):
     receipt["verified_at"] = now_iso()
     namespace = "shadow" if receipt["mode"] == "shadow" else "status"
     put_json(s3, settings["bucket"], f"maintenance/{namespace}/{receipt['kind']}.json", receipt)
+    if receipt["kind"] == "roster":
+        put_json(s3, settings["bucket"], run_key(run_id, "verified.json"), receipt)
     return receipt
 
 

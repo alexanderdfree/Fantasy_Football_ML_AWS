@@ -120,6 +120,53 @@ def test_shadow_never_promotes_or_interferes_with_active_forecasts(run, stack, m
     assert not any(k.startswith("football/") for k in s3.objects)
 
 
+@pytest.mark.parametrize("verified", [False, True])
+def test_resume_cannot_start_inference_on_an_unverified_or_superseded_roster(run, verified):
+    s3, ecs, settings, begin, stage = run
+    request = begin()
+    stage(request)
+    run_id = request["run_id"]
+    receipt = control.finish(s3, Dynamo(), ecs, settings, run_id)
+    retry = {"resume_run_id": run_id}
+    # A lost Verify invocation must repeat the roster phase, not start inference.
+    assert begin(request=retry) == request
+    if verified:
+        control.verify(s3, ecs, settings, run_id)
+    replacement = roster_release.stage(
+        s3,
+        "bucket",
+        {k: b"next" for k in roster_release._FILES},
+        season=2026,
+        week=3,
+        as_of=storage.now_iso(),
+        previous=receipt["roster_release_id"],
+    )
+    roster_release.promote(s3, "bucket", replacement)
+    if verified:
+        with pytest.raises(RuntimeError, match="superseded"):
+            begin(request=retry)
+    else:
+        with pytest.raises(RuntimeError, match="superseded"):
+            control.verify(s3, ecs, settings, run_id)
+        assert begin(request=retry) == request
+    assert storage.run_key(request["inference_id"], "request.json") not in s3.objects
+
+
+def test_rehearsal_mode_is_rechecked_before_and_after_roster_verification(run):
+    s3, ecs, settings, begin, stage = run
+    settings["mode"] = "shadow"
+    arguments = {"expected_mode": "shadow", "check_sources": True}
+    request = begin(request=arguments)
+    stage(request)
+    control.finish(s3, Dynamo(), ecs, settings, request["run_id"])
+    control.verify(s3, ecs, settings, request["run_id"])
+    settings["mode"] = "active"
+    with pytest.raises(ValueError, match="mode changed"):
+        begin(request=arguments)
+    settings["mode"] = "shadow"
+    assert begin(request=arguments)["kind"] == "inference"
+
+
 def test_disabled_or_changed_mode_cannot_publish_candidates(run):
     s3, ecs, settings, begin, stage = run
     request = begin()

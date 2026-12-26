@@ -136,6 +136,14 @@ and cutover variables before attributing publication to AWS. The automatic
 a successful serving deployment and updates an installed runtime. Initial
 installation is explicit.
 
+### NFL roster releases
+
+Check [ADR-0031](../docs/adr/0031-versioned-nfl-rosters.md) for the S3 layout,
+permissions, rollout and replay steps. `FF_ROSTER_MODE` defaults to `off`.
+Deploy the serving flag separately from the publisher. Compare the forecast's
+`roster_release_id` with the published release for that run. A later roster-only
+refresh can legitimately move `/api/rosters` ahead of the forecast.
+
 ## 2026 season tracker
 
 [Season accuracy](../.github/workflows/season-accuracy.yml) builds all three
