@@ -1,15 +1,89 @@
 # Tests, training and experiment entrypoints
 
-Read only the sections relevant to the task. [AGENTS.md](../AGENTS.md) supplies the shared entrypoint; current code/config and linked decisions supply operational state. Dated measurements describe their recorded regime, not a promise about today.
-
 ## Running code
 
-**Parallel-first rule: before ANY compute-bearing run — tests, trains, tunes, benchmarks, A/Bs, seed sweeps, smokes — search the repo for the existing most-parallelized/optimized entrypoint; never hand-roll a sequential loop or bespoke one-off script.** The paths below all autodetect platform parallelism (`detect_platform()` / `resolve_jobs` / xdist): the benchmark's multi-position fan-out, `ab_harness`/`ablation_runner`'s position×variant×seed grid, `tune_nn`'s stacked-seed N=24 CUDA default, `tune_lgbm`'s all-physical-cores default, the Batch Spot fleet (`launch_ab` / `launch_tune` / `ab-batch.yml`) for GPU-fleet fan-outs, and sharded xdist `pytest` (`scripts/pytest-fair.sh` for fair-share CPU alongside other workloads). Grep for an existing harness before writing a new runner (the `ab_harness`↔`ablation_runner` duplication → #1048 unification is the cautionary tale); a sequential one-off that pegs one core with the GPU idle is the documented failure mode (2026-06-08 role-inheritance A/B). Same rule for smokes: prefer `CONFIG_TINY`/unit-marker subsets and a 1-seed/1-position cell before any fan-out.
+Before any compute-bearing run, including smokes and seed sweeps, find the
+existing harness that best uses the available hardware. A sequential loop
+can leave a GPU idle and overwrite served artifacts, as in the 2026-06-08
+role-inheritance A/B. Reuse the shared runners (#1048). Start with a focused
+unit subset or a single position and seed before expanding the grid.
+`CONFIG_TINY` is a test fixture. Use `POSITION_CONFIG` for production evidence.
 
 Commands live in [SETUP.md](../SETUP.md). Shortcuts:
 - `python -m src.benchmarking.benchmark [POS ...]` — benchmark & refresh artifacts (writes a `{run_id}.json` file under `benchmark_history/`); **autodetects parallel multi-position fan-out on a many-core CUDA box** (delegates to `parallel_train`), sequential elsewhere — `-j N` / `--sequential` override.
-- `python -m src.{pos}.run_pipeline` — single position, full local run.
-- **A/Bs / ablations:** the shared parallel harness ([src/tuning/ab_harness.py](../src/tuning/ab_harness.py); copy the [src/tuning/ab_example.py](../src/tuning/ab_example.py) template; design [todo/ab_harness_priority.md](../todo/ab_harness_priority.md)) — parallel position×variant×seed grid gated on `detect_platform()`, artifact-isolated, mean±std. See the [A/B validation guidance](validation.md). Don't hand-roll sequential one-off scripts. **GPU-fleet A/Bs** (no local GPU, or metric-path changes that want the production graphed FP32+TF32 path): `python -m src.tuning.launch_ab --spec <spec>` or the `ab-batch.yml` dispatch workflow — for an unmerged branch, dispatch `batch-image.yml` on that branch first (ADR-0020).
-- **NN hyperparameter tuning (Optuna):** `python -m src.tuning.tune_nn <POS ...>` tunes the attention NN (sizing + static backbone + scheduler); **stacked-seed by default on CUDA** (N=24, the "single-seed MAE is noise" fix). **`--scope history`** instead tunes the attention **game-history branch in isolation (v2)**: it searches ONLY `attn_max_seq_len` (sequence length) + a per-game token-bundle *subset* of `attn_history_stats` (bundle map + windowed-column stop-rule guard in [src/tuning/attn_history_space.py](../src/tuning/attn_history_space.py)) and **freezes the entire production recipe** (attention sizing, lr, batch, scheduler, AND the static backbone) at `POSITION_CONFIG`. Why isolate: v1 co-tuned lr+sizing, lr dominated the objective and swamped the small (~2-3%) history effects (the LR confound, GH #1239) — holding the large nuisances constant is the only way to measure the small ones. Lands in the separate `history_v2` study namespace (v1 studies preserved in S3), QB/RB/WR/TE only. Batch fleet: `python -m src.tuning.launch_tune --scope history <POS ...>` — scope rides `FF_TUNE_SCOPE` through the fixed `--mode=tune` ENTRYPOINT (same channel as `FF_TUNE_STACKED_SEEDS`). Winner must be eager-rebaselined before shipping (stacked ≠ eager seed-by-seed).
-- `pytest -m unit` — fast subset, runs in seconds. `pytest` for the full suite (requires `data/splits/*.parquet`).
-- `ruff check . && ruff format --check .` — lint/format gate used by CI.
+  The [parallel runner](../src/benchmarking/parallel_train.py) checks for
+  CUDA and at least 12 detected CPUs when choosing its default.
+  Use `--no-sync` for a [local-only benchmark](operations.md#dashboard-history).
+- `python -m src.rb.run_pipeline` runs one full position. Substitute the
+  lowercase position package as needed.
+- `pytest -m unit tests/test_agent_context.py` is an example targeted check.
+  `pytest -m unit` runs all unit tests. The full `pytest` suite needs
+  `data/splits/*.parquet`. Pytest uses xdist by default.
+  [pytest-fair.sh](../scripts/pytest-fair.sh) shares CPU across concurrent
+  runs where systemd user scopes are available.
+- `ruff check .` and `ruff format --check .` match CI.
+
+## A/Bs and ablations
+
+Copy [ab_example.py](../src/tuning/ab_example.py) to define a spec. Inspect
+the plan without training using
+`python -m src.tuning.ab_harness --spec src.tuning.ab_example --list`.
+The [harness](../src/tuning/ab_harness.py) isolates artifacts, schedules
+positions, variants and seeds, and reports mean and standard deviation.
+Keep both sides in the same execution regime. See the
+[design](../todo/ab_harness_priority.md) and [validation rules](validation.md#ab-harness).
+
+For an authorized GPU fleet run, use `python -m src.tuning.launch_ab --spec <spec>`
+or [ab-batch.yml](../.github/workflows/ab-batch.yml). Add `--dry-run` to
+the launcher to inspect the plan without AWS calls. For an unmerged branch,
+build [batch-image.yml](../.github/workflows/batch-image.yml) there first and
+verify the image matches the intended commit. The Batch launcher defaults
+to unstacked training. Local CUDA A/Bs can default to stacking when the spec
+supports it. Check the [GPU rules](stop-rules.md#gpu-execution) and
+[Batch validation](validation.md#gpu-and-batch-validation) before comparing.
+
+## Optuna tuning
+
+Both tuners optimize validation PPR fantasy-point RMSE. They still fit raw
+stat targets. Keep studies separate by objective and execution regime.
+
+- `python -m src.tuning.tune_lgbm RB` averages across folds and seeds
+  (42, 43, 44 by default). [LightGBM tuning](../src/tuning/tune_lgbm.py)
+  defaults to `min(os.cpu_count() or 1, 16)` parallel trials. The local
+  core pool leases threads per fit. Use `--n-jobs` to override trial count.
+- `python -m src.tuning.tune_nn RB` tunes attention sizing, static backbone
+  and scheduler. Supported CUDA positions default to 24 stacked seeds.
+  Rebaseline winners with the unstacked production trainer before shipping.
+  Stacked and production runs cannot be compared seed by seed.
+- `python -m src.tuning.tune_nn RB --scope history` varies only
+  `attn_max_seq_len` and [per-game token bundles](../src/tuning/attn_history_space.py)
+  from `attn_history_stats` for QB/RB/WR/TE. Keep learning rate, attention
+  sizing, batch, scheduler and static backbone fixed at `POSITION_CONFIG`.
+  Joint tuning previously masked the smaller history effects (#1239).
+  [Study storage](../src/tuning/tune_nn_storage.py) uses separate roots
+  `history_v3_fp_rmse_ppr_v1` and `scheduler_v3_fp_rmse_ppr_v1` for history
+  and full scope. Preserve prior studies.
+- Preview Batch tuning without submitting a job with
+  `python -m src.tuning.launch_tune --positions RB --scope history --dry-run`.
+  Omit `--dry-run` only for an authorized launch.
+  [launch_tune](../src/tuning/launch_tune.py) forwards `FF_TUNE_SCOPE` and
+  `FF_TUNE_STACKED_SEEDS` through the fixed `--mode=tune` entrypoint.
+
+## Exact result reuse
+
+[ADR-0030](../docs/adr/0030-exact-experiment-result-reuse.md) covers reuse
+in the A/B harness and participating analysis commands. A matching full fit
+can supply raw predictions and fitted artifacts. Scoring, metrics and cohorts
+are recomputed. The result records the original run and separates lookup
+time from fit time. Artifact-based analysis matches the pinned model contents
+and inference inputs separately.
+
+- To measure fresh training, use `--fresh` on supporting CLIs, including
+  `ab_harness` and `launch_ab`, or set `FF_FRESH=1` in the executing process.
+  Production training, full training benchmarks and fits with callbacks run
+  fresh by default. Stacked A/Bs can reuse the complete non-attention
+  baseline while fitting attention again.
+- The [result store](../src/training/result_store.py) defaults to
+  `.cache/results` (`FF_RESULT_CACHE_DIR`). Batch defaults to `S3_BUCKET`.
+  Elsewhere S3 requires `FF_RESULT_CACHE_BUCKET`. An empty override disables
+  remote reuse. Only use trusted storage for serialized model/Python objects.

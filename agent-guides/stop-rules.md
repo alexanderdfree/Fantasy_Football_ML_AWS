@@ -30,9 +30,10 @@ retained in linked records and apply to their recorded regime.
   not a measured production win. Re-screen in the current production regime
   when those features land; the historical FP16 evidence is not today's FP32
   regime. Judge tail effects on RMSE and the eager pipeline, not MAE alone.
-  Forward `condq` on both the training config and
-  `registry._{flat,nested}_attn_kwargs_static` serving paths: its `cond_proj`
-  layer changes checkpoint shape. Full per-position results, accepted tradeoffs
+  The `cond_proj` layer changes checkpoint shape. Check the training config,
+  recorded [bundle](../src/prediction/bundle.py) constructor arguments and
+  legacy [registry](../src/shared/registry.py) paths
+  (`_flat_attn_kwargs_static` and `_nested_attn_kwargs_static`) together. Full per-position results, accepted tradeoffs
   and rejection evidence are in [ADR-0004](../docs/adr/0004-attention-over-game-history.md#changelog)
   and [the experiment record](../todo/fixed-archive/tested-attention-architecture-default-off-extensions-prs-109-121-6-rejected-f1bf1cff.md).
 
@@ -92,4 +93,11 @@ retained in linked records and apply to their recorded regime.
 
 - **Shared-venv CI optimization** — reverted in #110 / #111 (2026-04-23). Artifact download (~25s/shard) is slower than the warm `uv` install (~10s). Wall-clock is the metric, not compute.
 - **Module-level pre-warm under gunicorn `--preload`** — reverted in #148 / #149 (2026-04-27). The bind happens *after* preload import; a slow pre-warm causes ALB TCP-refused → unhealthy. Use a `post_fork` hook or a background thread instead.
-- **Building the upcoming-week artifact inside the serving container** — shipped in #1069, reverted to a CI build in #1076 (2026-06-08). A 2-worker serving task OOMs (worker SIGKILL) running `load_raw_data` + `build_features` + inference and attempts a runtime PBP download (which SSL-failed in-container); raising the task to 4 vCPU/8 GB did **not** fix it — it's an architectural mismatch, not sizing. Build the artifact in a scheduled CI job ([.github/workflows/refresh-upcoming-week.yml](../.github/workflows/refresh-upcoming-week.yml)) and have serving only **download** it from S3 (`sync_artifact_from_s3`). General rule: heavy `load_raw_data`/`build_features`/inference work doesn't belong in the serving container — build artifacts in CI, serve them. See [docs/adr/0018-live-upcoming-week-predictions-espn.md](../docs/adr/0018-live-upcoming-week-predictions-espn.md).
+- **Keep upcoming-week inference out of the serving container.** The original
+  in-container build (#1069) was replaced in #1076 on 2026-06-08. Two-worker
+  tasks hit worker OOM and a failed runtime PBP download even after a size
+  increase to 4 vCPU / 8 GB. Run the [offline builder](../src/prediction/upcoming.py)
+  via the [refresh workflow](../.github/workflows/refresh-upcoming-week.yml)
+  or the configured [maintenance workflow](../infra/maintenance/README.md).
+  The [serving reader](../src/artifacts/upcoming.py) downloads and reads the
+  artifact. See [ADR-0018](../docs/adr/0018-live-upcoming-week-predictions-espn.md).
