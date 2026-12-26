@@ -182,7 +182,68 @@ undocumented and carries no assumed publication or availability guarantee. See
 [Sleeper API terms](https://docs.sleeper.com/) and the
 [recovery record](../../todo/fixed-archive/live-sleeper-snap-fallback-2026-10.md).
 
+## Practice context experiment (default off)
+
+The practice adapter retains normalized injury descriptions, source, collection
+time, source report time when supplied, and per-player coverage alongside its
+compatible numeric status map. `src/features/practice_context.py` owns the shared
+historical/live transform: rest-only, illness, unknown information, and multi-hot
+lower-body, upper-body/back, head, and other reasons. A mixed injury/rest report
+is never rest-only. Missing coverage is unknown. Historical unlisted players use
+the existing nflverse team-week coverage inference, not a claim that a dated
+daily report exists. These are current-game static inputs, never history tokens.
+
+All production allowlists, including K/DST, exclude the candidates.
+`src.tuning.ab_practice_context` explicitly enables the two treatment sets in
+both flat and attention-static inputs; all three arms join the same pinned raw
+injury release for cohort labels. Its eager four-position, three-seed screen is
+**retrospective**. Weekly final reports (including the inspected 2025/2026 feeds
+without source timestamps) cannot establish Wednesday/Thursday availability.
+Both MAE and RMSE must improve without worsening important-player cohorts;
+missing pregame references and sparse cohorts remain explicit and inconclusive.
+
+After publishing a forecast, the existing offline refresh builder archives the
+paired report observations, exact published forecast, input identity, and slate
+kickoffs under `models/predictions_cache/practice_archive/season=Y/week=WW/`.
+Local records use the equivalent path under the prediction-cache directory.
+Content-addressed files and conditional S3 creation preserve earlier revisions.
+Unchanged-input refreshes also archive their new observation with the reused
+forecast's original generation time. Archive failures fail the builder visibly
+without removing an already published forecast. The serving container performs
+no archival or feature building. No new scheduler or automatic model promotion
+is introduced.
+
+The forecast artifact's additive `evaluation_context` metadata freezes returning
+status and protected cohort membership before kickoff, retaining these labels
+on unchanged-input refreshes only when the cached artifact's input signature
+matches the new observations. Starter membership requires a current pregame
+depth rank. A carried rank can inform a prediction but cannot select starters.
+Elite membership uses mean component-matched
+points across the full previous regular season, before this week's bye/Out
+filter; weekly-reference membership uses the existing versioned pregame
+reference artifact. Missing historical components or references produce unknown
+membership. Injury reason coverage is distinct from participation coverage.
+
+`src.analysis.practice_cutoffs` selects the latest eligible archived forecast
+48 or 24 hours before **each game's** kickoff and compares two supplied archive
+directories on identical player-weeks and projected scoring components. Each
+eligible team forecast replaces its predecessor in full, so a withdrawn player
+cannot survive from a stale version. Its
+actuals parquet must contain observed raw target components, not just full
+fantasy totals; unavailable actuals/forecasts are counted. Collection time and
+forecast availability are hard cutoffs even when a source claims an earlier
+report time. Missing timestamps are never backfilled from later snapshots.
+Hourly polls are observations, not additional practices; dated daily trajectories
+and a probability-of-playing model remain outside this experiment. Prospective
+accuracy acceptance still requires candidate shadow forecasts and protected
+cohort review; the evaluator includes injured/rest/illness/unknown/healthy,
+returning, and protected-cohort MAE/RMSE/bias comparisons, with missing or
+disagreeing protected membership explicitly unavailable. The collector/evaluator
+alone establishes no live improvement.
+
 ## Changelog
+
+- **2026-12-25** — Freeze pregame depth-chart labels, verify cached forecast identity and honor withdrawals in practice cutoff comparisons. (PR #1634.)
 
 - **2026-12-25** — Scope `build_upcoming_week_frame` history checks strictly to `week < target_week` so early-window same-week games do not block mid-week refreshes before nightly box scores publish; add official NFL.com 90-minute gameday inactives (`src/data/official_inactives.py`) with `INA` role-inheritance parity and `:47` gameday refresh ticks; repair Atlanta (`event-detail-info--container`) and Indianapolis (`nfl-c-custom-promo__body`) roof HTML parsers; add `espn_id`-bound crosswalk name aliases, explicit `rosters_weekly` `espn_id` corroboration for ESPN DOB typos, and `verify_report_identity` for unprojected practice-report identities; auto-close stale `[refresh-splits]` alert issues on green recovery. (PR pending.)
 - **2026-12-26** — Retire the unused standalone K/DST weather lookup. All six
@@ -194,6 +255,8 @@ undocumented and carries no assumed publication or availability guarantee. See
 - **2026-10-19** — Add verified Sleeper actual-snap recovery for missing live-season history cells, preserving native observations, cohorts, archived inputs and residual source warnings. (PR #1655.)
 
 - **2026-10-18** — Add verified official roster exclusions, dated club published-absence practice evidence, and game-specific official roof announcements. Preserve independent game status, inactive projection exclusions, source-failure disclosure and retrospective/prospective evidence boundaries. (PR #1653; follow-up to PR #1649.)
+
+- **2026-09-24** — Preserve practice reasons and timestamped observations, add a default-off three-arm screen and immutable live cutoff evidence. Candidate accuracy and production promotion remain gated.
 
 - **2026-09-18** — The shared `src/dst/data.py::build_data` now drops REG fixtures with NaN `home_score`/`away_score` by default (`include_unplayed=False`), so training/backtest frames can no longer fabricate team-week rows from the published fixture list (points_allowed=21 / yards_allowed=350 / zero counts). The live `build_defense_frame` opts back in with `include_unplayed=True` because it NaNs the target week's scores by design and needs that fixture context. (#1520; audit-1499 Tier B, PR #1602.)
 - **2026-09-10** — Mitigate refresh downtime with hourly off-peak scheduling, eligibility-aware concurrency, bounded transfer retries, validated atomic downloads, previous-version cold-start recovery and one-minute conditional S3 / visible-browser polling. Preserve stale warnings and the off-container build/data compatibility boundary. (PR #1572.)

@@ -37,6 +37,7 @@ from src.artifacts import snapshot_runtime
 from src.artifacts import snapshot_state as app_pkg
 from src.artifacts import upcoming as artifact
 from src.artifacts import upcoming_transfer as upcoming_artifact
+from src.artifacts.practice_archive import archive_refresh, build_cohort_context
 from src.config import CACHE_DIR, SEASONS
 from src.contracts import upcoming_status
 from src.contracts.serialization import (
@@ -75,6 +76,7 @@ from src.data.preprocessing import preprocess
 from src.data.release import live_source_cache
 from src.data.source_result import content_identity
 from src.features.engineer import _OUT_SET_TEAM_NORMALIZATION, build_features
+from src.features.practice_context import attach_observation_features
 from src.features.roster_availability import weekly_roster_status
 from src.prediction import historical as core
 from src.prediction import upcoming_special_teams
@@ -392,6 +394,7 @@ def build_upcoming_week_frame(
     contract_features: pd.DataFrame | None = None,
     schedules: pd.DataFrame | None = None,
     inactive_rows: pd.DataFrame | None = None,
+    practice_observations: list[dict] | None = None,
 ):
     """Featurize the upcoming (season, week) via the real offline pipeline.
 
@@ -455,6 +458,7 @@ def build_upcoming_week_frame(
     sl = _fill_current_week_context(
         sl, history, depth_chart_ranks, game_status_map, practice_status_map, contract_features
     )
+    sl = attach_observation_features(sl, practice_observations or [])
     # Season-to-date context is REG-only already: preprocess() filters history to
     # REG and _build_skeleton stamps REG on the synthetic rows.
     ctx = featurized[featurized["_is_upcoming"].eq(False)]
@@ -1079,10 +1083,12 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         source_digest=content_identity(source_references),
     )
     with _state_lock:
-        if not force and sig == _last_signature:
-            cached = artifact.read_cached_artifact()
-            if cached is not None:
-                return cached
+        cached = artifact.read_cached_artifact() if not force and sig == _last_signature else None
+    # A failed upload or a different writer can replace the on-disk artifact
+    # without advancing this process's last successful publication signature.
+    if cached and cached.get("available") and cached.get("input_signature") == sig:
+        _archive_practice_refresh(practice_report, cached, slate)
+        return cached
 
     featurized = build_upcoming_week_frame(
         season,
@@ -1094,6 +1100,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         depth_chart_ranks=depth_chart_ranks,
         game_status_map=game_status_map,
         practice_status_map=practice_status_map,
+        practice_observations=practice_report.observations,
         contract_features=contract_features,
         schedules=schedule_context,
         inactive_rows=inactives_report.rows,
@@ -1114,6 +1121,11 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     # Expert columns for the homepage (best-effort; nulls when a feed is down).
     _apply_upcoming_experts(results, raw_nflcom, raw_rotowire, raw_espn)
     payload = _build_artifact(season, week, results, source_status=special.source_status)
+    # Retained with cached forecasts too, so a later poll cannot rebuild these
+    # labels from outcomes unavailable at the forecast's original cutoff.
+    payload["evaluation_context"] = build_cohort_context(
+        featurized, season, week, live_depth=depth_chart_ranks
+    )
     payload["sources"] = {
         "roster": {
             "provider": "ESPN",
@@ -1153,8 +1165,20 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     payload["input_signature"] = sig
     payload["data_quality"] = upcoming_status.data_quality(payload["sources"])
     _publish_artifact(payload, sig)
+    _archive_practice_refresh(practice_report, payload, slate)
     print(f"[upcoming_week] refreshed {season} W{week}: {len(results)} players")
     return payload
+
+
+def _archive_practice_refresh(report, payload, slate) -> None:
+    archive_refresh(
+        report,
+        payload,
+        slate,
+        directory=snapshot_runtime._PREDICTIONS_CACHE_DIR,
+        bucket=os.environ.get(artifact._ENV_BUCKET, "").strip(),
+        prefix=os.environ.get(artifact._ENV_PREFIX, "models"),
+    )
 
 
 def _publish_artifact(payload: dict, sig: str) -> None:

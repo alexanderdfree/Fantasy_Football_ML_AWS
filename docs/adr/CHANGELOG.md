@@ -4,6 +4,8 @@
 
 - 2026-12-25 · Isolate the file-based dashboard preview and portable HTML export from Flask · (PR #1677) · → ADR-0023
 
+- 2026-12-25 · Freeze live starter membership and preserve practice forecast withdrawals at each cutoff · (PR #1634) · → ADR-0018
+
 - 2026-12-25 · Fix mid-week upcoming-week history cutoff (`week < target_week`), add official NFL.com 90-minute gameday inactives with `INA` vacancy parity and `:47` gameday crons, repair ATL/IND roof HTML parsers, resolve Week 16 roster/practice identity gaps, and auto-close `refresh-splits` alert issues on recovery · (PR pending) · → ADR-0018
 
 - 2026-12-25 · Restrict the date-of-birth exception to verified exclusions and disclose missing gameday lists by kickoff window · (follow-up to #1670) · → ADR-0018
@@ -31,6 +33,8 @@
 - 2026-09-25 · Comparison verdicts grade the served model (ADR-0003 head selection) against the best expert with the best-of-four gap as context; season-leader and expert-reference cohorts carry no verdict; the backtest information set is disclosed on the tab and Timeline · (PR #1641) · → ADR-0024
 
 - 2026-09-25 · Fairness re-audit — all-zero provider rows count as missing; NFL.com offense, a stale RotoWire copy, is no longer graded; forecast-free depth-chart and prior-season headline cohorts; a secondary RotoWire reference (ESPN for K, v4); paired bootstrap intervals with a both-metrics winner rule; Timeline graded on RotoWire+ESPN with edge intervals; 2025 labelled a development-season backtest; cache schema 12 · (PR #1595) · → ADR-0024
+
+- 2026-09-24 · Preserve practice-report context, add default-off feature experiments and immutable 48/24-hour forecast evidence · (PR #1634) · → ADR-0018
 
 - 2026-09-23 · Enforce DST synthetic-export cache compatibility before loading and preserve observed zero opponent counts · (PR #1599) · → ADR-0029
 

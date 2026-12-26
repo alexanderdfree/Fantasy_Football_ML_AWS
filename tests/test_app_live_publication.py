@@ -55,6 +55,8 @@ def builder_boundary(monkeypatch, tmp_path):
     live._write_artifact(good)
     uploads = Mock(return_value=True)
     monkeypatch.setattr(live, "upload_artifact_to_s3", uploads)
+    archive = Mock()
+    monkeypatch.setattr(live, "archive_refresh", archive)
     monkeypatch.setattr(espn_live, "next_unplayed_week", lambda *args: (2026, 1))
     slate = pd.DataFrame(
         {
@@ -95,6 +97,7 @@ def builder_boundary(monkeypatch, tmp_path):
     return SimpleNamespace(
         good=good,
         uploads=uploads,
+        archive=archive,
         build=build,
         roster=roster,
         schedule=schedule,
@@ -344,7 +347,11 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     active_roster = Mock(return_value=builder_boundary.roster)
     monkeypatch.setattr(espn_live, "fetch_active_rosters", active_roster)
     monkeypatch.setattr(espn_live, "fetch_depth_chart_ranks", lambda *args, **kwargs: {})
-    practice = Mock(return_value=SimpleNamespace(values={}, metadata={"unknown_players": 0}))
+    practice = Mock(
+        return_value=live.practice_reports.PracticeReport(
+            values={}, metadata={"unknown_players": 0, "fetched_at": "2026-09-09T12:00:00Z"}
+        )
+    )
     monkeypatch.setattr(
         live.practice_reports,
         "fetch_practice_report",
@@ -358,6 +365,8 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
         seen["injuries"] = kwargs["injuries_df"].copy()
         seen["statuses"] = deepcopy(kwargs["game_status_map"])
         frame = roster.copy()
+        frame["season"] = season
+        frame["week"] = week
         frame.attrs["live_history_sources"] = {"completed_games": 0, "coverage": {}}
         return frame
 
@@ -373,6 +382,8 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     pd.testing.assert_frame_equal(
         practice.call_args.kwargs["schedule_rows"], builder_boundary.schedule
     )
+    builder_boundary.archive.assert_called_once()
+    assert builder_boundary.archive.call_args.args[1] == result
     assert "00-out" not in set(seen["roster"]["player_id"])
     assert "00-out" not in set(seen["inference_roster"]["player_id"])
     assert seen["injuries"].set_index("gsis_id").loc["00-out", "report_status"] == "Out"
@@ -397,6 +408,18 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     assert live._last_signature == result["input_signature"]
     builder_boundary.uploads.assert_called_once_with()
     request.assert_called_once()
+
+    # Unchanged inputs may reuse an identical published forecast. A subsequent
+    # failed upload can leave a *different* forecast on disk with the same
+    # in-memory last-successful signature. It must never enter the archive.
+    assert live.refresh_upcoming_week_cache() == result
+    builder_boundary.uploads.assert_called_once_with()
+    assert builder_boundary.archive.call_count == 2
+    live._write_artifact({**result, "input_signature": "unpublished"})
+    rebuilt = live.refresh_upcoming_week_cache()
+    assert rebuilt["input_signature"] == result["input_signature"]
+    assert builder_boundary.uploads.call_count == 2
+    assert builder_boundary.archive.call_args.args[1] == rebuilt
 
 
 def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritance(
@@ -457,7 +480,9 @@ def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritanc
     monkeypatch.setattr(
         live.practice_reports,
         "fetch_practice_report",
-        lambda *args, **kwargs: SimpleNamespace(values={}, metadata={"unknown_players": 0}),
+        lambda *args, **kwargs: live.practice_reports.PracticeReport(
+            values={}, metadata={"unknown_players": 0, "fetched_at": "2026-09-09T12:00:00Z"}
+        ),
     )
     seen = {}
     _stub_forecast_dependencies(monkeypatch, seen)
@@ -469,6 +494,8 @@ def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritanc
             season, week, roster, kwargs["rosters_df"], inactive_rows=kwargs["inactive_rows"]
         )
         frame = roster.copy()
+        frame["season"] = season
+        frame["week"] = week
         frame.attrs["live_history_sources"] = {"completed_games": 0, "coverage": {}}
         return frame
 
@@ -477,6 +504,7 @@ def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritanc
     result = live.refresh_upcoming_week_cache(force=True)
     assert "00-ina" not in set(seen["roster"]["player_id"])
     assert "00-ina" not in {row["player_id"] for row in result["scoring"]["ppr"]}
+    assert "00-ina" not in {row["player_id"] for row in result["evaluation_context"]["players"]}
     avail = seen["availability"].set_index("player_id")
     assert avail.loc["00-ina", "status"] == "INA"
     assert avail.loc["00-rb", "status"] == "ACT"
