@@ -17,11 +17,53 @@ def test_count_probe_refuses_cpu(monkeypatch):
 
 
 @pytest.mark.unit
+def test_count_probe_verifies_both_replays_on_native_cuda():
+    import torch
+
+    from src.analysis.verify_count_likelihoods import verify_count_likelihoods
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("Requires native CUDA sm_80 or newer")
+    report = verify_count_likelihoods()
+    assert report["passed_cases"] == 6
+    assert report["graph_replays"] == 12
+
+
+@pytest.mark.unit
 def test_count_oracle_has_closed_form_geometric_and_poisson_controls():
     from src.analysis.verify_count_likelihoods import _reference
 
     assert _reference(1, 1.0, 0.0) == pytest.approx((-math.log(2), -0.5, 2 * math.log(2) - 1.5))
     assert _reference(1, 1.0) == pytest.approx((-math.log(math.expm1(1)), -1 / math.expm1(1), 0.0))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("family", ["nb", "poisson"])
+def test_vmap_checks_member_specific_values_and_gradients(family):
+    import torch
+
+    from src.analysis.verify_count_likelihoods import _reference, _vmap_count_gradients
+    from src.shared.training import ztnb2_log_prob, ztp_log_prob
+
+    def log_probability(m, a, y):
+        return ztnb2_log_prob(y, m, a) if family == "nb" else ztp_log_prob(y, m) + a * 0
+
+    mu = torch.tensor([2e-6, 0.2, 20.0])
+    log_alpha = torch.tensor([-5.0, 0.0, 1.0])
+    counts = [1, 2, 30]
+    gradients, values = _vmap_count_gradients(log_probability, mu, log_alpha, torch.tensor(counts))
+    expected = torch.tensor(
+        [
+            _reference(k, m, a if family == "nb" else None)
+            for k, m, a in zip(counts, mu.tolist(), log_alpha.tolist(), strict=True)
+        ]
+    )
+    torch.testing.assert_close(
+        torch.stack((values, *gradients), dim=-1),
+        torch.stack((expected, expected.flip(0))),
+        rtol=1e-5,
+        atol=2e-6,
+    )
 
 
 @pytest.mark.unit

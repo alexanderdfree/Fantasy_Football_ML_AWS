@@ -67,6 +67,23 @@ def _capture_count_gradients(log_probability, mu, log_alpha):
     return graph, stream, inputs, captured, gradients
 
 
+def _vmap_count_gradients(log_probability, mu, log_alpha, y):
+    """Return each member's actual log probabilities as well as its gradients."""
+    import torch
+
+    def summed(m, a, counts):
+        values = log_probability(m, a, counts)
+        return values.sum(), values
+
+    def paired(tensor):
+        value = tensor.detach()
+        return torch.stack((value, value.flip(0)))
+
+    return torch.vmap(torch.func.grad(summed, argnums=(0, 1), has_aux=True))(
+        paired(mu), paired(log_alpha), paired(y)
+    )
+
+
 def verify_count_likelihoods(seed=42):
     """Require real sm80+ CUDA; exercise eager, vmap and two graph replays."""
     import torch
@@ -128,19 +145,25 @@ def verify_count_likelihoods(seed=42):
                 gradients = torch.autograd.grad(value.sum(), (mu, log_alpha))
                 value = value.detach()
                 check(value, gradients)
-                vmapped = torch.vmap(
-                    torch.func.grad(lambda m, a: log_probability(m, a).sum(), argnums=(0, 1))
-                )(mu.detach().repeat(2, 1), log_alpha.detach().repeat(2, 1))
-                for member in range(2):
-                    check(value, tuple(gradient[member] for gradient in vmapped))
-                graph, stream, _capture_inputs, captured, captured_gradients = (
+                vmapped, values = _vmap_count_gradients(log_probability, mu, log_alpha, y)
+                references = (expected, expected.flip(0))
+                for member, reference in enumerate(references):
+                    check(
+                        values[member], tuple(gradient[member] for gradient in vmapped), reference
+                    )
+                graph, stream, capture_inputs, captured, captured_gradients = (
                     _capture_count_gradients(log_probability, mu, log_alpha)
                 )
-                for _ in range(2):
-                    with torch.cuda.stream(stream):
+                for replay, reference in enumerate(references):
+                    with torch.cuda.stream(stream), torch.no_grad():
+                        if replay:
+                            # Change all static buffer contents without changing their
+                            # addresses. Replaying stale values must fail the oracle.
+                            for tensor in (*capture_inputs, y):
+                                tensor.copy_(tensor.flip(0))
                         graph.replay()
                     torch.cuda.synchronize(device)
-                    check(captured.detach(), captured_gradients)
+                    check(captured.detach(), captured_gradients, reference)
                 cases += 1
     return {
         "cuda_available": 1.0,
