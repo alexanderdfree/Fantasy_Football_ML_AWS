@@ -13,6 +13,10 @@ under `train-candidates/v1/` for the same dataset and execution settings.
 Hints expire from consideration after 30 minutes. They grant no publication
 rights. Each candidate must cover all requested positions, share the seed,
 split mode and rollback epochs, and descend from the exact first-parent history.
+The guard reads both plans' pinned job definitions. It compares inherited
+settings such as AMP and optimizer graphs after applying launcher overrides.
+Different resources, secret references, a missing revision or an unreadable
+definition leave the original submission path in place.
 
 The older workflow waits up to ten minutes for the newer plan's own success
 marker, model receipts, stable automatic promotions and verified serving
@@ -72,8 +76,10 @@ the cost of repeated preparation, including CPU serialization on misses.
 K and DST retain their native input path.
 
 **GPU packing.** This is an isolated benchmark. Use one dedicated native
-Linux L4 or A10G host with NVIDIA MPS and a materialized release. Inspect
-the plan before running the smoke or full grid. Use fresh output directories.
+Linux L4 or A10G host with NVIDIA MPS and a materialized release. Preflight
+checks the device name, raw release marker, split seal and each input's size
+and checksum. Inspect the plan before running the smoke or full grid. Use
+fresh output directories.
 
 ```sh
 python -m src.analysis.benchmark_gpu_packing --dry-run
@@ -85,7 +91,8 @@ The grid compares 1, 2, 3 and 6 simultaneous processes over three seeds.
 Inspect MPS membership, actual capture, per-head differences, memory,
 GPU-seconds and the slowest pack. A single host simulates parallel hosts
 by running groups in succession. The [production scheduling gate](../../todo/proposed-adr-warm-mps-packed-training.md)
-still requires native results and a real turnaround comparison. Production
+still requires a real turnaround comparison. The December A10G trial had
+one graph fallback despite matching predictions. Production
 uses the existing independent jobs. Keep eager training, precision and seed
 selection unchanged during comparisons.
 

@@ -70,8 +70,9 @@ Activation requires all of the following on each GPU family:
 - Three successful paired cold starts, each on a distinct host.
 - A successful job for each measured position on the expected AMI and GPU,
   with matching position, source revision and data release in the receipt.
-- Identical reported model and cohort metrics within small floating-point
-  tolerance, with finite MAE/RMSE and all six positions represented.
+- Matching model and cohort metrics within small floating-point tolerance,
+  with finite, nonnegative MAE and RMSE on every raw target and the total
+  for each model. All six positions must be represented.
 - At least 60 seconds of median paired image-pull savings. For the first RB
   job on each cold host, the median paired savings must also be nonnegative
   for each of total turnaround, Batch execution and the training pipeline.
@@ -113,7 +114,10 @@ wildcard blocks activation.
 It preserves purchase mode, minimum/maximum capacity, instance types and network
 settings. If the active template uses `$Latest`, the controller creates a separate
 template to preserve the prior selection until the update.
-Running jobs are never deliberately terminated by activation; the Batch update
+After saving the receipt the controller rechecks fleet identity, capacity,
+the selected launch template and idleness immediately before submitting an
+update. This cannot reserve the fleet against a concurrent submission.
+Running jobs are never deliberately terminated by activation. The Batch update
 policy allows existing work to finish. See [infrastructure updates](https://docs.aws.amazon.com/batch/latest/userguide/infrastructure-updates.html).
 
 If a rollout leaves Batch `INVALID`, use `rollback` with the original

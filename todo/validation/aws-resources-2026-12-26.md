@@ -21,7 +21,11 @@ measured images, even where branch history changed. The later tests include
 the shared training, deployment and snapshot changes in #1682 (`ec139c39`).
 The integrated CPU and CUDA images were built from `278bd6eb` in Actions
 run `51906273135`. The source-specific dispatch did not register production
-jobs or move image aliases.
+jobs or move image aliases. Later commits integrate the season tracker in
+#1684, tighten the validation and supersession checks, and add the workflow
+and requirements files needed to verify the producer inside the image.
+Training, input construction, feature and model code are unchanged from
+the integrated GPU comparison.
 
 The producer replay verified and reused the 153-file release `6d0f7493…`.
 It rebuilt derived data from captured sources on 4 vCPU / 16 GiB Fargate
@@ -47,7 +51,9 @@ A separate live play-by-play check made 14 provider calls for 39 projections
 across 14 seasons. Every projection matched the captured reference. The
 temporary cache occupied 9,843,758 bytes. The six-position S3 publication
 fixture also ran on the integrated code. A verified covering successor
-allowed a skip. Corrupting its snapshot restored the normal submit decision.
+allowed a skip. A further test resolved two pairs of real, pinned Batch
+definitions. Changing the inherited AMP dtype on a local copy of the newer
+definition or corrupting the test snapshot restored the normal submit decision.
 
 ## Model comparisons
 
@@ -57,6 +63,25 @@ scoring, selected checkpoints, ranking and subgroup results. Compare
 `weekly_depth_starters` and `elite_top24` as headline cohorts. The comparison
 makes no accuracy winner claim. Summed times across parallel workers are
 work measurements, not elapsed fleet time.
+
+**Integrated comparison** — On release `51dff820…`, all 18 same-host
+L4 pairs (`ec139c39` vs `278bd6eb`) used independent eager fits with
+FP32/TF32 and no result reuse. The baseline was a nonpublishing control
+on the same input bytes. All prepared frames, 480,000 raw predictions and
+95,532 fantasy totals per arm matched exactly, as did selection records,
+error metrics, rankings and cohort results. Each arm recorded 142,910
+CUDA graph replays. This measures equivalence on the 2025 development
+season, with 7,961 test rows per seed. It provides no prospective verdict.
+
+| Summed seconds per seed, mean ± sample SD | Main | PR | Reduction |
+|---|---:|---:|---:|
+| Input preparation | 80.900 ± 0.265 | 7.433 ± 0.058 | 90.8% |
+| Full training cells | 239.219 ± 0.983 | 159.289 ± 0.477 | 33.4% |
+
+The cell timer includes reports and model archiving. It excludes fleet
+startup, image pulls and uploads. Median preparation fell from 28.5 to
+2.1 seconds for RB and from 27.4 to 1.9 for WR. K and DST remained at
+0.3 seconds. The raw record includes paired counts and per-seed times.
 
 On the original release comparison (`649ae2f5` vs `c3baec3d`), the nine
 RB/WR/TE prepared frames with float64 differences matched after conversion
@@ -84,6 +109,15 @@ Cross-family neural results differed in the other 12 comparisons.
 | Prepared handoff | Three hits, WR miss and successful fallback. CPU-first WR replay hit. GPU preparation 8.2 → 5.3 s | Fan-out increased from 39.223 to 49.473 s. Leave opt-in |
 | Compact merge | 4 vCPU / 7,500 MiB → 2 vCPU / 3,584 MiB. Six hosts → four. Peak 0.313 GiB | Identical staged inputs, merge-only spans 13.174 vs 13.176 s |
 
+On `278bd6eb` all 18 additional Spot jobs succeeded on the first attempt.
+The four eligible NN branches reused prepared frames. All six compact merges
+passed model loading and prediction checks. All 18 comparisons against prior
+results on the same GPU family matched. TE had no earlier A10G control.
+The RB smoke took 213 seconds. The other five positions took 455 seconds
+after the CPU fleet scaled down during GPU startup. Their merges waited
+139–184 seconds after the parents finished and ran for only 3.8–4.3 seconds.
+Smaller tasks do not remove that provisioning delay.
+
 On the integrated CPU image a separate negative control deliberately supplied
 the wrong source SHA and no task role. Preflight rejected both attempts before
 training. The early observer timeout retained the last observed status. Both
@@ -110,7 +144,10 @@ Times are medians over seeds, measured by running packs sequentially on one
 host. VRAM peaks are sampled device-wide. L4 passed the capture comparison.
 On A10G the RB attention optimizer fell back to eager execution at width
 three, seed 44, after CUDA invalidated a stream capture. The strict check
-rejected that sweep. Lower summed GPU time cannot establish faster Batch
+rejected that sweep. A separate same-host repeat of RB, QB and K with seed
+44 captured successfully. It reproduced the scores and did not establish
+the cause of the intermittent fallback. The original failure stands.
+Lower summed GPU time cannot establish faster Batch
 turnaround. Provisioning, hydration, retries, merge and publication are outside
 this measurement. The production scheduler is unchanged.
 
@@ -138,6 +175,17 @@ accelerated initialization and is excluded from the gate. The unsupported
 control was removed. The [controller](../../infra/batch/WARM_AMI.md) must
 reject these results for activation.
 
+## Maintenance
+
+The ARM64 maintenance image from `278bd6eb` staged a historical snapshot
+on a 4 vCPU / 16 GiB Fargate Spot task. It fetched each of the six approved
+model bundles once, verified 153 input files and produced one four-file
+generation with 7,961 rows and 23,742,815 bytes. Staging took 21.6 s and
+23.33 CPU-s. Peak cgroup memory was 2.119 GiB. The builder fetched auxiliary
+expert data. Subsequent offline hydration made zero network attempts and
+verified the snapshot, its ETag and all 84 model, scoring and position
+combinations. The approval records and serving pointer were unchanged.
+
 ## Serving
 
 The first ARM64 Fargate Spot sweep exercised all four task sizes. Follow-up
@@ -163,3 +211,17 @@ For 1 vCPU / 2 GiB the uncached post-reload p95 was 447 / 929 ms. New
 workers still pay the first serialization per generation. Placements varied
 and the cached round added two tasks to the driver. Keep production capacity
 unchanged until service-level latency and deployment headroom are checked.
+
+After integrating #1684, the offline Docker diagnostic exercised all four
+sizes against the same two generations. A further threaded regression
+reproduced a readiness response with different body and header generations.
+Readiness now checks worker health and reports the request's captured
+generation when available.
+
+## Resource lifecycle
+
+The trials used isolated, versioned experiment objects and temporary task
+and job definitions. Keep immutable release manifests, plan-owned receipts,
+models and image digests for provenance. The warm candidate and backing
+snapshot were removed after the failed gate. No production service update,
+promotion, scheduler change or repository-variable change was requested.
