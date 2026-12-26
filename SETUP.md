@@ -334,6 +334,29 @@ before any models have loaded. Prepare each remaining model directory for full c
 production image uses `FF_ALLOW_RUNTIME_INFERENCE=0` and requires a verified
 snapshot generation built outside the server. See [ADR-0027](docs/adr/0027-versioned-prediction-and-execution-contracts.md).
 
+## 2026 season tracker
+
+Use the project Python environment with read access to the versioned production
+feed. Set `AWS_DEFAULT_REGION` and `FF_MODEL_S3_BUCKET` to its region and bucket.
+The model prefix defaults to `models`. To build and inspect the report locally
+from the repository root, run
+
+```bash
+python -m src.analysis.season_accuracy
+FF_MODEL_S3_BUCKET="" FF_ALLOW_RUNTIME_INFERENCE=0 python -m src.serving.app
+```
+
+Open [the tracker](http://127.0.0.1:5050/#season-accuracy). The first command
+reads version metadata and downloads one copy of each selected forecast from
+S3. It obtains completed games and observed stats from nflverse. It writes only
+`data/serving_cache/season_accuracy_2026.json` by default. Use `--audit PATH` for
+an optional local Parquet of the player-level joins, including S3 version IDs.
+Keep both files outside Git. Clearing the bucket for the second command selects
+the local report. Other pages may require their own historical snapshot.
+
+See the [refresh and recovery notes](agent-guides/operations.md#2026-season-tracker)
+before using the separate publication option.
+
 ## Frontend build (dashboard UI)
 
 To explore the dashboard with synthetic data, open `src/serving/templates/index.html`

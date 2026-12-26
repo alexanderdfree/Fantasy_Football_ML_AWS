@@ -182,6 +182,37 @@ undocumented and carries no assumed publication or availability guarantee. See
 [Sleeper API terms](https://docs.sleeper.com/) and the
 [recovery record](../../todo/fixed-archive/live-sleeper-snap-fallback-2026-10.md).
 
+## Published forecast tracker
+
+The [2026 season tracker](../../src/analysis/season_accuracy.py) measures
+what the production feed published across model releases. The current
+model never reconstructs old forecasts. This differs from both the 2025
+development backtest and a prospective study of one frozen model.
+
+- For each completed regular-season game, use the latest retained version of
+  the exact production key strictly before its scheduled kickoff. Convert
+  the NFL schedule's Eastern times to UTC. Require generation before kickoff
+  too, and honor an earlier kickoff recorded on the slate. S3 publication
+  proves availability to the poller. A particular browser may have refreshed
+  later. Multiple writes in one second, a deletion, a missing kickoff or
+  a missing matchup leave a gap. Never search older rosters for a dropped
+  player. The game details show the UTC times and a forecast digest.
+- Match season, week, team, opponent, home/away side, position and player
+  identifier (team for D/ST). Use the values stored in each scoring format.
+  All four model columns share one complete sample. An unmatched projection
+  stays in the coverage denominator. A verified zero stays in both counts.
+  Missing game stats stay pending. Season MAE, RMSE and signed bias pool
+  individual errors, so a short week has proportionally less weight.
+- [Actual scores](../../src/analysis/season_actuals.py) use the same raw
+  targets as the model totals. D/ST includes scoreboard points allowed.
+  The public board lacks the raw component forecasts needed to apply the
+  [expert comparison contract](0024-fair-comparison-and-evaluation-cohorts.md)
+  across all six positions. The tracker excludes provider comparisons and
+  winner claims. It reports coverage for the published rows only.
+- Flask serves one precomputed report at `/api/season_accuracy?scoring=ppr`.
+  The [refresh workflow](../../.github/workflows/season-accuracy.yml) processes
+  late stats independently of training, deployment and the live slate.
+
 ## Changelog
 
 - **2026-12-26** — Each [forecast job](../../src/prediction/upcoming.py)
@@ -197,6 +228,9 @@ undocumented and carries no assumed publication or availability guarantee. See
 - **2026-12-26** — Retire the unused standalone K/DST weather lookup. All six
   positions share the verified schedule. A single validated ESPN injury report
   supplies both vacancies and game status.
+
+- **2026-12-26** — Add the 2026 regular-season tracker using original production
+  publications, scheduled kickoff cutoffs and matched observed results (#1684).
 
 - **2026-12-25** — Require corroborated dates of birth for active fallback identities and verify both directions of a weekly ID link for inactive exceptions. Report missing gameday lists by kickoff window. Follow-up to #1670.
 

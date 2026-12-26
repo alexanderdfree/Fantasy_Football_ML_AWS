@@ -133,6 +133,28 @@ and cutover variables before attributing publication to AWS. The automatic
 a successful serving deployment and updates an installed runtime. Initial
 installation is explicit.
 
+## 2026 season tracker
+
+[Season accuracy](../.github/workflows/season-accuracy.yml) builds all three
+scoring formats on relevant main pushes, manual runs on main, and daily at
+12:43 UTC during the season through January 2027. Late results and scoring
+corrections enter on the next successful refresh. The job needs the same
+bucket secret, region and AWS credentials as the upcoming-week publisher.
+It lists versions and reads specific versions of
+`models/predictions_cache/upcoming_week.json`. Only `--publish` writes to S3,
+and only to `models/predictions_cache/season_accuracy_2026.json`.
+The build uses CI runner time, version listing and read requests, transfer
+and one aggregate object per publication. Retain the original versions.
+
+The [reader](../src/serving/season_accuracy.py) refreshes on request after
+60 seconds. Check `as_of` and `refresh_failed` on `/api/season_accuracy`.
+The historical dashboard generation header identifies a different artifact.
+On a failed update, compare the [local audit](../SETUP.md#2026-season-tracker)
+with the previous publication. A changed forecast digest, fewer matched rows
+in a graded game or a stale concurrent write blocks replacement. Verify the
+version history and source coverage before retrying. Preserve any previous
+good report while investigating.
+
 ## Dashboard history
 
 - **Project → Training runs** needs benchmark JSON mirrored to S3.

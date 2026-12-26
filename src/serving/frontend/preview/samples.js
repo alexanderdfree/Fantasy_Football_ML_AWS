@@ -39,7 +39,7 @@
         const misses = rows.map((row) => row[model + "_pred"] - row.actual);
         const mse = average(misses.map((x) => x ** 2));
         return { mae: average(misses.map(Math.abs)), rmse: Math.sqrt(mse), n: misses.length,
-            bias: average(misses), r2: 1 - mse / variance };
+            bias: average(misses), r2: variance ? 1 - mse / variance : null };
     }
     function modelMetrics(rows) {
         return keyed(Object.values(labels), (_, i) => ({
@@ -63,6 +63,32 @@
         architecture: { name: "Architecture", html: "<h1>Architecture</h1><p>Each position predicts individual NFL stats. Scoring rules turn them into fantasy points.</p>" },
         "expert-comparison": { name: "Expert comparisons", html: "<h1>Expert comparisons</h1><p>Compare the same players, weeks and scoring components across forecast sources.</p>" },
     };
+
+    // Use the same four illustrative weeks as Past results. These are fictional
+    // matchups and times, so there is no production artifact identifier.
+    function seasonTracker(scoring) {
+        const rows = past[scoring];
+        const stats = (group) => keyed(["ALL", ...positions], (position) => {
+            const selected = position === "ALL" ? group : group.filter((row) => row.position === position);
+            return { n: selected.length, projected: selected.length, models: keyed(models, (model) => {
+                const { mae, rmse, bias } = measure(selected, model);
+                return { mae, rmse, bias };
+            }) };
+        });
+        return {
+            schema_version: 1, season: 2026, scoring, as_of: "2026-10-06T12:00:00Z", summary: stats(rows),
+            weeks: weeks.map((week, i) => {
+                const date = new Date(Date.UTC(2026, 8, 13 + i * 7)).toISOString().slice(0, 10);
+                const group = rows.filter((row) => row.week === week);
+                return { week, by_position: stats(group), games: [{
+                    game_id: `sample-${week}`, away_team: "West", home_team: "East",
+                    kickoff: `${date}T17:00:00Z`, generated_at: `${date}T16:25:00Z`, published_at: `${date}T16:30:00Z`,
+                    completed: true, status: "graded", n: group.length, projected: group.length,
+                    revision: "sample", sha256: null,
+                }] };
+            }),
+        };
+    }
 
     function timeline(group) {
         const selected = group === "k" ? ["K"] : group === "dst" ? ["DST"] : positions.slice(0, 4);
@@ -120,6 +146,7 @@
         const { pathname, searchParams } = new URL(url, "http://localhost");
         let body = reports[pathname];
         if (pathname === "/api/metrics") body = modelMetrics(past[searchParams.get("scoring") || "ppr"]);
+        if (pathname === "/api/season_accuracy") body = seasonTracker(searchParams.get("scoring") || "ppr");
         if (pathname === "/api/timeline") body = timeline(searchParams.get("group"));
         if (pathname.startsWith("/api/player/")) {
             const rows = past[searchParams.get("scoring") || "ppr"];

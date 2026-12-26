@@ -27,7 +27,7 @@ from src.contracts.serialization import (
     _validate_scoring,
 )
 from src.contracts.target_units import TARGET_UNITS
-from src.serving import benchmark_history, timeline
+from src.serving import benchmark_history, season_accuracy, timeline
 from src.serving.state import core
 from src.serving.wiki import WIKI_DOCS, _render_wiki_doc
 from src.shared.registry import ALL_POSITIONS, position_config
@@ -312,6 +312,19 @@ def api_weekly_accuracy():
             "scoring": scoring,
         }
     )
+
+
+@app.route("/api/season_accuracy")
+def api_season_accuracy():
+    """Grade the published 2026 feed offline; serve only the resulting report."""
+    scoring = _validate_scoring(request.args.get("scoring", "ppr"))
+    cache = current_app.extensions.setdefault("season_accuracy", season_accuracy.ReportCache())
+    report = cache.get(scoring)
+    if report is None:
+        return jsonify({"error": "Season tracker is temporarily unavailable"}), 503
+    response = jsonify(report)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.route("/api/timeline")

@@ -16,7 +16,7 @@ pages by task.
 | Section | What you can do |
 |---|---|
 | Players | Compare upcoming projections and look up past results by player and week. |
-| Accuracy | Inspect full scores in **Model accuracy**. Compare shared stats in **Models vs experts** and **Weekly accuracy**. |
+| Accuracy | Follow published pregame forecasts in **2026 season tracker**. Inspect historical scores in **Model accuracy** or compare shared stats in **Models vs experts** and **Weekly accuracy**. |
 | Models | Use the [model guide](src/serving/frontend/src/views/ModelGuide.jsx) to interpret the four forecast columns and inspect their architecture. |
 | Project | Browse training runs, release notes and the project wiki. |
 
@@ -97,6 +97,13 @@ See [benchmark options](SETUP.md#run-benchmarks) for walk-forward evaluation
 and [test instructions](SETUP.md#run-tests) for the full suite.
 
 ## Evaluation
+
+The **2026 season tracker** (`#season-accuracy`) grades the last production
+feed update before each scheduled kickoff. Choose a position and scoring
+format, then expand a week to inspect individual publication times and
+coverage. A game can have results for only some projected players. Scores
+use the player-weeks shared by all four models, including genuine zeroes.
+See the [selection and grading rules](docs/adr/0018-live-upcoming-week-predictions-espn.md#published-forecast-tracker).
 
 The [default split](src/config.py) uses 2012 for historical context, trains
 on 2013–2023, validates on 2024 and tests on 2025. The project also used 2025
