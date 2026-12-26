@@ -16,7 +16,7 @@ zero rows. The complete built frame (7,326 rows), native and prepared splits
 (5,726 train / 544 validation / 544 test), and all 38 ordered feature columns
 match exactly between revisions. Feature/target arrays are byte-equal.
 
-[The verifier](../../src/analysis/verify_kdst_inert.py) uses the native data
+[The verifier](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/analysis/verify_kdst_inert.py) uses the native data
 provider and unscaled preparation, including deterministic pandas fills. It
 blocks estimator/scaler/trainer fitting and optimizer steps, disables the
 feature cache, and stubs only display-only team-logo retrieval identically.

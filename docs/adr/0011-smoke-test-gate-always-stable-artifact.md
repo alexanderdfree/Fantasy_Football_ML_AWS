@@ -76,9 +76,11 @@ Mutable historical input selection requires the independent, explicit
 `FF_DATA_RELEASE=legacy` override. Serving snapshot construction verifies the
 selected plan or run's output keys. See [training build plans](../training-build-plans.md)
 for prerequisites and retention boundaries. Artifact transport lives in
-`src/artifacts` with `src/shared` aliases for compatibility.
+`src/artifacts`. Callers import the owning modules directly.
 
 ## Changelog
+
+- 2026-12-26 · Unify approved-only fallback for unbound consumers. Identified downloads replace complete verified generations and require matching receipts.
 
 - **2026-09-10** — Isolated v3 storage from queued legacy writers/GC; added baked source identity, registered ancestry, pre-training intents, canonical first-success receipts and exact legacy-run collection. Dedicated rollback epochs survive GC and retries. Legacy dry-run migration is read-only, and first protected refresh replaces installed legacy bytes.
 

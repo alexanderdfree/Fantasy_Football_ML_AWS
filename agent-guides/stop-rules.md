@@ -21,7 +21,7 @@ retained in linked records and apply to their recorded regime.
   proposed them in four of five tasks to narrow the gap to LightGBM. The
   static input contract rules them out.
 - **Use current role information as static context.** The 2026-06-07
-  [RB experiment](../src/tuning/ab_history_token.py) added an expanding
+  [RB experiment](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/tuning/ab_history_token.py) added an expanding
   `snap_pct_raw` mean to history. Raw snaps, carry share, carries and
   production already captured past spot starts. Across three seeds the
   ascension cohort was 0.32 points worse (about 3σ) than the static-only
@@ -87,8 +87,7 @@ retained in linked records and apply to their recorded regime.
   table path. `rb_gate` needs per-head MAE/gate AUC unavailable through the
   stacked harness's `pred_attn_nn_total` (D/E were reverted `hurdle_poisson`).
   `batch_lr` measures throughput the fixed-epoch FP32/vmap regime cannot assess.
-  `backbone_norm` forces LN, `ridge_pca` is not an NN ablation, and
-  `min_games`/`injury_features` change data: all remain eager. The full rationale
+  The Ridge PCA and data ablations (`min_games`, `injury_features`) stay eager. The full rationale
   is retained with [Lever C](../todo/gpu_launch_bound_levers.md#stacked-seed-evidence).
 - **In-process base-NN/attention-NN overlap (`FF_NN_OVERLAP`) is rejected.**
   Concurrent CUDA-graph capture conflicts across streams; graphs-off overlap

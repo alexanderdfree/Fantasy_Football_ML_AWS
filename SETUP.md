@@ -114,8 +114,8 @@ Use `--device cuda` on the position pipeline to require CUDA.
 
 For a single position on a 16-physical-core Windows machine, LightGBM can
 use more than its [default one thread](src/shared/models.py) independently of
-OpenBLAS. Choose a value based on physical cores. The Ridge and ElasticNet
-searches already parallelize over candidate alphas.
+OpenBLAS. Choose a value based on physical cores. The Ridge search already
+parallelizes over candidate alphas.
 
 ```powershell
 $env:LGBM_N_JOBS = "16"

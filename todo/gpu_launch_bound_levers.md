@@ -556,7 +556,7 @@ the measured result closed the proposal.
 
 **Prototype (2026-06-07) — runs the benchmark gate, no production change:** a standalone,
 no-retrain measurement harness for the single-process round-robin is built —
-[src/analysis/streams_6pos_prototype.py](../src/analysis/streams_6pos_prototype.py). It
+[src/analysis/streams_6pos_prototype.py](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/analysis/streams_6pos_prototype.py). It
 reuses the *real* per-position construction (it runs `_train_attention_holdout` with
 `MultiHeadTrainer.train` monkeypatched to **capture** the fully-built trainer + GPU-resident
 loaders instead of training them — so only the ~30-line per-step body is copied, not the
@@ -624,7 +624,7 @@ Graph compatibility, parity and a speedup on the current regime remain subject
 to the process/MPS benchmark gate.
 
 Standalone benchmark harness (does NOT touch the production pipeline ⇒ no
-retrain): [src/analysis/overlap_base_attn_prototype.py](../src/analysis/overlap_base_attn_prototype.py).
+retrain): [src/analysis/overlap_base_attn_prototype.py](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/analysis/overlap_base_attn_prototype.py).
 Run on a CUDA box with `data/splits`:
 `python -m src.analysis.overlap_base_attn_prototype --position QB --seed 42` — it
 reports solo-vs-concurrent per-model train time, the contention factor, the

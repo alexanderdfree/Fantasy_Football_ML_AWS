@@ -96,7 +96,7 @@ Identity sources are part of the release rather than a per-run network lookup.
 - [Data release producer/consumer](../../src/data/release.py)
 - [Rollout gate](../../src/scripts/wait_data_release.py)
 - [Source identities](../../src/data/identity.py)
-- [Live builder overlay](../../src/serving/live_build.py)
+- [Live builder overlay](../../src/data/live_build.py)
 - [Training-data audit incident](../../todo/fixed-archive/training-data-audit-remediation-2026-09.md)
 
 ## Changelog

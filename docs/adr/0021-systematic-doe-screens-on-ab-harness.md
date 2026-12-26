@@ -36,13 +36,11 @@ they inherit the validated stacked path and sentinel rather than re-implementing
 either.
 
 - **[src/tuning/ab_knob_doe.py](../../src/tuning/ab_knob_doe.py)** — the #720
-  `doe` knob screen re-homed onto `ab_harness`. Same `ATTN_KNOBS` / `doe_overrides`
-  / `plackett_burman_design` / `estimate_doe_effects`; each PB row is a variant
-  that applies the knob overrides. It runs the **full pipeline** (it does NOT
-  disable the non-attention models): the stacked Phase-A run (`run_group_stacked`,
-  attention OFF) must reach the pipeline's normal `test_df` return, and disabling
-  LightGBM/base-NN/ElasticNet drops it into an early-return path that omits
-  `test_df` and `KeyError`s every cell (the #1172 stacked-path bug). The knobs are
+  knob screen runs on `ab_harness`. Each Plackett–Burman row applies one
+  combination of `ATTN_KNOBS`. Use `python -m src.tuning.ab_knob_doe --positions RB`
+  and add `--no-stacked-seeds` for eager execution. The summary reports
+  high-minus-low effects only for complete runs with matching Ridge controls.
+  The full pipeline retains Phase A predictions for Phase B. The knobs are
   attention-only, so Ridge/LightGBM stay byte-identical across arms ⇒
   `expect_ridge_identical=True`. Only the execution backend changes (eager →
   stacked) — this is the "wire the speedup into the knob experiments" deliverable.
@@ -101,3 +99,5 @@ stacking is **not** re-implemented: it is already available via the stacked
 
 - 2026-06-15 · Proposed: knob DoE + feature-family screens as stacked `ab_harness` specs reusing the #720 PB engine; awaiting off-box GPU validation.
 - 2026-06-15 · #1172 stacked-path fixes folded in: `ab_knob_doe` runs the full pipeline (disabling the non-attn models dropped Phase-A's `test_df` → KeyError on every cell); `ab_feature_screen` sources family→columns from `_FAMILY_COLS`/`PositionConfig.include_features` and asserts `expect_ridge_identical=False` (the absent runtime `cfg["include_features"]` silently no-opped the drop → null ΔRidge=0). Unit fixtures now assert against the real built CONFIG. Status stays Proposed — stacked re-validation of the fixes deferred (no GPU spend).
+
+- 2026-12-26 · Move attention knob effects and control checks into the shared A/B summary. Keep Optuna fANOVA as the independent attribution command.

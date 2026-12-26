@@ -60,7 +60,7 @@ feature list alone does **not** guarantee the feature reaches either branch.
    `attn_history_stats`. Keep each game strictly earlier than the forecast.
    Never add rolling or expanding aggregates. A teammate vacancy this week
    belongs in static context. Past spot starts are already visible through
-   usage and production. The [RB token experiment](../src/tuning/ab_history_token.py)
+   usage and production. The [RB token experiment](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/tuning/ab_history_token.py)
    and [rejection record](stop-rules.md#modeling-and-features) explain the
    three-seed ascension result. Check K's nested `attn_kick_stats` and
    `attn_max_games`, and DST's separate opponent-offense stream

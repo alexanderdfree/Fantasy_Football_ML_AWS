@@ -697,7 +697,8 @@ def test_reconstruct_kicks_from_pbp_stale_cache_regenerates(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="2022"):
         k_data.reconstruct_kicker_kicks_from_pbp([2022], cache_dir=str(tmp_path))
     assert called["n"] == 1
-    assert "Stale kick cache" in capsys.readouterr().out
+    warning = capsys.readouterr().out
+    assert str(cache_path) in warning and "play_id" in warning
 
 
 @pytest.mark.unit

@@ -180,3 +180,5 @@ tests: [tests/tuning/test_ab_batch.py](../../tests/tuning/test_ab_batch.py),
   inert on the FP32 default (non-inert only on the opt-in FP16 path).
   Neither `launch_ab` nor `ab_batch` sets `FF_AMP_DTYPE`, so fleet A/Bs run
   the FP32+TF32 default. Docs-only (#1446/#1447).
+
+- 2026-12-26 · Submit one position grid through the shared Batch launcher and dispatch eager and stacked units through the same A/B runner.
