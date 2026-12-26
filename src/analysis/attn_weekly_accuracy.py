@@ -5,17 +5,12 @@ seeds), pulls the per-row ``result["test_df"]`` (which carries the actual
 ``fantasy_points`` plus every model's ``pred_*_total`` column), and slices the
 errors three ways:
 
-  1. Week-by-week    — per-model MAE & signed bias for each test-season week.
-  2. Subgroups       — actual-score tier, week-phase (early/mid/late), and
-                       position, judged by *bias* (the project lesson: on
-                       skewed FP targets, "is the model worse on X" is a bias
-                       question, not an MAE one) plus bias-corrected MAE.
-  3. ATTN head-to-head — where the Attention NN wins / loses vs its best peer
-                       (Ridge / NN / LightGBM), per slice.
+  1. Week-by-week RMSE and signed bias for each test-season week.
+  2. Signed bias by actual-score tier, plus RMSE and MAE by season phase.
+  3. Attention NN error relative to the lowest-RMSE peer in each slice.
 
-Multi-seed by default (42,123): a single-seed NN overall-MAE is noise, so ATTN
-slice metrics are reported as mean +/- std across seeds and a slice "win" is
-only flagged when its direction is consistent across seeds.
+Reports average per-seed metrics (default seeds 42 and 123). Rankings and
+differences are descriptive. This report does not compute paired intervals.
 
 Usage:
     python -m src.analysis.attn_weekly_accuracy
@@ -145,7 +140,7 @@ def _models_in(df: pd.DataFrame, models: dict[str, str] | None = None) -> dict[s
 
 
 def _metric_by(
-    df: pd.DataFrame, by, metric: str, models: dict[str, str] | None = None
+    df: pd.DataFrame, by, metric: str = "rmse", models: dict[str, str] | None = None
 ) -> pd.DataFrame:
     """Per-seed per-model `metric` grouped by `by`, then mean+/-std over seeds.
 
@@ -182,16 +177,15 @@ def _pivot(agg: pd.DataFrame, index, value="mean") -> pd.DataFrame:
     return agg.pivot_table(index=index, columns="model", values=value, observed=True)
 
 
-def _attn_vs_best_peer(agg_mae: pd.DataFrame, index) -> pd.DataFrame:
-    """For each slice: ATTN MAE, best-peer MAE, delta (ATTN - best peer)."""
-    wide = _pivot(agg_mae, index, "mean")
+def _attn_vs_best_peer(agg: pd.DataFrame, index) -> pd.DataFrame:
+    """Compare ATTN's point estimate to the lowest peer error in each slice."""
+    wide = _pivot(agg, index, "mean")
     peers = [p for p in PEERS if p in wide.columns]
     out = pd.DataFrame(index=wide.index)
-    out["attn_mae"] = wide.get(ATTN)
+    out["attn_error"] = wide.get(ATTN)
     out["best_peer"] = wide[peers].idxmin(axis=1)
-    out["best_peer_mae"] = wide[peers].min(axis=1)
-    out["attn_minus_peer"] = out["attn_mae"] - out["best_peer_mae"]
-    out["attn_wins"] = out["attn_minus_peer"] < 0
+    out["peer_error"] = wide[peers].min(axis=1)
+    out["attn_minus_peer"] = out["attn_error"] - out["peer_error"]
     return out
 
 
@@ -203,34 +197,57 @@ def _fmt(x, nd=3):
 # Report sections
 # --------------------------------------------------------------------------- #
 def _section_overall(df, out):
-    out.append("## Overall (test season, pooled across seeds)\n")
-    agg = _metric_by(df, ["position"], "mae")
+    out.append("## Overall test-season RMSE and MAE\n")
     seeds = sorted(df["seed"].unique())
     out.append(f"Seeds: {seeds}.  Rows/seed: {len(df) // max(len(seeds), 1)}.\n")
-    for pos in list(df["position"].unique()) + ["ALL"]:
-        sub = df if pos == "ALL" else df[df["position"] == pos]
-        a = _metric_by(sub, [], "mae") if pos == "ALL" else agg[agg["position"] == pos]
-        if pos == "ALL":
-            a = a.assign(position="ALL")
-        wide = a.pivot_table(index="position", columns="model", values="mean")
-        line = "  ".join(f"{m}={_fmt(wide[m].iloc[0])}" for m in MODELS if m in wide.columns)
-        out.append(f"- **{pos}**: {line}")
+    out.append("Each value is the mean of the per-seed scores. Gaps are descriptive.\n")
+    order = list(_models_in(df))
+    out.append("| position | metric | " + " | ".join(order) + " |")
+    out.append("|---|---|" + "---|" * len(order))
+    for metric in ("rmse", "mae"):
+        by_pos = _metric_by(df, ["position"], metric)
+        overall = _metric_by(df, [], metric).assign(position="ALL")
+        wide = _pivot(pd.concat([by_pos, overall]), "position")
+        for pos in [*df["position"].unique(), "ALL"]:
+            cells = " | ".join(_fmt(wide.loc[pos, m]) for m in order)
+            out.append(f"| {pos} | {metric.upper()} | {cells} |")
     out.append("")
 
 
-def _section_weekly(df, out, figdir):
-    out.append("## Week-by-week MAE (ATTN vs best peer)\n")
-    agg = _metric_by(df, ["week"], "mae")
-    cmp = _attn_vs_best_peer(agg, "week")
-    out.append("| week | ATTN MAE | best peer | peer MAE | ATTN-peer | ATTN wins |")
-    out.append("|---|---|---|---|---|---|")
-    for wk, r in cmp.iterrows():
+def _peer_table(df, by, out):
+    """Use the same RMSE-selected peer for both error columns."""
+    agg = _metric_by(df, by)
+    available = set(agg["model"])
+    if ATTN not in available or available.isdisjoint(PEERS):
+        out.append("_No comparison available for Attention NN and a peer._\n")
+        return agg
+    cmp = _attn_vs_best_peer(agg, by)
+    mae = _pivot(_metric_by(df, by, "mae"), by)
+    headers = [
+        *by,
+        "ATTN RMSE",
+        "lowest-RMSE peer",
+        "peer RMSE",
+        "ATTN − peer RMSE",
+        "ATTN MAE",
+        "peer MAE",
+    ]
+    out.append("| " + " | ".join(headers) + " |")
+    out.append("|" + "---|" * len(headers))
+    for key, r in cmp.iterrows():
+        label = " | ".join(map(str, key)) if isinstance(key, tuple) else str(key)
         out.append(
-            f"| {wk} | {_fmt(r.attn_mae)} | {r.best_peer} | {_fmt(r.best_peer_mae)} "
-            f"| {_fmt(r.attn_minus_peer)} | {'YES' if r.attn_wins else 'no'} |"
+            f"| {label} | {_fmt(r.attn_error)} | {r.best_peer} | {_fmt(r.peer_error)} "
+            f"| {_fmt(r.attn_minus_peer)} | {_fmt(mae.loc[key, ATTN])} "
+            f"| {_fmt(mae.loc[key, r.best_peer])} |"
         )
-    wins = int(cmp["attn_wins"].sum())
-    out.append(f"\nATTN beats its best peer in **{wins}/{len(cmp)}** test weeks.\n")
+    out.append("")
+    return agg
+
+
+def _section_weekly(df, out, figdir):
+    out.append("## Week-by-week RMSE and MAE\n")
+    agg = _peer_table(df, ["week"], out)
 
     # Per-week signed bias (over/under prediction drift through the season).
     bias = _metric_by(df, ["week"], "bias")
@@ -276,34 +293,16 @@ def _section_week_phase(df, out):
     out.append("## Subgroup: season phase\n")
     df = df.copy()
     df["phase"] = np.where(df["week"] <= 4, EARLY, np.where(df["week"] <= 13, MID, LATE))
-    agg = _metric_by(df, ["position", "phase"], "mae")
-    cmp = _attn_vs_best_peer(agg, ["position", "phase"])
-    out.append("| position | phase | ATTN MAE | best peer | peer MAE | ATTN-peer |")
-    out.append("|---|---|---|---|---|---|")
-    for (pos, ph), r in cmp.iterrows():
-        out.append(
-            f"| {pos} | {ph} | {_fmt(r.attn_mae)} | {r.best_peer} "
-            f"| {_fmt(r.best_peer_mae)} | {_fmt(r.attn_minus_peer)} |"
-        )
-    out.append("")
+    _peer_table(df, ["position", "phase"], out)
 
 
 def _section_attn_position(df, out):
     out.append("## ATTN head-to-head by position\n")
-    agg = _metric_by(df, ["position"], "mae")
-    cmp = _attn_vs_best_peer(agg, "position")
-    out.append("| position | ATTN MAE | best peer | peer MAE | ATTN-peer | ATTN wins |")
-    out.append("|---|---|---|---|---|---|")
-    for pos, r in cmp.iterrows():
-        out.append(
-            f"| {pos} | {_fmt(r.attn_mae)} | {r.best_peer} | {_fmt(r.best_peer_mae)} "
-            f"| {_fmt(r.attn_minus_peer)} | {'YES' if r.attn_wins else 'no'} |"
-        )
-    out.append("")
+    _peer_table(df, ["position"], out)
 
 
 def _plot_weekly(
-    agg_mae, agg_bias, figdir, out, *, models=None, fname="attn_weekly_accuracy.png", title=""
+    agg_rmse, agg_bias, figdir, out, *, models=None, fname="attn_weekly_accuracy.png", title=""
 ):
     import matplotlib
 
@@ -313,7 +312,7 @@ def _plot_weekly(
     models = models or MODELS
     Path(figdir).mkdir(parents=True, exist_ok=True)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
-    mwide = _pivot(agg_mae, "week", "mean")
+    mwide = _pivot(agg_rmse, "week", "mean")
     bwide = _pivot(agg_bias, "week", "mean")
     for m in models:
         if m in mwide.columns:
@@ -325,9 +324,9 @@ def _plot_weekly(
             ax2.plot(bwide.index, bwide[m], marker="o", ms=3, lw=lw, ls=ls, label=m)
     weeks = [int(w) for w in mwide.index]
     suffix = f" — {title}" if title else ""
-    ax1.set_title(f"Week-by-week MAE{suffix}")
+    ax1.set_title(f"Week-by-week RMSE{suffix}")
     ax1.set_xlabel("week")
-    ax1.set_ylabel("MAE (fantasy pts)")
+    ax1.set_ylabel("RMSE (fantasy pts)")
     ax1.set_xticks(weeks)
     ax1.legend()
     ax2.axhline(0, color="k", lw=0.6)
@@ -352,37 +351,40 @@ def _section_experts_weekly(df, out, figdir):
         return
     sub = df[df.position.isin(OFFENSE)].copy()
     columns = [ACTUAL, *MODELS_AND_EXPERTS.values()]
-    sub = sub.loc[np.isfinite(sub[columns]).all(axis=1)]
+    sub = sub.loc[np.isfinite(sub.reindex(columns=columns)).all(axis=1)]
     if sub.empty:
         out.append("_No player-weeks with all model, ESPN and RotoWire forecasts._\n")
         return
     out.append(
         f"Matched rows per seed on shared scoring components: {len(sub) // sub['seed'].nunique()}.\n"
     )
-    agg = _metric_by(sub, ["week"], "mae", MODELS_AND_EXPERTS)
-    bias = _metric_by(sub, ["week"], "bias", MODELS_AND_EXPERTS)
-    mwide = _pivot(agg, "week", "mean")
-    order = [m for m in MODELS_AND_EXPERTS if m in mwide.columns]
-    out.append("### Per-week MAE\n")
-    out.append("| week | " + " | ".join(order) + " | best |")
-    out.append("|---|" + "---|" * (len(order) + 1))
-    for wk in mwide.index:
-        cells = " | ".join(_fmt(mwide.loc[wk, m]) for m in order)
-        best = min(order, key=lambda m: mwide.loc[wk, m])
-        out.append(f"| {wk} | {cells} | {best} |")
-    # Season-long matched-subset MAE per source.
-    overall = _metric_by(sub, [], "mae", MODELS_AND_EXPERTS).set_index("model")["mean"]
-    out.append("\n### Season-long MAE on the matched subset (lower = better)\n")
-    ranked = overall.sort_values()
-    out.append("| rank | source | MAE |")
+    weekly = {
+        metric: _metric_by(sub, ["week"], metric, MODELS_AND_EXPERTS) for metric in ("rmse", "mae")
+    }
+    for metric, scores in weekly.items():
+        mwide = _pivot(scores, "week")
+        out.append(f"### Per-week {metric.upper()}\n")
+        out.append("| week | " + " | ".join(MODELS_AND_EXPERTS) + " |")
+        out.append("|---|" + "---|" * len(MODELS_AND_EXPERTS))
+        for wk in mwide.index:
+            cells = " | ".join(_fmt(mwide.loc[wk, m]) for m in MODELS_AND_EXPERTS)
+            out.append(f"| {wk} | {cells} |")
+        out.append("")
+    # Compute full-season metrics from the matched player-weeks within each seed.
+    rmse = _metric_by(sub, [], models=MODELS_AND_EXPERTS).set_index("model")["mean"]
+    mae = _metric_by(sub, [], "mae", MODELS_AND_EXPERTS).set_index("model")["mean"]
+    out.append("### Season-long errors on matched rows, sorted by RMSE\n")
+    out.append("These are point estimates without paired confidence intervals.\n")
+    out.append("| source | RMSE | MAE |")
     out.append("|---|---|---|")
-    for i, (name, v) in enumerate(ranked.items(), 1):
+    for name, value in rmse.sort_values().items():
         tag = " *(expert)*" if name in EXPERTS else ""
-        out.append(f"| {i} | {name}{tag} | {_fmt(v)} |")
+        out.append(f"| {name}{tag} | {_fmt(value)} | {_fmt(mae[name])} |")
     out.append("")
     if figdir:
+        bias = _metric_by(sub, ["week"], "bias", MODELS_AND_EXPERTS)
         _plot_weekly(
-            agg,
+            weekly["rmse"],
             bias,
             figdir,
             out,
