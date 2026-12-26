@@ -2,25 +2,42 @@
 
 **Status:** Accepted
 
-**Decision.** Build and deploy two separate Docker images: a slim `python:3.12-slim` image for the Flask inference service (~150 MB) and a GPU training image. The training image was originally a conda-based `pytorch/pytorch:*-cuda12.6-cudnn9-runtime` (~5–6 GB); as of 2026-06-07 it was slimmed to a `nvidia/cuda:12.6.3-base-ubuntu24.04` base + a pip-installed `torch==2.12.0+cu126` wheel to cut the Spot cold-start image pull (see ADR-0013's changelog + [docs/batch_design.md](../batch_design.md) §"Cold-start optimization" 2d). The heavy image is consumed by AWS Batch on the active path (D13) and by the EC2 warm host on the D7 rollback path; both pull from the same ECR tag.
+**Decision.** Build the dashboard and training runtime as separate images.
 
-**Context.** Inference runs CPU-only on ECS and does not need CUDA, `torch.cuda.*`, or the pytorch wheel's CUDA libs. Training needs all of them plus `nflreadpy`, `lightgbm`, and the training scripts. A single image would either bloat inference (slow ECS deploys, higher cold-start) or strip training capability.
+- The [Flask image](../../Dockerfile) uses `python:3.12-slim` and
+  [serving dependencies](../../requirements-serving.txt). In production,
+  `FF_ALLOW_RUNTIME_INFERENCE=0` makes workers serve verified predictions
+  built outside ECS. The build runs an [artifact-backed API probe](../../scripts/check-serving-runtime.py)
+  that also checks for unwanted ML dependencies.
+- The [training image](../../src/batch/Dockerfile.train) serves Batch and the
+  EC2 rollback host. It installs the [GPU requirements](../../src/batch/requirements.txt)
+  on a CUDA base, records the full source SHA and runs `src.batch.train`.
+  Batch and EC2 select specific image revisions for each run.
 
-**Options considered.**
+**Context.** Fitting and offline prediction need numerical libraries,
+model loaders and provider adapters. HTTP requests only need published data.
+Bundling the GPU stack with Flask would increase image size and couple every
+dashboard release to the training environment. [ADR-0027](0027-versioned-prediction-and-execution-contracts.md)
+defines the runtime boundary.
 
-| Option | Inference image size | Training setup | Ops |
+**Options considered.** Size estimates describe the original comparison.
+
+| Option | Image sizes | Training setup | Ops |
 |---|---|---|---|
 | One shared image | ~5–6 GB | Easy | Slow ECS deploys |
 | Two images (chosen) | 150 MB + 5–6 GB | Explicit split | Two pipelines |
 | Multi-stage build | Smaller, but fragile | Complex | Debug-hostile |
 
-**Chosen: two images.** They have different requirements, different deploy cadences, and different failure modes. Keeping them separate means the Flask app can deploy without rebuilding torch, and a training dep bump doesn't ship to prod inference.
+**Chosen rationale.** Independent builds let serving and training change at
+different rates. Both Dockerfiles copy `src/` with distinct ignore rules.
+The [root ignore file](../../.dockerignore) excludes `src/batch/`, tuning,
+analysis and benchmarking from serving. The [training override](../../src/batch/Dockerfile.train.dockerignore)
+includes the source tree, including serving code, while excluding tests and
+bytecode. The installed dependencies and entrypoints determine each runtime.
 
-The training Dockerfile ([src/batch/Dockerfile.train](../../src/batch/Dockerfile.train)) uses *explicit* COPYs rather than `COPY . .` to drop the Flask UI, scratch scripts, and analysis notebooks out of the image — see the comments in that file.
-
-**Rejected.** Multi-stage builds that share a base were considered but rejected as debug-hostile: when a training run fails on Batch, the fastest debug path is `docker run` the exact training image locally. A multi-stage build obscures that.
-
-**References.** [Dockerfile](../../Dockerfile) (Flask), [src/batch/Dockerfile.train](../../src/batch/Dockerfile.train) (Batch), [.dockerignore](../../.dockerignore). Landed in commit `0e814a1`.
+**Rejected alternative.** The original decision (`0e814a1`) favored separate
+Dockerfiles over shared build stages to simplify reproducing a Batch failure
+locally using the exact training image.
 
 ## Changelog
 

@@ -9,16 +9,29 @@ A direct scrape of the actual live pages overturned the original rank-1 recommen
 - **F1 FantasyPros is NOT a usable ≥2013 benchmark** (the original 0.81 screening score is retained below). Its historical pages (`/nfl/projections/{pos}.php?year=YYYY&week=W`) return real historical projected *values* but a player pool **filtered to players still rostered in the current (2025–26) season, labeled with their current teams**. The 2013 wk1 QB page returns only **~9 QBs** (Rodgers→"PIT", Stafford→"LAR", Cousins, Keenum, Tyrod Taylor…) — the entire since-retired 2013 cohort (Brees, Manning, Rivers, Roethlisberger) is **absent**. The original skeptic spot-checked a single still-active player (Rodgers), saw a genuine "Sep 5, 2013" value, and missed the pool truncation. Scoring the model against this decimated, survivorship-biased pool would be meaningless. **FantasyPros is valid only as a *current-season* consensus benchmark — it does not serve the ≥2013 goal.**
 - **F3 FFToday has a genuine ≥2013 archive.** Its 2013 wk1 pages carry the **correct historical teams** (Calvin Johnson→DET, Dez Bryant→DAL, Demaryius Thomas→DEN, Wes Welker→DEN, Reggie Wayne→IND) and **include since-retired players** — a real, complete historical pool (a current-only page could not list retired players). Coverage: QB/RB/WR/TE/K (no 2013 DST); the table carries separate Team/Opp columns + per-position stat columns; archive floor 2010.
 
-**Completed benchmark work:** the [FFToday loader](../src/analysis/fftoday_loader.py) shipped in #1376; full-archive vetting and comparison publication completed in #1477. The [expert-edge plan](expert-edge-action-plan.md) retains those results and the pending iso-edge extension. The feature findings (B1 CPOE / B2 PROE-pace / B3 opp-adj-EPA / E2 O-line continuity / H1 injury body-part text) and the coverage-data negative result are unchanged.
+**Completed benchmark work.** The [FFToday loader](../src/analysis/fftoday_loader.py)
+shipped in #1376. Full-archive vetting and comparison publication completed in
+#1477. The [expert-edge plan](expert-edge-action-plan.md) retains those results
+and the pending iso-edge extension.
 
 ## 1. Executive summary
 
-- **Remaining feature-screen candidates** derive from already-ingested data: **B1 CPOE**, **B2 PROE/pace**, **B3 opponent-adjusted EPA**, **E2 O-line continuity**, and **H1 injury body-part TEXT**. The dated source checks and screening scores are retained below.
-- **Best pick per remaining lever:** *RB workload-derivative* → **B2 PROE/pace** (team pass/play-volume environment, the highest-confidence ordering re-sorter among the build-not-buy features; E2 O-line continuity is the orthogonal runner-up). *WR/TE coverage* → **no viable source** (see headline below).
+- **Remaining candidates from the June review.** B1 CPOE, B3 opponent-adjusted
+  EPA and H1 injury body-part text derive from already ingested sources.
+- **July 2026 updates.** The [B2 PROE/pace screen](fixed-archive/proe-pace-rejection-2026-07.md)
+  closed the RB proposal. [E2 O-line continuity](fixed-archive/oline-continuity-confirmation-2026-07.md)
+  showed promise for TE in that regime. Activation needs an owner decision and
+  a comparison under current conditions. The rankings and hypotheses in
+  sections 2–4 describe the June review.
+
 - **HEADLINE NEGATIVE RESULT: no viable ≥2013 player-level WR/TE coverage-charting source exists.** Every product that carries the player-vs-defender CB/coverage granularity that issue **#1210** actually needs provably starts *after* 2013 and/or is license-barred from ML use: **PFF Advanced Coverage Grade = 2019+** (and PFF terms ban ML inputs outright), **SIS DataHub = 2015+**, **FTN charting = 2022+ free / 2019+ paid**, **PFR advanced tables = 2018+**, **NGS player tracking = 2016+**. The exact axis #1210 demands is a 2015–2020-era data product that cannot backtest to 2013.
 - **Be honest: none of these feature candidates directly closes the #1210 WR/TE coverage gap.** The benchmarks *measure* the gap across more seasons but add no coverage feature; the build-not-buy features move team-volume / efficiency / injury-severity ordering on adjacent axes, not the player-vs-CB axis the residual names. Team-level coverage proxies were already A/B-ruled-out negative, and every 2013-reaching candidate here is offense-side or team-level.
 
-- **The RB lever may need no external data.** B2/B3/E2 are the strongest external RB options, but the gap diagnostic flags RB as forecastable from workload/role/game-script already carried — so these are A/B-screen candidates judged on rank metrics (NDCG/recall@k/mean-rank), not assumed wins.
+- **RB workload.** The June diagnostic suggested existing workload, role and
+  game-script signals could already explain much of the RB ordering gap.
+  Evaluate any new proposal on ranking metrics such as NDCG, recall at k
+  and mean rank.
+
 - **The QB residual (#1134, current-week starter news) is structurally serving-only** and cannot backtest to 2013; the one accuracy-adjacent build (B1 CPOE) does not address it.
 - **Two candidates reached partial history but were zeroed by the leakage/backfill HARD gate:** **F4 SportsDataIO** (skill-position 2013 start unsourced + suspected box-score backfill) and **G1 deep weather** (observed station data is post-game = leakage; the advertised peak-gust column is empty in 2013 anyway). Nine more failed the ≥2013 gate, were redundant, license-barred, or unverifiable (appendix §6).
 
@@ -81,7 +94,7 @@ The original screening assigned FantasyPros a score of 0.81 from the page checks
 
 **Access/cost/license.** $0, free nflverse data (MIT code / CC-BY data) already loaded via `nflreadpy.load_pbp()`, license `ok`. Effort **M**.
 
-**Integration.** `id_bridge`: `team_code`; `merge_key` `(team, season, week)` left-join on player frame `recent_team` (team feature broadcast, no player-id bridge). New PBP-derived team-week loader → `engineer.py` → RB/WR/TE/QB `ATTN_STATIC_FEATURES`.
+**June proposal, superseded by the [B2 rejection](fixed-archive/proe-pace-rejection-2026-07.md).** `id_bridge`: `team_code`; `merge_key` `(team, season, week)` left-join on player frame `recent_team` (team feature broadcast, no player-id bridge). New PBP-derived team-week loader → `engineer.py` → RB/WR/TE/QB `ATTN_STATIC_FEATURES`.
 
 **Ordering hypothesis.** PROE and neutral pace forecast a team's *future* pass/play volume better than realized pass rate (which is contaminated by extreme game scripts). This re-ranks players with stable usage *share* but shifting team *absolute* volume — a different axis from the already-carried `implied_team_total` (Vegas points, not pass-tendency) and from player-level snap/target share. Strongest target is WR/TE team-volume ordering.
 
@@ -107,7 +120,7 @@ The original screening assigned FantasyPros a score of 0.81 from the page checks
 
 **Leakage/backfill.** Clean — continuity is *realized* snap participation, not a projection (hvpkod trap N/A); needs only a week≤W-1 lag. `backfill_risk = none`. **Free continuity = $0** (reuses already-fetched table); the PFF OL-grades alternative is $34.99/mo personal-use-only viewing, with bulk/served use requiring an unpriced enterprise license — **license-barred**. Effort **M**.
 
-**Integration.** `pfr_player_id → gsis_id` via the `pfr_to_gsis` map already built in `loader.py`; `merge_key` `(team, season, week)` for continuity, attached to player rows on `(gsis_id, season, week)`. Reuse the fetched snap_counts (keep OL rows) → `engineer.py` team-week continuity → RB/QB (and WR/TE) `ATTN_STATIC_FEATURES`.
+**June proposal, subject to the [E2 activation gate](expert-edge-action-plan.md).** `pfr_player_id → gsis_id` via the `pfr_to_gsis` map already built in `loader.py`; `merge_key` `(team, season, week)` for continuity, attached to player rows on `(gsis_id, season, week)`. Reuse the fetched snap_counts (keep OL rows) → `engineer.py` team-week continuity → RB/QB (and WR/TE) `ATTN_STATIC_FEATURES`.
 
 **Ordering hypothesis.** O-line continuity is a known driver of run-game efficiency and pass protection, largely orthogonal to the workload/role/game-script signal the RB lever already carries — two RBs with identical projected volume can diverge in realized efficiency behind a stable vs shuffled line. A grep confirmed the project carries skill-player `snap_pct` but **zero** OL-cohort continuity/pressure/pass-block feature, so this is new.
 
@@ -159,15 +172,35 @@ Two distinct products: (a) **RotoGuru free salary+fantasy-point archive** (FanDu
 
 Pre-kickoff betting-market movement: the opening line and open→close delta on game spread/total (a sharp-money signal beyond the closing line we already carry), plus player-prop lines — but **the prop component does not exist before ~2019-2023**. Game-level open/close reaches 2013 (SBR verified: `https://www.sportsbookreviewsonline.com/scoresoddsarchives/nfl/nfloddsarchives.htm`, free SBR/AusSportsBetting xlsx). **Biggest risk:** nflverse `spread_line`/`total_line` **already carry the CLOSING line**, so the only new piece is the opening value + movement — a thin *team-level* increment overlapping already-carried/already-rejected team signal; the one player-level piece (props) fails the hard 2013 gate. Low priority as a 2013-back feature; props would be a strong candidate only if the horizon is ever relaxed to 2019+.
 
-## 5. Remaining feature-screen proposals
+<a id="5-remaining-feature-screen-proposals"></a>
 
-### (b) RB workload-derivative → **B2 PROE / pace** (best of B2/B3/E2)
-- **Why B2 over B3/E2:** all three are $0, 2013-verified, leakage-clean build-not-buy features, but **B2 carries the cleanest, highest-confidence ordering mechanism** — PROE + neutral pace forecast a team's *future* pass/play volume (an established result) on an axis genuinely distinct from the carried `implied_team_total` and player-level share, and it was *empirically verified* (real 2013 parquet, `xpass`/`pass_oe` densely populated). **B3** is explicitly a refinement of the already-A/B-rejected team-aggregate coverage class with a marginal (~0.5pp, game-outcome-only) published edge; **E2** is orthogonal and worth a screen but its best fit (RB) is the lower-EV lever and the sharp variant (PFF grades) is license-barred. B2 is the strongest single A/B.
-- **First step:** add a PBP-derived team-week loader computing season-to-date-through-W-1 PROE + neutral-script pass rate + pace, broadcast onto `recent_team`, and run a 3-seed ab_harness cfg-injection screen judged on **rank metrics (NDCG/recall@k/mean-rank)**, not overall MAE.
-- **Biggest risk:** unproven ordering lift and overlap with implied-totals/EPA/ff_opportunity; RB volume may already be forecastable from carried features, so the screen must clear the seed band before shipping.
+## 5. Screen outcomes and remaining proposals
+
+<a id="b-rb-workload-derivative--b2-proe--pace-best-of-b2b3e2"></a>
+<a id="b-rb-workload-derivative-b2-proe-pace-best-of-b2b3e2"></a>
+
+### RB workload and team context
+
+The June ranking favored B2 because neutral pace and pass rate over expected
+might predict future team volume beyond player shares and implied totals.
+The [three-seed screen](../src/tuning/ab_proe_pace.py) used only earlier weeks.
+All 24 cells completed on 2026-07-06. The served RB ranker's changes stayed
+within seed variation, even though the Ridge fit moved. Keep the
+[rejection and reopening criteria](fixed-archive/proe-pace-rejection-2026-07.md)
+with the experiment. New evidence is needed to reopen B2.
+
+E2 used a different signal, the stability of offensive-line starters. Its
+[rolling-origin confirmation](fixed-archive/oline-continuity-confirmation-2026-07.md)
+supported TE in the recorded regime, with mixed results elsewhere. Keep
+activation separate from this historical finding. B3's original evidence
+concerned game outcomes and provides no direct test of fantasy ordering.
 
 ### (c) WR/TE coverage → **honest verdict: NO 2013-back source exists**
-- **The realistic move is the benchmarks + build-not-buy proxies, NOT a coverage feature.** Every player-vs-defender CB/coverage product provably starts after 2013 and/or is license-barred (PFF 2019+ & ML-banned, SIS 2015+, FTN 2022+/2019+, PFR 2018+, NGS 2016+ — appendix §6). **#1210 is data-blocked under the ≥2013 hard constraint.** Use the implemented FFToday historical benchmark to *measure and localize* the WR/TE residual across more seasons, and screen B1 (receiver catch-over-expected) / B2 (team volume) as adjacent — but acknowledged off-axis — proxies.
+- **Coverage remains blocked for #1210.** The June review found no qualifying
+  source reaching 2013 (see section 6). FFToday can extend the historical
+  comparison. B1 measures receiver catch performance. Neither supplies
+  player-vs-defender coverage.
+
 - **First step:** flag #1210 as **data-blocked pending a post-2015 secondary experiment** — a truncated-window (2016+ NGS, or 2019+ PFF-advanced if a license is ever obtained) study isolating whether player-level coverage granularity moves the WR/TE rank tail at all, before any 2013-back integration is attempted.
 - **Biggest risk:** treating any of the 2013-reaching team-level proxies as the coverage fix — they are the exact class already A/B-ruled-out negative; the gap is genuinely missing data, not an unexploited feature.
 

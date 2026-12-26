@@ -1,12 +1,25 @@
 # Design-contract restructuring validation
 
+This report records CPU eager validation for
+[ADR-0027](adr/0027-versioned-prediction-and-execution-contracts.md) in
+[PR #1566](https://github.com/owner/Fantasy_Football_ML_AWS/pull/1566).
+The two comparisons answer different questions.
+
+| Date | What ran | Scope of the exact match |
+|---|---|---|
+| 2026-09-10 | Training on baseline and candidate, six positions and three seeds | 599,415 predictions, including each pipeline's separate baseline column |
+| 2026-09-11 | Inference with the existing seed-42 bundles after consolidation | 191,844 fitted-model predictions across six positions |
+
+The dates, source revisions, inputs and execution settings below bound these
+results. Later changes require their own validation.
+
 ## Consolidation replay, 2026-09-11
 
-The evaluation/Timeline consolidation has been ported to the new prediction and
-data owners. The artifact-only runtime now evaluates available Timeline groups
-without importing Torch, scikit-learn or plotting libraries: NumPy scoring loads
-no execution backend, and Tensor calls still dispatch to the already-loaded
-Torch implementation. The scoring operations themselves are unchanged.
+The consolidated evaluation and Timeline code used the prediction and data
+packages. The artifact-only runtime evaluated available Timeline groups
+without importing Torch, scikit-learn or plotting libraries. NumPy scoring
+loaded no execution backend. Tensor calls still dispatched to the already-loaded
+Torch implementation.
 
 All six recorded seed-42 fitted bundles were replayed through this consolidated
 code using their original captured inputs. Every raw-stat prediction and PPR
@@ -19,7 +32,7 @@ The consolidated tree passed 4,930 unit tests (2 skipped), 37 focused runtime,
 wire-contract and scoring-boundary checks, 9 browser tests and 26 native-client
 tests. The runtime probe covers 21 endpoint paths plus available Timeline
 groups/scoring formats with ML imports forbidden. The compact replay/source
-record is `benchmark_history/audits/2026-09-11-contract-consolidation.json`.
+record is the [September 11 audit](../benchmark_history/audits/2026-09-11-contract-consolidation.json).
 
 ## Original production comparison
 
@@ -27,7 +40,7 @@ Measured on 2026-09-10 for ADR-0027. The comparison uses the corrected numerical
 pipeline on main `b9d24f9259c7fd261ab1a4e77d4212d821726420`. Main's later history
 record and live roster/practice/QBR fixes through `3fca0605` are integrated and
 do not change this numerical baseline. Earlier comparisons against `e5ac3a56`
-remain historical evidence; they do not establish parity against the corrected
+remain historical evidence. They do not establish parity against the corrected
 data in #1564.
 
 ## Production preparation
@@ -46,12 +59,12 @@ The original source-directory fingerprint is
 `2a49e6c9acbbc1cba5bc945c40fc9a207c72760be9d6cd054baa99044e9a3a44`.
 
 The separate producer rebuilds differ in two training rows and one validation
-row of `inherited_opportunity`, by at most `3.552713678800501e-15`; the test split
+row of `inherited_opportunity`, by at most `3.552713678800501e-15`. The test split
 is exact. These differences disappear in the actual production float32 casts.
 For **all six positions**, exact array hashes confirm identical ordered features,
 row counts, production configuration, `X_train`/`X_val`/`X_test`, and every raw-stat
 target array, with no nonfinite values. Ridge, LightGBM and neural model factories
-receive these same float32 inputs; subsequent float64 conversion cannot introduce
+receive these same float32 inputs. Subsequent float64 conversion cannot introduce
 an input difference. Equal metrics alone were not used to infer input equality.
 
 ## Production-pipeline comparison
@@ -81,23 +94,28 @@ All six seed-42 fitted bundles then replayed exported raw heads and PPR totals
 bit-for-bit through `ModelBundle`, `Predictor` and the shared frame adapter.
 This includes K nested kick history and DST opponent history. Replay deliberately
 sets ambient `FF_NN_NORM=layer` while loading saved `backbone_norm=batch`
-constructors; the saved architecture wins without modifying the environment.
+constructors. The saved architecture wins without modifying the environment.
 The fitted replay excludes the pipeline's separate `pred_baseline` forecast and
 auxiliary gate logits, which are not exported fitted-model target predictions.
 
 ## Durable evidence and limits
 
-The three `benchmark_history/2026-09-10T21-18-0*_115c4aa8_design-contracts_b9_seed*.json`
-records contain actual pipeline summaries, separate baseline/candidate file and
-seal hashes, preparation checks, replay results and the final content fingerprints.
-Each side's 183 audited parquet reads stayed within the declared input/provider
-roots, with zero violations; both provider-cache files and every side's input
-inventory stayed unchanged throughout fitting. Before/after source fingerprints
-also match. The pre-PR gate matches those fingerprints to the committed tree.
+The committed reports for [seed 42](../benchmark_history/2026-09-10T21-18-06_115c4aa8_design-contracts_b9_seed42.json),
+[seed 123](../benchmark_history/2026-09-10T21-18-06_115c4aa8_design-contracts_b9_seed123.json)
+and [seed 7](../benchmark_history/2026-09-10T21-18-07_115c4aa8_design-contracts_b9_seed7.json)
+contain pipeline summaries, configuration, fingerprints and validation metadata.
+The `validation.preparation_comparison` and `validation.evidence` fields refer to
+local files from the original run. The repository does not include those
+detailed baseline and candidate inventories, seal hashes or row-by-row outputs.
 
-Their `git_hash` identifies the checkout during the run (`115c4aa8`);
+The original audit recorded 183 parquet reads on each side, all within the
+declared input and provider roots. Both provider-cache files and each input
+inventory stayed unchanged throughout fitting. Before and after source
+fingerprints also matched.
+
+The reports' `git_hash` identifies the checkout during the run (`115c4aa8`).
 `code_fingerprints` bind the tested numerical content, including integration edits
-subsequently consolidated into this PR. No timing or performance claim is made
+subsequently consolidated into PR #1566. No timing or performance claim is made
 from the concurrently executed validation work.
 Superseded V6 records and their detailed report are preserved with the local
 validation artifacts and excluded from the new comparison's evidence.
@@ -105,4 +123,4 @@ validation artifacts and excluded from the new comparison's evidence.
 This establishes CPU eager behavior for the recorded inputs. It does not establish
 GPU parity, a performance improvement, or a live AWS rollout. Publication,
 retention, provider replay, deployment-failure and client tests cover separate
-contracts; they do not substitute for the production-pipeline comparison.
+contracts. They do not substitute for the production-pipeline comparison.

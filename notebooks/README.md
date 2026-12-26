@@ -1,19 +1,23 @@
 # notebooks/
 
-This project does not use Jupyter notebooks. Exploratory data analysis and model diagnostics are kept as runnable Python scripts under [src/analysis/](../src/analysis/) so they stay version-controlled alongside the model code, are CI-lintable, and are reproducible without notebook-state side effects.
+Keep new diagnostics in [src/analysis/](../src/analysis/). Run modules from the
+repository root after [preparing the data](../SETUP.md#first-time-data-pull-and-split).
+Check the script's inputs and outputs first. Some diagnostics train models.
 
 ## Where the analysis code lives
 
-Cross-cutting analysis scripts ([src/analysis/](../src/analysis/)):
-- [analysis_dst_rare_dispersion.py](../src/analysis/analysis_dst_rare_dispersion.py) — DST rare-event dispersion analysis (sacks/safeties/blocked kicks distributional shape)
-- [analysis_shap_lgbm.py](../src/analysis/analysis_shap_lgbm.py) — SHAP value attribution for LightGBM models
-
-Per-position diagnostic CLIs:
-- [src/qb/diagnose_outliers.py](../src/qb/diagnose_outliers.py) — week-level outlier diagnostics for QB predictions
-- [src/rb/analyze_errors.py](../src/rb/analyze_errors.py) — RB error decomposition by target
-
-Each script is invocable via `python -m src.analysis.<filename>` (or `python src/analysis/<filename>.py`); outputs land in `analysis_output/` (gitignored).
+| Command | Inputs and effects |
+| --- | --- |
+| [`python -m src.analysis.analysis_dst_rare_dispersion`](../src/analysis/analysis_dst_rare_dispersion.py) | Builds DST data and prints rare-event dispersion on training seasons. No training. |
+| [`python -m src.analysis.analysis_shap_lgbm QB`](../src/analysis/analysis_shap_lgbm.py) | Requires SHAP and a trained LightGBM model. Reads `qb/outputs/models/`, writes plots and a ranking under `qb/outputs/`. Use `--output-dir` to select a different outputs directory. |
+| [`python -m src.qb.diagnose_outliers`](../src/qb/diagnose_outliers.py) | Trains Ridge and NN models and writes a timestamped Markdown and JSON report under `analysis_output/`. |
+| [`python -m src.rb.analyze_errors`](../src/rb/analyze_errors.py) | Runs the full RB pipeline and prints errors by subgroup. `--no-plots` skips the diagnostic plots but still trains and can overwrite model files. |
 
 ## Why no notebooks
 
-Notebooks were considered and rejected for this project. Rationale: pipelined experiments + benchmarks ([src/benchmarking/benchmark.py](../src/benchmarking/benchmark.py)) cover the "what's the model doing?" question better than ad-hoc notebook cells, and the per-position rerunnable scripts cover the "why is this prediction off?" question.
+The project uses rerunnable scripts so inputs, model settings and outputs can
+be reviewed alongside the code. Use the [benchmark](../src/benchmarking/benchmark.py)
+for a fresh fit and the [parallel A/B harness](../src/tuning/ab_harness.py)
+for comparisons with isolated outputs. For saved-checkpoint diagnostics, see
+[synthetic histories](../docs/adr/0029-synthetic-player-history-diagnostics.md)
+and [exact result reuse](../docs/adr/0030-exact-experiment-result-reuse.md).

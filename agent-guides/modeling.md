@@ -1,57 +1,166 @@
 # Model and feature contracts
 
-Read only the sections relevant to the task. [AGENTS.md](../AGENTS.md) supplies the shared entrypoint; current code/config and linked decisions supply operational state. Dated measurements describe their recorded regime, not a promise about today.
+Read the [modeling stop rules](stop-rules.md#modeling-and-features) before
+proposing a change. Use [production-path validation](validation.md#production-path)
+to measure it.
 
-## Conventions that bite if ignored
+<a id="conventions-that-bite-if-ignored"></a>
+
+## Targets and inputs
 
 ### Raw-stat targets, never fantasy-point targets
-Every position predicts raw NFL stats (yards, TDs, receptions, etc.). Fantasy points are computed *after* prediction via `src.shared.aggregate_targets.predictions_to_fantasy_points(pos, preds)`. Training directly on `fantasy_points` breaks scoring-format flexibility and regresses the ~1.9 pt/game double-count fix in [todo/fixed-archive.md](../todo/fixed-archive.md).
 
-### Feature whitelist is explicit, not inferred
-`POSITION_CONFIG.include_features` in QB/RB/WR/TE (a kwarg on `PositionConfig`, backed by a module-level `_INCLUDE_FEATURES` dict) is an opt-in list. K/DST use the same explicit-whitelist rule via `_SPECIFIC_FEATURES`/`_CONTEXTUAL_FEATURES`/`_ALL_FEATURES`. New columns must be added explicitly — training code won't pick them up (prevents silent leakage). When you add a feature, update the feature-engineering file *and* the relevant config whitelist, then the test fixture (`tests/conftest.py` or `tests/{pos}/conftest.py`).
+Predict each NFL stat separately. Apply
+[`predictions_to_fantasy_points`](../src/shared/aggregate_targets.py) afterwards.
+K keeps made-kick point components and miss counts non-negative until scoring.
+DST applies points-allowed and yards-allowed tiers in the aggregator.
+
+Never fit a head to `fantasy_points`. An auxiliary label must use precisely the
+same components and signs as its prediction. An earlier mismatch counted QB
+penalties twice, by about [1.9 points per game](../todo/fixed-archive/fixed-total-aux-loss-double-counted-adjustments-5ccf1550.md).
+For comparisons, follow the [shared-component rules](validation.md#evaluation-cohorts).
 
 ### `CONFIG_TINY` is the test fixture, not production
-Each `src/{pos}/config.py` exports **two** config shapes that look identical at a glance and have opposite values for the same toggle:
 
-- `CONFIG_TINY = {...}` — a small dict literal near the module top with shrunken `nn_epochs`, no LightGBM, attention often disabled. Used by `tests/{pos}/` for fast unit runs. Dict-literal syntax (`"train_lightgbm": False`).
-- `POSITION_CONFIG = PositionConfig(...)` — the production config object consumed by AWS Batch via `build_pipeline_config(pos, POSITION_CONFIG)` in `run_pipeline.py`. Kwarg syntax (`train_lightgbm=True`).
+Read `POSITION_CONFIG` in `src/{pos}/config.py`, the defaults in
+[PositionConfig](../src/shared/position_config.py) and the resolved
+[build_pipeline_config](../src/shared/position_pipeline.py) output. Check any
+overrides passed to `run()` or `run_cv()`.
 
-`grep "train_lightgbm" src/k/config.py` returns **both** entries with opposite booleans. When checking what production actually runs, always read `POSITION_CONFIG` (kwarg form, lower in the file) — never the dict-literal form.
+`CONFIG_TINY` is a dictionary of test overrides. It can shorten training or
+disable whole models. For example, [K](../src/k/config.py) sets
+`"train_lightgbm": False` in its fixture and `train_lightgbm=True` in
+production. K also has a separate `CONFIG_TINY_ATTN` fixture.
+
+### Feature whitelist is explicit, not inferred
+
+1. Produce the column in the correct feature builder. Keep all inputs available
+   by the forecast cutoff.
+2. Update `POSITION_CONFIG.include_features` via `_INCLUDE_FEATURES` for
+   QB/RB/WR/TE. For K/DST, check `_SPECIFIC_FEATURES`, `_CONTEXTUAL_FEATURES`
+   and their union `_ALL_FEATURES`.
+3. Check attention inputs separately. Update fixtures in `tests/conftest.py`
+   or `tests/{pos}/conftest.py` and verify the resolved feature order in both
+   training and prediction. The pipeline raises on missing whitelisted training
+   columns. Investigate the builder and split version before imputing values.
 
 ### Attention static-feature whitelist is separate per position
-The attention NN's static branch reads a *second*, smaller allowlist: `POSITION_CONFIG.attn_static_features` (commit `2500ecc`), a kwarg on `PositionConfig`, defined per position (QB/RB/WR/TE derive it from an `ATTN_STATIC_CATEGORIES` subset of `_INCLUDE_FEATURES`; DST/K enumerate it directly). The static branch is **deliberately non-temporal**.
 
-**Never add rolling / ewma / trend / L3 / L5 / L8 (or any windowed) features to `ATTN_STATIC_FEATURES`.** Temporal signal already feeds the NN through `ATTN_HISTORY_STATS` via the per-game attention sequence; mixing windowed features into the static branch re-creates the double-counting this design prevents. If the attention NN loses to ridge/LightGBM on a target, don't "promote the rolling stats LGBM uses" — the architectures differ, not the input availability (LGBM splits rolling stats as flat columns; the NN consumes the *same signal* as a 17-game sequence). Eligible reaches for that gap:
+The attention NN uses learned-query pooling over history. Its static input
+contains information about the game being predicted. Changing the general
+feature list alone does **not** guarantee the feature reaches either branch.
 
-1. Add **non-temporal** features to `ATTN_STATIC_FEATURES` — prior-season aggregates, matchup, contextual, weather/Vegas, role/depth, season-to-date rates, interactions.
-2. Add new **per-game** stats to `ATTN_HISTORY_STATS` — red-zone splits, share-style measures, game-script not already in the sequence. The mirror of the static-branch rule applies here: the token must be a **raw per-game signal genuinely absent from the sequence**, *not* a windowed/expanding-mean-derived aggregate. Routing a role/inheritance signal (an expanding-mean of `snap_pct_raw`) through `ATTN_HISTORY_STATS` is doubly wrong — it averages an already-averaged quantity, *and* the event it encodes (a spot-start) is already in the existing per-game usage tokens (`snap_pct_raw`, `game_carry_share`, carries, production), so the branch gains nothing and the redundant token slightly hurts (tested-rejected, RB 3-seed, [src/tuning/ab_history_token.py](../src/tuning/ab_history_token.py): −0.32 FP / ~3σ on the ascension cohort vs the static-only arm). The *current-week* value of such a signal is a legitimate **static** feature (reach #1) — it describes the upcoming game's vacancy, which is in no past-game sequence.
-3. Retune the loss head — the per-head δ error scale + matching `LOSS_WEIGHTS = 1 / δ` (next section).
-4. Change a head's parametric form — gated/two-stage for sparse counts (but `hurdle_poisson` was tried and reverted for RB sparse counts, PR #219).
-5. NN architecture — `d_model`, `n_heads`, dropout. Larger regressed on 15K-sample positions; verify against benchmark first.
+1. **Static inputs.** QB/RB/WR/TE derive `attn_static_features` by flattening
+   `ATTN_STATIC_CATEGORIES` from `_INCLUDE_FEATURES`. Adding a column to one
+   of those categories includes it automatically. K uses contextual features.
+   DST lists static inputs directly. Eligible inputs include prior-season
+   summaries, matchup, weather, betting lines and pregame role or depth.
+   Never add rolling, EWMA, trend, L3/L5/L8 or other windowed features.
+2. **History inputs.** Add a genuinely new raw per-game signal to
+   `attn_history_stats`. Keep each game strictly earlier than the forecast.
+   Never add rolling or expanding aggregates. A teammate vacancy this week
+   belongs in static context. Past spot starts are already visible through
+   usage and production. The [RB token experiment](../src/tuning/ab_history_token.py)
+   and [rejection record](stop-rules.md#modeling-and-features) explain the
+   three-seed ascension result. Check K's nested `attn_kick_stats` and
+   `attn_max_games`, and DST's separate opponent-offense stream
+   (`opp_attn_history_stats`), when changing sequence inputs.
 
-Adding a feature to `INCLUDE_FEATURES` does **not** feed it into attention — also add it to `ATTN_STATIC_FEATURES` (non-temporal) or `ATTN_HISTORY_STATS` (per-game).
+For a gap to Ridge or LightGBM, test missing inputs, head scales and loss choice
+before increasing model size. Earlier larger models regressed on positions with
+about 15,000 samples. Benchmark any change to `d_model`, `n_heads` or dropout.
+See [static-column tests](../tests/test_attn_static_columns.py) and
+[ADR-0004](../docs/adr/0004-attention-over-game-history.md).
+
+## Losses and model selection
 
 ### Loss weights are tuned inverse-to-Huber-delta
-`LOSS_WEIGHTS` ≈ `1 / HUBER_DELTAS[target]` for every MSE yards head (rationale in QB's config comment, [src/qb/config.py](../src/qb/config.py)): PR #870 switched every position's yards heads from Huber to MSE (to stop discounting the elite upper tail) and re-derived each weight to 1/δ — gradient-matched at the characteristic error e≈δ to the old 2.0/δ Huber rebalance, which mattered (without it FP MAE regressed 6.33 → 6.63 and fumbles_lost R² went negative). `huber_deltas` is retained only as the characteristic error scale the weights derive from; MSE heads ignore it at loss time. Count heads (TDs/INTs/fumbles) use Poisson NLL with weight 1.0, so they use no delta. Retuning a delta means re-deriving its loss weight — don't change one without the other.
+
+For **MSE heads**, `loss_weights[target] ≈ 1 / huber_deltas[target]`.
+The delta records the characteristic error scale. MSE ignores it at loss time,
+so changing the scale requires recomputing the weight. The move from Huber
+to MSE in #870 preserved gradient magnitude near that scale by halving the old
+`2 / δ` weight. Earlier unbalanced gradients raised fantasy MAE from 6.33 to
+6.63 and drove fumbles-lost R² negative. See [QB's config](../src/qb/config.py).
+
+Read `head_losses`, `gated_targets` and the network together.
+Offensive Poisson heads carry weight 1. [DST](../src/dst/config.py) uses
+weight 5 for four rare Poisson counts and MSE for the other heads.
+[K](../src/k/config.py) uses MSE at weight 0.5 throughout. RB/WR/TE receptions
+use `hurdle_negbin` in gated attention. The [training loop](../src/shared/pipeline.py)
+maps hurdle entries to Huber for networks without a `GatedHead`.
+
+See [ADR-0005](../docs/adr/0005-output-constraint-stack.md) and the
+[rejected RB sparse-count experiment](../todo/fixed-archive/tested-rejected-rb-hurdle-poisson-on-sparse-count-heads-regressed-fp-mae-bb986b83.md)
+before changing head families.
+
+### Training, selection and tuning
+
+Raw-stat losses train the models. Validation metrics choose model settings.
+The production defaults are [tested across all six positions](../tests/shared/test_model_selection.py).
+
+| Production setting | Default | Selects |
+|---|---|---|
+| `ridge_selection_metric` | `raw_mae` | Per-target alpha by cross-validation |
+| `nn_selection_metric` | `weighted_mae` | Checkpoint by weighted validation MAE |
+| `lgbm_selection_metric` | `per_target` | Early stopping per head |
+
+The [NN](../src/tuning/tune_nn.py) and [LightGBM](../src/tuning/tune_lgbm.py)
+tuners use PPR fantasy-point RMSE for trials. This does not change production
+selectors. Recheck both MAE and RMSE on matched seeds and protected cohorts
+before changing a selector. See [ADR-0002](../docs/adr/0002-multi-target-decomposition-with-shared-nn-backbone.md)
+and [ADR-0015](../docs/adr/0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md).
 
 ### `non_negative_targets` is per-head, not global
-The NN clamps outputs to ≥ 0 per head. **All six positions set `nn_non_negative_targets=set(_TARGETS)` explicitly** in their `POSITION_CONFIG`; the `PositionConfig` field default is `field(default_factory=set)` (empty, no clamp), so a position that forgets it would silently disable non-negativity. The `MultiHeadNet`-level default of `None` (clamps every head) is the *fallback*; production never hits it. If a position adds a signed head, pass a set that *excludes* it rather than flipping behaviour globally. If you construct `MultiHeadNet(...)` outside the `build_multihead_net*` factories in `src/shared/neural_net.py`, mirror the `non_negative_targets=cfg.get("nn_non_negative_targets")` kwarg — the CV path was missed once (see [todo/fixed-archive.md](../todo/fixed-archive.md)).
+
+All six production configs explicitly set `nn_non_negative_targets=set(_TARGETS)`.
+The `PositionConfig` default is an empty set, which disables clamping.
+Passing `None` to `MultiHeadNet` clamps every head. Exclude only the signed
+targets if a new head must predict negative values.
+
+Use the [build_multihead_net factories](../src/shared/neural_net.py). Direct
+constructors must forward `non_negative_targets=cfg.get("nn_non_negative_targets")`.
+Check [cross-validation](../todo/fixed-archive/fixed-run-cv-pipeline-missing-non-negative-targets-on-multiheadnet-85bc90bf.md)
+and [inference kwargs](../tests/shared/test_registry_coverage.py) for parity.
+
+## Training and inference parity
 
 ### Always diff training vs inference paths
-The training pipeline in `src/shared/pipeline.py` and the serving code in `src/serving/app.py` both build features. They have drifted silently in the past (weather/Vegas merge in training but not serving; scaler clip in one path but not the other). If you touch feature building in either, check the other.
 
-QB availability has an explicit historical reconstruction contract: participation
-stands in for missing pregame role/injury information on historical rows. Upcoming
-rows use eligible roster players and available pregame depth ranks, with a reported
-prior-role fallback. Keep the raw-stat history strictly prior to the predicted game
-and distinguish proxy-assisted historical metrics from as-of replay metrics. See
-[ADR-0004](../docs/adr/0004-attention-over-game-history.md#qb-role-reconstruction).
+Trace [training](../src/shared/pipeline.py) and
+[prediction frame preparation](../src/prediction/frames.py) through
+[build_position_features](../src/shared/feature_build.py). Verify schedule and
+weather merges, train-fitted fills, ordering, scaling and clipping. Check both
+[historical](../src/prediction/historical.py) and [upcoming](../src/prediction/upcoming.py)
+builders against the [model bundle](../src/prediction/bundle.py). The production
+Flask app serves prebuilt snapshots.
+
+Historical QB availability uses participation as a proxy for missing pregame
+role and injury information. Upcoming rows use eligible roster players,
+available depth ranks and a reported prior-role fallback. Keep raw-stat history
+strictly prior to kickoff and distinguish proxy-assisted metrics from as-of
+replay. See [QB role reconstruction](../docs/adr/0004-attention-over-game-history.md#qb-role-reconstruction).
 
 ### Merge-key-correct ≠ source-semantics-correct
-A feature merged on the current `(player_id, season, week)` with no `.shift()` can still be stale: the upstream *source* may label a snapshot by the wrong week. Grepping `.shift()`/`.diff()` proves the *code* doesn't lag — it says nothing about the source. The legacy (≤2024) nflverse depth chart labeled "week W" actually reflected week W-1's lineup; `_fetch_depth` applies `week -= 1` (REG-only) to realign it (#595). For any "known-before-kickoff" feature (depth chart, weather, lines, injuries), audit alignment against an independent ground truth (does the chart's rank-1 QB match who *actually* started week W?), restricted to transition rows where stale-by-1 separates from current — don't trust the merge key. Reusable diagnostic: [src/analysis/audit_depth_alignment.py](../src/analysis/audit_depth_alignment.py).
+
+A current `(player_id, season, week)` key can still attach a stale observation.
+For depth, weather, lines and injuries, compare source timing with independent
+evidence on transition rows. For example, check the rank-1 QB against the
+actual starter in weeks with a starter change. Legacy nflverse charts through
+2024 labeled the previous week's lineup as week W. The [loader](../src/data/loader.py)
+subtracts one week for that regular-season feed (#595). See the
+[depth alignment diagnostic](../src/analysis/audit_depth_alignment.py).
 
 ### Use `torch` ops inside NN training paths, not `numpy`
-Anything that runs inside the forward pass, loss, or an `aggregate_fn` callback must stay in `torch` to preserve gradients. `np.digitize`/`np.clip`/`np.where` on tensors silently breaks autograd — call `torch.bucketize`/`torch.clamp`/`torch.where` instead. Note that `torch.bucketize(..., right=False)` and `np.digitize(..., right=False)` use opposite edge-inclusion conventions; verify boundaries when porting.
+
+Keep the forward pass, loss and `aggregate_fn` in `torch` to preserve gradients.
+Use `torch.bucketize`, `torch.clamp` and `torch.where`. Test tier boundaries
+explicitly because `torch.bucketize` and `np.digitize` use opposite edge
+inclusion conventions for `right=False`.
 
 ### Don't commit data or large binaries
-Datasets (`*.parquet`, `*.csv`), model weights, and demo media (`.mov`/`.mp4`) never live in git. Training data loads via `nflreadpy` (through the `src/data/nfl_source.py` shim) at workflow runtime. For new CI data dependencies, fetch in the workflow step — do not stash a file in the repo to "make CI green."
+
+Keep datasets, model weights and large media out of Git. Fetch new data
+dependencies in the workflow. The [nflreadpy adapter](../src/data/nfl_source.py)
+feeds the loader. Follow [coherent data releases](../docs/adr/0026-coherent-training-data-releases.md)
+when changing training inputs.

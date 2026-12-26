@@ -2,31 +2,82 @@
 
 **Status:** Accepted
 
-**Decision.** When the repo variable `BATCH_ACTIVE=true`, push-to-`main` training fires [`.github/workflows/train-batch.yml`](../../.github/workflows/train-batch.yml), which submits six Batch jobs in parallel (one per position) against the Batch Spot job queue ([infra/batch/](../../infra/batch/)). The queue routes to a single Spot CE `ff-gpu-spot` whose `instanceTypes` list both `g6.xlarge` (L4/sm_89) and `g5.xlarge` (A10G/sm_86); the `SPOT_PRICE_CAPACITY_OPTIMIZED` allocation strategy diversifies across both pools so a job launches wherever Spot capacity exists. Both are single-GPU 4-vCPU/16-GiB hosts running the same cu130 container, so one position lands per host (GPU=1) regardless of which type wins. (This superseded the 2026-06-08 g6-primary / g5-fallback *queue order* on 2026-06-22 — see Changelog.) Total wall-clock is `max(per-position)` ≈ 15 min for a full retrain (measured 2026-05-21 after ALB target-group tuning; the original design estimate of ~25–30 min predated the per-position training time being closer to ~2 min than 5 min and the ~5 min ECS rolling-deploy reduction). When `BATCH_ACTIVE != 'true'`, D7's warm-OD path remains active. Both workflows have a `workflow_dispatch` break-glass that bypasses the gate.
+**Decision.** Fan out by affected position. After a successful training image
+build on `main`, `BATCH_ACTIVE=true` selects [Batch](../../.github/workflows/train-batch.yml).
+Otherwise the [warm EC2 workflow](../../.github/workflows/train-ec2.yml) handles
+automatic training. Both use the [same detection workflow](../../.github/workflows/_detect-positions.yml)
+and skip an empty position set. A manual dispatch can select either trainer
+independently and requires the full source SHA of an existing training image.
 
-**Context.** D7's "warm EC2 always wins" framing implicitly assumed *sequential* training: the warm host loops positions in a single SSM command because one T4 can't fit six concurrent NN runs ([docs/ec2_design.md:122](../ec2_design.md)). That makes wall-clock `sum(per-position)` ≈ 120–156 min and means a `cancel-in-progress` is required to keep rapid pushes tractable — which means cancelled runs never reach their post-train benchmark commit and their results are lost.
+The Batch workflow creates an [immutable build plan](../training-build-plans.md)
+for the selected source, image, release and positions. Each position gets one
+full job unless `BATCH_SPLIT_ACTIVE=true` selects
+[separate NN, CPU and merge jobs](0019-split-batch-training-gpu-nn-cpu-ridge-lgbm.md).
+Only full or merge jobs publish position outputs. The workflow verifies
+receipts and builds the historical serving snapshot before ECS rollout.
 
-Fanning out across six Spot hosts changes both numbers: wall-clock collapses to `max(per-position)`, and parallel runs from rapid pushes can coexist (Batch queues at the AWS level when the Spot G+VT quota is saturated — 24 vCPU when this was written, 64 since 2026-06-11) so every push contributes a `benchmark_history` record. Cold-start (~258s measured 2026-05-20: ~120s Spot+boot, ~122s full image pull, ~10s container start; ~135s achievable once the SOCI snapshotter is activated on the AMI — see [docs/batch_design.md §2a](../batch_design.md)) is paid once per fresh Spot host instead of once per sequential position — parallelism makes the per-host cold-start cost worth paying despite the gap to design target.
+**Context.** [The original EC2 comparison](0007-ec2-warm-instance-over-batch-sagemaker.md)
+measured cold starts per position. With six sequential jobs on one T4 the
+total time was the sum of their runtimes. Cancelling a run to free that host
+also lost its benchmark record. With enough Spot capacity, jobs overlap and
+the slowest position determines when the full set finishes.
 
-**Options considered.**
+The 2026-05-20 cold start was about 258 seconds, including roughly 120 seconds
+of provisioning and boot, 122 seconds of image transfer and 10 seconds of
+container start. The initial 60–90 second target and later 135 second estimate
+assumed lazy loading. SOCI never delivered that benefit on this path. Its
+index publication and launch-template installation were removed on 2026-06-07.
+See the [Batch design](../batch_design.md) for the image changes and
+[ADR-0022](0022-warm-prepulled-ami-cold-start.md) for optional pre-pulled AMIs.
 
-| Option | Wall-clock (full retrain) | Cost / run | Records every push? |
+**Options considered.** Historical full-run estimates and measurements
+from the original decision follow. They do not predict current costs or
+capacity.
+
+| Option | Wall-clock (full retrain) | Cost / run | Can runs overlap? |
 |---|---|---|---|
 | Warm OD g4dn.xlarge, sequential (D7) | ~120–156 min | ~$1.10 (OD × ~2h) | No — `cancel-in-progress` drops cancelled runs |
 | Warm OD, 6× parallel SSM commands | OOM | n/a | n/a (rejected, T4 can't host six NN runs) |
-| Six Spot single-GPU hosts from ONE diversified `g6.xlarge`+`g5.xlarge` CE, parallel (chosen for `BATCH_ACTIVE=true`; g6 migrated from g4dn 2026-05-31; g5 added 2026-06-08 as an ordered fallback CE, folded into one diversified CE 2026-06-22) | ~15 min (measured 2026-05-21 on g4dn; g6/g5 mixed wall-clock to be remeasured post-merge) | ~$0.40 on g4dn (measured) / ~$0.35 on g6 at the measured ~10 min Batch wait (estimate; g5 may cost slightly more on the runs the strategy places there) | Yes — no `concurrency:` gate; runs coexist |
-| Six On-Demand g4dn.xlarge, parallel | ~25–30 min | ~$1.60 (OD × ~30 min × 6) | Yes | (rejected on cost) |
-| ECS RunTask on Spot capacity provider | ~25–30 min | similar to Batch | Yes | (rejected — Batch scaffolding 80% built; ECS reinvents the wheel) |
+| Six single-GPU Spot hosts (chosen) | ~15 min measured on g4dn on 2026-05-21 | ~$0.40 measured on g4dn, ~$0.35 estimated on g6 for a 10-minute wait | Yes, subject to capacity |
+| Six On-Demand g4dn.xlarge hosts | ~25–30 min | ~$1.60 (estimated for 30 min × 6) | Yes, rejected on cost |
+| ECS RunTask on Spot | ~25–30 min | Similar to Batch | Yes, would duplicate existing Batch tooling |
 
-**Chosen rationale.** AWS Batch was the original architecture ([docs/batch_design.md](../batch_design.md)) before the pivot to warm EC2 cited cold-start dominating a 2-min training job (D7). Two factors closed that gap: (a) the cold-start blocker is mitigated by the SOCI index publish + the `ff-batch-lt` launch template that installs `soci-snapshotter-grpc` v0.13.0 on the AL2 Spot host via `infra/batch/userdata.sh`; design target was ~60–90s, baseline 2026-05-20 measured ~258s (snapshotter inactive), expected ~135s once the launch template is attached to the live CE (post-merge measurement pending — see [docs/batch_design.md §2a](../batch_design.md)); (b) more importantly, *parallelism dominates cold-start at six positions* — paying ~135s of cold-start once per Spot host while six positions train concurrently (~255s end-to-end including ~2 min training) is much cheaper than paying ~0s of cold-start six times in sequence on one host (~120 min total wall-clock). The Batch scaffolding (`src/batch/launch.py` with ThreadPoolExecutor + Spot-aware retry + `describe_jobs` polling) was 80% built before the EC2 pivot; this decision completes it.
+**Chosen rationale.** Batch already had job submission, polling and retries
+from the earlier implementation. The 2026-06-08 design put g6 and g5 in
+separate compute environments and relied on queue order. Jobs waiting for
+Spot capacity in an otherwise healthy g6 environment stayed `RUNNABLE`
+instead of reaching g5. On 2026-06-22 the project switched to a single GPU
+environment with `g6.xlarge` and `g5.xlarge` using
+`SPOT_PRICE_CAPACITY_OPTIMIZED`. Both use the same training image and have
+one GPU per host. The CPU environment pools `c8a.xlarge` and `m8a.xlarge`.
 
-The Spot G+VT quota in us-east-1 is 64 vCPU since 2026-06-11 (was 24, sized exactly for one six-host fan-out; the raise fits two concurrent fan-outs or a tune fleet — `maxVcpus=64` per CE in [infra/batch/setup.sh](../../infra/batch/setup.sh)). The job queue routes to one Spot CE with a mixed `instanceTypes` list (`g6.xlarge`, `g5.xlarge`); `SPOT_PRICE_CAPACITY_OPTIMIZED` diversifies across both pools for capacity. An earlier design (2026-06-08) used a g6-primary / g5-fallback *queue order* to keep a strict g6 preference, but a job queue's CE order only advances to the next CE on a **misconfiguration** (`maxvCpus`, job resource requirement, unsupported instance config, service-role) — **never** on Spot capacity starvation. So a healthy, below-`maxvCpus` g6 CE that simply couldn't get g6 Spot parked all six jobs in `RUNNABLE` indefinitely and never reached the g5 CE behind it. The fix (2026-06-22) folds g5 into `ff-gpu-spot`'s `instanceTypes` (capacity fallback is the allocation strategy *inside* a CE, not queue order) and retires the separate `ff-gpu-spot-g5` CE; this mirrors `ff-cpu-spot`, which already pools `c8a.xlarge`+`m8a.xlarge` in one CE. Concurrent local launches will queue at `RUNNABLE` rather than push over-quota — graceful degradation. Spot interruptions auto-retry up to 3 times via [src/batch/launch.py](../../src/batch/launch.py)'s `Host EC2*` / `CannotPullContainerError*` retry pattern (mirrored as the job-definition fallback in [.github/workflows/batch-image.yml](../../.github/workflows/batch-image.yml) and [infra/batch/setup.sh](../../infra/batch/setup.sh) so non-launch.py submitters get the same protection); worst-case wall-clock for one chronically-interrupted position is ~90 min, bounded by the workflow's `timeout-minutes: 180`.
+The [provisioning script](../../infra/batch/setup.sh) sets capacity limits and
+checks quotas. The GPU Spot quota rose from 24 to 64 vCPUs on 2026-06-11.
+Check current limits and availability when sizing a run. The
+[launcher](../../src/batch/launch.py) allows up to **three attempts total**
+for `Host EC2*` and `CannotPullContainerError*` failures. Application failures
+exit immediately. Preserve the corresponding job-definition defaults in
+[setup](../../infra/batch/setup.sh) and the [image workflow](../../.github/workflows/batch-image.yml).
 
-**Rejected.** Keeping warm EC2 as the only path — the +120 min wall-clock penalty and the cancel-in-progress-induced loss of rapid-push benchmark records made it the wrong default once Spot fan-out became viable. Per-position CPU compute environment for K/DST — defers a useful optimization but doubles the provisioned infra surface for ~$0.005/run of compute savings; reconsider if the GPU compute ever becomes constrained. On-Demand fan-out — Spot is ~70% cheaper with bounded interruption-recovery cost.
+**Rejected alternatives.** Warm EC2 alone serialized the full run. On-Demand
+fan-out raised costs. Dedicated CPU-only infrastructure for K/DST offered an
+estimated $0.005 per run in savings at the time, too little to justify a new
+environment unless GPU contention changed.
 
-**Consequence.** `train-batch.yml` has no `concurrency:` block, so parallel runs from rapid pushes coexist; the warm-EC2 path keeps its `cancel-in-progress: true` because the T4-contention constraint that motivated it is still real on that path. The `BATCH_ACTIVE` repo variable becomes a single-toggle switch with bidirectional semantics: in addition to gating [batch-image.yml](../../.github/workflows/batch-image.yml)'s job-definition re-registration (legacy semantics), it now selects which training workflow fires on `workflow_run`. `workflow_dispatch` bypasses both gates so either path can be smoke-tested independently of the flag. The Batch infrastructure is provisioned once via [infra/batch/setup.sh](../../infra/batch/setup.sh) (idempotent, ~80 lines mirroring [infra/ec2/launch-instance.sh](../../infra/ec2/launch-instance.sh)); the cold-start optimizations are wired into [batch-image.yml](../../.github/workflows/batch-image.yml) as auto-detected (pull-through cache only used when the rule exists) and `continue-on-error` (SOCI publish step) so neither blocks regular CI.
+**Concurrency.** Batch groups runs by event and SHA. Distinct automatic image
+revisions can train concurrently. Duplicate deliveries for one revision
+serialize and the automatic path checks for prior success before submitting.
+ECS rollout has a separate deployment lock. EC2 keeps a single
+`cancel-in-progress` group for its shared host. Only actual training results
+belong in benchmark history.
 
-**References.** [docs/batch_design.md](../batch_design.md) (now the active-path doc when `BATCH_ACTIVE=true`), [infra/batch/setup.sh](../../infra/batch/setup.sh) + [infra/batch/README.md](../../infra/batch/README.md) (provisioning), `infra/batch/userdata.sh` (SOCI snapshotter install — Option B activation), [src/batch/launch.py](../../src/batch/launch.py) (`--positions`, `--skip-upload`, retry strategy), [src/batch/Dockerfile.train](../../src/batch/Dockerfile.train) (`PULL_THROUGH_PREFIX` build-arg), [.github/workflows/batch-image.yml](../../.github/workflows/batch-image.yml) (pull-through detection + SOCI publish, now load-bearing), [.github/workflows/train-batch.yml](../../.github/workflows/train-batch.yml) (the CI workflow), [.github/workflows/train-ec2.yml](../../.github/workflows/train-ec2.yml) (now gated on `vars.BATCH_ACTIVE != 'true'`), [src/scripts/scope_positions.py](../../src/scripts/scope_positions.py) + [tests/scripts/test_scope_positions.py](../../tests/scripts/test_scope_positions.py) (the shared path → positions helper that both `detect` jobs call). PR arc: #215 (infra/batch/), #216 (cold-start opts in batch-image.yml), #217 (train-batch workflow + EC2 gate + launch.py `--skip-upload`), #283 (SOCI gap documented), this PR (Option B SOCI activation via launch template).
+**References.** [Batch provisioning](../../infra/batch/README.md),
+[training image](../../src/batch/Dockerfile.train),
+[position scope](../../src/scripts/scope_positions.py) and
+[scope tests](../../tests/scripts/test_scope_positions.py).
+The original implementation covered provisioning (#215), cold-start work
+(#216), workflow selection and `--skip-upload` (#217), and the SOCI gap
+(#283). The changelog records the launch-template experiment and its removal.
 
 ## Changelog
 

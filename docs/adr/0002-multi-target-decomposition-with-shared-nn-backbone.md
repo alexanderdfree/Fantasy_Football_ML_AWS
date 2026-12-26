@@ -2,11 +2,19 @@
 
 **Status:** Accepted
 
-**Decision.** Decompose each position's prediction into a small set of *raw NFL stat* targets (yards, TD counts, receptions, interceptions, fumbles_lost) rather than pre-scored fantasy-point buckets. Train one neural network per position with a shared backbone and one head per target. Convert per-target predictions to fantasy points *after* the model runs via a deterministic aggregator ([src/shared/aggregate_targets.py](../../src/shared/aggregate_targets.py)) that multiplies each raw-stat prediction by the corresponding coefficient in `src/config.py:SCORING_PPR` (or `SCORING_HALF_PPR` / `SCORING_STANDARD`). The aggregator is only applied at serving and benchmark-reporting time; each head trains on its own raw-stat label.
+**Decision.** Predict the component statistics for each position. The base and
+attention neural networks each share a backbone across their own target heads.
+Every head learns its own label. The [scoring function](../../src/shared/aggregate_targets.py)
+converts predictions to fantasy points for validation, reporting and display.
+There is no fantasy-total training target or auxiliary total loss.
 
-Current target sets (6 for QB/RB, 4 for WR/TE/K, 10 for DST):
-
-Target definitions must remain identical across source eras. D/ST `yards_allowed` is opponent **net** offense: gross passing + rushing + nflverse's signed-negative `sack_yards_lost`. K `fg_misses`/`xp_misses` count all unsuccessful attempts, including blocks; the modern weekly feed separates blocked counts, so the K loader adds them to the miss counts to match the pre-2025 PBP path. These corrections change target values and require a benchmark rebaseline, without changing head shapes or scoring coefficients.
+Target definitions must agree across data sources and seasons. DST
+`yards_allowed` uses net offense, calculated as gross passing yards plus
+rushing yards plus nflverse's signed-negative `sack_yards_lost`. K counts
+blocks in `fg_misses` and `xp_misses`. The modern weekly feed reports blocks
+separately, so the loader adds them to misses to match the pre-2025 play-by-play
+path. These label corrections require a new benchmark baseline even though
+the head shapes and scoring coefficients stayed the same.
 
 | Pos | Targets |
 |---|---|
@@ -17,9 +25,18 @@ Target definitions must remain identical across source eras. D/ST `yards_allowed
 | K | `fg_yard_points`, `pat_points`, `fg_misses`, `xp_misses` |
 | DST | `def_sacks`, `def_ints`, `def_fumble_rec`, `def_fumbles_forced`, `def_safeties`, `def_tds`, `def_blocked_kicks`, `special_teams_tds`, `points_allowed`, `yards_allowed` |
 
-K's four heads (`fg_yard_points`, `pat_points`, `fg_misses`, `xp_misses`) are out of scope for the raw-stat migration — they're already raw counts/sums by construction, just with per-head sign coefficients (`[+1, +1, -1, -1]`) applied at aggregation time. DST, by contrast, *did* migrate: the previous 5-head decomposition (mixing point-scaled buckets like `defensive_scoring` and `pts_allowed_bonus`) was replaced with the 10 raw stats above in commit `cc0c627`, so that DST now follows the same "heads predict raw events → aggregator prices them" discipline as QB/RB/WR/TE. The PA/YA bonuses are applied in the DST-specific branch of the aggregator ([src/shared/aggregate_targets.py:148-169](../../src/shared/aggregate_targets.py)) via vectorized tier lookups against `src/dst/targets.py`.
+The four K heads are counts or sums. The aggregator applies the signs
+`[+1, +1, -1, -1]` in the order above. DST changed from five mixed scoring
+buckets (including `defensive_scoring` and `pts_allowed_bonus`) to ten raw
+targets in `cc0c627`. The aggregator combines eight event counts with
+[points- and yards-allowed tiers](../../src/dst/targets.py). Both K and DST use
+the same scoring rules across formats.
 
-**Context.** Fantasy points collapse heterogeneous events (a receiving TD is structurally very different from a passing yard) into a single scalar. Decomposing lets each head specialize, lets us apply different loss deltas per component, and — critically — keeps MAE reporting interpretable in native stat units ("the model is off by ±18 passing yards, ±0.4 passing TDs per game") rather than in ambiguous point buckets. An earlier iteration of this ADR had targets like `passing_floor = passing_yards × 0.04` and `td_points = pass_TD × 4 + rush_TD × 6` baked in; the migration to raw stats moved all scoring coefficients to one place and decoupled model error from scoring-format choice.
+**Context.** A passing yard and a receiving TD have very different scales and
+frequencies. Raw-stat heads keep the errors interpretable in native units,
+such as yards per game. The previous labels, including
+`passing_floor = passing_yards × 0.04` and
+`td_points = pass_TD × 4 + rush_TD × 6`, baked scoring into the labels.
 
 **Options considered.**
 
@@ -29,19 +46,57 @@ K's four heads (`fg_yard_points`, `pat_points`, `fg_misses`, `xp_misses`) are ou
 | Fantasy-point-component heads (`passing_floor`, `td_points`, …) | Medium | Medium (points, ambiguous) | None (formats baked in) |
 | Shared backbone + raw-stat heads + post-aggregation (chosen) | Medium | High (yards / TDs / receptions) | Full (aggregator takes `scoring_format` arg) |
 
-**Chosen: raw-stat heads with post-aggregation.** The backbone learns position-general features ("is this player healthy? on the field? getting opportunity?"). Heads specialize on individual countable events. The aggregator is the single source of truth for turning those events into fantasy points — swap `SCORING_PPR` for `SCORING_STANDARD` without retraining. Training supervises each raw-stat head independently (weighted Huber per target); no aux total-loss is applied, so the aggregator is only used at serving and reporting time.
+**Chosen approach.** The backbone learns shared signals such as health, role
+and opportunity. Individual heads specialize in events measured on different
+scales. [ADR-0005](0005-output-constraint-stack.md) describes the per-head
+losses and weights. The attention NN gates receptions and receiving TDs for
+RB/WR/TE, plus rushing TDs for RB. The reception gate followed the Variant C
+ablation (PR #96) because many WR/TE games have no receptions. QB, K and DST
+use no such gates.
 
-Zero-inflated targets get a `GatedHead` (BCE gate on `stat > 0` plus a value head for the conditional mean). RB has three gates (`receptions`, `rushing_tds`, `receiving_tds`); WR and TE each have two (`receptions`, `receiving_tds`) — the `receptions` gate was added in the Variant C ablation (PR #96) since TE/WR have non-trivial 0-reception game mass. QB has none — QBs score too often for the zero-inflation argument to hold.
+**Model selection.** [Production defaults](../../src/shared/position_config.py)
+use per-target CV MAE for Ridge (`raw_mae`), loss-weighted validation MAE
+for NN checkpoints (`weighted_mae`) and per-target early stopping for LightGBM
+(`per_target`). The [NN and LightGBM tuners](0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md)
+use validation PPR fantasy-point RMSE to compare trials. Selecting a model on
+that metric still leaves the raw-stat losses and scoring formats intact.
 
-**Backbone normalization.** The shared backbone uses `BatchNorm1d` ([`_build_backbone`](../../src/shared/neural_net.py)); the game-history path uses `LayerNorm` throughout (per-game encoder + per-target post-pool history norms). This split tracks tensor semantics, not happenstance: the backbone sees a flat `[batch, features]` vector of *heterogeneous* tabular columns (age, target share, yards, Vegas total…), where BatchNorm's per-feature-across-batch standardization is the natural fit and the production batch sizes (128–512) keep its running statistics well-estimated; the history path sees variable-length, mask-padded `[batch, seq, d_model]` sequences of *homogeneous* learned features, where padding corrupts BatchNorm's batch statistics and LayerNorm (batch-independent, identical train/eval — no running stats) is the standard choice. (The always-on history mechanism is learned-query **attention pooling** — `AttentionPool`, per-target queries cross-attending the game sequence — *not* a transformer encoder; the genuine Pre-LN `SelfAttentionBlock` exists but is gated behind `attn_self_layers`, default `0`, and enabled by no position config.) The BatchNorm choice was inherited from the first RB prototype (`113f780`, consolidated in #93 `9ead4f9`) without an A/B. A 2026-05-30 ablation ([src/tuning/ablate_backbone_norm.py](../../src/tuning/ablate_backbone_norm.py)) settled it: swapping the backbone to LayerNorm under identical seed/data across 8 seeds on WR moved attention-NN FP MAE by Δ(LN−BN) = +0.007 ± 0.034 and the base NN by −0.001 ± 0.031 — statistically indistinguishable (~0.2% of the 4.2 baseline, well within seed noise; a 3-seed sub-sample had spuriously suggested a ~0.02 LN edge that 8 seeds dissolved). BatchNorm is kept; the hypothesized temporal-drift advantage of LayerNorm's running-stat-free eval did not materialize at these batch sizes. Re-evaluate only behind a tracked metric showing a real gap.
+**Backbone normalization.** The [shared backbone](../../src/shared/neural_net.py)
+uses `BatchNorm1d` on tabular features. The sequence encoder and per-target
+history representations use `LayerNorm` so that padding in one example does
+not affect batch statistics for another. `AttentionPool` learns per-target
+queries. No position enables the optional `SelfAttentionBlock`
+(`attn_self_layers=0`).
 
-**Rejected.** Single-target models under-fit the structure — every head would implicitly have to learn "what is a TD" separately from "what is a rushing yard." Fantasy-point-component heads (the previous iteration) made MAE hard to reason about — a `td_points` MAE of 4.25 could mean either "off by ~0.7 TDs/game" or "off by ~1 TD/game and a PAT." Raw-stat targets are unambiguous.
+The first RB prototype (`113f780`, consolidated in #93, `9ead4f9`) used
+BatchNorm without a comparison. On 2026-05-30, switching the backbone to
+LayerNorm across eight matched WR seeds changed fantasy-point MAE by
++0.007 ± 0.034 for the attention NN and −0.001 ± 0.031 for the base NN
+(LayerNorm minus BatchNorm, baseline about 4.2). The apparent 0.02 advantage
+in a three-seed subset disappeared. At the tested batch sizes there was no
+clear benefit from removing running statistics. Keep BatchNorm unless a
+tracked metric demonstrates a gap.
 
-**Consequence.** Inference-time totals flow through `src/shared/aggregate_targets.py:predictions_to_fantasy_points` — changing scoring coefficients is a single-file edit. The per-position adjustment functions (`compute_qb_adjustment`, `compute_fumble_adjustment`, etc.) are retired for QB/RB/WR/TE; their effects (interception penalty, fumble penalty) are now direct targets (`interceptions`, `fumbles_lost`) that the aggregator prices in. DST flows through the same aggregator (10 raw stats plus a tiered PA/YA bonus lookup, commit `cc0c627`); K retains its own aggregation path — the 4 heads stay as raw counts and only the sign vector is applied at aggregation time.
+**Rejected.** A single total hides the source of an error. Even a TD bucket
+with MAE of 4.25 points obscures how much came from passing versus rushing TDs.
+Individual event heads make that distinction explicit.
 
-The serving layer turns this into a user-facing capability: as of PR #153 (`a533990`) the dashboard exposes a 3-pill PPR / Half-PPR / Standard toggle and caches three per-format prediction columns per model so users can switch without re-fetching. The `?scoring=` query parameter is honored on every endpoint and season-leader / chart / metric aggregations are re-derived from the same raw-stat predictions through the aggregator. The models themselves remain scoring-agnostic — only the aggregation step varies — so this was a pure serving-layer addition, no retraining.
+**Consequence.** `predictions_to_fantasy_points` applies the
+[scoring coefficients](../../src/config.py) to the predicted offensive stats,
+including interceptions and lost fumbles. This replaces the old
+`compute_qb_adjustment` and `compute_fumble_adjustment` corrections. The
+dashboard can switch among PPR, Half-PPR and Standard without retraining
+(PR #153, `a533990`). For cross-source evaluation use the
+[shared projected components](0024-fair-comparison-and-evaluation-cohorts.md).
+For example, DST comparisons exclude points allowed on both sides while
+ordinary projections retain the points-allowed tier.
 
-**References.** [src/shared/aggregate_targets.py](../../src/shared/aggregate_targets.py) (aggregator + `TARGET_UNITS`), [src/config.py](../../src/config.py) (`SCORING_PPR`, `SCORING_HALF_PPR`, `SCORING_STANDARD`), [src/shared/neural_net.py:256-313](../../src/shared/neural_net.py) (`MultiHeadNet`), [src/shared/training.py](../../src/shared/training.py) (`MultiTargetLoss`), per-position target builders in `src/qb/targets.py`, `src/rb/targets.py`, `src/wr/targets.py`, `src/te/targets.py`, `src/k/targets.py`, `src/dst/targets.py`, and `src/{pos}/config.py` `POSITION_CONFIG` objects (target lists + loss weights + Huber deltas in raw-stat units). Consolidated in commit `99d7086`; raw-stat migration follows. Backbone-normalization rationale + ablation: [src/tuning/ablate_backbone_norm.py](../../src/tuning/ablate_backbone_norm.py), `benchmark_history/ablations/*_backbone_norm.json`.
+**References.** See [target units](../../src/contracts/target_units.py),
+[network constructors](../../src/shared/neural_net.py),
+[`MultiTargetLoss`](../../src/shared/training.py) and each position's
+`src/{pos}/targets.py` and `src/{pos}/config.py`. The shared implementation
+was consolidated in `99d7086`. The [backbone normalization ablation](../../src/tuning/ablate_backbone_norm.py)
+writes results to `benchmark_history/ablations/*_backbone_norm.json`.
 
 ## Changelog
 

@@ -1,74 +1,146 @@
 # CI, serving and infrastructure operations
 
-Read only the sections relevant to the task. [AGENTS.md](../AGENTS.md) supplies the shared entrypoint; current code/config and linked decisions supply operational state. Dated measurements describe their recorded regime, not a promise about today.
-
 <a id="ci-training"></a>
 
 ## CI & training
 
-- [tests.yml](../.github/workflows/tests.yml) runs ruff and pytest with `uv`,
-  position/serving/shared shards and per-shard coverage. The
-  [Codecov policy](../codecov.yml) owns the 80% component targets and diagnostic
-  CLI exclusions. When a PR shows no check runs after a push, check
-  `gh pr view <N> --json mergeStateStatus` first: GitHub starts no
-  `pull_request` runs while a PR is `DIRTY`, so rebase and force-push (#1602).
-  If the PR is mergeable and `Run Tests` silently stopped firing after rapid
-  force-pushes, `gh pr close <N>` then `gh pr reopen <N>` usually re-triggers it
-  (#83); run `pytest` locally before an otherwise-authorized squash merge.
-  Follow [delivery gates](delivery.md#pr-and-merge-gates); this exception does
-  not authorize `--admin` or bypass another failing/pending check. If branch
-  protection still blocks the merge, the owner decides.
-- Test scope recognizes agent configuration and provider hooks as `shared`.
-  Any unclassified non-documentation path still selects every shard, including
-  mixed changes. Keep the allowlist in `scope_positions.py` and its tests;
-  broader script/configuration changes must not inherit a tooling exemption.
-- Training/AMD64 and serving/ARM64 use separate local layer-cache archives,
-  keyed and restored by image and architecture. Native comparisons rejected
-  per-layer GHA exports because of upload costs. Each build exports to one
-  backend; layer exports do not preserve uv cache mounts. Exact primary-key
-  hits skip cache export/move because Actions would discard the updated archive;
-  misses and fallback restores still export/save. Preserve every image build,
-  source-SHA validation and runtime smoke check on both paths.
-  Verify cache writes before timing warm builds: budget exhaustion can make
-  storage read-only. Keep benchmark caches isolated and remove them afterwards.
-- [batch-image.yml](../.github/workflows/batch-image.yml) builds the image;
-  `BATCH_ACTIVE` selects [Batch](../.github/workflows/train-batch.yml) versus
-  [EC2 rollback](../.github/workflows/train-ec2.yml). `BATCH_SPLIT_ACTIVE`
-  selects NN/CPU/merge branches versus monolithic Batch jobs. An unset split
-  flag selects monolithic mode; `workflow_dispatch` is the explicit break-glass
-  path around the normal backend-selection gate. Verify the live variables
-  and artifact state before reporting which route ran. `gh run list --json
-  headSha` shows a `workflow_run` run's own SHA (main's HEAD when it was
-  queued), not the commit that triggered it; to confirm a commit's training
-  finished, look for its `append Batch benchmark run <sha7>` commit on
-  `origin/main`.
-- [scope_positions.py](../src/scripts/scope_positions.py) owns retrain scope for
-  both backends. Update [its contract tests](../tests/scripts/test_scope_positions.py)
-  when changing the global-trigger list. [ADR-0019](../docs/adr/0019-split-batch-training-gpu-nn-cpu-ridge-lgbm.md#decision)
-  preserves the split-job and merge-only publication contract.
-- The GPU fleet uses **one diversified CE**, with GPU instance types and capacity limits configured
-  by [infra/batch/setup.sh](../infra/batch/setup.sh). Queue-order fallback is
-  not a remedy for Spot-capacity starvation. [ADR-0013](../docs/adr/0013-spot-fan-out-via-aws-batch.md#changelog)
-  retains the two-CE reversal, dated quota changes and timing measurements;
-  [the Batch runbook](../docs/batch_design.md) and [EC2 runbook](../docs/ec2_design.md)
-  hold the operational details. Verify current cloud quotas before sizing a run.
-- Preserve the post-train `ecs_rollout`: weight-only polling cannot reload an
-  architecture-changing checkpoint safely. The
-  [serving-staleness incident](../todo/fixed-archive/fixed-attention-nn-mae-rmse-missing-for-qb-rb-wr-te-in-the-comparison-model-5a0bb8e1.md)
-  retains the removal/reinstatement history and NaN failure evidence.
-- `deploy.yml` — ECS Flask deploy.
-- Optional scheduled maintenance: [ADR-0028](../docs/adr/0028-scheduled-data-maintenance.md) and the [runbook](../infra/maintenance/README.md) define two small Standard workflows for daily/intraday inference and a Thursday correction pass. The stack defaults to disabled schedules and shadow output; verify live stack mode and repository cutover variables before assuming AWS owns publication. `maintenance-image.yml` updates an installed runtime only after its matching serving source deploys.
+### Test scope and missing checks
 
-Use current workflow/configuration for behavior and live state for deployment facts. Historical measurements belong in the linked decisions and incidents.
+[Run Tests](../.github/workflows/tests.yml) uses `uv`, Ruff and pytest with
+per-position, serving and shared shards. [Codecov](../codecov.yml) owns the
+80% component targets and diagnostic CLI exclusions.
+[scope_positions.py](../src/scripts/scope_positions.py) computes **separate**
+test, local benchmark and retraining scopes. Keep its
+[contract tests](../tests/scripts/test_scope_positions.py) in sync.
+
+- A documentation-only diff can have an empty test matrix. The workflow's
+  detection and lint jobs still run. Recognized agent configuration and
+  provider hooks select `shared`. Any unclassified non-documentation path
+  selects every shard, even in a mixed diff. Keep this allowlist narrow.
+- If **no checks** appear after a push, inspect
+  `gh pr view <N> --json mergeStateStatus`. GitHub skips pull-request runs
+  while a PR is `DIRTY`. Resolve conflicts and follow the
+  [worktree and rebase rules](delivery.md#worktree-workflow) (#1602).
+- If a mergeable PR loses `Run Tests` after rapid force-pushes, closing and
+  reopening the PR can retrigger it (#83). The documented silent-stop
+  exception requires local `pytest` before an otherwise authorized squash
+  merge. Keep [all other gates](delivery.md#pr-and-merge-gates), including
+  review and any pending or failing checks. Never use `--admin`. If branch
+  protection still blocks the merge, the owner decides.
+
+### From source to a training run
+
+1. Check retraining scope. Most shared pipeline edits affect all six
+   positions. Changes confined to a position package select that position.
+   Keep read-only diagnostics in [src/analysis](../src/analysis) and import
+   shared helpers there. A reusable predicate can be integrated separately
+   when production behavior needs to change.
+2. [batch-image.yml](../.github/workflows/batch-image.yml) builds the training
+   image. On successful automatic builds, `BATCH_ACTIVE=true` selects
+   [Batch](../.github/workflows/train-batch.yml). Otherwise the
+   [EC2 rollback workflow](../.github/workflows/train-ec2.yml) is eligible.
+   Manual dispatch is the explicit emergency path around backend selection.
+   Check live variables and job conditions before reporting which path ran.
+3. `BATCH_SPLIT_ACTIVE=true` separates GPU NN and CPU Ridge/LightGBM jobs.
+   Only the merge publishes the combined result. Unset selects monolithic
+   Batch. Follow [ADR-0019](../docs/adr/0019-split-batch-training-gpu-nn-cpu-ridge-lgbm.md#decision)
+   and the [build-plan runbook](../docs/training-build-plans.md). Bind the
+   image and source, data release and publication intent before training.
+   Branches and retries must agree on those identities.
+4. For `workflow_run`, match the upstream `github.event.workflow_run.head_sha`.
+   The run's own `headSha` can be a later `main` commit. Look for
+   `append Batch benchmark run <sha7>` on `origin/main`, then check the full
+   source SHA, output receipts and rollout separately. A history entry alone
+   cannot establish which model is serving.
 
 ### Project facts & infrastructure
-- Device/dtype constraints, including T4 BF16 exclusion, belong in [platform policy](platform.md#device-and-dtype-policy); an accepted `autocast` argument does not establish kernel support.
-- **GPU arch is per-CUDA-wheel, not per-version:** sm_xx comes from the cuXXX wheel build (inspect the selected cuXXX wheel and current requirements) — verify the wheel index, don't trust a version→GPU claim.
-- **AWS Batch UserData must be MIME multipart, not raw bash**, else the compute environment flips INVALID (recovery: republish + disable→update→enable).
-- **`src/serving/release_changelog.json` is the owner-curated model-release log** rendered under Project → Release notes (`/api/timeline`). When a notable model release lands (architecture change, tuning wave, full-fleet retrain milestone), append an entry `{version, date, family, model, title, summary, mae, r2, prev_mae, pr}` with metrics from the corresponding `benchmark_history/` run. [tests/test_app_timeline.py](../tests/test_app_timeline.py) pins the schema. The same endpoint computes the results under Accuracy → Weekly accuracy live.
-- **Local benchmark runs must mirror to S3** (`benchmark.py::_maybe_upload_to_s3`, env-gated, `--no-sync` opt-out) to reach Project → Training runs. Keep that helper out of `src/shared/` (fires a 6-position retrain).
-- **Diagnostics live in `src/analysis/`** (import shared helpers); editing `src/shared/` or `src/{pos}/` to wire in read-only tooling fires a 6-position retrain — expose a predicate fn for later drop-in.
-- **Split `fantasy_points` is skill-only** (≈0 for K, absent for DST); per-position label analysis from splits is QB/RB/WR/TE-only — K/DST totals exist only post-pipeline on `result["test_df"]`.
-- **`/health` distinguishes cold start (200) from affirmative failure (503):** shared initialization or position errors with no loaded positions return 503; useful partial serving remains 200. Public errors are sanitized. Base-data retry or valid hydration clears the shared failure marker.
-- **Serving caches publish as one generation:** `models/predictions_cache/current.json` selects an immutable manifest and all four verified cache files. CI builds the complete compatible cache generation before rollout; deployment verifies that source before mutating ECS. Loose files and the predecessor `cache.tar.gz` cannot substitute for it. Runtime/local mode persists revocations across workers; production artifact-only mode does not load models. See [ADR-0027](../docs/adr/0027-versioned-prediction-and-execution-contracts.md).
-- **Injury/return:** models over-predict 2+ wk returners (bias, not MAE); attention PE is slot-indexed (`arange(seq_len)`) so gap-blind — attention ties plain NN on returners, LGBM not actually robust (#623).
+
+- [Batch setup](../infra/batch/setup.sh) configures one diversified GPU
+  compute environment. Queue ordering cannot resolve Spot starvation in a
+  healthy environment. Verify instance types, quotas and capacity limits
+  before sizing a run. [ADR-0013](../docs/adr/0013-spot-fan-out-via-aws-batch.md#changelog)
+  records the two-environment reversal and dated measurements. See the
+  [Batch](../docs/batch_design.md) and [EC2](../docs/ec2_design.md) runbooks.
+- Current setup avoids custom UserData. If reintroduced, Batch requires MIME
+  multipart. A raw shell script can leave the environment `INVALID`. Recovery
+  requires republishing corrected data, disabling the environment, updating
+  it and enabling it again.
+- Keep separate local layer-cache archives for training (AMD64) and serving
+  (ARM64). An exact primary-key hit skips cache export and move because
+  Actions would discard the updated archive. Misses and fallback restores
+  still export to one backend. Preserve image builds, source-SHA validation
+  and runtime smoke checks on both paths. Native timing rejected per-layer
+  GHA uploads. Layer archives do not preserve `uv` cache mounts. Check for
+  read-only storage when the budget is exhausted, isolate benchmark caches
+  and remove them afterwards.
+- Use the [platform policy](platform.md#device-and-dtype-policy) for wheel,
+  hardware and dtype compatibility.
+
+## Serving and publication
+
+Keep three identities distinct.
+
+| Published object | Verification |
+|---|---|
+| Training data | [ADR-0026](../docs/adr/0026-coherent-training-data-releases.md) seals raw inputs and splits together. Verify the release and producer fingerprint. Keep historical inputs read-only and live writes in the overlay. |
+| Model release | Check the selected position manifest, smoke outcome and immutable output receipt. A completed fit can differ from the approved selection. |
+| Serving generation | Under the configured model prefix, `predictions_cache/current.json` selects an immutable manifest and four verified files. Preserve the complete snapshot and its model references. Loose files and the former `cache.tar.gz` cannot substitute. |
+
+[ADR-0027](../docs/adr/0027-versioned-prediction-and-execution-contracts.md#artifact-and-serving-release-lifecycle)
+governs the rollout. Build the complete compatible generation outside serving.
+[deploy.yml](../.github/workflows/deploy.yml) verifies the source before ECS
+mutation. Preserve post-training `ecs_rollout`. Polling weights cannot safely
+reload architecture changes ([staleness incident](../todo/fixed-archive/fixed-attention-nn-mae-rmse-missing-for-qb-rb-wr-te-in-the-comparison-model-5a0bb8e1.md)).
+Production artifact-only mode hydrates snapshots without loading models.
+Local runtime inference persists revocations across workers.
+
+- **Liveness.** [`/health`](../src/serving/routes.py) returns 200 during a
+  cold start or useful partial service. An affirmative shared or position
+  failure with no loaded positions returns 503. Sanitize public errors.
+  Successful base-data retry or valid hydration clears the shared failure.
+- **Readiness.** `/ready` requires a hydrated snapshot and returns 503 while
+  warming. [Deployment](../src/artifacts/deployment.py) uses
+  `/health?readiness=1` during mixed-version rollout, verifies the exact new
+  revision, image and container, then switches to `/ready`. Require 200 in
+  both phases and restore prior settings on failure.
+
+### Scheduled maintenance
+
+[ADR-0028](../docs/adr/0028-scheduled-data-maintenance.md) and the
+[runbook](../infra/maintenance/README.md) cover two Step Functions Standard
+workflows for daily/intraday inference and Thursday corrections. Schedules
+default to disabled with shadow output. Verify live stack mode, coordination
+and cutover variables before attributing publication to AWS. The automatic
+[maintenance image build](../.github/workflows/maintenance-image.yml) follows
+a successful serving deployment and updates an installed runtime. Initial
+installation is explicit.
+
+## Dashboard history
+
+- **Project → Training runs** needs benchmark JSON mirrored to S3.
+  [`_maybe_upload_to_s3`](../src/benchmarking/benchmark.py) reads
+  `FF_MODEL_S3_BUCKET` and `FF_MODEL_S3_PREFIX`. Use `--no-sync` to skip
+  the upload while keeping local outputs. Keep this helper out of
+  `src/shared/` to avoid retraining all positions.
+- For notable model releases, tuning waves or fleet retrains, update the
+  [owner-curated changelog](../src/serving/release_changelog.json) from the
+  corresponding [benchmark run](../benchmark_history). Include `version`,
+  ISO `date`, `family`, `model`, `title`, `summary` and `mae`, plus `r2`,
+  `prev_mae` and `pr` where available. [Timeline tests](../tests/test_app_timeline.py)
+  check the schema. `/api/timeline` provides this log to **Project → Release
+  notes** and computes comparisons for **Accuracy → Weekly accuracy**.
+
+## Interpreting diagnostics
+
+Raw split `fantasy_points` supports skill-position label analysis only
+(QB/RB/WR/TE). K is near zero and DST absent in the
+[original analysis](../src/analysis/late_week_effect_findings.md). Use
+post-pipeline `result["test_df"]` for K/DST and the
+[comparison rules](validation.md#evaluation-cohorts) for cross-source scoring.
+
+The #623 return-from-absence analysis found overprediction after at least two
+weeks away. Check signed bias as well as MAE. Attention tied the plain NN on
+returners and LightGBM showed no reliable robustness advantage in that run.
+[Positional encoding](../src/shared/neural_net.py) uses slot indices, which
+alone do not encode elapsed weeks. Recheck current effects with the
+[`injury_return` cohort](../src/analysis/cohort_analysis.py).

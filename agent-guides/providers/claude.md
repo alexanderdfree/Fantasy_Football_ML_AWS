@@ -47,7 +47,20 @@ The [shared consolidation pattern](../delivery.md#when-making-changes) owns file
 - **Claude orchestration gotchas:** reported worker checks follow the [shared foreground rule](../delivery.md#when-making-changes): use `run_in_background: false` with a `timeout` up to 600000 ms, because a backgrounded run ends the turn before the check finishes and the transcript is reclaimed; `isolation: worktree` + `run_in_background: true` returns no `worktreePath:` — confirm via `git worktree list | grep agent-`; if a worker runs out of usage with a correct partial diff, take over its worktree directly rather than respawning; checklist finding→worker before spawning and reconcile fixed+leave==total before declaring done; in a `Workflow` script, inline large arrays as `const FILES = [...]` rather than passing them via `args` (`args.map` throws if the harness coerces args to a non-array).
 
 ## Scheduled routines
-A Claude Code cloud routine (a claude.ai remote agent, on-demand — the recurring cron is disabled; fire it via `RemoteTrigger run`, see the routine README — or run the same audit locally in-session via the [`/audit` skill](../../.claude/skills/audit/SKILL.md), which reads the same shared instructions and files under the same labels) runs a **codebase audit**: it works through per-area scopes and standing cross-cutting lenses (parallel auditor workers at the agent's discretion), dedupes against open+closed `claude-audit` and `codex-audit` GitHub issues, and files **one issue per finding** labeled `claude-audit` + severity + model regress-risk + area, plus one closed `[claude-audit] checkpoint` issue per fire recording the audited SHA. Codex has a tracked wrapper that can file parallel history under `codex-audit`; both producers share the same master instructions. Those per-finding issues are consumed by the `solve-issues` wrappers ([`.claude/skills/solve-issues/SKILL.md`](../../.claude/skills/solve-issues/SKILL.md), [`.codex/prompts/solve-issues.md`](../../.codex/prompts/solve-issues.md)), which both read [`agent-workflows/solve-issues/instructions.md`](../../agent-workflows/solve-issues/instructions.md) to triage, severity-order, and bundle into tier-by-risk PRs. The actionable backlog is the open severity-labeled issues under either audit label; checkpoints carry no severity label.
+
+The [tracked audit configuration](../../.claude/routines/audit/config.json)
+disables the recurring schedule. Verify live trigger state separately. For an
+authorized on-demand run, see the [dashboard instructions](../../.claude/routines/audit/README.md)
+for `RemoteTrigger run` or use the [local audit skill](../../.claude/skills/audit/SKILL.md).
+Both use the shared area scopes, cross-cutting checks and optional parallel review.
+
+The audit checks open and closed findings under both `claude-audit` and
+`codex-audit`. Each new finding gets one issue with the producer, severity,
+model regression risk and area labels. Each run records the audited SHA in a
+closed checkpoint issue without a severity label. The [Claude](../../.claude/skills/solve-issues/SKILL.md)
+and [Codex](../../.agents/skills/solve-issues/SKILL.md) wrappers use the same
+[triage instructions](../../agent-workflows/solve-issues/instructions.md) for
+open severity-labeled findings from either producer.
 
 The shared audit behavior is version-controlled in [`routines/audit/instructions.md`](../../routines/audit/instructions.md). Provider wrappers only set runtime/tool rules:
 - [`routines/audit/instructions.md`](../../routines/audit/instructions.md) — shared mission, issue schema, dedupe, stop rules, verification, consolidation, and checkpoint behavior.

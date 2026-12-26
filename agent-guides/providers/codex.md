@@ -1,16 +1,22 @@
-# CODEX.md - Codex specifics
+<a id="codexmd-codex-specifics"></a>
+<a id="codexmd---codex-specifics"></a>
 
-Everything imported from `AGENTS.md` is the shared project brain. This file documents the Codex-specific machinery that mirrors the Claude Code setup in `CLAUDE.md`.
+# Codex reference
+
+Start with [shared guidance](../../AGENTS.md) and the [Codex entrypoint](../../CODEX.md).
+Use this reference for the repository's launcher, hooks, workflows and sync scripts.
 
 ## Hooks
 
-The project config uses Codex's discovered model catalog. If a workstation needs a custom `model_catalog_json`, configure it in that workstation's user config, not `.codex/config.toml`: a missing catalog file prevents configuration loading and session startup before hooks run.
+The [project config](../../.codex/config.toml) leaves model choice, reasoning
+effort (including Plan mode), context window and auto-compaction to personal
+defaults and session overrides. It requests `service_tier = "fast"` and
+`fast_mode = true`. Verify the effective tier and installed model catalog
+in the active runtime. Keep workstation-specific `model_catalog_json` settings
+in the user's config. A missing catalog can prevent startup before hooks run.
 
-The repository does not pin a model, normal or Plan-mode reasoning effort, context window, or auto-compaction threshold. Personal defaults and explicit session selections control these settings. Verify the installed catalog when changing models or context limits.
-
-Fast mode is requested with `service_tier = "fast"` and enabled with `[features] fast_mode = true`. The [official configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference) documents that `fast` maps to the `priority` request tier. These defaults apply when new sessions load the trusted repository configuration, subject to higher-precedence launch overrides and the selected model's supported service tiers.
-
-Codex loads project hooks from `.codex/hooks.json` when the project is trusted. Review and trust them with `/hooks` after a hook file changes.
+Review the registered [hooks](../../.codex/hooks.json) with `/hooks` after
+changes. They require project trust.
 
 - `.codex/hooks/session-start.sh` adds project-specific startup context, warns when the session did not start from a clean Codex worktree, and runs a best-effort Codex memory pull from S3 via `scripts/agent-memory-sync.sh codex pull`. It cannot persist shell exports the way Claude's remote `SessionStart` hook writes `CLAUDE_ENV_FILE`, and it cannot move an already-running Codex session into a new worktree, so environment bootstrap remains a SETUP.md/manual step and fresh-worktree startup belongs in `scripts/codex-fresh-worktree.sh`.
 - `.codex/hooks/guard-worktree-path.sh` blocks `apply_patch`/edit-style tool calls that target the main checkout while Codex is running in a worktree.
@@ -30,7 +36,7 @@ Start new local Codex sessions for this repo through:
 scripts/codex-fresh-worktree.sh
 ```
 
-The launcher reuses the current checkout only when it is a clean Codex-owned worktree under `${CODEX_HOME:-$HOME/.codex}/worktrees/*/<repo-basename>` (the basename is derived from the main checkout's — `Fantasy_Football_ML_AWS` here). From the main checkout, a dirty worktree, or any other checkout shape, it creates `${CODEX_HOME:-$HOME/.codex}/worktrees/<id>/<repo-basename>` on `codex/session-<id>` from `origin/main`, best-effort links ignored `data/raw` and `data/splits` from the main checkout, and then runs `codex --cd <that-worktree>`.
+The launcher reuses the current checkout only when it is a clean Codex-owned worktree under `${CODEX_HOME:-$HOME/.codex}/worktrees/*/<repo-basename>` (the launcher reads the basename from the main checkout). From the main checkout, a dirty worktree, or any other checkout shape, it creates `${CODEX_HOME:-$HOME/.codex}/worktrees/<id>/<repo-basename>` on `codex/session-<id>` from `origin/main`, best-effort links ignored `data/raw` and `data/splits` from the main checkout, and then runs `codex --cd <that-worktree>`.
 
 Useful options: `--force-new`, `--base <ref>`, `--branch <name>`, `--no-fetch`, and `--print-path`. Use `--` before Codex arguments when a prompt or Codex option could be confused with a launcher option.
 
@@ -56,7 +62,12 @@ Restart Codex after installing prompt-wrapper changes. Shared instruction change
 - `/prompts:post-session-critique`
 - `/prompts:solve-issues`
 
-Use `/prompts:pre-pr-gate` for the deterministic gate. The other `/prompts:*` entries are legacy aliases for the repo skills and remain available for muscle memory.
+The [deterministic gate](../../.codex/prompts/pre-pr-gate.md) and
+[post-PR workflow](../../.codex/prompts/post-pr-followup.md) have their own
+templates. Follow those files directly if the prompt aliases are unavailable.
+The other three aliases wrap the shared skills. Preserve the
+[delivery gates](../delivery.md#pr-and-merge-gates), including authorization,
+current-head verification and separate remote cleanup.
 
 ## Gaps Versus Claude Code
 
@@ -75,4 +86,12 @@ Two specialized sibling wrappers follow the same tracked-only pattern and reuse 
 
 ## Auto-memory
 
-Claude and Codex memories are both machine-local recall caches, not sources of truth. They sync across the owner's machines via [scripts/agent-memory-sync.sh](../../scripts/agent-memory-sync.sh), but to separate S3 prefixes: `claude-memory/<repo>/memory/`, `codex-memory/<repo>/memories/`, and (since #1283) Gemini's `gemini-memory/<repo>/memory/`. Codex sync covers `${CODEX_HOME:-~/.codex}/memories/` only and excludes Codex's `.git` internals / SQLite runtime state. The project `SessionStart` hook pulls Codex memory; the `Stop` hook (`all push`) pushes all three local memory trees (Claude/Codex/Gemini) if present, so cross-agent memory updates made locally reach every remote. Durable project knowledge belongs in the relevant [agent guide](../README.md) or ADR, linked from [AGENTS.md](../../AGENTS.md). Follow [context maintenance](../context-maintenance.md) and the active Codex memory-write policy.
+The [session hooks](../../.codex/hooks.json) attempt a Codex pull at startup
+and an all-provider push at Stop. Inspect `scripts/agent-memory-sync.sh all path`
+and the [sync settings](../../SETUP.md#sync-agent-auto-memory-across-machines-owner-only)
+before relying on either operation. The script selects the global Codex
+`memories/` directory and excludes Git internals and `.DS_Store`. Its tree may
+differ from the active session's memory location and contain other projects.
+Keep credentials and private data out of shared storage. Follow the
+[write policy](../context-maintenance.md#memory) and keep durable project rules
+in the relevant [guide](../README.md) or ADR.

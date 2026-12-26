@@ -5,112 +5,166 @@
 
 ## Production path
 
-- **Use the actual affected-position pipeline for NN/feature/loss/target changes,
-  including investigations.** Compare its `benchmark_history/` result with the
-  baseline; unit tests and CI do not establish metric neutrality. The K refactor
-  and QB metric-label regressions shipped on green tests without that comparison.
-  Reduced/unregularized proxies (low-tree LightGBM, bare Ridge) can give the wrong
-  sign. Use `result["test_df"]` (`pred_{model}_total`) for subgroup predictions.
-- Match the production loader's fetch/normalization, selected features,
-  `POSITION_CONFIG`, splits and NaN handling. Feature diagnostics must impute
-  NaN→0 as production does; `dropna` retained only ~52–59% of rows in #594 and
-  biased the sample toward veterans. A raw `nfl_source.*` shim can lag schemas:
-  “0 for season Y” was the warning in #588→#592/#593.
-- **Equal deterministic Ridge MAE is a clue, not proof of data identity.** Inspect
-  actual frames, selected features, split/configuration and fingerprints before
-  claiming a no-op. Verify data effects with an A/B: even a test-constant or
-  float-noise feature can map to ~−4σ after scaling, and offline split-build
-  changes are invisible to a runtime-only code A/B.
-- **Check activation preconditions before benchmarking or calling a finding a
-  metric mover.** RB/WR/TE `min_games=1` made the filter finding #574/#531 inert.
-  Likewise nflverse PBP/weekly already used modern team codes (#808); schedules,
-  injuries and rosters were the real legacy-code paths (#728/#971/#1269).
-  Rosters 2012–2015 also have ARZ/BLT/CLV/HST/SL gamebook codes beyond the shared
-  relocation map. Verify the data/configuration the branch actually receives.
-- Check imputation reachability at the function input: upstream fillna/lag/dropna
-  can remove every NaN before a proposed fix (#608→#609). **Run a positive control
-  on the known-bad case** before claiming a guard works. Choose the right stage:
-  built splits drop no-snap rows, while the `rosters` cache retains listed/benched
-  players (#611).
-- Structural-equivalence can bound extra testing: a default-guarded path inert
-  on the non-prevailing device plus one byte-identical position makes repeat runs
-  of that same inert path redundant. This does not replace checking all relevant
-  callers/configurations or executing changed GPU paths.
+Use the actual affected-position pipeline for NN, feature, loss or target
+changes, including investigations. Compare the `benchmark_history/` result
+against the baseline. The K refactor and QB metric-label regressions shipped
+on green tests without that comparison. A low-tree LightGBM or unregularized
+Ridge proxy can even reverse the direction of a change.
+
+1. **Reproduce the inputs.** Use the production loader, normalization, splits,
+   selected features and `POSITION_CONFIG`. Raw `nfl_source.*` calls can miss
+   schema adapters. A count of zero for an entire season exposed this in
+   #588, #592 and #593.
+2. **Match imputation.** Follow [build_position_features](../src/shared/feature_build.py).
+   Apply position-specific fills or the saved preprocessing state, handle
+   depth-rank sentinels, then zero-fill remaining nonfinite feature values.
+   Using `dropna` in #594 retained only 52–59% of rows and biased the sample
+   toward veterans. Missing scoring components stay unavailable.
+3. **Verify that the change can take effect.** Check the actual inputs at the
+   function boundary. Upstream lagging, filling or dropping can remove every
+   NaN before the proposed fix (#608, #609). Run a positive control on the
+   known-bad case. Built splits drop no-snap rows, while the `rosters` cache
+   retains listed and benched players (#611).
+4. **Compare the data directly.** Inspect frames, feature order, configuration
+   and fingerprints. Equal deterministic Ridge MAE cannot establish identity.
+   A constant or nearly constant test feature can map to about −4σ after
+   scaling. To test an offline split-builder change, rebuild and compare the
+   affected inputs in isolation. A runtime-only A/B will miss it.
+
+Two examples show why activation matters. RB/WR/TE's
+`min_games_per_season=1` made the filter issue in #574/#531 inert. For team
+codes, nflverse play-by-play and weekly files already used modern names (#808).
+Schedules, injuries and rosters needed attention (#728/#971/#1269). Rosters
+from 2012–2015 also have ARZ/BLT/CLV/HST/SL gamebook codes beyond the shared
+relocation map.
+
+If the device guard makes a path inert by default and one position produces
+byte-identical output, avoid redundant repeats of that same inert path.
+Still check every relevant caller and configuration and run changed GPU paths
+on a GPU.
 
 ## Metrics and subgroups
 
-- Single-seed NN overall MAE is noise. A targeted fix needs the subgroup metric's
-  direction across ≥2 seeds (#596's seed-42 win was flat at seed 123).
-- Default FP-MAE A/Bs use **3 seeds, mean±std**; increase to 5–8 when the conclusion
-  hinges on a delta inside the seed band. Backbone-norm went from
-  −0.022±0.019 to +0.007±0.034 at 8 seeds: noise, not a win.
-- Compare bias when judging errors across low-scoring subgroups; their lower MAE
-  may just reflect skewed targets. MAE deltas within a fixed ablation slice are
-  valid. Filter unprojected roster placeholders (no stat line), whose 0.0 scores
-  falsely improve expert MAE. Cross-source cohorts follow the section below.
+- **Report variation across seeds.** A targeted NN fix needs a consistent
+  subgroup direction across at least two seeds. The seed-42 win in #596 was
+  flat at seed 123. For eager fantasy-point MAE A/Bs, use three seeds and
+  report mean ± standard deviation. Increase to 5–8 seeds for a difference
+  inside that spread. The [backbone normalization study](../docs/adr/0002-multi-target-decomposition-with-shared-nn-backbone.md)
+  went from −0.022 ± 0.019 to +0.007 ± 0.034 at eight seeds.
+- **Define the scoring basis.** Use `result["test_df"]` for subgroup analysis.
+  The [default A/B metric](../src/tuning/ab_harness.py) calls
+  [per_model_metrics](../src/evaluation/metrics.py) with ordinary
+  `pred_{model}_total` and `fantasy_points`. For [cross-source comparisons](#evaluation-cohorts)
+  use the certified `actual_projected_total` and matching model components.
+  DST needs rescoring from raw heads because its normal total includes the
+  points-allowed tier.
+- **Hold the slice fixed.** Compare MAE deltas within the same rows. Include
+  signed bias (prediction minus actual) because a low-scoring subgroup can
+  have lower MAE simply from target skew.
+- **Label synthetic diagnostics.** [Synthetic histories](../docs/adr/0029-synthetic-player-history-diagnostics.md)
+  probe saved models' responses with no observed outcomes. Never use them
+  as accuracy evidence or training labels.
 
 ## A/B harness
 
-Use the [existing parallel entrypoints](experiments.md#running-code), not bespoke
-sequential loops. The shared [ab_harness](../src/tuning/ab_harness.py) accepts
-`run(train,val,test,seed,config)` frame/config injection. Frame injection supports
-QB/RB/WR/TE only; K/DST `run(seed,config)` build their own splits, so use config
-mutators there (config injection supports all six). Inject onto train/validation,
-compare the same seeds on `result["test_df"]`, and keep frame injectors pre-kickoff
-and leakage-safe: the Ridge-invariance sentinel cannot detect feature-side leaks
-or prove data identity. Post-run result slicing is read-only and needs no retrain.
+Use the [parallel entrypoints](experiments.md#running-code) and
+[shared harness](../src/tuning/ab_harness.py). Avoid bespoke sequential loops.
 
-Both `ab_harness` and the older [ablation_runner](../src/tuning/ablation_runner.py)
-share `resolve_jobs` platform autodetection/`FF_AB_JOBS` and per-cell
-chdir+symlink-`data/` isolation, so hardcoded `{pos}/outputs` saves cannot overwrite
-served artifacts. Reuse `parallel_train`/`core_pool`; cap BLAS and use physical
-cores rather than SMT. Results aggregate mean±std and deltas against baseline.
-See [harness design](../todo/ab_harness_priority.md) and
-[isolation helpers](../tests/_pipeline_e2e_utils.py).
-
-Use `--max-workers 1` on legacy runners for timing-clean ablations. Choose eager
-versus stacked specs using [GPU execution stop rules](stop-rules.md#gpu-execution),
-which preserve K/DST fallbacks and the deliberately eager ablations. Never compare
-stacked and eager arms seed-by-seed. Production device/dtype/graph defaults come
-from [platform policy](platform.md#device-and-dtype-policy), not an old run label.
+- Config mutators work for all six positions. Frame injection works only for
+  QB/RB/WR/TE. K/DST construct splits internally. Keep injected features
+  available before kickoff, apply the same transformation to all splits and
+  fit only on training data. The Ridge check cannot rule out feature leakage.
+- Compare matched seeds and report deltas against the baseline. Read-only
+  slicing of existing predictions needs no retraining. Check
+  [result reuse](experiments.md#exact-result-reuse) before attributing a
+  timing difference to faster training. Request fresh fits for timing.
+- Both the harness and [ablation runner](../src/tuning/ablation_runner.py)
+  use `resolve_jobs` and `FF_AB_JOBS`. Reuse `parallel_train` and `core_pool`,
+  cap BLAS and use physical cores. [Isolation](../src/tuning/_execution.py)
+  gives production runners a `RunContext` with explicit data and private output
+  roots. Only legacy callbacks change directories and symlink `data/`.
+  Supply a real data directory for legacy ablations to enable isolation.
+- Use `--max-workers 1` for legacy timing runs. Follow the
+  [GPU stop rules](stop-rules.md#gpu-execution) for deliberately eager specs
+  and K/DST fallbacks. Never compare stacked and eager arms seed by seed.
+  In stacked groups only attention varies across members. Other models repeat
+  the first seed's values. Compute per-member metrics from `test_df`.
+  Check the [device and dtype policy](platform.md#device-and-dtype-policy)
+  before comparing regimes.
 
 ## GPU and Batch validation
 
-- GPU-guarded code is untested by CPU unit tests. Exercise it on Batch before
-  merge. Before fanning out a new A/B or feature-screen spec, dry-run then execute
-  **one real 1-seed/1-position cell** and confirm its JSON has `ok:true`.
-  `--list` and synthetic unit checks only validate grid construction/mutators.
-  The #1187→#1212 fan-out failed all six jobs: an all-drop arm left zero features
-  for `StandardScaler`, while other arms fell below `ridge_pca_components`.
-  On the affected macOS torch/LightGBM/sklearn stack, libomp SIGSEGV prevented a
-  local pipeline substitute; a listed grid was not live-pipeline evidence.
-- The [Batch execution contract](../docs/adr/0020-batch-gpu-execution-path-for-ab-harness.md#decision)
-  covers `launch_ab`, `ab-batch.yml`, `FF_TUNE_AB_SPEC` dispatch and per-cell S3
-  checkpoint/resume. For unmerged code, build `batch-image.yml` on the branch
-  first; non-main images get only the SHA tag and `launch_ab` clones `ff-ab-job`
-  so production job-definition names never point to branch images.
-- **`launch_ab --env KEY=VAL` reaches the container, not the local submitter.**
-  Env-parametrized specs (`ab_feature_subscreen` / `ab_feature_confirm`) are
-  imported locally to size `--max-cells`, write manifests and collect `--wait`
-  results. Set the values in **both** places:
+- Exercise GPU-guarded code on Batch before merge, within the authorized scope.
+  Before expanding a new A/B or feature-screen spec, dry-run it, execute
+  **one real cell with one seed and one position**, and verify `"ok": true` in
+  its JSON. `--list` and synthetic tests cover grid construction and mutators.
+  In #1187–#1212, all six jobs failed when variants left zero features for
+  `StandardScaler` or fewer than `ridge_pca_components`. A libomp crash on
+  the affected macOS torch/LightGBM/sklearn stack prevented local validation.
+- The [Batch contract](../docs/adr/0020-batch-gpu-execution-path-for-ab-harness.md#decision)
+  covers `launch_ab`, `ab-batch.yml`, `FF_TUNE_AB_SPEC` dispatch and per-cell
+  S3 checkpoint/resume. For unmerged code build `batch-image.yml` on that branch
+  first. Use the full lowercase commit SHA with `--image-sha`. The
+  [launcher](../src/tuning/launch_ab.py) clones the production GPU definition
+  into a separate `ff-ab-job` definition for the experiment image.
+- **Set spec variables locally and in the container.** The submitter imports
+  environment-dependent specs such as `ab_feature_subscreen` and
+  `ab_feature_confirm` to check `--max-cells`, write manifests and collect
+  results. `--env` applies only inside the job. Use the form
   `FF_…=… python -m src.tuning.launch_ab … --env FF_…=…`.
-  Otherwise default `pb*` arms may silently replace intended `drop_*` arms and
-  corrupt submission/collection. `feature_selection substage` and `confirm`
-  already emit the prefix; verify hand-edited commands with `--dry-run` and the
-  intended variant list.
+  Otherwise default `pb*` arms may silently replace intended `drop_*` arms.
+  `feature_selection substage` and `confirm` emit both settings. Verify
+  hand-edited commands with `--dry-run` and check the intended variant list.
 
 ## Investigation details
 
-- `[timing] phase=X` followed by silence does not locate a hang in X+1; CPU/GPU
-  branches run concurrently, so inspect matching CPU-branch logs first.
-- The attention NN uses learned-query pooling (`AttentionPool`); inspect
-  `attn_self_layers` before describing it as a transformer. The dormant
-  `SelfAttentionBlock` is not enabled by any production position configuration.
-- Do not close over pipeline functions in a factory: tests monkeypatch
-  `src.{pos}.run_pipeline.run_pipeline`; define `run()` locally per position.
-- An abstraction's foundation PR can add LOC; only its migration PR saves them.
-  Do not promise the foundation alone is a net reduction.
+- CPU and GPU branches can run concurrently. If logs stop at
+  `[timing] phase=X`, check the matching CPU branch before blaming X+1.
+- Production uses learned-query pooling (`AttentionPool`). Before describing
+  self-attention, check `attn_self_layers`. No production position enables
+  `SelfAttentionBlock`.
+- Define `run()` locally in each position module. Tests monkeypatch
+  `src.{pos}.run_pipeline.run_pipeline`. Closing over that function in a
+  factory can bypass the patch.
+- Measure code reduction after migration. A foundation PR can add lines.
 
 ## Evaluation cohorts
 
-**Evaluation cohorts (ADR-0024):** compare sources on identical regular-season player-weeks and the same projected scoring components in forecasts AND actuals (owner clarification, 2026-09-10). Use `src/shared/comparison_scoring.py`; missing component data is unavailable, never a full-fantasy fallback. NFL.com is never graded: its K totals lack our components, and its offense archive is RotoWire's projection series captured at uncontrolled times (10 of 18 2025 weeks predate the final injury report). The Comparison tab's headline cohorts are selected by no graded forecast: `weekly_depth_starters` (pregame depth chart) and `elite_top24` (prior-season importance). `weekly_reference_top24` (archived RotoWire; ESPN for K) is a secondary view, because selecting on a source's own forecasts penalizes that source. A row names a winner only when the paired, player-clustered bootstrap interval for the served model minus the best expert excludes zero under both MAE and RMSE (`src/shared/comparison_uncertainty.py`). A provider row with every published stat at zero is a missing forecast (roster placeholder), never a 0.0; Timeline groups match the tab's graded sources. The graded 2025 season is the A/B development season, so label it a development-season backtest. Actual weekly leaders are for ranking, and actual seasonal leaders are retrospective. Never use a model's own top-N pool for cross-source MAE comparison, restore the static expert summary as live accuracy, or silently omit missing cohort data from serialized Batch/local results. The row verdict grades the served model (`SERVED_MODEL` in `src/contracts/api.py`, the Next Week ranking chain) against the best expert; best-of-four is context only, and `top12`/`top30`/`weekly_reference_top24` carry no verdict.
+Apply [ADR-0024](../docs/adr/0024-fair-comparison-and-evaluation-cohorts.md)
+on the same regular-season player-weeks for every graded source. Label the
+2025 test season a development-season backtest because it informed A/B decisions.
+
+1. **Match components.** Use [comparison_scoring.py](../src/shared/comparison_scoring.py)
+   on forecasts and actuals. Missing components are unavailable. Never
+   substitute full fantasy totals or a static expert summary for live accuracy.
+2. **Distinguish placeholders from real zeroes.** Discard provider rows with
+   all published scoring stats zero. A WR forecast with rushing yards only
+   is a genuine forecast with a [zero shared score](../tests/shared/test_comparison_scoring.py).
+   Keep zero actuals and model forecasts.
+3. **Use independent sources.** **Models vs experts** and **Weekly accuracy** grade RotoWire
+   and ESPN where eligible. NFL.com K lacks comparable components. NFL.com
+   offense copies RotoWire's series at inconsistent times. Ten of 18 archived
+   2025 weeks predate the final injury report.
+4. **[Select cohorts](../src/shared/evaluation_cohorts.py) before checking coverage.**
+   Neither `weekly_depth_starters` (pregame depth starters, all K/DST)
+   nor `elite_top24` (prior-season importance) uses a graded forecast.
+   Use those for headlines. `weekly_reference_top24` is secondary because selecting
+   by archived RotoWire projections (ESPN for K) can penalize the selector.
+   Never use each model's own top-N pool for cross-source MAE. Actual weekly
+   leaders support ranking and seasonal leaders are retrospective. Report
+   missing cohorts explicitly in serialized Batch and local results.
+5. **Grade the served model.** Follow the **Upcoming projections** ranking order in
+   [SERVED_MODEL_CHAIN](../src/contracts/api.py). Start with `SERVED_MODEL`
+   and disclose any fallback to the first graded model in the chain.
+   The [paired bootstrap](../src/shared/comparison_uncertainty.py) resamples
+   players with all their weeks together and selects the best expert on
+   each draw. A winner requires the 95% intervals for served model minus
+   best expert to exclude zero in the same direction for MAE and RMSE.
+   Show the best-of-four gap only as context. Give no interval or verdict
+   for `top12`, `top30` or `weekly_reference_top24`, and no verdict when
+   the served comparison is missing.
+6. **Disclose the information available.** Historical QB participation, closing
+   lines, game-time weather and game-day roster status can use information
+   unavailable at forecast time. The backtest covers players who played and
+   the expert archives lack capture timestamps. Preserve `INFORMATION_SET_NOTE`
+   on the reporting surfaces.

@@ -7,57 +7,56 @@
 
 ## Context
 
-The monolithic Batch job trains Ridge, LightGBM, base NN, and attention NN for one
-position on a single `g6.xlarge`. Recent profiling showed the NN branch is
-launch-bound on the L4 and uses very little VRAM, while the Ridge/LightGBM work
-is CPU-bound and benefits from the existing work-conserving `core_pool` lease
-path. The account now has enough Standard Spot quota to run a CPU-only pool in
-parallel with the GPU pool.
+In June 2026, profiling a monolithic `g6.xlarge` job showed that the base and
+attention NN runs were launch-bound on the L4 and used little VRAM. Ridge and
+LightGBM were CPU-bound and benefited from the existing `core_pool` leases.
+At the time, Standard Spot quota allowed a CPU pool alongside the GPU pool.
 
-The c8a probe for the WR CPU branch showed that a 4-vCPU / 8-GiB shape is safe:
-single-seed CPU branch RSS was about 1.4 GiB; ten seeds with dynamic-core
-sequential execution used about 1.7 GiB and closed most of the gap to fixed
-4-worker packing while avoiding the 5.5-GiB memory footprint of packed workers.
+In the WR probe on a 4-vCPU, 8-GiB c8a host, a single seed used about 1.4 GiB
+RSS. Ten seeds run sequentially with dynamic core leases used about 1.7 GiB
+and closed most of the performance gap to packing four workers, which used
+5.5 GiB.
 
 ## Decision
 
-Training can opt into split mode with `src.batch.launch --split`:
+The [Batch workflow](../../.github/workflows/train-batch.yml) passes
+`--split` to [the launcher](../../src/batch/launch.py) when
+`BATCH_SPLIT_ACTIVE=true`. Otherwise it submits one full job per selected
+position. The changelog records when split mode was first enabled. Verify the
+effective variable and run logs to identify the path used for a given run.
 
-- `nn` branch: submits to the existing GPU queue and trains base NN + attention
-  NN only.
-- `cpu` branch: submits to a new `ff-cpu-training-queue` backed by
-  `c8a.xlarge` Spot and trains Ridge + LightGBM only.
-- `merge` branch: submits to the CPU queue with Batch dependencies on both
-  branch jobs, validates staged branch manifests/tarballs, combines artifacts
-  into the normal model directory, runs the existing smoke-test/publish path,
-  and only then advances the stable S3 manifest.
+In split mode, each position has three jobs.
 
-Branch artifacts are staged under:
+| Job | Queue | Responsibility |
+|---|---|---|
+| `nn` | GPU | Train the base and attention NNs |
+| `cpu` | CPU | Train Ridge and LightGBM |
+| `merge` | CPU | Wait for both branches, validate and combine their outputs, then run smoke checks and conditional publication |
+
+The [merge implementation](../../src/batch/train.py) checks the staged
+manifests and metrics against the [build plan](../training-build-plans.md)
+and pinned data release. Each CI attempt uses a distinct split run ID.
+The default staging paths are
 
 ```text
 s3://__S3_BUCKET__/split-runs/{run_id}/{POS}/nn/
 s3://__S3_BUCKET__/split-runs/{run_id}/{POS}/cpu/
 ```
 
-The monolithic full path remains available and unchanged when `--split` is not
-passed (CI: when the repo variable `BATCH_SPLIT_ACTIVE` is not `true`).
-**Since 2026-06-11 `BATCH_SPLIT_ACTIVE=true` is the production default** — see
-the changelog; unsetting the variable is the instant rollback to monolithic.
+The launcher requires `FF_JOB_DEFINITION_CPU` and `FF_JOB_QUEUE_CPU` for
+split jobs. The workflow supplies these and pins separate CPU and GPU
+job-definition revisions.
 
 ## Consequences
 
-- The GPU pool is used only for the launch-bound NN work; Ridge/LightGBM no
-  longer consume g6 capacity.
-- The CPU pool uses `c8a.xlarge` as primary and `m8a.xlarge` as fallback, with
-  `maxvCpus=64` so at most 16 4-vCPU CPU jobs run concurrently.
-- CPU branch jobs start `src.shared.core_pool` with one active worker, set
-  BLAS/OMP caps to 1, and lease all 4 cores dynamically for Ridge CV and
-  LightGBM stages.
-- Serving never observes partial artifacts: branch jobs write only staged
-  tarballs, and the merge job is the only split path that calls the existing
-  manifest publisher.
-- Image builds register and stash GPU and CPU job-definition revisions
-  separately, avoiding accidental CPU submissions against GPU revision pins.
+- GPU jobs spend their time on NN work. The [CPU pool](../../infra/batch/setup.sh)
+  combines `c8a.xlarge` and `m8a.xlarge` in one compute environment with a
+  configured limit of 64 vCPUs. Actual concurrency depends on quota and capacity.
+- CPU branches start `src.shared.core_pool` with one active worker, cap BLAS
+  and OpenMP threads at one, and lease the allocated cores dynamically for
+  Ridge CV and LightGBM.
+- Only the merge job can [publish a complete model](0011-smoke-test-gate-always-stable-artifact.md).
+  Serving follows the separately built [prediction snapshot](0027-versioned-prediction-and-execution-contracts.md).
 
 ## Rejected Alternatives
 

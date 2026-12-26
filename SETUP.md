@@ -1,352 +1,372 @@
 # Setup
 
-First-time installation and local-run instructions. Once the environment is up, see the Quick Start section of [README.md](README.md) for everyday commands.
+For a first local run, [install one environment](#install), [prepare the data](#first-time-data-pull-and-split),
+[benchmark one position](#run-benchmarks), then [start Flask](#run-the-flask-app-locally).
+For code-only changes you can go straight from installation to [unit tests](#run-tests)
+or [lint](#lint). The [README](README.md) covers the models and evaluation.
 
 ## Prerequisites
 
-- Python 3.12 (the training Dockerfile targets 3.12; local venvs should match)
-- `git`
-- ~2 GB free disk space for the cached NFL dataset
-- (Optional) AWS credentials, only needed for EC2 training or deploying to ECS
+- Git and Python 3.12 to match [CI](.github/workflows/tests.yml) and the
+  [training image](src/batch/Dockerfile.train).
+- Network access for the initial install and data pull. Allow space for the
+  Python environment, several seasons of raw data, splits and fitted models.
+- Node.js only for [frontend changes](#frontend-build-dashboard-ui).
+- AWS credentials only for cloud operations such as downloading a published
+  data release, uploading history or running managed training.
 
 ## Install
 
-```bash
-git clone https://github.com/<owner>/Fantasy_Football_ML_AWS.git
-cd Fantasy_Football_ML_AWS
+Run commands from the repository root. If you need a checkout, clone the
+repository using its **Code** URL, then change into the new directory.
 
+On macOS or Linux, create an environment and install the CPU development set.
+For NVIDIA on Linux, substitute `requirements-gpu.txt` in the last command.
+[Windows](#native-windows) and [WSL2](#wsl2) have separate commands below.
+
+```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-
-# Core deps (numpy, pandas, sklearn, flask, lightgbm, boto3, …)
-pip install -r requirements.txt
-
-# PyTorch (CPU wheel — swap in the CUDA wheel if training locally)
-pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
-
-# Dev/test tooling (pytest, ruff) — only needed for running tests or lint
-pip install -r requirements-dev.txt
+python -m pip install -r requirements-dev.txt
 ```
+
+Choose **one** manifest per environment. Both [requirements-dev.txt](requirements-dev.txt)
+and [requirements-gpu.txt](requirements-gpu.txt) include the core dependencies,
+PyTorch, Optuna, pytest and Ruff. The GPU set selects the CUDA wheel. With
+`uv`, use `uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements-dev.txt`
+to match CI's index selection. A plain `uv venv` may lack pip.
+
+The manifests come from [pyproject.toml](pyproject.toml). After editing dependency
+declarations, run `python -m src.packaging.dependencies` to regenerate them.
+Use `python -m src.packaging.dependencies --check` to detect drift without writing.
 
 ## Apple Silicon (macOS) — OpenMP setup and optional MPS
 
-After installing or upgrading the Python dependencies, run this with the same
-interpreter you use for tests and training:
+After installing or upgrading packages, use the same interpreter as your tests
+and training. PyTorch, scikit-learn and LightGBM can load different copies of
+`libomp.dylib` and crash during OpenMP initialization.
 
 ```bash
 brew install libomp
 python scripts/fix_macos_openmp.py --apply
 ```
 
-PyTorch and scikit-learn wheels can bundle different `libomp.dylib` copies while
-LightGBM loads Homebrew's copy. Loading these together can crash Python inside
-OpenMP thread initialization. The repair points the selected environment's
-bundled copies at Homebrew's stable library path, saves the originals under
-`<environment>/.openmp-backups/`, and verifies the loaded libraries in a fresh
-Python process. It rolls back if verification fails and does nothing on Linux
-or Windows. Restart any existing Python/test processes after the repair.
+The [repair script](scripts/fix_macos_openmp.py) backs up bundled libraries in
+`<environment>/.openmp-backups/`, points them to Homebrew's library and verifies
+them in a fresh Python process. It rolls back if verification fails. Restart
+existing Python processes afterwards. Omit `--apply` for a check, or use
+`--library /absolute/path/to/libomp.dylib` to select a runtime. Repeat for each
+environment. In a worktree, invoke a shared interpreter by absolute path. Avoid
+symlinking `.venv` into a different checkout. See [LightGBM's OpenMP guidance](https://lightgbm.readthedocs.io/en/latest/FAQ.html#lightgbm-crashes-randomly-or-operating-system-hangs-during-or-after-running-lightgbm).
 
-Run `python scripts/fix_macos_openmp.py` for a check without changes. Use
-`--library /absolute/path/to/libomp.dylib` to select another installed runtime.
-Repeat `--apply` for each virtual environment used by project worktrees and
-after reinstalling packages; use the environment's absolute Python path rather
-than symlinking its `.venv` into another checkout. See
-[LightGBM's OpenMP guidance](https://lightgbm.readthedocs.io/en/latest/FAQ.html#lightgbm-crashes-randomly-or-operating-system-hangs-during-or-after-running-lightgbm).
-
-The install above uses the **CPU** wheel; on an Apple Silicon Mac the pipeline runs on the CPU
-and is byte-identical to CI. To try the Mac's GPU for the attention-NN phase, **opt in** with
-`--device mps` (equivalently `FF_DEVICE=mps`) — it is *not* auto-selected: `auto` stays on the CPU
-on macOS so benchmark numbers stay comparable to CI/the GPU hosts. MPS only accelerates the NN
-(Ridge / ElasticNet / LightGBM stay on the CPU), and for this small model the speedup is unproven,
-so measure before relying on it:
+`auto` selects CPU on macOS. Apple MPS is opt-in via `--device mps` or
+`FF_DEVICE=mps` for neural training. Classical models stay on the CPU.
+To measure the difference after preparing data, run the same isolated baseline
+on each device. These commands train real models and bypass result reuse.
 
 ```bash
-# A/B one position: default (CPU) vs MPS
-time python -m src.wr.run_pipeline
-time python -m src.wr.run_pipeline --device mps
+time python -m src.tuning.ab_example --positions WR --only baseline --seeds 42 --fresh --device cpu
+time python -m src.tuning.ab_example --positions WR --only baseline --seeds 42 --fresh --device mps
 ```
 
-If MPS is meaningfully faster on your Mac, the default can be flipped later in the `auto` branch of
-[src/shared/utils.py](src/shared/utils.py). See [the platform guide](agent-guides/platform.md) for the
-full per-platform matrix and rationale.
+One seed checks execution. Use repeated measurements and verify the selected
+device before drawing any performance conclusions. See the [platform guide](agent-guides/platform.md).
+
+<a id="native-windows"></a>
 
 ## Windows 11 + NVIDIA GPU install (e.g. RTX 5080)
 
-The block above installs the **CPU** PyTorch wheel. To train/tune locally on an NVIDIA GPU —
-Windows 11 with an RTX 5080 (or any Blackwell `sm_120` card), or Linux + NVIDIA — use the
-**CUDA 13.0** build instead. It's `torch==2.14.0`, just the `cu130` wheel (CUDA 13.0;
-cu130 covers `sm_75`→`sm_120`, so it is also the AWS Batch training wheel as of 2026-06-22).
-
-**Prerequisites**
-
-- Python **3.12** — matches the project; the `cu130` cp312 wheel exists. Install from python.org and tick *"Add python.exe to PATH"*.
-- A recent NVIDIA driver (R570+, the GeForce 50-series launch driver or newer). You do **not** need a separate CUDA Toolkit — the pip wheel bundles its own CUDA 13.0 runtime via `nvidia-*` packages.
-- `git`.
-
-**Create and activate a venv** (PowerShell):
+Install Python 3.12 with the Windows launcher and a driver compatible with the
+CUDA build in [requirements-gpu.txt](requirements-gpu.txt). Run in PowerShell
+from the repository root. For CPU only, substitute `requirements-dev.txt`.
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-# If activation is blocked by execution policy, run once in this shell:
-#   Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+python -m pip install -r requirements-gpu.txt
 ```
 
-(`cmd` users: `.venv\Scripts\activate.bat`.)
+If activation is blocked, call `.\.venv\Scripts\python.exe` directly in place of
+`python`. In `cmd`, use `.venv\Scripts\activate.bat`. With `uv` on PowerShell,
+install using `uv pip install --python .\.venv\Scripts\python.exe --index-strategy unsafe-best-match -r requirements-gpu.txt`.
 
-**Install** the GPU dependency set ([requirements-gpu.txt](requirements-gpu.txt) — the GPU analog of `requirements-dev.txt`, with the `cu130` torch build):
+**Set the following in every native Windows session before running the project.**
+It prevents a Ridge-PCA crash (`0xC0000005`) in concurrent OpenBLAS calls.
+The cap applies to CPU and GPU runs, including benchmarks and tuners.
 
 ```powershell
-pip install -r requirements-gpu.txt
+$env:OPENBLAS_NUM_THREADS = "1"
 ```
 
-To match CI's `uv` path instead, set `UV_INDEX_STRATEGY` first — `$env:UV_INDEX_STRATEGY="unsafe-best-match"` in PowerShell (or `set UV_INDEX_STRATEGY=unsafe-best-match` in `cmd`) — then `uv pip install -r requirements-gpu.txt`. To swap an existing CPU env in place without a full reinstall: `pip install --force-reinstall torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130`.
+In `cmd` use `set OPENBLAS_NUM_THREADS=1`. For a CUDA installation on any
+platform, check that the expected wheel and device are visible.
 
-**Verify the GPU is visible:**
-
-```powershell
-python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-# → 2.14.0+cu130 13.0 True NVIDIA GeForce RTX 5080
+```bash
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'No CUDA device')"
 ```
 
-**First-time data pull** — the heredoc in the next section is bash-only; on Windows use this cross-shell one-liner instead:
-
-```powershell
-python -m src.data.build
-```
-
-**Run training / tuning** — identical commands to macOS/Linux, run from the repo root.
-**Set `$env:OPENBLAS_NUM_THREADS='1'` first — REQUIRED on Windows, not a perf knob:** without it,
-local pipeline / benchmark / tuning runs crash partway through a position with a `0xC0000005` access
-violation (process exit `-1073741819`, no Python traceback), because concurrent threaded LAPACK `eigh`
-calls (the Ridge-PCA alpha CV in [src/shared/pipeline.py](src/shared/pipeline.py)) segfault Windows'
-bundled OpenBLAS. Linux OpenBLAS tolerates it, which is why AWS Batch / CI never hit it (the Batch
-job-def and `conftest.py` pin the same thread caps — this is the local-dev equivalent). Capping it to
-one thread fixes it and only throttles numpy's BLAS — LightGBM uses a separate OpenMP runtime
-(`LGBM_N_JOBS`, below), so tree-building still uses every core. Set it once per PowerShell session; it
-covers every command below, including the tuners.
-
-```powershell
-$env:OPENBLAS_NUM_THREADS = "1"   # REQUIRED on Windows (cmd: set OPENBLAS_NUM_THREADS=1)
-
-python -m src.qb.run_pipeline                       # one position, full pipeline
-python -m src.benchmarking.benchmark RB --no-sync   # benchmark one position
-python -m src.tuning.tune_nn RB --n-trials 30       # Optuna NN tuning
-python -m src.tuning.tune_lgbm RB                   # Optuna LightGBM tuning (3 seeds)
-python -m src.tuning.ab_example --positions RB WR   # A/B harness (template); copy ab_example.py for a real A/B
-```
-
-Each `tune_nn` / `tune_lgbm` run also appends a git-tracked history entry under
-`benchmark_history/tuning/` (one JSON per run, `{timestamp}_{git_hash}_{tune_nn,tune_lgbm}.json`) —
-commit it to version-control that run's best params, the same way `benchmark_history/` tracks
-benchmark runs.
-
-Run from the repo root — the tuners look for a relative `data/raw/` (same as on macOS, not a
-Windows-specific quirk). The RTX 5080 is picked up automatically by the `torch.cuda.is_available()`
-device check ([src/shared/pipeline.py](src/shared/pipeline.py)); the attention NN trains in FP32
-with TF32 matmuls by default (AMP off since the 2026-06-22 flip; FP16 is opt-in via
-`FF_AMP_DTYPE=fp16`). The remaining sections below (*Run benchmarks*,
-*Run tests*, *Lint*) work as written with the same `python -m …` / `pytest` / `ruff` commands. To
-get full use of the 9950X3D's cores, see the next subsection.
+With `auto`, [device selection](src/shared/utils.py) uses CUDA when available.
+On supported GPUs the default is FP32 with TF32 matmuls. `FF_AMP_DTYPE=fp16`
+and `FF_AMP_DTYPE=bf16` are explicit overrides with hardware constraints.
+Use `--device cuda` on the position pipeline to require CUDA.
 
 ### Use all 16 cores (performance)
 
-Most parallelism is already wired: Ridge/ElasticNet CV fans its alpha grid across cores via `joblib`
-(one thread per alpha — each doing a single-threaded BLAS solve under the REQUIRED
-`OPENBLAS_NUM_THREADS=1` above, so the cores stay busy via the alpha fan-out, not multi-threaded
-BLAS), and a single position overlaps its CPU classical-ML models with the GPU attention NN
-([src/shared/pipeline.py](src/shared/pipeline.py)). Two things to know to fully use the 9950X3D:
-
-**NN training is GPU-bound.** During the attention-NN phase the CPU will look mostly idle — that's
-expected; the 5080 is doing the work. The CPU-heavy parts are the classical-ML models and tuning.
-
-**LightGBM is single-threaded by default** — the one lever that matters on a 16-core box.
-`_lgbm_n_jobs()` ([src/shared/models.py](src/shared/models.py)) reads the `LGBM_N_JOBS` env var,
-defaulting to `1` (a guard for macOS's nested-OpenMP segfault and small Linux-CI boxes — neither
-applies to Windows). Set it to your **physical** core count for multithreaded tree-building:
+For a single position on a 16-physical-core Windows machine, LightGBM can
+use more than its [default one thread](src/shared/models.py) independently of
+OpenBLAS. Choose a value based on physical cores. The Ridge and ElasticNet
+searches already parallelize over candidate alphas.
 
 ```powershell
-$env:LGBM_N_JOBS = "16"     # cmd: set LGBM_N_JOBS=16
+$env:LGBM_N_JOBS = "16"
+python -m src.qb.run_pipeline
+Remove-Item Env:LGBM_N_JOBS
 ```
 
-Use `16` (physical cores), not `32` (logical) — LightGBM tree-building usually regresses under
-hyperthreading, and `-1` means "all 32 logical". Quick A/B on your box: time
-`python -m src.rb.run_pipeline` with `LGBM_N_JOBS=1` vs `16`.
+Run this only after [preparing data](#first-time-data-pull-and-split). Clear
+`LGBM_N_JOBS` before tuning or running pytest so concurrent workers can share
+cores. Keep `OPENBLAS_NUM_THREADS=1` set.
 
-**Parallel tuning — match the knob to the bottleneck:**
-
-```powershell
-# LightGBM tuning is CPU-bound: parallelize trials. The tuner self-starts
-# the core pool when available and evaluates each trial on seeds 42,43,44 by default.
-python -m src.tuning.tune_lgbm RB --n-jobs 16
-python -m src.tuning.tune_lgbm RB --n-jobs 16 --seeds 42  # quick smoke shape
-python -m src.tuning.tune_lgbm RB --n-jobs 16 --no-core-pool  # fallback to LGBM_N_JOBS=1
-
-# NN tuning is GPU-bound: trials share the one GPU. --n-jobs default is 2 (fits 16 GB);
-# try 3 if VRAM allows — diminishing past that.
-python -m src.tuning.tune_nn RB --n-jobs 2
-```
-
-The LightGBM tuner versions its SQLite studies by seed list (for example,
-`tune_lgbm_seedavg_v1_s42-43-44_rb.db`), so single-seed smoke studies never mix with the default
-3-seed objective. Avoid explicitly setting `LGBM_N_JOBS=16` for `tune_lgbm`: the normal path leases
-cores per Optuna trial, and `--no-core-pool` falls back to one LightGBM thread per parallel trial.
-Unset `LGBM_N_JOBS` (or use a separate shell) when running the full `pytest` suite — with `-n auto`
-xdist workers a high per-process thread count oversubscribes the runner.
+<a id="wsl2"></a>
 
 ## WSL2 (Linux on Windows) + RTX 5080
 
-Running the project from WSL2 (Ubuntu on Windows 11) instead of native Windows: the GPU still works
-(WSL passes the 5080 through to CUDA), and you get the Linux `bash` toolchain. Two differences from
-the native-Windows section above.
-
-**Install — `uv` handles the Python 3.12 + `cu130` wheel.** WSL distros usually ship a newer system
-Python (e.g. 3.14), and the project needs 3.12. `uv` fetches the right interpreter for you, so you
-don't need a system `python3.12`:
+Create a Linux environment inside WSL2. Use the CUDA check above before
+training. A Windows virtual environment cannot supply the Linux wheels.
 
 ```bash
-uv venv --python 3.12 && source .venv/bin/activate
-uv pip install -r requirements.txt
-# cu130 wheel (CUDA 13.0; covers sm_75→sm_120, same as the AWS Batch image):
-UV_INDEX_STRATEGY=unsafe-best-match uv pip install -r requirements-gpu.txt
-uv pip install -r requirements-dev.txt
-python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-# → 2.14.0+cu130 13.0 True NVIDIA GeForce RTX 5080
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements-gpu.txt
 ```
 
-**The Windows `OPENBLAS_NUM_THREADS=1` crash does NOT apply here — but still cap BLAS, for speed.**
-WSL2 is Linux, so the native-Windows `0xC0000005` LAPACK segfault can't happen. The caps are still
-worth setting for a *throughput* reason (not safety): the Ridge/ElasticNet alpha CV fans alphas over
-`joblib.Parallel(n_jobs=-1, prefer="threads")`, and if each joblib thread also spawns a BLAS
-thread-pool you oversubscribe the 16 cores — the same pathology the AWS Batch job-definition caps fix
-addresses (ADR D13). Capping BLAS to 1 lets the outer joblib axis own a clean 16-way fan-out. Source
-the helper instead of exporting by hand:
-
-```bash
-source scripts/wsl-env.sh                 # OMP/MKL/OPENBLAS/NUMEXPR=1, LGBM_N_JOBS=16
-python -m src.qb.run_pipeline             # single position, full pipeline
-python -m src.benchmarking.benchmark RB   # benchmark one position
-
-# Tuning — unset LGBM_N_JOBS first so the tuner can lease cores per Optuna trial.
-unset LGBM_N_JOBS
-python -m src.tuning.tune_lgbm RB --n-jobs 16   # CPU-bound: parallel trials
-python -m src.tuning.tune_nn   RB --n-jobs 2    # GPU-bound: 2 trials share the 5080
-```
-
-Everything else in the *Use all 16 cores* subsection above applies verbatim — only the shell syntax
-differs (`export FOO=bar` / `source` instead of `$env:FOO`).
+For a many-core Linux or WSL2 machine, `source scripts/wsl-env.sh` defaults
+OMP, MKL, OpenBLAS and NumExpr to one thread so parallel jobs avoid nested
+thread pools. This is a throughput setting on Linux. The [script](scripts/wsl-env.sh)
+also defaults `LGBM_N_JOBS` to 16 and **sets the S3 History destination**.
+Existing nonempty values win. Adjust for your host, use `--no-sync` on local
+benchmarks and `unset LGBM_N_JOBS` before running tuners or tests.
 
 ### Parallel local training — all six positions at once
 
-`python -m src.benchmarking.benchmark` now **autodetects** this: on a many-core CUDA box it fans the
-requested positions out in parallel (the runner partitions the physical cores across positions and
-rebalances as each finishes), and falls back to the sequential loop on any other host. Pass `-j N` to
-cap concurrency or `--sequential` to force the in-process loop. `scripts/train-local-parallel.sh` is the
-convenience wrapper that sources `scripts/wsl-env.sh` (BLAS caps + the History-sync bucket) first, then
-calls the parallel runner directly. Each position trains once, writing its `src/{pos}/outputs/` artifacts
-and one consolidated `benchmark_history/` entry; with AWS creds present it mirrors that to the website
-History tab (metrics only). Per-position logs go to `logs/local-train-<POS>.log`.
+After data preparation, [benchmark](src/benchmarking/benchmark.py)
+automatically distributes positions across workers on many-core CUDA hosts.
+`-j N` controls concurrency and `--sequential` forces the in-process path.
+The [Bash wrapper](scripts/train-local-parallel.sh) sources the WSL environment
+and calls the parallel runner directly. Preview its plan first.
 
 ```bash
-source scripts/wsl-env.sh
-scripts/train-local-parallel.sh            # all 6, concurrency autodetected
-scripts/train-local-parallel.sh QB RB WR   # a subset
-scripts/train-local-parallel.sh -j 4       # cap concurrency
-scripts/train-local-parallel.sh --rolling-origin  # walk-forward report
-scripts/train-local-parallel.sh --dry-run  # print the core plan, launch nothing
-scripts/train-local-parallel.sh --no-sync  # don't mirror to the website
-python -m src.benchmarking.benchmark       # equivalent autodetect path (no wrapper); --sequential forces the loop
+scripts/train-local-parallel.sh --dry-run
+scripts/train-local-parallel.sh QB RB WR --no-sync
+scripts/train-local-parallel.sh -j 4 --no-sync
 ```
+
+The runner partitions cores, rebalances as workers finish and records logs
+under `logs/`. Omit position names to run all six.
 
 ## First-time data pull and split
 
-`src.data.loader.load_raw_data()` caches the nflverse pulls to `data/raw/`. `src.features.engineer.build_features()` materialises the ~150 engineered columns (rolling_*, ewma_*, trend_*, prior_season_*, opp_*, contextual, position one-hots) every position's `include_features` whitelist references — without this step every engineered column ends up constant-zero via the silent backfill that used to live in `src/shared/feature_build.py` (now raises `KeyError`). `src.data.split.temporal_split()` writes `train.parquet`, `val.parquet`, `test.parquet` under `data/splits/`. The app and benchmark both read from `data/splits/`, so these must exist before anything else runs.
+Choose one source for **both** `data/raw/` and `data/splits/`. Before writing,
+check whether your worktree links them to another checkout. Both commands
+below can replace files in the target directories. Use isolated directories
+for a new build or a different release, and let the command finish before
+starting any readers.
 
-To reproduce published inputs with configured AWS credentials, hydrate one
-verified release (add `--release <hash>` to select a specific recorded version):
+### Build locally without AWS
+
+Start with clean, unpinned directories and the default `FF_CACHE_DIR`.
+
+```bash
+python -m src.data.build
+```
+
+The [producer](src/data/build.py) downloads historical sources, verifies
+coverage, builds features with injury and roster context, writes
+`train.parquet`, `val.parquet` and `test.parquet`, and prepares K, DST and
+the shared evaluation reference. It seals the inputs in
+`data/splits/release-inputs.json` without uploading them.
+[Season configuration](src/config.py) reserves 2012 for context, trains on
+2013–2023, validates on 2024 and tests on 2025.
+
+### Reproduce a published release
+
+With read access to the training bucket, use the [release downloader](src/data/release.py).
+Add `--release <hash>` to select a specific release.
 
 ```bash
 python -m src.data.release --bucket __S3_BUCKET__
 ```
 
-To build a new dataset, use clean, unpinned `data/raw` and `data/splits`
-directories in an isolated checkout:
-
-```bash
-python -m src.data.build
-```
-
-The producer passes the cached injury and weekly-roster context into feature
-engineering, prewarms K/DST and the shared evaluation reference, then seals the
-raw dependencies and splits. It does not upload data. A hydrated release is
-immutable: missing/incompatible sources require a new producer build, not a
-silent network refresh. The snapshot records source coverage, including the
-currently empty 2012 snap-count feed. See [ADR-0026](docs/adr/0026-coherent-training-data-releases.md).
-
-First run takes several minutes (downloads ~14 seasons of weekly stats, rosters, schedules, snap counts, injuries, depth charts). Subsequent runs use the parquet cache in `data/raw/` and are near-instant.
-
-## Run the Flask app locally
-
-```bash
-python -m src.serving.app
-# → http://localhost:5050
-```
-
-The dashboard loads pre-trained model artifacts from each position's `src/{pos}/outputs/models/` directory. If a position's models are missing, run the benchmark for that position first (see below) to populate them.
-
-## Frontend build (dashboard UI)
-
-The dashboard UI is a React app whose **sources live in [src/serving/frontend/](src/serving/frontend/)** and whose **built bundle is committed at `src/serving/static/js/app.js`** (see [docs/adr/0023-react-frontend-esbuild-committed-bundle.md](docs/adr/0023-react-frontend-esbuild-committed-bundle.md)). The serving runtime, Docker image, and pytest need no Node — only frontend *edits* do.
-
-```bash
-cd src/serving/frontend
-npm ci          # Node ≥ 20 (first time / after dependency changes)
-npm run build   # bundles src/main.jsx → ../static/js/app.js — COMMIT the bundle
-npm run watch   # rebuild on save during development
-```
-
-Rules of the road:
-- **Never edit `src/serving/static/js/app.js` directly** — it's a build artifact (the banner says so). Edit the `.jsx` sources and rebuild.
-- **Commit the rebuilt bundle together with the source change.** CI's `frontend-bundle` job rebuilds and fails the PR if the committed bundle is stale.
-- Chart.js is NOT bundled — it stays the vendored `window.Chart` global at `static/js/vendor/chart.umd.min.js` (pinned by tests).
-- The design-system component primitives live under `frontend/src/ds/` (Pill, DataTable, Callout, Modal, …); shared app helpers under `frontend/src/lib/` and `frontend/src/components/`.
+The downloader verifies checksums and writes `data/raw/.release.json`.
+Treat these inputs as immutable. If a required source is missing or incompatible,
+select a compatible release or build in a fresh directory. Avoid mixing live
+downloads with a pinned release. See [ADR-0026](docs/adr/0026-coherent-training-data-releases.md).
 
 ## Run benchmarks
 
-Every benchmark-producing pipeline now includes cohort reports in its serialized
-output, including Batch split/merge and each rolling origin. `elite_top24` retains
-the prior-season definition; `weekly_reference_top24` uses a shared archived
-pregame reference (the served Comparison tab's headline is the forecast-free `weekly_depth_starters`). Cohort scores use only shared projected components on both predictions and actuals (`actual_basis=shared_projected_components_v2`); a provider row with every published stat at zero is a missing forecast. The reference recipe `shared_components_v4` uses RotoWire for offense and DST and ESPN for K; NFL.com is not a reference source. Missing reference/prior/component data is reported explicitly.
-To build the local reference (add `--upload` with `FF_MODEL_S3_BUCKET` to publish):
+Start with one position. A normal benchmark trains models and writes to
+`{pos}/outputs/models/` under the working directory. For RB this is
+`rb/outputs/models/`. **A repeat run can overwrite local models.** Use a
+separate checkout if you need to preserve the current models.
+
+```bash
+python -m src.benchmarking.benchmark RB --no-sync
+```
+
+Each run updates `benchmark_results.json` and writes
+`benchmark_history/{run_id}.json` with the source revision, timestamp,
+position configurations and metrics. To exercise the full dashboard, train
+all six positions. For a walk-forward report, use `--rolling-origin`.
+That mode trains into temporary directories and leaves the serving models alone.
+
+```bash
+python -m src.benchmarking.benchmark --no-sync
+python -m src.benchmarking.benchmark QB RB WR --rolling-origin --no-sync
+```
+
+On native Windows, [parallel rolling-origin workers](src/benchmarking/parallel_train.py)
+need permission to create a directory symlink. If that permission is unavailable,
+use `python -m src.benchmarking.benchmark QB RB WR --rolling-origin --sequential --no-sync`.
+The sequential path uses temporary output directories without the symlink.
+
+**History publishing.** `--no-sync` skips the benchmark JSON upload while
+keeping local outputs. To intentionally publish a run, configure
+`FF_MODEL_S3_BUCKET` and AWS credentials and omit `--no-sync`. The mirror
+writes metrics to `s3://<bucket>/<prefix>/benchmark_history/`, where
+`FF_MODEL_S3_PREFIX` defaults to `models`. The website picks up history
+at startup. This upload leaves deployed weights unchanged.
+
+### Evaluation inputs
+
+The [top-level benchmark metrics](src/shared/benchmark_utils.py) report errors
+on each position's ordinary fantasy totals. For example, DST totals include
+the points-allowed tier. The `results[].cohorts` entries in local, Batch and
+rolling-origin reports use only components shared by forecasts and actuals.
+They exclude that tier on both sides. Compare numbers on the same scoring basis.
+
+Inspect [cohort status and sample counts](src/shared/evaluation_cohorts.py)
+before interpreting the prior-season `elite_top24` results. The dashboard
+also reports `weekly_depth_starters`. Missing components and all-zero provider
+placeholders are unavailable. The secondary `weekly_reference_top24` uses
+archived RotoWire projections for offense and DST and ESPN for K. Neither
+this view nor season leaders carry a verdict. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
+
+The data producer already prepares the reference. To inspect a separate
+reference build in an **unpinned scratch checkout**, run the following.
+Replacing a sealed input invalidates its seal.
 
 ```bash
 python -m src.scripts.build_evaluation_reference --seasons 2025
 ```
 
-Normal S3 raw-data hydration supplies the artifact to Batch/serving; the
-off-container serving-cache build refreshes it. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
+### Tuning and A/B experiments
+
+Run from the repository root with the prepared inputs. For local work, leave
+`S3_BUCKET` unset. The tuners can otherwise download a release and the
+LightGBM tuner can upload results. Use the [A/B template](src/tuning/ab_example.py)
+to preview an experiment, then smoke-test a single isolated cell.
 
 ```bash
-python -m src.benchmarking.benchmark              # all positions, full comparison
-python -m src.benchmarking.benchmark RB           # one position
-python -m src.benchmarking.benchmark QB RB WR     # several positions
-python -m src.benchmarking.benchmark RB --no-sync # skip the S3 mirror (throwaway run)
+python -m src.tuning.ab_example --list
+python -m src.tuning.ab_example --positions RB --seeds 42 --only baseline --no-stacked-seeds --fresh
 ```
 
-Each run writes a `{run_id}.json` file under [benchmark_history/](benchmark_history/) with the git SHA, timestamp, and per-position config snapshot (used by CI to track benchmark drift) and refreshes the model artifacts under `src/{pos}/outputs/models/`. Headline results are summarized in the Evaluation section of [README.md](README.md).
+Eligible experiments reuse exact fits by default. `--fresh` bypasses fitted
+results. For [fresh Batch A/B timings](agent-guides/experiments.md#exact-result-reuse)
+also use a new run ID to avoid resuming S3 checkpoints. Full benchmarks train
+fresh by default. See
+[ADR-0030](docs/adr/0030-exact-experiment-result-reuse.md).
 
-**Cloud sync (so local runs appear on the website's History tab).** When `FF_MODEL_S3_BUCKET` is set (with AWS credentials available — e.g. `export FF_MODEL_S3_BUCKET=__S3_BUCKET__`), each run also mirrors its JSON to `s3://{bucket}/{FF_MODEL_S3_PREFIX:-models}/benchmark_history/`, the same key the serving container syncs at boot — so the run shows up on the History tab at the next container restart. Without the env var the upload is skipped (you'll see a one-line notice and the local JSON is still written); pass `--no-sync` to skip the upload even when a bucket is configured.
+```bash
+python -m src.tuning.tune_lgbm RB --n-trials 1 --seeds 42
+python -m src.tuning.tune_lgbm RB --n-jobs 16
+python -m src.tuning.tune_nn RB --n-trials 30 --n-jobs 2
+```
+
+- [LightGBM](src/tuning/tune_lgbm.py) defaults to seeds 42, 43 and 44.
+  Its PPR RMSE studies separate seed lists, so a single-seed smoke stays
+  separate. The local core pool leases threads to parallel trials. With
+  `--no-core-pool` and `LGBM_N_JOBS` unset, each parallel trial uses one
+  LightGBM thread.
+- [NN tuning](src/tuning/tune_nn.py) optimizes validation PPR RMSE in separate
+  studies for stacked and eager execution. On CUDA, QB/RB/WR/TE runs default to stacked
+  seeds. Use `--stacked-seeds 0` for eager trials. Compare like regimes and
+  recheck winners with eager production training. Use `--print-best` to inspect
+  a matching study without adding trials.
+- Review the tuning JSON under `benchmark_history/tuning/` and commit the
+  record for runs you intend to retain. See the [experiments guide](agent-guides/experiments.md)
+  for larger studies and validation.
+
+## Run the Flask app locally
+
+A [single-split benchmark](#run-benchmarks) at the repository root writes
+`rb/outputs/models/` for RB. The [inference registry](src/shared/registry.py)
+reads `src/rb/outputs/models/`. For a first run in a clean checkout, copy the
+complete directory from the successful benchmark, including scalers and bundle
+descriptors. Keep the matching data in place.
+
+```bash
+python -c "import shutil; shutil.copytree('rb/outputs/models', 'src/rb/outputs/models')"
+```
+
+This command refuses to overwrite an existing destination. For more positions,
+substitute the lowercase position in both paths. If you already have served
+models, preserve them before replacing a complete directory. Avoid mixing
+files from different runs. For QB/RB/WR/TE, the optional [regeneration tool](src/scripts/regen_served_artifacts.py)
+retrains and replaces the local serving directory, including its drift-check
+metrics, with `python -m src.scripts.regen_served_artifacts --positions RB`.
+K and DST require the directory copy or a separate model sync.
+
+Start the development server from the repository root.
+
+```bash
+python -m src.serving.app
+```
+
+Open [the dashboard](http://127.0.0.1:5050/). After an RB benchmark, check
+[RB predictions for Week 1](http://127.0.0.1:5050/api/predictions?position=RB&week=1)
+for populated rows and inspect `degraded_positions`. `/health` can return 200
+before any models have loaded. Prepare each remaining model directory for full coverage.
+
+[Local Flask](src/serving/app.py) allows runtime inference by default. The
+production image uses `FF_ALLOW_RUNTIME_INFERENCE=0` and requires a verified
+snapshot generation built outside the server. See [ADR-0027](docs/adr/0027-versioned-prediction-and-execution-contracts.md).
+
+## Frontend build (dashboard UI)
+
+Edit [the React sources](src/serving/frontend/). Use Node.js 22 to match
+[CI](.github/workflows/tests.yml). From the repository root, install after
+dependency changes, run the frontend unit tests and rebuild.
+
+```bash
+npm ci --prefix src/serving/frontend
+npm run test:unit --prefix src/serving/frontend
+npm run build --prefix src/serving/frontend
+```
+
+For development, `npm run watch --prefix src/serving/frontend` rebuilds on
+save. Commit the generated `src/serving/static/js/app.js` with the source
+change. Never edit the bundle directly. CI verifies it by rebuilding.
+See the [frontend guide](src/serving/frontend/README.md) and
+[design system](src/serving/frontend/src/ds/README.md). Chart.js stays
+vendored separately. Serving and Python tests use the committed bundle.
 
 ## Run tests
 
+Start with a targeted subset, then expand to the relevant suite. Run
+[data preparation](#first-time-data-pull-and-split) before the full suite
+so tests requiring real splits can execute.
+
 ```bash
-pytest                       # full suite — unit, integration, e2e
-pytest -m unit               # fast subset (<1 s per test)
-pytest tests/rb/             # just one position's tests
-scripts/pytest-fair.sh -m unit   # fair CPU share across concurrent runs (e.g. 2 windows); plain-pytest fallback elsewhere
+python -m pytest tests/rb/ -m unit
+python -m pytest -m unit
+python -m pytest
 ```
 
-The e2e tests read `data/splits/*.parquet`, so the first-time data pull must have been done. Individual markers are defined in [pyproject.toml](pyproject.toml).
+[pytest configuration](pyproject.toml) defines markers and enables xdist with
+`-n auto --dist=loadfile`. In a shared Bash environment, use
+`scripts/pytest-fair.sh -m unit` for CPU sharing via systemd when available.
+The wrapper falls back to plain pytest elsewhere.
 
 ## Lint
 
@@ -355,62 +375,87 @@ ruff check .
 ruff format --check .
 ```
 
-Config is in `[tool.ruff]` in [pyproject.toml](pyproject.toml).
-
 ## Train in the cloud (owner only)
 
-Pushes to `main` trigger one of two training workflows, selected by the `BATCH_ACTIVE` repo variable. The default since 2026-05-20 is `true` — Spot fan-out via AWS Batch.
+Automatic training follows a successful [training image build](.github/workflows/batch-image.yml)
+on `main` when [scope detection](src/scripts/scope_positions.py) selects positions.
+Check the current repository variables before choosing an operator runbook.
 
-- **`BATCH_ACTIVE=true`** (default) → [.github/workflows/train-batch.yml](.github/workflows/train-batch.yml): fans out six Spot GPU hosts via AWS Batch, preferring g6.xlarge and falling back to g5.xlarge when g6 capacity is unavailable (one position per host, parallel; ~15 min wall-clock; g6 estimate ~$0.35/run at the measured ~10 min Batch wait). One-time provisioning via [infra/batch/setup.sh](infra/batch/setup.sh); operator runbook in [infra/batch/README.md](infra/batch/README.md); full design in [docs/batch_design.md](docs/batch_design.md).
-- **`BATCH_ACTIVE=false`** (rollback) → [.github/workflows/train-ec2.yml](.github/workflows/train-ec2.yml): starts the warm g6.xlarge (L4) OD instance, runs the six position pipelines sequentially via SSM (~120 min wall-clock; sequential by design on one host). See [infra/ec2/README.md](infra/ec2/README.md) and [docs/ec2_design.md](docs/ec2_design.md).
+| Variable | Routing |
+|---|---|
+| `BATCH_ACTIVE=true` | [Batch workflow](.github/workflows/train-batch.yml) with a diversified Spot GPU pool. See the [Batch runbook](infra/batch/README.md). |
+| `BATCH_SPLIT_ACTIVE=true` | Within Batch, split NN and CPU jobs feed a merge job. Otherwise each selected position uses a monolithic job. |
+| `BATCH_ACTIVE` unset or false | [EC2 rollback workflow](.github/workflows/train-ec2.yml) on the warm host. See the [EC2 runbook](infra/ec2/README.md). |
 
-Flip with `gh variable set BATCH_ACTIVE --body "true"` or `--body "false"`; the new value takes effect on the next push. `workflow_dispatch` on either workflow bypasses the gate for smoke-testing the inactive path. See D7 + D13 in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the trade-off.
+Manual dispatch bypasses backend selection on either workflow. It requires
+`image_sha`, the full 40-character source SHA of an existing training image,
+and can publish artifacts and trigger an ECS rollout. Verify the selected
+image, data release and position scope before dispatch. See
+[training build plans](docs/training-build-plans.md).
 
 ## Sync agent auto-memory across machines (owner only)
 
-Agent memories live outside this public repo and are deliberately **not** committed. [scripts/agent-memory-sync.sh](scripts/agent-memory-sync.sh) syncs the markdown memory trees through the private `__S3_BUCKET__` S3 bucket, using separate prefixes for each agent:
+Keep credentials and personal memory outside Git. The optional
+[sync script](scripts/agent-memory-sync.sh) uses a private S3 bucket and
+separate prefixes. Check the local directories with
+`scripts/agent-memory-sync.sh all path` before enabling sync. In particular,
+Codex sync uses the global `$CODEX_HOME/memories` directory, which may contain
+other projects' data. Check the actual runtime location before relying on it.
 
-- Claude Code: `~/.claude/projects/<slug>/memory/` -> `s3://__S3_BUCKET__/claude-memory/<repo>/memory/`
-- Codex: `${CODEX_HOME:-~/.codex}/memories/` -> `s3://__S3_BUCKET__/codex-memory/<repo>/memories/`
-- Gemini/Antigravity: `~/.gemini/tmp/<project>/memory/` (override with `GEMINI_MEMORY_DIR`) -> `s3://__S3_BUCKET__/gemini-memory/<repo>/memory/`
+| Provider | Local tree | Default key under the bucket |
+|---|---|---|
+| Claude | `~/.claude/projects/<slug>/memory/` | `claude-memory/<repo>/memory/` |
+| Codex | `${CODEX_HOME:-~/.codex}/memories/` | `codex-memory/<repo>/memories/` |
+| Gemini | `~/.gemini/tmp/<project>/memory/` or `GEMINI_MEMORY_DIR` | `gemini-memory/<repo>/memory/` |
 
-Claude session transcripts/subagent metadata and Codex SQLite runtime files are never synced.
+Keep transcripts, runtime databases and credentials outside these trees.
+The script syncs directory contents with specific exclusions, without a file
+extension allowlist. A dry run transfers no files but can create local directories.
 
 ```bash
-scripts/agent-memory-sync.sh all status       # dry-run all three agents; writes nothing
+scripts/agent-memory-sync.sh all status       # preview transfers in both directions
 scripts/agent-memory-sync.sh claude pull      # S3 -> local Claude memory
 scripts/agent-memory-sync.sh codex pull       # S3 -> local Codex memories
 scripts/agent-memory-sync.sh gemini pull      # S3 -> local Gemini memory
-scripts/agent-memory-sync.sh all push         # local -> S3 for all three local trees
-scripts/agent-memory-sync.sh all push --prune # mirror-delete, opt-in only
+scripts/agent-memory-sync.sh all push         # local -> S3 for configured trees
 ```
 
-- **Discipline:** pull at session start, push at session stop. Claude's `MEMORY.md` is no longer a conflict hotspot — it is a **generated, machine-local index** (rebuilt each SessionStart from the topic files' `index_line` by `scripts/memory_index.py`, and **excluded from sync**); only the additive per-file topic memories sync, so concurrent sessions can't clobber the index. See CLAUDE.md § Auto-memory.
-- **Separate remotes:** Claude, Codex, and Gemini never share an S3 folder. Override with `FF_CLAUDE_MEMORY_S3_PREFIX`, `FF_CODEX_MEMORY_S3_PREFIX`, or `FF_GEMINI_MEMORY_S3_PREFIX`; the legacy `FF_MEMORY_S3_PREFIX` remains a Claude-only alias. `FF_MEMORY_S3_BUCKET` overrides the bucket for all three.
-- **Additive by default:** a memory created on the other box is never silently dropped; `--prune` opts into mirror-delete (the bucket has versioning enabled as the recovery net).
-- **Credentials:** needs AWS creds (env or `~/.aws/credentials`); it cleanly no-ops when the `aws` CLI or creds are absent, so it is safe in a hook.
-- **Full-auto hooks:** tracked Claude, Codex, and Gemini `SessionStart` hooks pull the respective agent memory. Tracked `Stop`/`SessionEnd` hooks push the local memory trees, so a cross-agent memory update made on a machine reaches every S3 prefix when those local stores exist.
-- **Fresh-machine seed:** `bash scripts/bootstrap-claude-wsl.sh --with-memory-sync` does an initial Claude pull while installing Claude global conveniences; `bash scripts/bootstrap-codex-local.sh --with-memory-sync` installs Codex prompt templates and does an initial Codex pull.
-- **Durable vs incidental:** this syncs incidental, machine-local recall across your boxes. **Durable project knowledge belongs in the relevant [agent guide](agent-guides/README.md) or ADR**, reached through the shared [AGENTS.md](AGENTS.md) entrypoint. Keep memory as concise scoped recall; follow [context maintenance](agent-guides/context-maintenance.md).
+- `status` previews transfers in both directions. Sync can replace matching
+  files. `--prune` also deletes destination-only
+  files, so preview with `--dry-run` first and reserve deletion for explicit
+  mirror requests.
+- Set `FF_MEMORY_S3_BUCKET` to override the bucket, and
+  `FF_CLAUDE_MEMORY_S3_PREFIX`, `FF_CODEX_MEMORY_S3_PREFIX` or
+  `FF_GEMINI_MEMORY_S3_PREFIX` to override a prefix. `FF_MEMORY_S3_PREFIX`
+  remains a Claude-only alias. Without the AWS CLI or detected credentials,
+  sync skips transfers. Check the log for warnings even when the script exits
+  successfully.
+- When enabled, session-start hooks pull the provider's memory. Stop or
+  session-end hooks push all three trees if present. Claude's generated
+  `MEMORY.md` is excluded. Its [index builder](scripts/memory_index.py)
+  uses topic `index_line` metadata. For an initial pull during setup, pass
+  `--with-memory-sync` to `scripts/bootstrap-claude-wsl.sh` or
+  `scripts/bootstrap-codex-local.sh`.
+- Follow the active provider's [memory policy](agent-guides/context-maintenance.md#memory).
+  Keep durable project knowledge in [topic guides](agent-guides/README.md)
+  and [architecture decisions](docs/ARCHITECTURE.md).
 
 ## Bootstrap Codex local prompts (owner only)
 
-Codex project hooks are version-controlled under [`.codex/`](.codex/) and load when the repo is trusted. After hook changes, open `/hooks` in Codex, review the changed commands, and trust them.
-
-Start local Codex sessions through the fresh-worktree launcher:
+Review project hooks in `/hooks` before trusting them. Start a session through
+the [fresh-worktree launcher](agent-guides/providers/codex.md#fresh-worktree-launcher).
 
 ```bash
 scripts/codex-fresh-worktree.sh
 ```
 
-It reuses the current directory only when it is already a clean Codex-owned worktree under `${CODEX_HOME:-~/.codex}/worktrees/*/<repo-basename>` (the basename is derived from the main checkout's — `Fantasy_Football_ML_AWS` here). Otherwise it fetches `origin/main`, creates a fresh `codex/session-<id>` worktree under `${CODEX_HOME:-~/.codex}/worktrees/<id>/<repo-basename>`, best-effort links ignored `data/raw` and `data/splits` from the main checkout, and starts Codex with `--cd` pointed at the fresh worktree. Useful launcher options: `--force-new`, `--base <ref>`, `--branch <name>`, `--no-fetch`, and `--print-path`.
+The launcher can link ignored data from the main checkout. Verify those paths
+before a data rebuild. Session-start hooks cannot change the current working
+directory or persist shell exports, so select your Python environment separately.
 
-Codex custom slash prompts are local-user files, not repo-scoped files. The repo keeps wrapper templates in [`.codex/prompts/`](.codex/prompts/); shared cross-agent workflow behavior lives under [agent-workflows/](agent-workflows/). Install or refresh the actual `~/.codex/prompts/*.md` copies with:
-
-```bash
-scripts/bootstrap-codex-local.sh
-```
-
-Restart Codex after installing prompt wrapper changes. Shared instruction changes under `agent-workflows/` are read from the repo at invocation time as long as the installed wrapper is current. The prompts appear as `/prompts:pre-pr-judge`, `/prompts:pre-pr-gate`, `/prompts:post-pr-followup`, `/prompts:post-session-critique`, and `/prompts:solve-issues`.
-
-Known difference from Claude Code: Codex `SessionStart` hooks can add model-visible context, but they cannot persist environment exports like Claude's `CLAUDE_ENV_FILE` flow or move the active session into a new worktree. Use the normal setup instructions above for the Python environment; the Codex pre-PR hook will probe the main worktree's `.venv` when the current worktree lacks one.
+Repository skills live under [.agents/skills/](.agents/skills/) and use
+[shared workflows](agent-workflows/). To install or refresh the optional
+[legacy prompt aliases](agent-guides/providers/codex.md#skills-and-slash-prompts),
+run `scripts/bootstrap-codex-local.sh` and restart Codex. This copies the
+[templates](.codex/prompts/) into `$CODEX_HOME/prompts/` (default
+`~/.codex/prompts/`), replacing same-named local copies.

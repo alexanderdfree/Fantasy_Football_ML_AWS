@@ -1,9 +1,10 @@
 # Scheduled data maintenance
 
-This stack adds two AWS Step Functions **Standard** workflows. EventBridge
-Scheduler launches isolated ARM64 Fargate jobs; the web service continues to
-download artifacts from S3. All model/feature implementations and evaluation
-season boundaries remain owned by the existing pipelines.
+The [stack template](template.yaml) defines two AWS Step Functions **Standard**
+workflows. When enabled, EventBridge Scheduler starts the workflows, which
+launch isolated ARM64 Fargate jobs. The [web service](../aws/README.md)
+downloads artifacts from S3. See [ADR-0028](../../docs/adr/0028-scheduled-data-maintenance.md)
+for the boundaries between maintenance, training and serving.
 
 | Workflow | Stages |
 |---|---|
@@ -24,7 +25,8 @@ data candidates and `maintenance/runs/` outputs, and do not change the current
 data pointers, serving cache, live forecasts, or ECS service. Their source and
 verification receipts live under `maintenance/shadow/`.
 
-The active schedule is:
+These are the template schedules when enabled. Verify the installed stack
+parameters and repository cutover variables before assuming they are active.
 
 - Daily source check and inference: 06:15 `America/New_York`.
 - Historical correction pass: Thursday 07:15 `America/New_York`.
@@ -46,17 +48,22 @@ schemas and projected-row coverage. Historical-only expert feeds and ordinary
 unprojected bench players remain distinct from source failures. Required gaps
 block publication; optional upstream/reporting gaps stay explicit. Only a daily
 report that includes the actual live/expert inputs updates daily-check health.
-The registry and checks live in `src/maintenance/readiness.py`.
+The [readiness registry](../../src/maintenance/readiness.py) defines the
+checks. Source availability alone does not establish eligibility for
+[expert grading](../../docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
 
 ## Install and rehearse
 
-1. Build the worker and matching control package with **Build maintenance
-   runtime** (`maintenance-image.yml`) on the intended commit. This workflow
+1. Build the worker and matching control package with
+   [Build maintenance runtime](../../.github/workflows/maintenance-image.yml)
+   on the intended commit. This workflow
    also runs after a successful matching serving deployment. It publishes
    `ff-maintenance:<full-sha>` to ECR and
-   `maintenance/images/<full-sha>/control.zip` to the artifact bucket. Image
-   tags are immutable. Runtime updates preserve the installed mode, schedule,
-   and network parameters and reject an overtaken serving deployment.
+   `maintenance/images/<full-sha>/control.zip` to the artifact bucket. The
+   workflow creates a missing ECR repository with immutable tags. Confirm
+   that policy on an existing repository. The [runtime updater](../../src/maintenance/update_runtime.py)
+   preserves installed settings and skips the update when a different source
+   is serving. Check its reported outcome even when the workflow succeeds.
 2. Create `ff-maintenance` with `template.yaml`, `CAPABILITY_IAM`, and the
    parameters below. `aws cloudformation deploy` should receive `--s3-bucket`
    and `--s3-prefix maintenance/templates` to retain the deployment template
@@ -68,8 +75,8 @@ The registry and checks live in `src/maintenance/readiness.py`.
    workflow uses its newly staged release for its shadow inference.
 4. Confirm all six positions/three scoring formats, source coverage, peak memory,
    runtime, and network access from the actual Fargate subnets. Initial workers
-   use 4 vCPU / 16 GiB and CPU inference; resize only after measuring. The
-   inference task has a one-hour workflow deadline; preparation has 90 minutes.
+   use 4 vCPU / 16 GiB and CPU inference. Measure before resizing. The
+   inference task has a one-hour timeout and preparation has 90 minutes.
 
 Required installation parameters:
 
@@ -78,7 +85,7 @@ Required installation parameters:
 | `WorkerImage` | Full ECR URI with the immutable source SHA tag |
 | `LambdaCodeKey` | Matching `maintenance/images/<sha>/control.zip` |
 | `ArtifactBucket` | Existing artifact bucket (default `__S3_BUCKET__`) |
-| `ClusterName`, `ServiceName`, `ServiceUrl` | Existing serving deployment |
+| `ClusterName`, `ServiceName`, `ServiceUrl` | Existing serving deployment. Replace the example URL with the public HTTPS origin. |
 | `Subnets`, `SecurityGroups` | Existing outbound-capable worker network; no load balancer or inbound listener |
 | `ServingTaskRoleArn`, `ServingExecutionRoleArn` | Roles already present in the serving task definition; only active control may pass them |
 
@@ -103,9 +110,10 @@ After the shadow rehearsals pass:
 2. Set `MAINTENANCE_INFERENCE_ARN` to the stack's `InferenceWorkflowArn` output.
    Confirm the maintenance image matches the current serving source SHA.
 3. Set `AWS_MAINTENANCE_ACTIVE=true`, then let any already-running legacy
-   forecast build drain. This suppresses the GitHub forecast cron and routes
-   manual/post-training refresh requests to AWS. AWS execution history and the
-   watchdog own completion/freshness after dispatch.
+   forecast build drain. [Refresh upcoming-week projections](../../.github/workflows/refresh-upcoming-week.yml)
+   skips scheduled GitHub builds and forwards manual and successful Batch
+   workflow events to AWS. Its dispatch step only starts an execution. Check
+   execution history and the watchdog for completion and freshness.
 4. Update the stack to `Mode=active`, still with schedules disabled. Run and
    verify inference and one weekly correction manually. If a request arrives
    during this brief transition, it remains a shadow run until the stack is

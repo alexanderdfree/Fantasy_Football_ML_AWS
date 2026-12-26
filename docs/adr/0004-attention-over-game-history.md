@@ -2,7 +2,12 @@
 
 **Status:** Accepted
 
-**Decision.** Every position (QB, RB, WR, TE, K, DST) replaces pure rolling features with a variable-length game-history branch processed by learned-query attention, fused with the standard static feature vector. All six positions set `POSITION_CONFIG.train_attention_nn = True` and share the `d_model=32` / `n_heads=2` attention shape; K additionally wraps a per-kick inner attention pool inside the outer per-game sequence.
+**Decision.** All six positions set `POSITION_CONFIG.train_attention_nn=True`.
+Each target combines its own learned attention over prior games with a shared
+backbone for [static features](0006-explicit-per-position-feature-allowlist.md).
+The game sequence contains up to 17 earlier games from the same season,
+newest first, with padding masked on the right. The base NN, Ridge and
+LightGBM keep their own tabular inputs.
 
 **Context.** Rolling means lose order — "three good games then a bad one" looks identical to "one bad then three good." Attention over the last N games lets the model weight recent games higher, attend more to games pre-injury, and in principle learn role-change signals (backup becomes starter) that a fixed window can't capture.
 
@@ -10,25 +15,61 @@
 
 **Options considered.**
 
-| Option | Signal captured | Sample-efficient? |
+| Option | Signal captured | Trade-off |
 |---|---|---|
-| Pure rolling features | Mean/variance only | Yes |
-| LSTM / Transformer over history | Order + interactions | No (overfits on ~300 rows) |
-| Rolling + attention-pool over history (chosen for skill positions) | Both | Marginal |
-| Rolling + attention-pool over per-game sequence (chosen for DST) | Both | Marginal |
-| Rolling + nested (per-kick ⊕ per-game) attention (chosen for K) | Per-kick conditions + per-game order | Marginal |
+| Rolling features alone | Fixed summaries of recent games | Low complexity, limited order information |
+| LSTM / Transformer over history | Order and interactions | Overfitting risk in the original small-sample setting |
+| Static features and attention over games (QB/RB/WR/TE/DST) | Current context and target-specific weights on earlier games | Depends on the history columns |
+| Static features and nested attention (K) | Kick conditions within each game and recency across games | Depends on aligned game and kick observations |
 
-**Chosen: learned-query attention pool on every position.** A small attention head (`d_model=32`, 2 heads) is cheap enough not to overfit, with positional encoding for recency. Originally the skill positions (QB/RB/WR/TE) shipped with attention and K/DST stayed on rolling-only; subsequent measurements showed that with the right history channels (raw defensive stats for DST, per-kick rows for K) the attention branch paid for itself on both. The implementations differ:
+**Chosen approach.** The outer game pool uses `d_model=32`, two attention heads
+and learned positions for recency. K and DST originally used rolling features
+alone. Their history inputs now preserve information that a rolling mean loses.
 
-- **QB / RB / WR / TE** — outer attention over prior games; each per-game token carries the player's own stat line plus the realized game environment of that game (game-script context + final score / margin), so attention can learn a player's *conditional* response to matchup/script — the matchup-driven boom/bust signal a player-only history is blind to. RB pioneered this; WR/QB/TE adopted the game-script + final-score tokens on 2026-06-05 (QB omits team passing volume as collinear with its own passing line). See the 2026-06-05 changelog entry.
-- **DST** (commit `cc0c627`) — outer attention over prior games using an 11-stat per-game sequence (the 10 raw targets plus 1 raw opponent-context column `opp_qb_epa`; `opp_scoring`/`opp_fumbles`/`opp_interceptions` were dropped as exact duplicates of `points_allowed`/`def_fumble_rec`/`def_ints`, #649, see [src/dst/config.py:250-268](../../src/dst/config.py)). No gated fusion, no gated TD head.
-- **K** (commit `801b61a`) — **nested attention**: the outer attention is over prior games, but each game token is itself produced by an *inner* attention pool over up to `attn_max_kicks_per_game=10` (the `PositionConfig` field set in [src/k/config.py](../../src/k/config.py)'s `POSITION_CONFIG`) kicks within that game (with per-kick features like `kick_distance`, `fg_prob`, `is_q4`, `game_wind`, see [src/k/config.py:160-213](../../src/k/config.py)). The inner pool summarizes per-kick conditions; the outer pool weights which prior games matter. This lets the model distinguish "3-for-3 from short range in a dome" from "3-for-3 in a blizzard from 50+" — a signal pure per-game rollups destroy. A subsequent refinement (PR #199, `dff43fb`) dropped the L1-rolling columns (`ATTN_L1_FEATURES`) that K had still been feeding into its attention static branch: once the inner per-kick attention pool was learning per-game aggregates directly, the L1 rollups were redundant signal, and keeping them violated the "no rolling features in the attention static channel" rule the other five positions already followed.
+- **QB, RB, WR and TE** use the player's production, usage and game environment,
+  including each prior game's final scores. RB pioneered this design. WR, QB
+  and TE adopted game context and scores on 2026-06-05. QB omits team passing
+  volume because it largely duplicates the QB's passing line. RB, WR and TE
+  also condition their attention queries on static features. The separate
+  opponent-defense stream is disabled for all four positions. See the June
+  ablations in the [changelog](#changelog).
+- **DST** uses two sequences. The defense's own token carries ten raw stats
+  and `opp_qb_epa` from that game (`cc0c627`). Three redundant columns
+  (`opp_scoring`, `opp_fumbles`, `opp_interceptions`) duplicated points allowed,
+  fumble recoveries and interceptions and were dropped in #649. A separate
+  pool reads the upcoming opponent's prior **offense** via
+  [`opp_attn_history_stats`](../../src/dst/config.py). DST uses neither gated
+  fusion nor a gated TD head.
+- **K** pools up to ten kicks per game (`801b61a`), including kick distance,
+  `fg_prob`, fourth-quarter status and wind. The model concatenates this
+  summary with the same game's stats and context before pooling across games.
+  This preserves the difference between three short makes in a dome and
+  three long makes in high wind. PR #199 (`dff43fb`) removed the redundant
+  `ATTN_L1_FEATURES` from the static branch.
 
-**Empty-history (season-opener) handling — `attn_no_history_embedding` (2026-05-30).** A season-opener row (`n_prior_games==0`) has an all-padding history sequence, so `AttentionPool` returns a zero vector that the per-target LayerNorm maps to its constant bias — the head then leans entirely on the static prior-season branch and over-predicts. The knob (on for all five flat-attention positions; K's nested path is excluded) swaps that dead vector for a per-target **learned** embedding gated on `history_mask.sum(dim=1)==0`. Zero-initialised and constructed last so it draws no RNG and is bit-identical to the baseline at init — important because it makes the OFF/ON A/B exactly ceteris-paribus, which is how the gain was attributed cleanly (deterministic Ridge/NN/LGBM identical across the pair). The correct home for this signal is the **player-history** branch only: a *mirror* onto the opp-defense branch was tested and rejected because opp-history is empty iff week 1 and every week-1 player is already a season opener (`opp-empty ⊆ player-empty`), so the opp embedding only double-counts the opener signal and dilutes the player correction — the same "encode one signal in one place" discipline as D6's no-rolling-in-the-static-channel rule.
+**Empty history (2026-05-30).** With no prior games, the masked pool returns
+zero and the history LayerNorm yields only its bias. The original season-opener
+analysis found overprediction in this case. QB/RB/WR/TE/DST use a learned
+per-target embedding when `history_mask.sum(dim=1)==0`. K uses its separate
+nested path. The embedding starts at zero and adds no random draw. In the
+recorded A/B, the deterministic Ridge, base NN and LightGBM results matched.
+A separate embedding on the then-active opposing-defense stream was rejected.
+Its empty weeks were already covered by the player opener signal in that test.
 
-**Rejected.** A full LSTM or Transformer was tried conceptually (see [docs/archive/design_lstm_multihead.md](../archive/design_lstm_multihead.md)) but rejected as over-parameterized for this regime. Kept the design doc as an artifact of the consideration. An earlier version of this ADR rejected attention on K and DST — that decision was reversed once the input schemas were redesigned to give the attention branch something real to chew on (raw per-kick rows for K, raw defensive stats rather than pre-rolled windows for DST).
+**Rejected.** The [LSTM proposal](../archive/design_lstm_multihead.md)
+and a full Transformer would add substantial capacity for a small training
+sample. The earlier rejection of attention for K and DST was reversed when
+per-kick events and raw defensive game logs became available.
 
-**References.** [src/shared/neural_net.py](../../src/shared/neural_net.py) — `GatedHead` (L207), `AttentionPool` (L316), `MultiHeadNetWithHistory` (L520, outer-only attention used by QB/RB/WR/TE/DST), `MultiHeadNetWithNestedHistory` (L883, inner-kick ⊕ outer-game attention used by K); [src/k/config.py:195-213](../../src/k/config.py) (production `POSITION_CONFIG` attention block — nested attention, per-kick stats, static allowlist); [src/dst/config.py:246-280](../../src/dst/config.py) (DST attention + history stats + static allowlist); [docs/archive/design_lstm_multihead.md](../archive/design_lstm_multihead.md). Evolved across commits `b31bdf7` → `c399c12` → `99d7086` → `cc0c627` (DST attention + raw-stat targets) → `801b61a` (K nested attention). The `attn_no_history_embedding` empty-history embedding (2026-05-30) lives in `MultiHeadNetWithHistory.__init__`/`forward` (`no_history_emb`, plumbed via `PositionConfig.attn_no_history_embedding` → `build_pipeline_config` → `_flat_attn_kwargs_static`); per-position validation and the rejected opp-branch mirror are documented in [src/analysis/rb_lgbm_disagreement_findings.md](../../src/analysis/rb_lgbm_disagreement_findings.md)'s Update section.
+**References.** [Network definitions](../../src/shared/neural_net.py) include
+`GatedHead`, `AttentionPool`, `MultiHeadNetWithHistory` and K's
+`MultiHeadNetWithNestedHistory`. See the [game builder](../../src/features/engineer.py),
+[kick builder](../../src/k/features.py), [K configuration](../../src/k/config.py)
+and [DST configuration](../../src/dst/config.py). The implementation evolved
+through `b31bdf7` → `c399c12` → `99d7086` → `cc0c627` → `801b61a`.
+`PositionConfig.attn_no_history_embedding` controls `no_history_emb` in
+`MultiHeadNetWithHistory`. The [empty-history analysis](../../src/analysis/rb_lgbm_disagreement_findings.md)
+records the validation and rejected opponent-stream variant.
 
 **K game-index contract.** The weekly observation frame defines the games in both nested-history branches. It includes observed games with no FG/PAT attempts: their game mask is true and every kick mask is false. Unused history slots have both masks false. Callers supply the complete in-season weekly history, and the builder selects strictly earlier games before joining kick records; an event-only table cannot define the outer slots. Existing weekly observations are preserved, and historical omissions are recovered only from actual special-teams participation by roster-designated kickers. This does not synthesize appearances from season rosters, byes, or inactive weeks. Per-game FG/PAT counts retain opportunity information alongside the pooled individual made/missed kicks.
 

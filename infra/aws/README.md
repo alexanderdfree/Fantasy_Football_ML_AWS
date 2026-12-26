@@ -1,72 +1,126 @@
 # AWS serving infrastructure
 
-_Last verified: 2026-04-21._
-
-Stands up the ECS Fargate + ALB + ACM stack that serves `fantasy.example.com` (override `DOMAIN` / `DNS_ZONE` env vars for your domain).
-
-Training infra lives in `infra/ec2/` — this directory is serving-only.
+This directory provisions the dashboard's ECS Fargate service, Application Load
+Balancer (ALB) and ACM certificate. The ARM64 service reads published predictions
+from S3. Training runs separately on [Batch](../batch/README.md) or
+[EC2](../ec2/README.md). See the [publication contract](../../docs/training-build-plans.md)
+and [scheduled maintenance](../maintenance/README.md) for the artifact producers.
 
 ## One-time setup
 
-Prereqs: AWS CLI v2 configured, Docker with buildx (for ARM64), jq.
+Use the [project Python environment](../../SETUP.md#install), AWS CLI v2,
+Docker with buildx and jq. Confirm the account, region, default VPC with public
+subnets, and access to the `__S3_BUCKET__` bucket. Run from the repository
+root. Set `DOMAIN` and `DNS_ZONE` to the real application host and zone. The
+script defaults (`fantasy.example.com` and `example.com`) are placeholders.
+
+### Prepare approved models and a serving generation
+
+[bootstrap.sh](bootstrap.sh) checks **both** prerequisites before changing
+infrastructure. A newly trained system may already have both.
+
+1. Verify approved artifacts for all six positions. If a position has never
+   been published, use training or run `bash infra/aws/seed_s3_models.sh` from
+   the matching source checkout with validated local weights under
+   `src/<position>/outputs/models/`. Each seed needs `benchmark_metrics.json`
+   with the matching `git_sha` and must pass the model smoke test. Seeding
+   initializes missing manifests only. Existing manifests must pass
+   verification. Weights are outside Git.
+2. Verify a complete serving snapshot. If missing, publish a compatible data
+   release first, then build the snapshot offline in a dedicated checkout.
+   The builder replaces local data, model and cache files. Use real directories
+   for `data/raw` and `data/splits` and pin the matching release ID. The seeder
+   alone never publishes predictions.
+
+These read-only S3 checks mirror the bootstrap preflight. They validate the
+model objects and complete snapshot files. Bootstrap registers the task
+template directly, without binding it to a specific data release or generation.
 
 ```bash
-# 1. Seed S3 with model tarballs from local git-committed models.
-#    Harmless no-op if you later overwrite with real EC2 training output.
-bash infra/aws/seed_s3_models.sh
+export AWS_REGION=us-east-1
+bash infra/aws/seed_s3_models.sh --verify-only
+python -m src.artifacts.serving_snapshot wait \
+  --bucket __S3_BUCKET__ --prefix models --timeout 0
+```
 
-# 2. Push one ARM64 seed image to ECR (bootstrap refuses to run without it).
+To publish a missing generation with approved models, set `RELEASE_ID` to the
+verified canonical data release in a clean environment without a previous run's
+plan or request variables.
+
+```bash
+FF_MODEL_S3_BUCKET=__S3_BUCKET__ FF_MODEL_S3_PREFIX=models \
+  FF_DATA_RELEASE="${RELEASE_ID:?set the data release ID}" FF_DEVICE=cpu \
+  FF_ALLOW_RUNTIME_INFERENCE=1 python -m src.prediction.build_snapshot
+```
+
+### Provide the serving image and create the service
+
+Create the `fantasy-predictor` ECR repository if absent. Use an existing
+compatible ARM64 image via `IMAGE_TAG`, or push an initial image from the
+matching checkout. The default bootstrap tag is `bootstrap`.
+
+```bash
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-aws ecr get-login-password --region us-east-1 \
-  | docker login --username AWS --password-stdin \
-      "$ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com"
-# (bootstrap creates the repo, but we need the image tag "bootstrap" to exist
-#  before the ECS service can start — create the repo first if needed)
-aws ecr describe-repositories --repository-names fantasy-predictor --region us-east-1 \
-  >/dev/null 2>&1 || aws ecr create-repository --repository-name fantasy-predictor --region us-east-1
-docker buildx build --platform linux/arm64 \
-  -t "$ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/fantasy-predictor:bootstrap" \
-  --push .
-
-# 3. Bootstrap everything else. Pauses for Namecheap CNAME validation records.
-bash infra/aws/bootstrap.sh
+REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+aws ecr get-login-password --region "$AWS_REGION" \
+  | docker login --username AWS --password-stdin "$REGISTRY"
+docker buildx build --platform linux/arm64 --provenance=false \
+  -t "$REGISTRY/fantasy-predictor:${IMAGE_TAG:-bootstrap}" --push .
 ```
 
-`bootstrap.sh` writes resource IDs to `infra/aws/.env.out` and prints the ALB
-DNS name at the end. Add the application CNAME in your DNS zone (default `example.com`, set via `DOMAIN` and `DNS_ZONE`):
+Run `bash infra/aws/bootstrap.sh` once the checks pass and the image exists.
+Follow the ACM validation instructions, then create the application CNAME from
+the requested subdomain to the ALB DNS name printed at the end. Resource IDs
+are saved in the ignored `infra/aws/.env.out`. Confirm HTTPS and a 200 response
+from `/ready`.
 
-```
-CNAME  fantasy  -> <ALB DNS>
-```
+**Complete the first deployment.** Run a compatible [code deployment](../../.github/workflows/deploy.yml)
+after bootstrap. Its `serving_snapshot wait --bind-data` step pins the release
+to the rendered task. Check the running task definition for `FF_DATA_RELEASE`,
+`FF_DATA_PRODUCER_SHA256` and `FF_SERVING_SNAPSHOT_GENERATION`. Verify that
+the values match the selected release, producer and snapshot. Without these
+pins, [data advancement](../../src/scripts/advance_data_release.py) waits for
+the first compatible code deployment.
 
-The apex and `www` records belong to the portfolio site. The application
-certificate covers `fantasy.example.com` (or your configured `DOMAIN`); bootstrap also updates an existing
-HTTPS listener to use that certificate.
+Rerunning bootstrap on an existing service reconciles IAM and deploys the
+unpinned template again, removing any previous pins. Use the deployment
+workflow for routine updates. If bootstrap must be repeated, restore and
+verify the pins through that workflow before relying on subsequent rollouts.
 
 ## Ongoing
 
-- **Code pushes** → `.github/workflows/deploy.yml` rebuilds the ARM64 image,
-  pushes to ECR, re-registers the task def, and force-redeploys the service.
-  No manual action.
-- **Fresh models from EC2 training** → `src/batch/train.py` uploads to
-  the versioned key `s3://__S3_BUCKET__/models/{POS}/history/{ts}-{sha7}/model.tar.gz` and atomically promotes the pointer in `s3://__S3_BUCKET__/models/{POS}/manifest.json` (the flat `models/{POS}/model.tar.gz` mirror was removed in #282/#288). The running Fargate
-  task picks them up automatically via the in-flight manifest poller (`src.shared.model_sync.start_refresh_poller`, started in `gunicorn.conf.py`) — no restart or force-deploy required.
+- [deploy.yml](../../.github/workflows/deploy.yml) handles eligible pushes to
+  `main` (including bundled wiki documents) and manual dispatch. It builds a
+  source-tagged ARM64 image, composes the task definition from the live service
+  and repository settings, and checks the compatible serving generation before
+  rolling out. The rollout verifies the new revision and container. A `/warm`
+  probe is advisory. Use `/ready` for readiness.
+- After training, CI verifies the run's exact artifacts, publishes a complete
+  generation under `models/predictions_cache/current.json` and runs
+  `ecs_rollout`. A new weight manifest alone cannot update an artifact-only
+  worker (`FF_ALLOW_RUNTIME_INFERENCE=0`). See
+  [ADR-0027](../../docs/adr/0027-versioned-prediction-and-execution-contracts.md).
+- [Live forecasts](../../.github/workflows/refresh-upcoming-week.yml) follow a
+  separate publication and polling path. Check the
+  [maintenance cutover settings](../maintenance/README.md#production-cutover)
+  before deciding which publisher owns a refresh.
 
 ## Cost control
 
-`bash infra/aws/teardown.sh` stops the meter: deletes the service, ALB, TG,
-and SGs. Keeps cluster, IAM roles, ECR repo, ACM cert, and log group so
-re-running `bootstrap.sh` is fast (no ACM revalidation).
-
-Baseline with stack up: ~$54/month. After teardown: ~$0.10/month (ECR storage).
+[teardown.sh](teardown.sh) takes the service offline. It removes the service,
+listeners, ALB and target group, and attempts to remove their security groups.
+Check for groups still in use. The cluster, IAM roles, ECR repository, certificate
+and log group remain. Verify storage, logging and independent training or
+maintenance charges separately. The April 2026 estimates of about $54/month
+running and $0.10/month after teardown described the original deployment only.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `bootstrap.sh` | Idempotent full stand-up |
+| `bootstrap.sh` | Reconcile infrastructure and deploy a task revision |
 | `teardown.sh` | Cost-control delete of ALB + service + SGs |
-| `seed_s3_models.sh` | Upload git-committed models to S3 so Gap 1 sync has data |
+| `seed_s3_models.sh` | Verify approved model manifests or initialize missing ones from local outputs |
 | `enable_bucket_versioning.sh` | Enable S3 bucket versioning on the artifacts bucket (operator-run once, idempotent) so a buggy GC prune or console misclick can be recovered. |
 | `task-definition.json` | ECS task def template (ARM64 Fargate, 2 vCPU / 8 GB, `/ready` check, artifact-only runtime). Placeholders `__ACCOUNT_ID__`, `__REGION__`, `__ECR_URI__`, `__IMAGE_TAG__`, `__FF_MODEL_S3_BUCKET__` are substituted by `bootstrap.sh`. |
 | `task-role-policy.json` | Read model/serving generations and benchmark history; scoped listing and prior-version recovery for the upcoming artifact |
