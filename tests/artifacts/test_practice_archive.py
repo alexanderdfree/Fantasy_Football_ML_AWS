@@ -155,12 +155,15 @@ def test_pregame_cohorts_use_prior_season_and_archived_reference_not_current_act
     current["rushing_yards"] = [99999, 0]  # These outcomes must be ignored.
     current["is_returning_from_absence"] = [0, 1]
     current["game_status"] = [1.0, 0.5]
+    current["depth_chart_rank"] = [1, 2]  # Historical carry-forward must not select starters.
     reference = current[["player_id", "position", "season", "week"]].assign(
         reference_rank=[1, 30], reference_version=REFERENCE_VERSION
     )
     frame = pd.concat([prior, current], ignore_index=True)
-    context = build_cohort_context(frame, 2026, 3, reference=reference)
+    context = build_cohort_context(frame, 2026, 3, reference=reference, live_depth={"p25": 1})
     labels = {row["player_id"]: row for row in context["players"]}
+    assert labels["p00"]["weekly_depth_starters"] is None
+    assert labels["p25"]["weekly_depth_starters"] is True
     assert labels["p00"]["elite_top24"] is False
     assert labels["p25"]["elite_top24"] is True
     assert labels["p00"]["weekly_reference_top24"] is True
@@ -170,4 +173,5 @@ def test_pregame_cohorts_use_prior_season_and_archived_reference_not_current_act
         frame.drop(columns="sack_fumbles_lost"), 2026, 3, reference=reference.iloc[:0]
     )
     assert all(row["elite_top24"] is None for row in missing["players"])
+    assert all(row["weekly_depth_starters"] is None for row in missing["players"])
     assert all(row["weekly_reference_top24"] is None for row in missing["players"])

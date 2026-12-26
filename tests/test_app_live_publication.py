@@ -409,6 +409,18 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     builder_boundary.uploads.assert_called_once_with()
     request.assert_called_once()
 
+    # Unchanged inputs may reuse an identical published forecast. A subsequent
+    # failed upload can leave a *different* forecast on disk with the same
+    # in-memory last-successful signature. It must never enter the archive.
+    assert live.refresh_upcoming_week_cache() == result
+    builder_boundary.uploads.assert_called_once_with()
+    assert builder_boundary.archive.call_count == 2
+    live._write_artifact({**result, "input_signature": "unpublished"})
+    rebuilt = live.refresh_upcoming_week_cache()
+    assert rebuilt["input_signature"] == result["input_signature"]
+    assert builder_boundary.uploads.call_count == 2
+    assert builder_boundary.archive.call_args.args[1] == rebuilt
+
 
 def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritance(
     builder_boundary, monkeypatch
@@ -492,6 +504,7 @@ def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritanc
     result = live.refresh_upcoming_week_cache(force=True)
     assert "00-ina" not in set(seen["roster"]["player_id"])
     assert "00-ina" not in {row["player_id"] for row in result["scoring"]["ppr"]}
+    assert "00-ina" not in {row["player_id"] for row in result["evaluation_context"]["players"]}
     avail = seen["availability"].set_index("player_id")
     assert avail.loc["00-ina", "status"] == "INA"
     assert avail.loc["00-rb", "status"] == "ACT"

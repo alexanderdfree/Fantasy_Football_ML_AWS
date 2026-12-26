@@ -205,7 +205,10 @@ is introduced.
 
 The forecast artifact's additive `evaluation_context` metadata freezes returning
 status and protected cohort membership before kickoff, retaining these labels
-on unchanged-input refreshes. Elite membership uses mean component-matched
+on unchanged-input refreshes only when the cached artifact's input signature
+matches the new observations. Starter membership requires a current pregame
+depth rank. A carried rank can inform a prediction but cannot select starters.
+Elite membership uses mean component-matched
 points across the full previous regular season, before this week's bye/Out
 filter; weekly-reference membership uses the existing versioned pregame
 reference artifact. Missing historical components or references produce unknown
@@ -213,7 +216,9 @@ membership. Injury reason coverage is distinct from participation coverage.
 
 `src.analysis.practice_cutoffs` selects the latest eligible archived forecast
 48 or 24 hours before **each game's** kickoff and compares two supplied archive
-directories on identical player-weeks and projected scoring components. Its
+directories on identical player-weeks and projected scoring components. Each
+eligible team forecast replaces its predecessor in full, so a withdrawn player
+cannot survive from a stale version. Its
 actuals parquet must contain observed raw target components, not just full
 fantasy totals; unavailable actuals/forecasts are counted. Collection time and
 forecast availability are hard cutoffs even when a source claims an earlier
@@ -227,6 +232,8 @@ disagreeing protected membership explicitly unavailable. The collector/evaluator
 alone establishes no live improvement.
 
 ## Changelog
+
+- **2026-12-25** — Freeze pregame depth-chart labels, verify cached forecast identity and honor withdrawals in practice cutoff comparisons. (PR #1634.)
 
 - **2026-12-25** — Scope `build_upcoming_week_frame` history checks strictly to `week < target_week` so early-window same-week games do not block mid-week refreshes before nightly box scores publish; add official NFL.com 90-minute gameday inactives (`src/data/official_inactives.py`) with `INA` role-inheritance parity and `:47` gameday refresh ticks; repair Atlanta (`event-detail-info--container`) and Indianapolis (`nfl-c-custom-promo__body`) roof HTML parsers; add `espn_id`-bound crosswalk name aliases, explicit `rosters_weekly` `espn_id` corroboration for ESPN DOB typos, and `verify_report_identity` for unprojected practice-report identities; auto-close stale `[refresh-splits]` alert issues on green recovery. (PR pending.)
 - **2026-12-26** — Retire the unused standalone K/DST weather lookup. All six

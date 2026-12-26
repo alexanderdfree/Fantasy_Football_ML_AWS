@@ -51,7 +51,9 @@ def select_cutoff_rows(snapshots, *, hours=48, scoring="ppr") -> pd.DataFrame:
     """Select latest eligible observation per player/game, never a later revision."""
     if hours not in (24, 48):
         raise ValueError("Practice evaluation supports the preregistered 48/24-hour cutoffs")
-    chosen = {}
+    # Each refresh replaces the full projection list for a team's game. If a
+    # player is ruled Out, an earlier forecast must not survive that withdrawal.
+    latest = {}
     for snapshot in snapshots:
         if snapshot.get("evidence_kind") != "observed_live_snapshot":
             raise ValueError("Cutoff evaluation requires observed live snapshots")
@@ -66,18 +68,25 @@ def select_cutoff_rows(snapshots, *, hours=48, scoring="ppr") -> pd.DataFrame:
         if any(pd.isna(value) for value in timestamps):
             raise ValueError("Archive lacks observation or forecast availability time")
         available = max(timestamps)
-        games = {game["team"]: _time(game.get("kickoff")) for game in snapshot["games"]}
+        for game in snapshot["games"]:
+            kickoff = _time(game.get("kickoff"))
+            if pd.isna(kickoff) or available > kickoff - pd.Timedelta(hours=hours):
+                continue
+            key = (snapshot["season"], snapshot["week"], game["team"])
+            if key not in latest or available > latest[key][0]:
+                latest[key] = (available, kickoff, snapshot)
+
+    chosen = {}
+    for (_, _, team), (available, kickoff, snapshot) in latest.items():
+        forecast = snapshot["forecast"]
         reports = {row["player_id"]: row for row in snapshot["practice"]["observations"]}
         labels = {
             row["player_id"]: row
             for row in forecast.get("evaluation_context", {}).get("players", [])
         }
         for row in forecast["scoring"][scoring]:
-            if row["position"] not in {"QB", "RB", "WR", "TE"}:
+            if row["team"] != team or row["position"] not in {"QB", "RB", "WR", "TE"}:
                 continue
-            kickoff = games.get(row["team"])
-            if kickoff is None or pd.isna(kickoff):
-                continue  # No inferred Sunday kickoff for Thursday/Monday games.
             cutoff = kickoff - pd.Timedelta(hours=hours)
             report = reports.get(row["player_id"])
             if report is None:
@@ -104,6 +113,7 @@ def select_cutoff_rows(snapshots, *, hours=48, scoring="ppr") -> pd.DataFrame:
                     for name in (
                         "returning",
                         "game_status",
+                        "weekly_depth_starters",
                         "elite_top24",
                         "weekly_reference_top24",
                     )
@@ -152,7 +162,7 @@ def _cohort_comparisons(frame):
         & pd.to_numeric(frame["game_status_base"], errors="coerce").ge(1),
     }
     result = {}
-    for name in ("returning", "elite_top24", "weekly_reference_top24"):
+    for name in ("returning", "weekly_depth_starters", "elite_top24", "weekly_reference_top24"):
         left, right = frame[f"{name}_base"], frame[f"{name}_candidate"]
         known = left.notna() & right.notna() & left.eq(right)
         mask = known & left.eq(True)

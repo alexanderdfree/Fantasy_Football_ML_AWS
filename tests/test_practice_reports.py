@@ -66,6 +66,18 @@ def test_official_source_fills_partial_primary_by_team(roster):
     assert records["d"]["coverage"] == "unknown"
 
 
+def test_postseason_fallback_cannot_supply_regular_season_reasons_or_coverage(roster, monkeypatch):
+    injuries = pr.nfl_source.injuries([2026]).assign(
+        game_type="POST", practice_primary_injury="Knee"
+    )
+    monkeypatch.setattr(pr.nfl_source, "injuries", lambda seasons: injuries)
+    report = pr.fetch_practice_report(2026, 1, roster)
+    assert "c" not in report.values
+    row = next(row for row in report.observations if row["player_id"] == "c")
+    assert row["injury_descriptions"] == []
+    assert row["coverage"] == "unknown"
+
+
 def test_reason_changes_invalidate_content_but_polls_do_not(roster, monkeypatch):
     first = pr.fetch_practice_report(2026, 1, roster)
     same = pr.fetch_practice_report(2026, 1, roster)

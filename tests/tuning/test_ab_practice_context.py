@@ -61,6 +61,7 @@ def test_metrics_include_bias_sparse_groups_and_unavailable_protected_cohorts():
             "fantasy_points": [10, 20],
             "pred_ridge_total": [12, 16],
             "game_status": [0.5, 1],
+            "depth_chart_rank": [2, 1],
             "is_returning_from_absence": [1, 0],
         }
     )
@@ -75,6 +76,8 @@ def test_metrics_include_bias_sparse_groups_and_unavailable_protected_cohorts():
     output = spec.metric_fn({"test_df": frame}, "RB")
     assert output["Ridge"]["bias"] == -1
     assert output["Ridge @injured"]["bias"] == 2
+    assert output["Ridge @weekly_depth_starters"]["bias"] == -4
+    assert output["weekly_depth_starters coverage"] == {"available": 1, "n": 1, "sparse": 1}
     assert output["injured coverage"] == {"n": 1, "sparse": 1}
     assert output["weekly_reference_top24 coverage"]["available"] == 0
     assert output["rest_only coverage"]["n"] == 0

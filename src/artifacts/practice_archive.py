@@ -22,11 +22,14 @@ SCHEMA_VERSION = 1
 ARCHIVE_DIRECTORY = "practice_archive"
 
 
-def build_cohort_context(frame: pd.DataFrame, season: int, week: int, *, reference=None) -> dict:
+def build_cohort_context(
+    frame: pd.DataFrame, season: int, week: int, *, reference=None, live_depth=None
+) -> dict:
     """Freeze pregame cohort membership, never reconstruct it from game outcomes."""
     from src.shared.comparison_scoring import comparison_actuals
     from src.shared.comparison_truth import comparison_source_availability
     from src.shared.evaluation_cohorts import (
+        depth_chart_starters,
         load_reference,
         ranked_rows,
         reference_selection,
@@ -36,6 +39,8 @@ def build_cohort_context(frame: pd.DataFrame, season: int, week: int, *, referen
     if reference is None:
         reference = load_reference()
     current = frame[frame["season"].eq(season) & frame["week"].eq(week)]
+    if "_is_upcoming" in current:
+        current = current[current["_is_upcoming"].eq(True)]
     context = {"players": [], "cohorts": {}}
     for position, players in current.groupby("position"):
         if position not in {"QB", "RB", "WR", "TE"}:
@@ -57,9 +62,15 @@ def build_cohort_context(frame: pd.DataFrame, season: int, week: int, *, referen
         importance["season"] = season - 1
         elite = set(ranked_rows(importance, "importance", ["season"], 24)["player_id"])
         elite_available = not importance.empty
+        # A carried historical rank is a model input, not pregame evidence.
+        ranks = players["player_id"].map(live_depth or {})
+        starters, depth_metadata = depth_chart_starters(
+            players.assign(depth_chart_rank=ranks), position
+        )
         reference_mask, reference_metadata = reference_selection(position, players, reference, 24)
         reference_available = reference_metadata["status"] == "available"
         context["cohorts"][position] = {
+            "weekly_depth_starters": depth_metadata,
             "elite_top24": {
                 "status": "available" if elite_available else "unavailable",
                 "definition": "prior_season_mean_shared_component_points",
@@ -76,6 +87,9 @@ def build_cohort_context(frame: pd.DataFrame, season: int, week: int, *, referen
                     "position": position,
                     "returning": bool(returning) if pd.notna(returning) else None,
                     "game_status": float(game_status) if pd.notna(game_status) else None,
+                    "weekly_depth_starters": bool(starters.loc[index])
+                    if depth_metadata["status"] == "available" and pd.notna(ranks.loc[index])
+                    else None,
                     "elite_top24": str(row["player_id"]) in elite if elite_available else None,
                     "weekly_reference_top24": bool(reference_mask.loc[index])
                     if reference_available

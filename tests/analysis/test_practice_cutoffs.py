@@ -40,6 +40,7 @@ def snapshot(time="2026-09-25T16:00:00Z", *, kickoff="2026-09-27T17:00:00Z", pre
                         "player_id": "a",
                         "returning": True,
                         "game_status": 0.5,
+                        "weekly_depth_starters": True,
                         "elite_top24": True,
                         "weekly_reference_top24": None,
                     }
@@ -66,6 +67,18 @@ def test_latest_eligible_forecast_and_reports_never_leak_across_cutoff():
     revised = deepcopy(early)
     revised["forecast_available_at"] = "2026-09-25T18:00:00Z"
     assert select_cutoff_rows([revised]).empty
+
+
+def test_withdrawn_projection_does_not_survive_a_newer_eligible_team_forecast():
+    early = snapshot()
+    withdrawn = snapshot("2026-09-25T17:00:00Z")
+    withdrawn["practice"]["observations"] = []
+    withdrawn["forecast"]["scoring"]["ppr"] = []
+    assert select_cutoff_rows([withdrawn, early]).empty
+    assert select_cutoff_rows([early, withdrawn]).empty
+    late = snapshot("2026-09-25T17:00:01Z")
+    assert select_cutoff_rows([early, withdrawn, late]).empty
+    assert len(select_cutoff_rows([early, withdrawn, late], hours=24)) == 1
 
 
 def test_cutoffs_are_relative_to_thursday_game_and_repeated_polls_are_one_row():
@@ -114,7 +127,7 @@ def test_comparison_uses_identical_rows_and_projected_actual_components():
     assert report["coverage"]["both"] == 1
     assert report["positions"]["RB"]["nn_pred"]["unavailable"] == 1
     cohorts = report["positions"]["RB"]["cohorts"]
-    for name in ("injured", "returning", "elite_top24"):
+    for name in ("injured", "returning", "weekly_depth_starters", "elite_top24"):
         assert cohorts[name]["models"]["ridge_pred"]["delta"]["mae"] == -2.0
         assert cohorts[name]["sparse"] is True
     assert cohorts["weekly_reference_top24"]["status"] == "unavailable"

@@ -1082,7 +1082,9 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     )
     with _state_lock:
         cached = artifact.read_cached_artifact() if not force and sig == _last_signature else None
-    if cached is not None:
+    # A failed upload or a different writer can replace the on-disk artifact
+    # without advancing this process's last successful publication signature.
+    if cached and cached.get("available") and cached.get("input_signature") == sig:
         _archive_practice_refresh(practice_report, cached, slate)
         return cached
 
@@ -1119,7 +1121,9 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     payload = _build_artifact(season, week, results, source_status=special.source_status)
     # Retained with cached forecasts too, so a later poll cannot rebuild these
     # labels from outcomes unavailable at the forecast's original cutoff.
-    payload["evaluation_context"] = build_cohort_context(featurized, season, week)
+    payload["evaluation_context"] = build_cohort_context(
+        featurized, season, week, live_depth=depth_chart_ranks
+    )
     payload["sources"] = {
         "roster": {
             "provider": "ESPN",

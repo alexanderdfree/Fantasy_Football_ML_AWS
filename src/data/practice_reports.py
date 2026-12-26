@@ -20,6 +20,7 @@ from src.data.roster_identity import current_rosters, practice_alias_lookup
 from src.data.roster_identity import name_key as _name
 from src.data.source_result import SourceResult, SourceStatus
 from src.features.practice_context import PRACTICE_STATUSES, normalize_descriptions, reason_features
+from src.shared.evaluation_cohorts import regular_season_rows
 
 _STATUS = PRACTICE_STATUSES
 _HEADERS = ["Player", "Position", "Injuries", "Practice Status", "Game Status"]
@@ -184,7 +185,7 @@ def fetch_practice_report(
     roster_ids = set(roster["player_id"].astype(str))
     expected = set(roster["recent_team"])
     try:
-        injuries = nfl_source.injuries([season])
+        injuries = regular_season_rows(nfl_source.injuries([season]))
         injuries = injuries[injuries["season"].eq(season) & injuries["week"].eq(week)]
         for row in injuries.to_dict("records"):
             status = _STATUS.get(row.get("practice_status"))
@@ -215,7 +216,8 @@ def fetch_practice_report(
                 game_status = row.get("report_status")
                 detail["game_status"] = game_status if isinstance(game_status, str) else None
                 if status is not None:
-                    covered.add(str(row["team"]))
+                    team = str(row["team"])
+                    covered.add(schedule_team_code_normalization().get(team, team))
     except Exception as exc:  # real upstream boundary; preserve other source coverage
         errors.append(f"nflverse: {exc!r}")
 

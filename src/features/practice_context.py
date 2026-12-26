@@ -13,6 +13,7 @@ from collections import defaultdict
 import pandas as pd
 
 from src.data.identity import schedule_team_code_normalization
+from src.shared.evaluation_cohorts import regular_season_rows
 
 REASON_FEATURES = (
     "practice_rest_only",
@@ -123,10 +124,8 @@ def historical_observations(frame: pd.DataFrame, injuries: pd.DataFrame) -> list
     teams = schedule_team_code_normalization()
     required = {"gsis_id", "season", "week"}
     if required <= set(injuries):
-        for row in injuries.to_dict("records"):
+        for row in regular_season_rows(injuries).to_dict("records"):
             if any(pd.isna(row[key]) for key in ("gsis_id", "season", "week")):
-                continue
-            if row.get("game_type", row.get("season_type", "REG")) != "REG":
                 continue
             key = (str(row["gsis_id"]), int(row["season"]), int(row["week"]))
             labels[key].extend(

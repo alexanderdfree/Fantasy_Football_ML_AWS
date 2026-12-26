@@ -64,7 +64,7 @@ def _whitelist(columns):
 def metric_fn(result, position):
     from src.evaluation.metrics import available_models, per_model_metrics
     from src.shared.comparison_scoring import comparison_actuals, comparison_model_totals
-    from src.shared.evaluation_cohorts import regular_season_rows
+    from src.shared.evaluation_cohorts import depth_chart_starters, regular_season_rows
 
     frame = comparison_model_totals(regular_season_rows(result["test_df"]), position)
     frame["fantasy_points"] = comparison_actuals(frame, position)
@@ -77,6 +77,14 @@ def metric_fn(result, position):
     models = available_models(frame)
     output = dict(per_model_metrics(frame, models))
     output["scoring coverage"] = scoring_coverage
+    starters, depth_metadata = depth_chart_starters(frame, position)
+    output["weekly_depth_starters coverage"] = {
+        "available": int(depth_metadata["status"] == "available"),
+        "n": int(starters.sum()),
+        "sparse": int(starters.sum() < SMALL_COHORT),
+    }
+    for model, metrics in per_model_metrics(frame[starters], models).items():
+        output[f"{model} @weekly_depth_starters"] = metrics
     injured = frame[list(LOCATION_FEATURES)].gt(0).any(axis=1)
     masks = {
         "injured": injured,
