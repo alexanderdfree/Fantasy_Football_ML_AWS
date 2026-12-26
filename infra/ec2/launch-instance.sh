@@ -53,6 +53,23 @@ if [ "$VPC_ID" = "None" ] || [ -z "$VPC_ID" ]; then
 fi
 log "Account $ACCOUNT_ID, default VPC $VPC_ID"
 
+# An existing host retains its installed ff-train wrapper. A bucket migration
+# must update that wrapper and the job policy together, outside this bootstrap.
+EXISTING_ID=$(aws ec2 describe-instances \
+  --filters "Name=tag:Name,Values=$INSTANCE_NAME" \
+            "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+  --query 'Reservations[0].Instances[0].InstanceId' \
+  --output text --region "$REGION")
+if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
+  CURRENT_RESOURCES=$(aws iam get-role-policy \
+    --role-name "$ROLE_NAME" --policy-name ff-training-workload \
+    --query "PolicyDocument.Statement[?Sid=='S3TrainingBucket'].Resource[]" --output text)
+  if ! printf '%s\n' "$CURRENT_RESOURCES" | tr '\t' '\n' | grep -Fx "arn:aws:s3:::$S3_BUCKET" >/dev/null; then
+    log "ERROR: S3_BUCKET differs from the existing trainer policy. Migrate the wrapper and IAM policy together."
+    exit 1
+  fi
+fi
+
 # --- 2. Upload companion files to S3 ------------------------------------
 log "Uploading companion files to s3://$S3_BUCKET/$INFRA_PREFIX/..."
 for f in cloudwatch-agent.json auto-shutdown.sh auto-shutdown.service auto-shutdown.timer; do
@@ -144,11 +161,6 @@ fi
 log "AMI: $AMI_ID"
 
 # --- 8. Launch (skip if an instance with Name=ff-training already exists) ---
-EXISTING_ID=$(aws ec2 describe-instances \
-  --filters "Name=tag:Name,Values=$INSTANCE_NAME" \
-            "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-  --query 'Reservations[0].Instances[0].InstanceId' \
-  --output text --region "$REGION" 2>/dev/null || echo "None")
 if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
   log "Instance already exists: $EXISTING_ID — not launching a second one."
   INSTANCE_ID="$EXISTING_ID"

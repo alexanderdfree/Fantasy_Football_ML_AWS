@@ -171,6 +171,62 @@ def test_provisioning_scopes_rendered_policy_to_configured_bucket(tmp_path, poli
     assert set(buckets) == {"my.test-artifacts"}
 
 
+@pytest.mark.parametrize(
+    ("existing", "proceed"),
+    [
+        ("current-bucket", True),
+        ("current-bucket-other", False),
+        ("unreadable", False),
+        ("no-host", True),
+    ],
+)
+def test_existing_trainer_cannot_switch_buckets_during_bootstrap(tmp_path, existing, proceed):
+    trace = tmp_path / "calls"
+    path = _stub_aws(
+        tmp_path,
+        """import json, os, sys
+import jmespath
+op = " ".join(sys.argv[1:3])
+with open(os.environ["TRACE"], "a") as fh:
+    print(op, file=fh)
+bucket = os.environ["EXISTING"]
+if op == "service-quotas get-service-quota":
+    print(4)
+elif op == "sts get-caller-identity":
+    print("test-account")
+elif op == "ec2 describe-vpcs":
+    print("test-vpc")
+elif op == "ec2 describe-instances":
+    print("None" if bucket == "no-host" else "test-host")
+elif op == "iam get-role-policy":
+    if bucket == "unreadable":
+        sys.exit(1)
+    with open(os.environ["POLICY"]) as fh:
+        policy = json.loads(fh.read().replace("__S3_BUCKET__", bucket))
+    resources = jmespath.search(sys.argv[sys.argv.index("--query")+1], {"PolicyDocument":policy})
+    print(chr(9).join(resources))
+else:
+    sys.exit(71)
+""",
+    )
+    result = subprocess.run(
+        ["bash", str(_ROOT / "infra/ec2/launch-instance.sh")],
+        env={
+            **os.environ,
+            "PATH": path,
+            "TRACE": str(trace),
+            "EXISTING": existing,
+            "S3_BUCKET": "current-bucket",
+            "POLICY": str(_ROOT / "infra/ec2/iam-instance-policy.json"),
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == (71 if proceed else 1)
+    assert trace.read_text().splitlines()[-1] == ("s3 cp" if proceed else "iam get-role-policy")
+
+
 def test_ec2_user_data_uses_the_configured_artifact_bucket():
     result = subprocess.run(
         ["bash", "-euc", "source ./artifact-bucket.sh; render_artifact_template ec2/user-data.sh"],

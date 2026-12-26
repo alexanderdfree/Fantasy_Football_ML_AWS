@@ -15,9 +15,12 @@ matching `S3_BUCKET` repository secret for GitHub Actions. The launch script
 uses the local value for companion files, the role policy and first-boot user data.
 [launch-instance.sh](launch-instance.sh) needs a default VPC, the training
 bucket, access to IAM, EC2, Secrets Manager, S3 and CloudWatch Logs, and
-at least four on-demand G-instance vCPUs. It uploads bootstrap assets and
-updates policies even when it finds an existing host by name. Check that
-the returned instance is the intended trainer before setting its ID.
+at least four on-demand G-instance vCPUs. On an existing host, setup checks
+the current bucket grant with `iam:GetRolePolicy` before uploading files or
+changing IAM. To switch buckets, migrate the [installed wrapper](../../docs/ec2_design.md)
+and its policy together. Rerunning bootstrap alone cannot change first-boot
+configuration. Check that the returned instance is the intended trainer
+before setting its ID.
 
 ```bash
 bash infra/ec2/launch-instance.sh
