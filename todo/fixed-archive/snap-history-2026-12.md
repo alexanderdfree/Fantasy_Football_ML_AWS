@@ -15,7 +15,9 @@ Separately, the legacy 2012 snap-count files had no observations (#1567).
 independent roster evidence. Use player-week evidence to recover a missing team
 only when the known teams agree. When a missing statistical row has several
 possible clubs, require an independent, unique weekly roster match before
-restoring the appearance. Match the normalized team and
+restoring the appearance. Normalize historical roster aliases before checking
+uniqueness. Blank club names and missing opponents in duplicate records cannot
+erase a uniquely identified matchup (11706879). Match the normalized team and
 reject conflicting rates for the same key. The release replay tests check
 that Morgan and Carter retain separate games, observed zero remains zero,
 and ambiguous evidence leaves a missing rate.
@@ -92,7 +94,7 @@ Both arms used pandas 3.0.6, NumPy 2.5.3 and scikit-learn 1.9.1. Main advanced d
 
 Each group reports mean MAE for the original and corrected fits across three seeds. Deltas are corrected minus original, with the sample standard deviation of paired differences. Positive error deltas indicate worse performance. Each comparison matched the sorted player, season, week and actual fantasy total across arms and seeds. No model was selected using these results.
 
-The [separate CPU benchmark](../../benchmark_history/2026-12-26T05-51-57_a91c1481.json)
+The [separate CPU benchmark](../../benchmark_history/2026-12-26T05-57-19_11706879.json)
 uses the updated project pins and the consolidated pipeline on the same
 corrected splits. After #1682 the raw, team and preprocessed frames matched
 exactly. The recorded MAE, RMSE and R² also matched for all four positions
