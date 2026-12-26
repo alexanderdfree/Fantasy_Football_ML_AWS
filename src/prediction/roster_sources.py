@@ -250,6 +250,7 @@ def _collect(season, week):
     roster_meta["weekly_reference_available"] = bool(roster_meta["identity_reference_rows"])
     active.attrs.clear()
     charts = espn_live.fetch_depth_charts(season, teams)
+    depth_fetched_at = datetime.now(UTC).isoformat()
     raw["depth_charts"] = {tid: payload for tid, (_, payload, _) in charts.items()}
     depth = pd.DataFrame(
         [
@@ -310,7 +311,7 @@ def _collect(season, week):
         "inactives": inactives.metadata,
         "depth_charts": {
             "provider": "ESPN",
-            "fetched_at": datetime.now(UTC).isoformat(),
+            "fetched_at": depth_fetched_at,
             "status": "available" if depth["team"].nunique() == 32 else "partial",
             "covered_teams": sorted(set(depth["team"])),
             "prior_season_teams": sorted(
@@ -343,6 +344,8 @@ class ForecastRoster:
     injuries: espn_live.InjuryReport
     inactives: official_inactives.InactivesReport
     ranks: dict[str, float]
+    observed_depth: dict[tuple[str, str, str], float]
+    source_times: dict[str, str]
     release_id: str
     as_of: str
     tables: dict[str, pd.DataFrame]
@@ -416,6 +419,9 @@ def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
         left_on=["player_id", "team"],
         right_on=["player_id", "recent_team"],
     )
+    # The model can carry forward a previous-season chart. Prospective
+    # starter membership requires an observation for the current season.
+    observed = depth.loc[depth["source_season"].eq(season)]
     return ForecastRoster(
         active,
         tables["weekly_rosters"],
@@ -426,6 +432,13 @@ def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
             set(inactive_rows["player_id"]), inactive_rows, inactive_meta
         ),
         depth.groupby("player_id")["depth_rank"].min().to_dict(),
+        observed.groupby(["team", "position", "player_id"])["depth_rank"].min().to_dict(),
+        {
+            "roster": sources["roster"]["fetched_at"],
+            "injuries": injuries["fetched_at"],
+            "inactives": inactive_meta["fetched_at"],
+            "depth": sources["depth_charts"]["fetched_at"],
+        },
         meta["release_id"],
         meta["as_of"],
         tables,

@@ -34,7 +34,7 @@ def install_snapshot_context(app):
     def capture_snapshot():
         # Rosters have their own release ID. They must survive historical
         # snapshot revocation and must not carry a prediction generation header.
-        if request.endpoint == "main.api_rosters":
+        if request.path == "/api/rosters":
             g.ffp_snapshot_token = _state._request_snapshot.set(None)
             return
         snapshot_runtime._discard_invalidated_generation()

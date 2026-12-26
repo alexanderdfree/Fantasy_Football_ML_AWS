@@ -829,6 +829,7 @@ def refresh_upcoming_week_cache() -> dict | None:
         roster = pinned.active
         player_ids = pinned.ids
         roster_source = pinned.roster_source
+        source_times.update(pinned.source_times)
     else:
         # One weekly reference supplies identity aliases and reserve/inactive
         # statuses to every live consumer. Failure remains explicit in coverage.
@@ -854,7 +855,7 @@ def refresh_upcoming_week_cache() -> dict | None:
         roster_source["weekly_reference_available"] = bool(
             roster_source.get("identity_reference_rows")
         )
-    source_times["roster"] = pinned.as_of if pinned else datetime.now(UTC).isoformat()
+        source_times["roster"] = datetime.now(UTC).isoformat()
     if roster.empty:
         return {"generated_at": now.isoformat(), "available": False, "reason": "no_roster"}
     missing_roster_teams = set(slate["recent_team"]) - set(roster["recent_team"])
@@ -865,12 +866,13 @@ def refresh_upcoming_week_cache() -> dict | None:
 
     # Both Out exclusion and status values must use the SAME recent, complete
     # snapshot. An outage leaves the last published artifact untouched.
-    injury_report = (
-        pinned.injuries
-        if pinned
-        else espn_live.fetch_injury_report(season, week, team_id_to_code, id_map=player_ids)
-    )
-    source_times["injuries"] = pinned.as_of if pinned else datetime.now(UTC).isoformat()
+    if pinned:
+        injury_report = pinned.injuries
+    else:
+        injury_report = espn_live.fetch_injury_report(
+            season, week, team_id_to_code, id_map=player_ids
+        )
+        source_times["injuries"] = datetime.now(UTC).isoformat()
     injuries_df = injury_report.injuries
 
     # Don't surface projections for players ruled OUT or gameday-inactive (they
@@ -897,8 +899,8 @@ def refresh_upcoming_week_cache() -> dict | None:
                 rosters_df=rosters_df,
                 schedule_rows=sched_rows,
             )
+        source_times["inactives"] = datetime.now(UTC).isoformat()
     inactive_ids = inactives_report.inactive_ids
-    source_times["inactives"] = datetime.now(UTC).isoformat()
     roster_source["gameday_inactive_excluded_players"] = int(
         roster["player_id"].isin(inactive_ids).sum()
     )
@@ -908,15 +910,15 @@ def refresh_upcoming_week_cache() -> dict | None:
     # Live role + health + contract signals the synthetic rows otherwise lack:
     # ESPN sets depth_chart_rank + game_status; official NFL reports set
     # practice_status; nflverse OTC sets the current-season contract_* values.
-    observed_depth = {}
-    depth_chart_ranks = (
-        pinned.ranks
-        if pinned
-        else espn_live.fetch_depth_chart_ranks(
+    if pinned:
+        depth_chart_ranks = pinned.ranks
+        observed_depth = pinned.observed_depth
+    else:
+        observed_depth = {}
+        depth_chart_ranks = espn_live.fetch_depth_chart_ranks(
             season, team_id_to_code, id_map=player_ids, observed=observed_depth
         )
-    )
-    source_times["depth"] = datetime.now(UTC).isoformat()
+        source_times["depth"] = datetime.now(UTC).isoformat()
     game_status_map = injury_report.statuses
     with live_source_cache(CACHE_DIR):
         practice_report = practice_reports.fetch_practice_report(
