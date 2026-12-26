@@ -144,6 +144,30 @@ class TestCacheKey:
         assert identity("RB") == identity("RB")
         assert identity("QB") != identity("RB")
 
+    @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE"])
+    def test_split_branches_agree_until_a_shared_preparation_source_changes(
+        self, position, monkeypatch
+    ):
+        from src.batch.train import _branch_config
+        from src.training.contracts import resolve_recipe
+
+        cpu = resolve_recipe(position, _branch_config(position, "cpu"))
+        nn = resolve_recipe(position, _branch_config(position, "nn"))
+        expected = feature_cache.preparation_identity(position, cpu)
+        assert feature_cache.preparation_identity(position, nn) == expected
+
+        # Keep the position callbacks unchanged. The implementations of the
+        # grouped windows and scoring helpers live in shared source files.
+        fingerprint = feature_cache._file_fingerprint
+        for module in ("feature_build.py", "aggregate_targets.py"):
+            source = feature_cache._SOURCE_ROOT / "src/shared" / module
+            monkeypatch.setattr(
+                feature_cache,
+                "_file_fingerprint",
+                lambda path, changed=source: "modified" if path == changed else fingerprint(path),
+            )
+            assert feature_cache.preparation_identity(position, nn) != expected
+
     def test_same_inputs_yield_same_key(self):
         df = _toy_df()
         cfg = _toy_cfg()
