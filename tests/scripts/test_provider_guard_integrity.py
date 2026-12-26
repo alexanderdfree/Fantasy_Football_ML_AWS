@@ -147,7 +147,10 @@ def test_formatter_preserves_paths_and_skips_symlink_escape(repos, provider, fil
             capture_output=True,
         )
         assert result.returncode == 0, result.stderr
-    assert (worktree / "calls").read_text().split("\0") == ["format", "--no-cache", str(target), ""]
+    operation, flag, path, end = (worktree / "calls").read_text().split("\0")
+    assert (operation, flag, end) == ("format", "--no-cache", "")
+    # The hook emits forward slashes and folds case on native Windows.
+    assert Path(path) == target
 
 
 @pytest.mark.skipif(not HAS_JQ, reason="Codex formatter hook requires jq")
@@ -170,7 +173,8 @@ def test_codex_formatter_handles_multiple_patch_paths_once(repos):
         text=True,
         check=True,
     )
-    assert (worktree / "calls").read_text().splitlines() == [str(worktree / name) for name in names]
+    calls = (worktree / "calls").read_text().splitlines()
+    assert [Path(path) for path in calls] == [worktree / name for name in names]
 
 
 def _merge_hook(provider, worktree, metadata, response):
