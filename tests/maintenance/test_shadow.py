@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from src.maintenance import shadow
+from src.maintenance import control, shadow
 
 pytestmark = pytest.mark.unit
 
@@ -13,6 +13,7 @@ REGISTRY = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 IMAGE = f"{REGISTRY}/ff-maintenance:{SHA}"
 BUCKET = "test-artifacts"
 ORIGIN = "https://forecast.test"
+SHADOW_REQUEST = {"expected_mode": "shadow", "check_sources": True}
 PARAMETERS = {
     "WorkerImage": IMAGE,
     "LambdaCodeKey": f"maintenance/images/{SHA}/control.zip",
@@ -181,10 +182,17 @@ def rehearsal():
     return call, parameters, outputs, starts, checked
 
 
+@pytest.mark.parametrize("kind", ["weekly", "inference"])
+def test_delayed_shadow_request_cannot_start_after_activation(kind):
+    event = {"kind": kind, "request": SHADOW_REQUEST}
+    with pytest.raises(ValueError, match="mode changed"):
+        control.begin(None, None, {"mode": "active"}, event, {})
+
+
 def test_rehearsal_verifies_inference_before_running_weekly(rehearsal):
     call, _, _, starts, checked = rehearsal
     shadow.rehearse(BUCKET, IMAGE, SHA, call=call)
-    assert starts == [("Inference", {"check_sources": True}), ("Weekly", {})]
+    assert starts == [("Inference", SHADOW_REQUEST), ("Weekly", SHADOW_REQUEST)]
     assert checked == ["run-1", "run-2"]
 
 
@@ -217,7 +225,7 @@ def test_rehearsal_rechecks_stack_mode_before_weekly(rehearsal):
 
     with pytest.raises(ValueError, match="shadow stack"):
         shadow.rehearse(BUCKET, IMAGE, SHA, call=cutover)
-    assert starts == [("Inference", {"check_sources": True})]
+    assert starts == [("Inference", SHADOW_REQUEST)]
 
 
 def test_failed_inference_stops_before_weekly(rehearsal):
@@ -230,7 +238,7 @@ def test_failed_inference_stops_before_weekly(rehearsal):
 
     with pytest.raises(ValueError, match="Inference rehearsal failed"):
         shadow.rehearse(BUCKET, IMAGE, SHA, call=failure)
-    assert starts == [("Inference", {"check_sources": True})]
+    assert starts == [("Inference", SHADOW_REQUEST)]
 
 
 def test_matching_empty_forecast_ids_cannot_verify_inference(rehearsal):
@@ -238,7 +246,7 @@ def test_matching_empty_forecast_ids_cannot_verify_inference(rehearsal):
     outputs[0]["control"]["value"]["run_id"] = outputs[0]["run"]["value"]["run_id"] = ""
     with pytest.raises(ValueError):
         shadow.rehearse(BUCKET, IMAGE, SHA, call=call)
-    assert starts == [("Inference", {"check_sources": True})]
+    assert starts == [("Inference", SHADOW_REQUEST)]
 
 
 def test_weekly_receipt_requires_its_own_run_id(rehearsal):

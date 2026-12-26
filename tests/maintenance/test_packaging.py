@@ -52,6 +52,10 @@ def test_two_small_workflows_wait_for_workers_and_verify_publication():
             if state["Type"] == "Task":
                 assert state["Resource"] != "arn:aws:states:::ecs:runTask"
     weekly = resources["WeeklyWorkflow"]["Properties"]["Definition"]["States"]
+    assert (
+        weekly["BeginInference"]["Parameters"]["Payload"]["request"]["expected_mode.$"]
+        == "$.activation.value.mode"
+    )
     assert weekly["Prepare"]["Next"] == "Activate"
     assert weekly["Activate"]["Next"] == "VerifyActivation"
     assert weekly["Activate"]["Catch"][0]["Next"] == "Rollback"

@@ -115,7 +115,8 @@ def _check_receipts(output, weekly):
 
 def rehearse(bucket, image, source_sha, *, call=aws):
     expected = _parameters(bucket, image, source_sha)
-    for name, request in [("Inference", {"check_sources": True}), ("Weekly", {})]:
+    for name in ("Inference", "Weekly"):
+        request = {"expected_mode": "shadow", "check_sources": True}
         # Recheck before each execution. Never rehearse against an active deployment.
         (stack,) = call("cloudformation", "describe-stacks", {"StackName": STACK})["Stacks"]
         params = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}

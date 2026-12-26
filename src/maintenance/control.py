@@ -65,6 +65,9 @@ def begin(s3, ecs, settings, event, metadata):
     arguments = event.get("request") or {}
     if not isinstance(arguments, dict):
         raise ValueError("Workflow input must be an object")
+    # A delayed invocation or a retry can cross a stack mode change.
+    if "expected_mode" in arguments and arguments["expected_mode"] != settings["mode"]:
+        raise ValueError("Maintenance mode changed before the run was pinned")
     if arguments.get("resume_run_id"):
         run_id = arguments["resume_run_id"]
         key = run_key(run_id, "request.json")
