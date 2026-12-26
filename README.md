@@ -10,11 +10,15 @@ projection can support all three formats without retraining.
 
 ## What it Does
 
-The Flask and React dashboard shows upcoming projections, past results and
-model comparisons. **Next Week** uses a separately published forecast.
-**Season Leaders** looks back at completed games. **Comparison** grades the
-models alongside independent expert projections, and **History** records what
-each benchmark run measured.
+The [Flask and React dashboard](src/serving/frontend/src/App.jsx) groups
+pages by task.
+
+| Section | What you can do |
+|---|---|
+| Players | Compare upcoming projections and look up past results by player and week. |
+| Accuracy | Inspect full scores in **Model accuracy**. Compare shared stats in **Models vs experts** and **Weekly accuracy**. |
+| Models | Use the [model guide](src/serving/frontend/src/views/ModelGuide.jsx) to interpret the four forecast columns and inspect their architecture. |
+| Project | Browse training runs, release notes and the project wiki. |
 
 For example, a receiver projected for 60 yards and four catches with no
 touchdowns or lost fumbles scores 6 points in Standard, 8 in Half-PPR and 10 in
@@ -129,10 +133,10 @@ them differently. Missing inputs and all-zero provider placeholders count as
 unavailable. The headline groups use pregame depth charts or prior-season
 performance, so the forecasts being graded cannot select their own sample.
 
-The Comparison tab grades ESPN and RotoWire where eligible. NFL.com offense
+**Models vs experts** grades ESPN and RotoWire where eligible. NFL.com offense
 duplicates RotoWire at inconsistent capture times, and its kicker projections
 lack the necessary components. The verdict compares the model used to rank
-players on [Next Week](src/contracts/api.py) with the best expert. Both
+players in [Upcoming projections](src/contracts/api.py) with the best expert. Both
 player-clustered 95% intervals for the paired differences in MAE and RMSE
 must exclude zero in the same direction. The best of the four models is
 shown for context. Season leaders and the expert-selected reference have

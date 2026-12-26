@@ -27,7 +27,7 @@ combines a separate static allowlist with game sequences. Compare them on
 [common player-weeks and scoring components](0024-fair-comparison-and-evaluation-cohorts.md).
 Performance by position depends on the split, metric and cohort.
 
-The [Next Week ranking chain](../../src/contracts/api.py) starts with LightGBM
+The [Upcoming projections ranking chain](../../src/contracts/api.py) starts with LightGBM
 for RB/WR, Ridge for K and attention for QB/TE/DST. It supplies the served
 model used for [comparison verdicts](0024-fair-comparison-and-evaluation-cohorts.md#uncertainty-and-winner-rule).
 Report a fallback when the preferred model has no graded forecasts.

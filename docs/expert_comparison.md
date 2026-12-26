@@ -1,7 +1,7 @@
 # Comparison Against Expert Projection Sources
 
-The Comparison tab grades the model used to rank players on the Next Week
-board against independent expert forecasts. It uses the same regular-season
+Under **Accuracy → Models vs experts**, the dashboard grades the model used
+to rank players in **Upcoming projections** against independent expert forecasts. It uses the same regular-season
 player-weeks and shared scoring components for every source. This replaced
 the old static summary on 2026-09-10. The 2025 season informed A/B decisions,
 so these results describe a **development-season backtest**.
@@ -12,7 +12,9 @@ gap on both metrics. Other eligible rows were inconclusive. See
 [ADR-0024](adr/0024-fair-comparison-and-evaluation-cohorts.md#uncertainty-and-winner-rule)
 for the intervals and the information available during the backtest.
 
-## Reading the Comparison tab
+<a id="reading-the-comparison-tab"></a>
+
+## Reading Models vs experts
 
 The [comparison builder](../src/prediction/comparison.py) selects each cohort
 before checking forecast coverage. It scores only the regular-season rows
@@ -71,7 +73,7 @@ These limitations affect how the results can be interpreted.
 - Most expert accuracy rankings report *relative* rankings (1st, 2nd, 3rd by position) rather than raw MAE values, making direct numerical comparison difficult.
 - Scoring format differences (standard vs. half-PPR vs. full PPR) shift absolute point totals and therefore MAE.
 - The historical studies include NFL.com, Sleeper/RotoWire, FFToday and ESPN.
-  The Comparison tab grades RotoWire and ESPN, lists the NFL.com exclusion
+  The dashboard grades RotoWire and ESPN, lists the NFL.com exclusion
   and leaves FFToday as an internal benchmark.
 - **Training and evaluation answer different questions.** Per-head losses
   depend on the architecture. For example, gated RB/WR/TE attention models
@@ -147,7 +149,7 @@ FantasyPros aggregates projections from 40+ expert sources. A 2012 analysis foun
 The [NFL.com baseline script](../src/analysis/analysis_nflcom_baseline.py)
 produces an on-demand `nflcom_baseline.json` report. The archive below
 predates the source-independence audit. The current script skips K and DST,
-and the Comparison tab excludes NFL.com at every position.
+and the dashboard excludes NFL.com at every position.
 
 The original analysis joined [hvpkod/NFL-Data](https://github.com/hvpkod/NFL-Data)
 to [nflverse weekly stats](https://github.com/nflverse/nflverse-data) by
@@ -290,7 +292,7 @@ The following **2025 ESPN results** were measured on source-specific samples. Th
 
 [The static summary builder](../src/analysis/build_comparison_summary.py)
 writes source statistics and retrospective leader sets. Its stored accuracy
-values and IDs do not drive Comparison tab grading. To reproduce that grading,
+values and IDs do not drive dashboard grading. To reproduce that grading,
 use the published prediction table and the matching archived reference.
 
 The [off-container builder](../src/prediction/build_snapshot.py) checks

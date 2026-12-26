@@ -33,20 +33,20 @@ The UI reports common sample sizes and missing data. Quartile bias uses the same
 common sample. Ranking metrics evaluate each source's own selections on that
 shared slate.
 
-The [Comparison tab](../../src/prediction/comparison.py) and
+The [Models vs experts page](../../src/prediction/comparison.py) and
 [offline reports](../../src/shared/evaluation_cohorts.py) share selection
 rules. Their named views differ. The tab also includes `all`, the common
 eligible regular-season sample.
 
 | Name | Selection | Purpose |
 |---|---|---|
-| `weekly_depth_starters` | Rank 1 in the last pregame depth chart before game day (WR slots ranked separately); every K and D/ST | Comparison tab headline for expected starters; selected by no outcome and no graded forecast |
-| `elite_top24` | Top 24 distinct players by prior-season mean shared-component points | Forecast-free pre-season importance; also a Comparison tab view (offense) |
+| `weekly_depth_starters` | Rank 1 in the last pregame depth chart before game day (WR slots ranked separately); every K and D/ST | Dashboard headline for expected starters; selected by no outcome and no graded forecast |
+| `elite_top24` | Top 24 distinct players by prior-season mean shared-component points | Forecast-free pre-season importance; also a dashboard view (offense) |
 | `weekly_reference_top24` | Top 24 per position/week by a fixed archived expert reference | Secondary view; selecting on a graded source's own forecasts penalizes that source (winner's curse) |
 | `seasonal_actual_top24` | Top 24 by current-season regular-season shared-component actual total | Retrospective season-leader accuracy |
 | `weekly_actual_top24` | Actual weekly top 24 versus each source's predicted selection | Hit rate, points captured, and lineup regret |
 
-The Comparison tab also retains explicitly retrospective season-leader top-12
+The page also retains explicitly retrospective season-leader top-12
 and top-30 tables. Cohorts are selected before forecast coverage is applied;
 missing rows never promote the next-ranked player. Ties use player ID, and
 seasons are ranked independently. Actual-week winners' negative bias is not a
@@ -67,7 +67,7 @@ the cache as a display column. RotoWire and ESPN are the graded experts.
 
 ### Uncertainty and winner rule
 
-Use the first graded model in the [Next Week ranking chain](../../src/contracts/api.py)
+Use the first graded model in the [Upcoming projections ranking chain](../../src/contracts/api.py)
 for the position. Disclose when this falls back from `SERVED_MODEL`. Without
 a served-model result the snapshot carries no verdict. The minimum over all
 four models is context only, even when recomputed on every draw, because the
@@ -102,9 +102,10 @@ one-metric differences did not establish a winner.
 
 ## Timeline records
 
-The Timeline applies the same component truth to its `all` regular-season cohort.
+**Accuracy → Weekly accuracy** uses the same components for its `all`
+regular-season cohort. It shares `/api/timeline` with **Project → Release notes**.
 It separates offense (QB/RB/WR/TE, RotoWire and ESPN), K (ESPN), and DST
-(RotoWire and ESPN); NFL.com is excluded with the same reason as the tab. All four models and the group's required experts share one
+(RotoWire and ESPN); NFL.com is excluded with the same reason as in Models vs experts. All four models and the group's required experts share one
 finite player-week intersection. The source set is fixed, including when a whole
 source or week is missing; an unavailable source never relaxes the comparison.
 The selected season is explicit. Missing position-weeks remain unavailable entries

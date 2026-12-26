@@ -141,7 +141,7 @@ on the same regular-season player-weeks for every graded source. Label the
    all published scoring stats zero. A WR forecast with rushing yards only
    is a genuine forecast with a [zero shared score](../tests/shared/test_comparison_scoring.py).
    Keep zero actuals and model forecasts.
-3. **Use independent sources.** The Comparison tab and Timeline grade RotoWire
+3. **Use independent sources.** **Models vs experts** and **Weekly accuracy** grade RotoWire
    and ESPN where eligible. NFL.com K lacks comparable components. NFL.com
    offense copies RotoWire's series at inconsistent times. Ten of 18 archived
    2025 weeks predate the final injury report.
@@ -153,7 +153,7 @@ on the same regular-season player-weeks for every graded source. Label the
    Never use each model's own top-N pool for cross-source MAE. Actual weekly
    leaders support ranking and seasonal leaders are retrospective. Report
    missing cohorts explicitly in serialized Batch and local results.
-5. **Grade the served model.** Follow the Next Week ranking order in
+5. **Grade the served model.** Follow the **Upcoming projections** ranking order in
    [SERVED_MODEL_CHAIN](../src/contracts/api.py). Start with `SERVED_MODEL`
    and disclose any fallback to the first graded model in the chain.
    The [paired bootstrap](../src/shared/comparison_uncertainty.py) resamples
