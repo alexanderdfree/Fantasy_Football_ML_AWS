@@ -72,6 +72,31 @@ def _clear_cache(tmp_path, monkeypatch):
 
 @pytest.mark.unit
 class TestCacheKey:
+    def test_callback_identity_includes_exception_handlers(self):
+        def select(row):
+            try:
+                return row["missing"]
+            except KeyError:
+                return 0
+
+        assert select({}) == 0
+        before = feature_cache._callable_fingerprint(select)
+        # Hold bytecode, constants, and function name fixed. Only the handler changes.
+        select.__code__ = select.__code__.replace(co_exceptiontable=b"")
+        with pytest.raises(KeyError):
+            select({})
+        assert feature_cache._callable_fingerprint(select) != before
+
+    def test_callback_identity_includes_complex_constants(self):
+        def phase(week):
+            return week * (1 + 2j)
+
+        before = feature_cache._callable_fingerprint(phase)
+        assert phase(2) == 2 + 4j
+        assert feature_cache._callable_fingerprint(phase) == before
+        phase.__code__ = (lambda week: week * (1 + 3j)).__code__
+        assert feature_cache._callable_fingerprint(phase) != before
+
     def test_callback_identity_survives_string_interning(self):
         def select(row):
             return row["feature cache test column"][1:5:2]
