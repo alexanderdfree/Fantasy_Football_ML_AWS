@@ -29,8 +29,10 @@ full frame.
    depth, contracts and health defaults moved the mean QB projection from
    30.7 to 9.6. Today's source requirements are documented below.
 3. **Choose the publisher.** The [refresh workflow](../../.github/workflows/refresh-upcoming-week.yml)
-   runs the offline builder on an hourly schedule (minute 17), on successful
-   Batch training and on manual dispatch. With `AWS_MAINTENANCE_ACTIVE=true`,
+   schedules the offline builder at minute 17 every hour and at minute 47
+   Thursday through Monday (UTC) for [official inactives](../../src/data/official_inactives.py).
+   Successful Batch training and manual dispatch can also trigger a refresh.
+   With `AWS_MAINTENANCE_ACTIVE=true`,
    AWS owns the schedule and GitHub forwards eligible non-scheduled events to
    [the common inference workflow](0028-scheduled-data-maintenance.md).
 4. **Download and serve.** [Gunicorn](../../gunicorn.conf.py) primes the local
@@ -111,8 +113,9 @@ kickoff window), the offline builder also checks official NFL.com dated
 `Week {week}` inactives articles (`https://www.nfl.com/inactives/`), excluding
 uniquely matched inactive players from active projections and stamping
 `status='INA'` in `_availability_rosters` for training-parity role-inheritance
-vacancies; the CI workflow adds `:47` ticks on Thu/Fri/Sat/Sun/Mon so 90-minute
-pre-kickoff inactives publish before kickoff.
+vacancies. The extra refreshes give the builder another opportunity to pick
+up inactives announced 90 minutes before kickoff. Check the actual forecast
+timestamp to confirm publication.
 
 An explicit club report of `(-) = Not listed` is distinct from an unavailable
 participation feed. A supported club adapter must verify the requested week and
