@@ -34,10 +34,21 @@ recovery journal with `--checkpoint-prefix experiments/warm-ami/control/<id>`.
 
 Branch builds intentionally skip production job registration. For a local
 branch canary, add `--template-revision N` to pin the worker settings of an
-active `ff-training-job:N`. The controller records that exact template and
+active `ff-training-job:N`. The workflow accepts the same number as
+`template_revision` and the full measured commit as `image_sha`.
+The controller records that exact template and
 registers only a temporary canary definition with the verified branch GPU
 digest. It never writes a production revision mapping. Without this option,
-canaries require the bake's exact source revision mapping.
+canaries require a source revision mapping for the measured executable.
+
+For a code-only change, `canary --image-sha FULL_SHA` can test a later
+application revision on the existing AMI. The controller verifies the baked
+digest and tags, the recommended base AMI, both source recipes and every ECR
+layer except the final application and source stamp layers. A mismatch
+requires a new bake. The report keeps `bake` unchanged and records the
+separately pinned `execution` digest and source SHA for both arms. Release
+selection, registration and receipts use the measured executable. Activation
+rechecks that binding and current fleet freshness.
 
 Canaries create temporary **Spot** environments and queues derived from the
 current GPU fleet's network, instance role and launch-template settings. Each

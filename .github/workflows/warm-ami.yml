@@ -17,6 +17,12 @@ on:
       data_release:
         description: Optional compatible immutable data release for canary
         default: ""
+      image_sha:
+        description: Full application commit for a freshness check or canary on a compatible bake
+        default: ""
+      template_revision:
+        description: Optional active GPU definition revision for branch canaries without a production mapping
+        default: ""
       smoke:
         description: One RB cold/warm pair on the selected GPU family, ineligible for activation
         type: boolean
@@ -44,6 +50,8 @@ jobs:
       ACTION: ${{ inputs.action }}
       INPUT_URI: ${{ inputs.evidence_uri }}
       IMAGE_URI: ${{ inputs.image_uri }}
+      IMAGE_SHA: ${{ inputs.image_sha }}
+      TEMPLATE_REVISION: ${{ inputs.template_revision }}
       DATA_RELEASE: ${{ inputs.data_release }}
       SMOKE: ${{ inputs.smoke }}
       SMOKE_INSTANCE: ${{ inputs.smoke_instance }}
@@ -72,6 +80,12 @@ jobs:
       - name: Resolve operator inputs
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
+          if [[ -n "$IMAGE_SHA" ]]; then
+            [[ "$IMAGE_SHA" =~ ^[0-9a-f]{40}$ && ( "$ACTION" = canary || "$ACTION" = check ) ]]
+          fi
+          if [[ -n "$TEMPLATE_REVISION" ]]; then
+            [[ "$ACTION" = canary && "$TEMPLATE_REVISION" =~ ^[1-9][0-9]*$ ]]
+          fi
           mkdir -p "$RUNNER_TEMP/warm-ami"
           if [ "$ACTION" != build ]; then
             python - <<'PY'
@@ -94,8 +108,10 @@ jobs:
               bash infra/batch/build-warm-ami.sh "$IMAGE_URI"
           else
             flags=()
+            if [[ -n "$IMAGE_SHA" ]]; then flags+=(--image-sha "$IMAGE_SHA"); fi
             if [ "$ACTION" = canary ]; then
               flags+=(--output "$RUNNER_TEMP/warm-ami/canary.json")
+              if [[ -n "$TEMPLATE_REVISION" ]]; then flags+=(--template-revision "$TEMPLATE_REVISION"); fi
               if [ "$SMOKE" = true ]; then flags+=(--smoke --smoke-instance "$SMOKE_INSTANCE"); fi
               if [ -n "$DATA_RELEASE" ]; then flags+=(--data-release "$DATA_RELEASE"); fi
             elif [ "$ACTION" = activate ] || [ "$ACTION" = rollback ]; then

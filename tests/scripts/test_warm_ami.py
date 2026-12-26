@@ -316,11 +316,12 @@ def test_canary_pins_its_bucket_for_registration_and_submission(tmp_path, monkey
     aws = {"batch": Mock(), "s3": Mock()}
     aws["batch"].submit_job.return_value = {"jobId": "example"}
     state = {**paired_evidence(), "id": "run", "bucket": "canary-bucket"}
+    state["execution"] = {"source_sha": "d" * 40, "image_uri": "training@new-code"}
     owned = {"name": "private-queue", "jobs": {}}
     binding = {
-        "image_sha": state["bake"]["source_sha"],
+        "image_sha": state["execution"]["source_sha"],
         "gpu_definition": "ff-canary:1",
-        "gpu_image": state["bake"]["image_uri"],
+        "gpu_image": state["execution"]["image_uri"],
         "cpu_definition": "",
     }
     warm_ami.submit(aws, state, tmp_path / "state.json", owned, "RB", binding)
@@ -329,6 +330,8 @@ def test_canary_pins_its_bucket_for_registration_and_submission(tmp_path, monkey
     assert request["jobQueue"] == owned["name"]
     env = {v["name"]: v["value"] for v in request["containerOverrides"]["environment"]}
     assert env["S3_BUCKET"] == "canary-bucket"
+    assert env["FF_TRAIN_IMAGE_ID"] == state["execution"]["image_uri"]
+    assert env["FF_TRAIN_GIT_SHA"] == source.call_args.args[3] == state["execution"]["source_sha"]
     assert launch.launch_bucket() == "unrelated-launcher-bucket"
 
 
@@ -346,6 +349,40 @@ def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
             )
             assert checked.returncode == 0, checked.stderr
     assert "--checkpoint-prefix" in (ROOT / ".github/workflows/warm-ami.yml").read_text()
+
+
+def test_manual_canary_forwards_branch_pins_to_the_controller(tmp_path):
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/warm-ami.yml").read_text())
+    job = workflow["jobs"]["warm-ami"]
+    assert job["env"]["TEMPLATE_REVISION"] == "${{ inputs.template_revision }}"
+    assert job["env"]["IMAGE_SHA"] == "${{ inputs.image_sha }}"
+    command = next(
+        step["run"] for step in job["steps"] if step.get("name") == "Execute selected operation"
+    )
+    sha = "a" * 40
+    result = subprocess.run(
+        ["bash", "-eu", "-c", 'python() { printf "%s\\n" "$@"; }\n' + command],
+        env={
+            **os.environ,
+            "ACTION": "canary",
+            "IMAGE_SHA": sha,
+            "TEMPLATE_REVISION": "123",
+            "RUNNER_TEMP": str(tmp_path),
+            "SMOKE": "false",
+            "DATA_RELEASE": "b" * 64,
+            "AWS_REGION": "us-east-1",
+            "S3_BUCKET": "fixture",
+            "CONTROL_PREFIX": "experiments/warm-ami/control/1-1",
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    args = result.stdout.splitlines()
+    assert args[args.index("--image-sha") + 1] == sha
+    assert args[args.index("--template-revision") + 1] == "123"
 
 
 def test_canary_requires_a_bucket_before_contacting_aws(tmp_path, monkeypatch):
@@ -792,6 +829,7 @@ def test_freshness_catches_base_ami_updates_even_when_dependency_layers_match(mo
     bake = {
         "eligible": True,
         "source_ami": "ami-old",
+        "source_sha": "baked",
         "dependency_recipe": "recipe",
         "image_uri": "image",
     }
@@ -802,6 +840,43 @@ def test_freshness_catches_base_ami_updates_even_when_dependency_layers_match(mo
     result = warm_ami.freshness(bake, Mock(), ssm=ssm)
     assert result["dependencies_current"]
     assert not result["base_ami_current"] and not result["fresh"]
+
+
+def test_execution_accepts_only_application_layer_changes_and_binds_the_measured_image(monkeypatch):
+    from infra.batch import warm_ami
+    from src.scripts import resolve_training_image
+
+    state = paired_evidence()
+    bake = state["bake"]
+    bake.update(eligible=True, dependency_recipe="recipe")
+    original = copy.deepcopy(bake)
+    sha = "d" * 40
+    pinned = "training@new-code"
+    aws = {"ecr": Mock(), "ssm": Mock()}
+    aws["ssm"].get_parameter.return_value = {"Parameter": {"Value": bake["source_ami"]}}
+    monkeypatch.setattr(
+        resolve_training_image,
+        "resolve_ec2",
+        lambda ecr, key: {"image_uri": pinned, "image_sha": key},
+    )
+    layers = {uri: ["base", "deps", uri, "stamp"] for uri in (pinned, bake["image_uri"])}
+    monkeypatch.setattr(warm_ami, "layers", lambda ecr, uri: layers[uri])
+    monkeypatch.setattr(warm_ami, "recipe", lambda key: "recipe")
+    state["execution"] = warm_ami.execution_image(bake, aws, sha)
+    assert state["execution"] == {"source_sha": sha, "image_uri": pinned}
+    assert bake == original
+    assert not warm_ami.assess(state)["passed"]
+    for arm in state["resources"]:
+        for job in arm["jobs"].values():
+            job["metrics"].update(git_sha=sha, image_id=pinned)
+    assert warm_ami.assess(state)["passed"]
+    layers[pinned][1] = "new-deps"
+    with pytest.raises(ValueError, match="Rebuild"):
+        warm_ami.execution_image(bake, aws, sha)
+    layers[pinned][1] = "deps"
+    monkeypatch.setattr(warm_ami, "recipe", lambda key: "different" if key == sha else "recipe")
+    with pytest.raises(ValueError, match="Rebuild"):
+        warm_ami.execution_image(bake, aws, sha)
 
 
 def test_ecr_digest_can_have_multiple_tags_but_one_manifest():

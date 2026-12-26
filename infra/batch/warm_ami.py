@@ -106,7 +106,7 @@ def freshness(bake, ecr, image_sha="", *, ssm):
     base_current = bake["source_ami"] == recommended
     dependencies_current = (
         bake.get("eligible") is True
-        and bake["dependency_recipe"] == recipe(current["image_sha"])
+        and bake["dependency_recipe"] == recipe(bake["source_sha"]) == recipe(current["image_sha"])
         and baked_layers[:-2] == selected_layers[:-2]
     )
     return {
@@ -117,6 +117,17 @@ def freshness(bake, ecr, image_sha="", *, ssm):
         "current_image": current,
         "baked_dependency_layers": baked_layers[:-2],
     }
+
+
+def execution_image(bake, aws, image_sha):
+    """Resolve the measured GPU executable without relabeling the baked image."""
+    if not image_sha:
+        raise ValueError("A canary must pin an explicit image revision")
+    check = freshness(bake, aws["ecr"], image_sha, ssm=aws["ssm"])
+    if not check["fresh"]:
+        raise ValueError("GPU layers, base AMI or recipe changed. Rebuild before the canary.")
+    image = check["current_image"]
+    return {"source_sha": image["image_sha"], "image_uri": image["image_uri"]}
 
 
 def clients(region):
@@ -284,12 +295,12 @@ def create_resources(aws, baseline, bake, name, instance_type, arm, state, path)
     return owned
 
 
-def job_definition(aws, bake, state, path, *, template_revision=None):
+def job_definition(aws, execution, state, path, *, template_revision=None):
     from src.scripts.resolve_training_image import resolve_batch
 
     # A branch build publishes immutable ECR tags but must never advance the
     # production definition family or SHA-to-revision mappings. An explicitly
-    # pinned revision contributes only its worker settings. validate_bake()
+    # pinned revision contributes only its worker settings. execution_image()
     # bound the executable to the branch's actual GPU digest before this step.
     if template_revision is not None and template_revision < 1:
         raise ValueError("The canary template must be a positive ff-training-job revision")
@@ -297,7 +308,7 @@ def job_definition(aws, bake, state, path, *, template_revision=None):
         aws["batch"],
         aws["s3"],
         state["bucket"],
-        sha=bake["source_sha"] if template_revision is None else "",
+        sha=execution["source_sha"] if template_revision is None else "",
         revision=str(template_revision) if template_revision is not None else "",
         include_definition=True,
     )
@@ -306,7 +317,7 @@ def job_definition(aws, bake, state, path, *, template_revision=None):
         "jobDefinitions"
     ][0]
     properties = copy.deepcopy(original["containerProperties"])
-    properties["image"] = bake["image_uri"]
+    properties["image"] = execution["image_uri"]
     properties["environment"] = [
         item
         for item in properties.get("environment", [])
@@ -327,11 +338,11 @@ def job_definition(aws, bake, state, path, *, template_revision=None):
     state["registration_pending"] = False
     save(path, state)
     return {
-        "image_sha": bake["source_sha"],
+        "image_sha": execution["source_sha"],
         "gpu_definition": response["jobDefinitionArn"],
         "cpu_definition": response["jobDefinitionArn"],
-        "gpu_image": bake["image_uri"],
-        "cpu_image": bake["image_uri"],
+        "gpu_image": execution["image_uri"],
+        "cpu_image": execution["image_uri"],
     }
 
 
@@ -356,7 +367,7 @@ def submit(aws, state, path, owned, position, binding):
     values = {
         "FF_S3_BUCKET": state["bucket"],
         "FF_LEGACY_RUN_ID": owned["name"],
-        "FF_TRAIN_GIT_SHA": state["bake"]["source_sha"],
+        "FF_TRAIN_GIT_SHA": state.get("execution", state["bake"])["source_sha"],
         "FF_MODEL_S3_PREFIX": prefix,
         "FF_DATA_RELEASE": state["dataset_id"],
         "FF_DATASET_ID": state["dataset_id"],
@@ -458,7 +469,7 @@ def wait_jobs(aws, state, path, arms, timeout):
                         aws["s3"],
                         state["bucket"],
                         row["model_prefix"],
-                        state["bake"]["source_sha"],
+                        state.get("execution", state["bake"])["source_sha"],
                         pos,
                         owned["name"],
                         Path(directory) / "model.tar.gz",
@@ -540,6 +551,8 @@ def _cold_start_times(row):
 
 def assess(state):
     errors, timings, seen_hosts = [], {}, set()
+    # Legacy records only allowed the original baked image.
+    execution = state.get("execution", state["bake"])
     for kind in TYPES:
         savings = {name: [] for name in ("pull", "total", "execution", "pipeline")}
         covered = set()
@@ -566,9 +579,9 @@ def assess(state):
                         or metrics.get("gpu_name") != GPU_NAMES[kind]
                         or metrics.get("position") != pos
                         or not metrics.get("git_sha")
-                        or metrics["git_sha"] != state["bake"]["source_sha"]
+                        or metrics["git_sha"] != execution["source_sha"]
                         or not metrics.get("image_id")
-                        or metrics["image_id"] != state["bake"]["image_uri"]
+                        or metrics["image_id"] != execution["image_uri"]
                         or not metrics.get("dataset_id")
                         or metrics["dataset_id"] != state["dataset_id"]
                     ):
@@ -785,6 +798,7 @@ def canary(
     smoke_instance=TYPES[0],
     *,
     template_revision=None,
+    image_sha="",
 ):
     from src.data.release import resolve_compatible_release, resolve_release
     from src.scripts.wait_data_release import producer_hashes_at_revision
@@ -792,23 +806,25 @@ def canary(
     if path.exists():
         raise ValueError("Evidence path already exists; inspect/clean it before choosing a new run")
     validate_bake(bake, aws)
+    execution = execution_image(bake, aws, image_sha or bake["source_sha"])
     baseline = compute_environment(aws["batch"], "ff-gpu-spot")
     if baseline["computeResources"]["type"] != "SPOT" or baseline["status"] != "VALID":
         raise ValueError("The live fleet must be a valid Spot environment")
     check_template_ami(baseline["computeResources"])
     _, template_data = template(aws["ec2"], baseline["computeResources"])
-    expected = producer_hashes_at_revision(bake["source_sha"])
+    expected = producer_hashes_at_revision(execution["source_sha"])
     selected, release = (
         resolve_release(aws["s3"], bucket, release_id=dataset_id)
         if dataset_id
         else resolve_compatible_release(aws["s3"], bucket, expected)
     )
-    if any(release["producer"].get(name) != sha for name, sha in expected.items()):
+    if not expected or any(release["producer"].get(name) != sha for name, sha in expected.items()):
         raise ValueError("Canary data differs from the image's producer")
     state = {
         "version": 1,
         "id": "ff-ami-" + uuid.uuid4().hex[:12],
         "bake": bake,
+        "execution": execution,
         "bucket": bucket,
         "dataset_id": selected,
         "baseline": baseline,
@@ -818,7 +834,7 @@ def canary(
     }
     save(path, state)
     try:
-        binding = job_definition(aws, bake, state, path, template_revision=template_revision)
+        binding = job_definition(aws, execution, state, path, template_revision=template_revision)
         for kind in (smoke_instance,) if smoke else TYPES:
             for pair in range(1 if smoke else 3):
                 arms = []
@@ -899,6 +915,10 @@ def activate(aws, evidence, output, rollback=False):
         if evidence.get("smoke") or not assess(evidence)["passed"]:
             raise ValueError("Full paired canary gates have not passed")
         validate_bake(evidence["bake"], aws)
+        if "execution" in evidence:
+            execution = evidence["execution"]
+            if execution_image(evidence["bake"], aws, execution["source_sha"]) != execution:
+                raise ValueError("GPU executable differs from the measured canary")
         if not freshness(evidence["bake"], aws["ecr"], ssm=aws["ssm"])["fresh"]:
             raise ValueError("Base AMI or training dependencies changed; rebuild and canary first")
         if template_identity(data) != evidence.get("template_identity"):
@@ -1078,6 +1098,7 @@ def main(argv=None):
             args.smoke,
             args.smoke_instance,
             template_revision=args.template_revision,
+            image_sha=args.image_sha,
         )
     if args.action == "cleanup":
         cleanup_run(aws, value, args.input)
