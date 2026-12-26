@@ -528,7 +528,9 @@ test("season expert filters use each provider's own scoring, chart, games and co
     await documentFits(page);
     await sources.getByRole("button", { name: "NFL.com" }).click();
     await expect(page.locator(".season-unavailable")).toContainText("NFL.com accuracy is unavailable");
-    await expect(page.locator(".season-unavailable a")).toHaveAttribute("href", /espnpressroom\.com/);
+    await expect(page.locator(".season-unavailable a")).toHaveAttribute(
+        "href", "https://espnpressroom.com/feature/nfl-fantasy-is-moving-to-espn-fantasy-your-questions-answered/",
+    );
     await expect(page.locator("#season-summary, #season-weeks, #season-chart")).toHaveCount(0);
     await sources.getByRole("button", { name: "ESPN" }).click();
     await positions.getByRole("button", { name: "WR" }).click();
