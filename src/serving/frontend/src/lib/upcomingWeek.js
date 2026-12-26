@@ -3,6 +3,39 @@ const RETRY_MS = 30 * 1000;
 const REQUEST_TIMEOUT_MS = 20 * 1000;
 const MAX_AGE_SECONDS = 4 * 60 * 60;
 
+// A failed or slow refresh cannot extend a lineup decision past kickoff.
+// Only trust unambiguous team assignments and times with a timezone.
+function scheduledSlate(data, time) {
+    if (!data?.available || !Array.isArray(data.games) || data.gameday?.all_started) return { data };
+    const kickoffs = new Map();
+    for (const game of data.games) {
+        const { home_team: home, away_team: away, kickoff } = game || {};
+        if (!home || !away || home === away || typeof kickoff !== "string"
+            || !/T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(kickoff)) continue;
+        const start = Date.parse(kickoff);
+        if (!Number.isFinite(start)) continue;
+        for (const team of [home, away]) kickoffs.set(team, kickoffs.has(team) ? null : start);
+    }
+    const started = new Set(data.gameday?.started_teams || []);
+    let nextKickoff = Infinity;
+    let removed = false;
+    for (const { team } of data.scoring.ppr || []) {
+        const start = kickoffs.get(team);
+        if (started.has(team) || (start != null && start <= time)) {
+            started.add(team);
+            removed = true;
+        } else if (start != null) {
+            nextKickoff = Math.min(nextKickoff, start);
+        }
+    }
+    if (!removed) return { data, nextKickoff };
+    const scoring = Object.fromEntries(Object.entries(data.scoring).map(([format, rows]) =>
+        [format, rows.filter(row => !started.has(row.team))]));
+    const positions = data.positions?.filter(pos => scoring.ppr.some(row => row.position === pos));
+    const gameday = { ...data.gameday, started_teams: [...started].sort(), all_started: scoring.ppr.length === 0 };
+    return { data: { ...data, scoring, positions, gameday }, nextKickoff };
+}
+
 // Keep the last response across tab switches, but always revalidate on return.
 // The subscription owns all background work so hidden/unmounted views cannot
 // publish an old response into a later visit or leave polling timers behind.
@@ -18,12 +51,19 @@ export function createUpcomingWeekStore({
     const listeners = new Set();
     let retryTimer;
     let requestTimer;
+    let kickoffTimer;
     let controller;
     let pending;
     let generation = 0;
 
     const publish = (next) => {
-        snapshot = next;
+        clearTimer(kickoffTimer);
+        const time = now();
+        const { data, nextKickoff } = scheduledSlate(next.data, time);
+        snapshot = { ...next, data };
+        if (Number.isFinite(nextKickoff) && documentTarget?.visibilityState !== "hidden") {
+            kickoffTimer = setTimer(() => publish(snapshot), Math.min(nextKickoff - time, 2_147_483_647));
+        }
         listeners.forEach((listener) => listener());
     };
     const failed = (state, problem) => {
@@ -84,7 +124,9 @@ export function createUpcomingWeekStore({
         return pending;
     };
     const onVisible = () => {
-        if (documentTarget?.visibilityState !== "hidden") refresh();
+        if (documentTarget?.visibilityState === "hidden") clearTimer(kickoffTimer);
+        else if (pending) publish(snapshot);
+        else refresh();
     };
 
     return {
@@ -103,6 +145,7 @@ export function createUpcomingWeekStore({
                     generation += 1;
                     clearTimer(retryTimer);
                     clearTimer(requestTimer);
+                    clearTimer(kickoffTimer);
                     controller?.abort();
                     controller = null;
                     pending = null;

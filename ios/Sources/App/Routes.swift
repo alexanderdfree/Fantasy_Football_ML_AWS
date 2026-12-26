@@ -6,4 +6,6 @@ struct PlayerRoute: Hashable {
     let playerID: String
     var name: String? = nil
     var week: Int? = nil
+    var liveTeam: String? = nil
+    var livePosition: String? = nil
 }

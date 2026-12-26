@@ -38,6 +38,8 @@ class _PracticeParser(HTMLParser):
         self.option_parts = []
         self.records = []
         self.covered = set()
+        self.invalid = set()
+        self.table_records = []
         self.team = ""
         self.title_depth = 0
         self.title_parts = []
@@ -60,6 +62,7 @@ class _PracticeParser(HTMLParser):
         if tag == "table":
             self.in_table = True
             self.valid_table = False
+            self.table_records = []
         if self.in_table and tag == "tr":
             self.row = []
         if self.in_table and tag in ("td", "th"):
@@ -91,9 +94,11 @@ class _PracticeParser(HTMLParser):
         if tag == "tr" and self.in_table:
             if self.row == _HEADERS and self.team:
                 self.valid_table = True
-                self.covered.add(self.team)
-            elif self.valid_table and len(self.row) == 5:
-                self.records.append(
+            elif self.valid_table:
+                if len(self.row) != len(_HEADERS) or not self.row[0] or not self.row[1]:
+                    self.invalid.add(self.team)
+                    return
+                self.table_records.append(
                     {
                         "team_name": self.team,
                         "name": self.row[0],
@@ -105,15 +110,28 @@ class _PracticeParser(HTMLParser):
                     }
                 )
         if tag == "table":
+            # A header or a partially parsed table cannot prove an unlisted
+            # player was healthy. Do not overwrite ID-matched fallback rows.
+            if self.valid_table:
+                if not self.table_records:
+                    self.invalid.add(self.team)
+                self.covered.add(self.team)
+                self.records.extend(self.table_records)
             self.in_table = False
+            self.valid_table = False
 
 
 def parse_practice_report(html: str, season: int, week: int) -> _PracticeParser:
     parser = _PracticeParser()
     parser.feed(html)
+    parser.close()
     if f"/injuries/league/{season}/reg{week}" not in parser.selected:
         raise ValueError("NFL practice page returned a different season/week")
-    if not parser.covered:
+    if parser.valid_table:  # truncated while reading a team
+        parser.invalid.add(parser.team)
+    parser.covered.difference_update(parser.invalid)
+    parser.records = [row for row in parser.records if row["team_name"] in parser.covered]
+    if not parser.covered and not parser.invalid:
         raise ValueError("NFL practice page has no published report tables")
     return parser
 
@@ -190,6 +208,7 @@ def fetch_practice_report(
         errors.append(f"nflverse: {exc!r}")
 
     official_teams = set()
+    invalid_teams = set()
     unmatched = []
     published_absence_evidence = []
     inactive_report_identities = []
@@ -206,6 +225,9 @@ def fetch_practice_report(
             )
         )
         official_teams = {names[name] for name in official.covered if name in names}
+        invalid_teams = {names[name] for name in official.invalid if name in names} & expected
+        if invalid_teams:
+            errors.append(f"NFL.com malformed practice tables: {sorted(invalid_teams)}")
         identity = roster if identity_roster is None else identity_roster
         reference = current_rosters(rosters_df, season, week)
         identity_ids = set(identity["player_id"].astype(str))
@@ -287,7 +309,7 @@ def fetch_practice_report(
     # For nflverse-only teams, unlisted players may also be healthy. A team
     # with no report in either source gets no synthetic healthy values.
     for row in roster.to_dict("records"):
-        if row["recent_team"] in covered - official_teams:
+        if row["recent_team"] in covered - official_teams - invalid_teams:
             values.setdefault(str(row["player_id"]), 2.0)
     values = {pid: value for pid, value in values.items() if pid in roster_ids}
     metadata = {
@@ -302,6 +324,7 @@ def fetch_practice_report(
         "missing_teams": sorted(expected - covered),
         "known_players": len(values),
         "unknown_players": len(roster_ids - set(values)),
+        "invalid_teams": sorted(invalid_teams),
         "unmatched_report_names": sorted(set(unmatched)),
         "derived_published_absence_players": len(published_absence_evidence),
         "published_absence_evidence": published_absence_evidence,

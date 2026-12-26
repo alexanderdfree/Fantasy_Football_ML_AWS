@@ -72,7 +72,9 @@ def league(monkeypatch):
                     "week": 1,
                     "full_name": item["displayName"],
                     "birth_date": "2000-04-01",
-                    "status": "ACT",
+                    "status": {"injuredReserveOrOut": "RES", "practiceSquad": "DEV"}.get(
+                        group, "ACT"
+                    ),
                     "game_type": "REG",
                 }
             )
@@ -190,8 +192,12 @@ def test_roundtrip_uses_one_response_per_endpoint_and_excludes_byes(league, monk
     assert roster.at["10", "modeled_roster_member"]  # Out, but part of the modeled roster.
     assert not roster.at["14", "modeled_roster_member"]  # Practice squad.
     assert set(loaded.active["player_id"]) == {"p10", "p12", "p20", "p22"}
-    assert loaded.ranks == {"p10": 1.0, "p20": 1.0}
+    assert loaded.ranks == {"p20": 1.0}  # p10 is Out, but retains archive evidence.
     assert loaded.observed_depth == {("ARI", "QB", "p10"): 1.0, ("ATL", "QB", "p20"): 1.0}
+    assert loaded.depth_metadata["fetched_at"] == loaded.source_times["depth"]
+    assert loaded.depth_metadata["mapped_players"] == 1
+    assert loaded.depth_metadata["missing_players"] == 0
+    assert loaded.depth_metadata["covered_teams"] == ["ATL"]
     assert loaded.source_times == {
         name: meta["sources"]["depth_charts" if name == "depth" else name]["fetched_at"]
         for name in ("roster", "injuries", "inactives", "depth")
@@ -229,6 +235,52 @@ def test_ambiguous_crosswalk_does_not_create_new_active_identity(league):
     assert "incorrect" not in set(tables["active_rosters"].player_id)
 
 
+def test_missing_primary_crosswalk_does_not_publish_weekly_only_identities(league):
+    for row in league.crosswalk:
+        row["gsis_id"] = None
+    with pytest.raises(ValueError, match="No usable ESPN player ID crosswalk"):
+        roster_sources.collect(2026, 1)
+
+
+def _read_forecast(league, monkeypatch, tables, metadata):
+    metadata["release_id"] = "a" * 64
+    monkeypatch.setenv("FF_ROSTER_MODE", "active")
+    monkeypatch.setenv("FF_MODEL_S3_BUCKET", "bucket")
+    monkeypatch.setattr(roster_sources.boto3, "client", lambda _: None)
+    monkeypatch.setattr(roster_release, "load_frames", lambda *a, **kw: (tables, metadata))
+    return roster_sources.for_forecast(2026, 1, league.slate, league.schedule, datetime.now(UTC))
+
+
+def test_scheduled_release_scopes_verified_returns_and_reserve_exclusions(league, monkeypatch):
+    weekly = nfl_source.rosters_weekly([2026])
+    weekly.loc[weekly.espn_id.isin(["13", "23", "33"]), "status"] = "ACT"
+    weekly.loc[weekly.espn_id.eq("20"), "status"] = "RES"
+    monkeypatch.setattr(nfl_source, "rosters_weekly", lambda _: weekly)
+    verifier = Mock()
+    monkeypatch.setattr(roster_sources, "OfficialRosterVerifier", lambda *a: verifier)
+    verifier.verify_activation.side_effect = lambda player, _: (
+        {"player_id": "p" + player["espn_id"], "team": player["recent_team"], "status": "ACT"}
+        if player["espn_id"] in {"13", "33"}
+        else None
+    )
+    exclusion = {"player_id": "p20", "team": "ATL", "status": "RES"}
+    verifier.verify_inactive_identity.return_value = exclusion
+
+    tables, metadata = roster_sources.collect(2026, 1)
+    active = set(tables["active_rosters"]["player_id"])
+    assert {"p13", "p33"} <= active
+    assert not {"p20", "p23"} & active
+    league_evidence = metadata["sources"]["roster"]["verified_activations"]
+    assert {p["player_id"] for p in league_evidence} == {"p13", "p33"}
+    scheduled = metadata["sources"]["scheduled_roster"]
+    assert [p["player_id"] for p in scheduled["verified_activations"]] == ["p13"]
+    assert scheduled["verified_exclusions"] == [exclusion]
+    assert [p["espn_id"] for p in scheduled["unresolved_players"]] == ["23"]
+    assert scheduled["status"] == "partial"
+    loaded = _read_forecast(league, monkeypatch, tables, metadata)
+    assert set(loaded.active["player_id"]) == {"p10", "p12", "p13", "p22"}
+
+
 def test_only_scheduled_omissions_affect_the_forecast(league):
     # Unknown quarterbacks on one scheduled team and one team on bye.
     for tid in ("1", "3"):
@@ -249,13 +301,11 @@ def test_only_scheduled_omissions_affect_the_forecast(league):
     assert scheduled["recovered_players"] == 1
 
 
-@pytest.mark.parametrize("failure", ["week", "matchup", "deadline", "age", "injury_age", "ids"])
+@pytest.mark.parametrize(
+    "failure", ["week", "matchup", "deadline", "age", "injury_age", "ids", "reserve", "trade"]
+)
 def test_mismatch_does_not_fall_back_to_live(league, monkeypatch, failure):
     tables, meta = roster_sources.collect(2026, 1)
-    monkeypatch.setenv("FF_ROSTER_MODE", "active")
-    monkeypatch.setenv("FF_MODEL_S3_BUCKET", "bucket")
-    monkeypatch.setattr(roster_sources.boto3, "client", lambda _: None)
-    monkeypatch.setattr(roster_release, "load_frames", lambda *a, **kw: (tables, meta))
     if failure == "week":
         meta["week"] += 1
     elif failure == "matchup":
@@ -271,10 +321,14 @@ def test_mismatch_does_not_fall_back_to_live(league, monkeypatch, failure):
         meta["sources"]["injuries"]["source_updated_at"] = (
             league.now - timedelta(hours=5)
         ).isoformat()
+    elif failure in {"reserve", "trade"}:
+        weekly = tables["weekly_rosters"]
+        column, value = ("status", "RES") if failure == "reserve" else ("team", "PHI")
+        weekly.loc[weekly.player_id.eq("p20"), column] = value
     else:
         tables["active_rosters"].loc[0, "player_id"] = "other"
     with pytest.raises(ValueError):
-        roster_sources.for_forecast(2026, 1, league.slate, league.schedule, datetime.now(UTC))
+        _read_forecast(league, monkeypatch, tables, meta)
 
 
 def test_directory_identity_requires_independent_unambiguous_evidence(league, monkeypatch):
@@ -299,26 +353,60 @@ def test_directory_identity_requires_independent_unambiguous_evidence(league, mo
     assert "p41" not in set(tables["active_rosters"].player_id)
 
 
-def test_prior_chart_may_inform_model_but_never_establish_starter_membership(league, monkeypatch):
+def test_inactive_starter_remains_in_evidence_only(league, monkeypatch):
+    tables, metadata = roster_sources.collect(2026, 1)
+    tables["inactives"] = pd.DataFrame({"player_id": ["p20"]})
+    loaded = _read_forecast(league, monkeypatch, tables, metadata)
+    assert loaded.observed_depth == {("ARI", "QB", "p10"): 1.0, ("ATL", "QB", "p20"): 1.0}
+    assert not loaded.ranks
+    assert loaded.depth_metadata["missing_players"] == loaded.depth_metadata["mapped_players"] == 0
+
+
+def test_missing_chart_does_not_use_prior_season_for_model_or_archive(league, monkeypatch):
     def fetch(url):
-        if url.endswith("/2026/teams/1/depthcharts"):
+        assert "/2025/" not in url
+        if url.endswith("/2026/teams/2/depthcharts"):
             return {"items": []}
-        return league.fetch(url.replace("/2025/", "/2026/"))
+        return league.fetch(url)
 
     monkeypatch.setattr(espn_live, "_get_json", fetch)
     tables, metadata = roster_sources.collect(2026, 1)
-    assert metadata["sources"]["depth_charts"]["prior_season_teams"] == ["ARI"]
+    assert metadata["sources"]["depth_charts"]["missing_teams"] == ["ATL"]
     directory = tables["rosters"].set_index("espn_id")
-    assert pd.isna(directory.at["10", "depth_rank"])
-    assert directory.at["20", "depth_rank"] == 1.0
-    metadata["release_id"] = "a" * 64
-    monkeypatch.setenv("FF_ROSTER_MODE", "active")
-    monkeypatch.setenv("FF_MODEL_S3_BUCKET", "bucket")
-    monkeypatch.setattr(roster_sources.boto3, "client", lambda _: None)
-    monkeypatch.setattr(roster_release, "load_frames", lambda *a, **kw: (tables, metadata))
-    loaded = roster_sources.for_forecast(2026, 1, league.slate, league.schedule, datetime.now(UTC))
-    assert loaded.ranks == {"p10": 1.0, "p20": 1.0}
-    assert loaded.observed_depth == {("ATL", "QB", "p20"): 1.0}
+    assert pd.isna(directory.at["20", "depth_rank"])
+    assert directory.at["10", "depth_rank"] == 1.0
+    # Older verified releases may already contain a stale or mismatched rank.
+    tables["depth_charts"] = pd.concat(
+        [
+            tables["depth_charts"],
+            pd.DataFrame(
+                [
+                    dict(
+                        team="ATL",
+                        player_id="p20",
+                        espn_id="20",
+                        position="QB",
+                        source_season=2025,
+                        depth_rank=1.0,
+                    ),
+                    dict(
+                        team="ATL",
+                        player_id="p20",
+                        espn_id="20",
+                        position="RB",
+                        source_season=2026,
+                        depth_rank=1.0,
+                    ),
+                ]
+            ),
+        ]
+    )
+    loaded = _read_forecast(league, monkeypatch, tables, metadata)
+    assert loaded.ranks == {}
+    assert loaded.observed_depth == {("ARI", "QB", "p10"): 1.0}
+    assert loaded.depth_metadata["status"] == "unavailable"
+    assert loaded.depth_metadata["missing_players"] == 1
+    assert "ATL" in loaded.depth_metadata["missing_teams"]
 
 
 @pytest.mark.parametrize("missing", ["game_type", "last_name", "gsis_id", "empty_names"])

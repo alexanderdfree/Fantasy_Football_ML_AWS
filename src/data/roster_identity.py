@@ -29,6 +29,8 @@ def current_rosters(rosters: pd.DataFrame | None, season: int | None, week: int 
         pd.to_numeric(rosters["season"], errors="coerce").eq(season)
         & pd.to_numeric(rosters["week"], errors="coerce").eq(week)
     ].copy()
+    if "game_type" in current:
+        current = current[current["game_type"].isna() | current["game_type"].eq("REG")].copy()
     current["player_id"] = current["player_id"].map(player_id)
     current = current.loc[current["player_id"].notna()]
     current["team"] = current["team"].replace(schedule_team_code_normalization())
@@ -80,9 +82,9 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
         if row_birthday is None or birthday is None:
             continue
         # A DOB discrepancy can only be referred for independent official
-        # DEV/CUT verification. It must never create an active projection.
+        # inactive verification. It must never create an active projection.
         if row_birthday != birthday and not (
-            row.get("status") in {"DEV", "CUT"} and pd.notna(espn)
+            row.get("status") in {"DEV", "CUT", "RES", "INA"} and pd.notna(espn)
         ):
             continue
         candidates.append(row)
@@ -96,7 +98,16 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
     # requires corroborated active eligibility; don't silently add that player.
     # The birthday identifies a player. It cannot resolve contradictory
     # eligibility on another weekly row for that same team, position and ID.
-    same_player = group.loc[group["player_id"].eq(pid)]
+    same_player = reference.loc[reference["player_id"].eq(pid)]
+    if (
+        not (
+            same_player["team"].eq(player["recent_team"])
+            & same_player["position"].eq(player["position"])
+        )
+        .fillna(False)
+        .all()
+    ):
+        return None, "conflicting_weekly_affiliation"
     statuses = set(same_player["status"].astype(str)) if "status" in same_player else {"UNKNOWN"}
     if statuses != {"ACT"}:
         return None, "eligibility_unconfirmed:" + ",".join(sorted(statuses))

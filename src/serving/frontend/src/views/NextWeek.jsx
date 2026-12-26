@@ -6,10 +6,10 @@
  * FLEX), Team, Age, Class (Rookies), Min Proj. Pts, plus pinned Columns /
  * Filters menus. Age/Class appear only when the artifact rows carry `age`
  * (older artifacts degrade to the classic bar). */
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { contract } from "../api-contract.js";
 import { upcomingWeekStore, projectionFreshnessNotice, projectionCoverageNotice } from "../lib/upcomingWeek.js";
-import { DEFAULT_FILTERS, PLAYER_COLUMNS, UPCOMING_FORECASTS, filterPredictions } from "../lib/predictionFilters.js";
+import { DEFAULT_FILTERS, PLAYER_COLUMNS, SOURCE_LABELS, UPCOMING_FORECASTS, filterPredictions } from "../lib/predictionFilters.js";
 import { predictionCell, PredictionHeader, nextSort, rowComparator } from "../components/common.jsx";
 import { FilterBar } from "../components/FilterBar.jsx";
 
@@ -49,6 +49,28 @@ function sortValue(p, key) {
     }
 }
 
+function ExpertCoverage({ experts, scoring }) {
+    const feeds = Object.entries(experts || {}).filter(([, feed]) => feed.coverage?.[scoring]);
+    if (!feeds.length) return null;
+    return (
+        <details className="homepage-banner">
+            <summary>Expert coverage at publication</summary>
+            <p>Matched projections by position for this scoring format. Providers may omit backups.</p>
+            {feeds.map(([source, feed]) => (
+                <div key={source}>
+                    <strong>{SOURCE_LABELS[source] || source}</strong>{" · "}
+                    {feed.status === "historical_only" ? "Historical only" : Object.entries(feed.coverage[scoring])
+                        .map(([pos, entry]) => {
+                            if (entry.status === "unsupported") return `${pos} unavailable`;
+                            const missing = entry.missing_teams?.length ? ` (missing ${entry.missing_teams.join(", ")})` : "";
+                            return `${pos} ${entry.observed}/${entry.expected}${missing}`;
+                        }).join(" · ")}
+                </div>
+            ))}
+        </details>
+    );
+}
+
 export function NextWeekView({ scoring, search, onPlayer }) {
     const [filters, setFilters] = useState(DEFAULT_FILTERS);
     const [visibleKeys, setVisibleKeys] = useState(() => new Set(COLUMNS.filter((c) => !c.always).map((c) => c.key)));
@@ -59,6 +81,8 @@ export function NextWeekView({ scoring, search, onPlayer }) {
     const freshnessNotice = projectionFreshnessNotice(data, receivedAt);
     const coverageNotice = projectionCoverageNotice(data);
     const generatedAt = Date.parse(data?.generated_at);
+    const allStarted = data?.gameday?.all_started;
+    const started = data?.gameday?.started_teams || [];
 
     const onSort = (key) => setSort((s) => nextSort(s, key));
 
@@ -66,6 +90,15 @@ export function NextWeekView({ scoring, search, onPlayer }) {
         if (state !== "ready" || !data) return [];
         return (data.scoring && data.scoring[scoring]) || [];
     }, [state, data, scoring]);
+    // A refresh may remove a team at kickoff. A select without its option
+    // would appear to show all teams while still hiding every remaining row.
+    useEffect(() => {
+        if (state !== "ready") return;
+        setFilters((previous) => {
+            if (previous.team === "ALL" || allRows.some(p => p.team === previous.team)) return previous;
+            return { ...previous, team: "ALL" };
+        });
+    }, [state, allRows]);
     const weatherIncomplete = (data?.source_status?.weather || []).some(
         (game) => !["forecast", "indoor"].includes(game.weather),
     );
@@ -87,6 +120,7 @@ export function NextWeekView({ scoring, search, onPlayer }) {
         warming: "This week's projections are not ready yet. Retrying automatically…",
         offseason: "No upcoming games scheduled — live projections resume when the next slate is posted.",
         error: "Failed to load next-week projections. Retrying automatically…",
+        ready: allStarted ? "All games in this update have reached kickoff. Checking for the next slate automatically…" : null,
     }[state];
 
     return (
@@ -97,22 +131,25 @@ export function NextWeekView({ scoring, search, onPlayer }) {
                 columns={columns} visibleKeys={visibleKeys} onColumnsChange={setVisibleKeys}
             />
 
-            {state === "ready" && data && (
+            {state === "ready" && data && !allStarted && (
                 <div id="homepage-banner" className="homepage-banner" role="status" aria-live="polite">
-                    {`${data.week_label} — projected fantasy points for unplayed games`}
+                    {`${data.week_label} — projected fantasy points`}
+                    {started.length > 0 && " · Games that reached scheduled kickoff are hidden."}
+                    {data.degraded_positions?.length > 0 && ` · Some model projections are unavailable for ${data.degraded_positions.join(", ")}.`}
                     {weatherIncomplete && " · Some kicker projections use estimated weather or roof conditions."}
                     {data.source_status?.missing_kicker_teams?.length > 0 && ` · No active kicker available for ${data.source_status.missing_kicker_teams.join(", ")}.`}
-                    {data.source_status?.weather?.length > 0 && <> · Weather: <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a></>}
+                    {data.source_status?.weather?.length > 0 && <> · Weather by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a></>}
                 </div>
             )}
 
             {(problem || freshnessNotice || coverageNotice) && (
                 <div className="degraded-banner" role="status" aria-live="polite">
-                    {problem && <div>{problem}{state === "ready" && " Showing the last available projections."}</div>}
+                    {problem && <div>{problem}{state === "ready" && !allStarted && " Showing the last available projections. Kickoffs and inactive lists may have changed."}</div>}
                     {freshnessNotice && <div>{freshnessNotice}</div>}
                     {coverageNotice && <div>{coverageNotice}</div>}
                 </div>
             )}
+            {state === "ready" && !allStarted && <ExpertCoverage experts={data.sources?.experts} scoring={scoring} />}
 
             <div className="results-info">
                 <span id="homepage-count">
@@ -133,7 +170,7 @@ export function NextWeekView({ scoring, search, onPlayer }) {
                         <PredictionHeader columns={visibleColumns} sort={sort} onSort={onSort} />
                     </thead>
                     <tbody id="homepage-body">
-                        {state !== "ready" ? (
+                        {message ? (
                             <tr><td colSpan={visibleColumns.length} className="arch-loading">{message}</td></tr>
                         ) : rows.map((p, i) => (
                             <tr

@@ -156,7 +156,7 @@ def _load_expert(source, loader, *args, required="position", **kwargs):
         frame = loader(*args, **kwargs)
         if frame is not None and (
             (not frame.empty and required in frame)
-            or (source == "espn" and required == "player_id" and frame.attrs.get("archive_stats"))
+            or (source in {"espn", "rotowire"} and frame.attrs.get("archive_stats"))
         ):
             return frame
     except Exception as exc:
@@ -322,6 +322,7 @@ def _apply_position_models(
         }
         if upcoming:
             results.attrs.setdefault("archive_models", {})[pos] = metadata
+            results.attrs.setdefault("model_bundle_ids", {})[pos] = prediction.bundle_ids
             for family, raw in prediction.raw.items():
                 for target, values in raw.items():
                     results.loc[index, f"pred_{family}_{target}"] = np.asarray(

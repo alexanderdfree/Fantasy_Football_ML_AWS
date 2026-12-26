@@ -66,21 +66,22 @@ def _expert_stats(frames, season, week):
     for source, frame in frames.items():
         if frame is None:
             continue
-        if source == "espn":
-            frame = pd.DataFrame(frame.attrs.get("archive_stats", []))
-        if not {"player_id", "position", "season", "week"} <= set(frame):
-            continue
         complete = not any(
             value is False
             for name, value in frame.attrs.items()
             if name.endswith("fetch_complete_v1")
         )
+        if source == "espn" or (source == "rotowire" and "archive_stats" in frame.attrs):
+            frame = pd.DataFrame(frame.attrs.get("archive_stats", []))
+        if not {"player_id", "position", "season", "week"} <= set(frame):
+            continue
         current = frame.loc[frame["season"].eq(season) & frame["week"].eq(week)]
-        for pos, group in current.dropna(subset=["player_id"]).groupby("position"):
+        for pos, group in current.groupby("position"):
             if pos not in _TARGETS:
                 continue
-            ambiguous = group["player_id"].duplicated(keep=False)
-            clean = group.loc[~ambiguous].copy()
+            mapped = group.dropna(subset=["player_id"])
+            ambiguous = mapped["player_id"].duplicated(keep=False)
+            clean = mapped.loc[~ambiguous].copy()
             # Preserve extra stats too. A rushing-only WR has a genuine forecast,
             # even when every component in the narrower comparison is zero.
             keys = SCORING_PPR if pos in POSITION_TARGET_MAP else _TARGETS[pos]
@@ -90,7 +91,13 @@ def _expert_stats(frames, season, week):
                     team = _schedule_team(row.get("team")) or _schedule_team(row.get("recent_team"))
                     projections.setdefault((pos, str(row["player_id"])), {})[source] = (team, raw)
             if source == _reference_source(pos) and complete and not ambiguous.any():
-                clean["score"] = score_forecast_components(clean, pos)
+                scores = score_forecast_components(group, pos)
+                # An unresolved ID can occupy a top-24 slot or tie at the
+                # cutoff. Never promote the next mapped player in its place.
+                possible_top = scores.rank(method="min", ascending=False).le(24)
+                if group.loc[possible_top, "player_id"].isna().any():
+                    continue
+                clean["score"] = scores
                 forecasts = clean.dropna(subset=["score"])
                 if not forecasts.empty:
                     references[pos] = set(

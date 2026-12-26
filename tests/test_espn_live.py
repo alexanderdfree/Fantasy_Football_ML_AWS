@@ -418,21 +418,127 @@ def test_fetch_depth_chart_ranks_clamps_to_three_and_maps_gsis(monkeypatch):
 
 
 @pytest.mark.unit
-def test_fetch_depth_chart_ranks_falls_back_to_prior_season(monkeypatch):
-    # The requested season's chart isn't posted yet (empty) — the offseason case
-    # that's live right now — so the per-team fallback uses the prior season.
-    prior = {"items": [{"positions": {"qb": {"athletes": [_dc(1, "100")]}}}]}
+@pytest.mark.parametrize("failure", ["empty", "outage", "malformed"])
+def test_depth_chart_never_promotes_a_prior_season_starter(monkeypatch, failure):
+    calls = []
 
     def fake_get_json(url):
-        return {"items": []} if "/seasons/2026/" in url else prior
+        calls.append(url)
+        if failure == "outage":
+            raise OSError("provider offline")
+        return {"items": [] if failure == "empty" else [None]}
 
     monkeypatch.setattr(espn_live, "_get_json", fake_get_json)
-    monkeypatch.setattr(espn_live, "espn_to_gsis_map", lambda: {"100": "00-A"})
     observed = {}
-    assert espn_live.fetch_depth_chart_ranks(2026, {"33": "BAL"}, observed=observed) == {
-        "00-A": 1.0
-    }
+    meta = {}
+    assert (
+        espn_live.fetch_depth_chart_ranks(
+            2026, {"33": "BAL"}, id_map={"100": "00-A"}, metadata=meta, observed=observed
+        )
+        == {}
+    )
     assert observed == {}
+    assert len(calls) == 1 and "/seasons/2026/" in calls[0]
+    assert meta["status"] == "unavailable"
+    assert meta["missing_teams"] == ["BAL"]
+
+
+@pytest.mark.unit
+def test_depth_chart_catalog_captures_the_current_source_document(monkeypatch):
+    payload = {"items": [{"positions": {"qb": {"athletes": [_dc(1, "100")]}}}]}
+    monkeypatch.setattr(espn_live, "_get_json", lambda url: payload)
+    assert espn_live.fetch_depth_charts(2026, {"33": "BAL"}) == {
+        "33": (2026, payload, [{"espn_id": "100", "position": "QB", "order": 1}])
+    }
+
+
+@pytest.mark.unit
+def test_pinned_depth_preserves_capture_time_and_counts_only_scheduled_roles():
+    roster = pd.DataFrame(
+        {
+            "recent_team": ["BAL", "KC", "KC"],
+            "position": ["QB", "WR", "QB"],
+            "player_id": ["00-A", "00-B", "00-C"],
+        }
+    )
+    observed = {("BAL", "QB", "00-A"): 1.0, ("KC", "WR", "00-B"): 2.0}
+    meta = {"fetched_at": "2026-09-12T12:00:00+00:00"}
+    assert espn_live.depth_chart_ranks(
+        2026, {"33": "BAL"}, observed, roster=roster, metadata=meta
+    ) == {"00-A": 1.0}
+    assert meta["fetched_at"] == "2026-09-12T12:00:00+00:00"
+    assert meta["covered_teams"] == ["BAL"]
+    assert meta["missing_players"] == 0
+    assert meta["status"] == "available"
+
+
+@pytest.mark.unit
+def test_current_depth_chart_requires_matching_player_team_and_position(monkeypatch):
+    payload = {
+        "items": [
+            {"positions": {"qb": {"athletes": [_dc(1, "100"), _dc(2, "101"), _dc(3, "102")]}}}
+        ]
+    }
+    monkeypatch.setattr(
+        espn_live, "_get_json", lambda url: payload if "/33/" in url else {"items": []}
+    )
+    roster = pd.DataFrame(
+        {
+            "recent_team": ["KC", "BAL", "BAL", "BAL"],
+            "position": ["QB", "QB", "RB", "K"],
+            "player_id": ["00-A", "00-B", "00-C", "00-K"],
+        }
+    )
+    meta = {}
+    observed = {}
+    ranks = espn_live.fetch_depth_chart_ranks(
+        2026,
+        {"33": "BAL", "12": "KC"},
+        id_map={"100": "00-A", "101": "00-B", "102": "00-C"},
+        roster=roster,
+        observed=observed,
+        metadata=meta,
+    )
+    assert ranks == {"00-B": 2.0}
+    assert observed == {
+        ("BAL", "QB", "00-A"): 1.0,
+        ("BAL", "QB", "00-B"): 2.0,
+        ("BAL", "QB", "00-C"): 3.0,
+    }
+    assert meta["status"] == "partial"
+    assert meta["mapped_players"] == 1
+    assert meta["missing_players"] == 2
+    assert meta["missing_teams"] == ["KC"]
+
+
+@pytest.mark.unit
+def test_injury_coverage_counts_unmatched_scheduled_skill_players_once(monkeypatch):
+    now = espn_live.datetime.now(espn_live.UTC)
+    records = [
+        {"espn_id": eid, "position": pos, "team": team, "status": "Out"}
+        for eid, pos, team in [
+            ("100", "QB", "BAL"),
+            ("101", "RB", "BAL"),
+            ("101", "RB", "BAL"),
+            ("102", "LB", "BAL"),
+            ("103", "WR", "KC"),
+            ("104", "PK", "BAL"),
+        ]
+    ]
+    monkeypatch.setattr(
+        espn_live,
+        "_get_json",
+        lambda url: {
+            "status": "success",
+            "season": {"year": 2026},
+            "timestamp": now.isoformat(),
+            "injuries": [{"id": "33", "injuries": []}],
+        },
+    )
+    monkeypatch.setattr(espn_live, "_parse_injuries", lambda payload: records)
+    report = espn_live.fetch_injury_report(2026, 16, {"33": "BAL"}, now=now, id_map={"100": "00-A"})
+    assert report.metadata["unmapped_players"] == 2
+    assert report.metadata["mapped_players"] == 1
 
 
 @pytest.mark.unit
@@ -708,10 +814,9 @@ def test_live_archive_captures_only_requested_projections_from_the_display_respo
     assert frame["player_id"].tolist() == ["WR1"]
     assert frame["espn_ppr_total"].tolist() == [17.25]
     archived = {r["player_id"]: r for r in frame.attrs["archive_stats"]}
-    assert set(archived) == {"K1", "WR1", "LA"}
+    # The sparse K and defense splits are insufficient for live grading.
+    assert set(archived) == {"WR1"}
     assert archived["WR1"]["receiving_yards"] == 74.1534
-    assert archived["K1"]["fg_yard_points"] == pytest.approx(5.7)
-    assert archived["LA"]["def_sacks"] == 3.5
     assert all((r["season"], r["week"]) == (2026, 4) for r in archived.values())
 
 

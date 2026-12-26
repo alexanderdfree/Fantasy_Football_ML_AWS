@@ -99,10 +99,10 @@ def decode_artifact(body: bytes) -> dict:
             not isinstance(item, dict) for item in status.get("weather", [])
         ):
             raise ValueError("Invalid projection weather metadata")
-        if not isinstance(status.get("missing_kicker_teams", []), list) or any(
-            not isinstance(team, str) for team in status.get("missing_kicker_teams", [])
-        ):
-            raise ValueError("Invalid missing kicker teams")
+        for name in ("missing_kicker_teams", "multiple_kicker_teams"):
+            teams = status.get(name, [])
+            if not isinstance(teams, list) or any(not isinstance(team, str) for team in teams):
+                raise ValueError("Invalid kicker team metadata")
     except (AttributeError, TypeError, KeyError) as exc:
         raise ValueError("Invalid projection source metadata") from exc
     if not payload["available"]:
@@ -149,6 +149,18 @@ def decode_artifact(body: bytes) -> dict:
         ):
             raise ValueError("Missing declared projection positions")
         identities = keys
+    if "games" in payload:
+        games = payload["games"]
+        starts = upcoming_status.team_kickoffs(payload)
+        if (
+            not isinstance(games, list)
+            or not games
+            or len(starts) != 2 * len(games)
+            or any(not isinstance(g.get("game_id"), str) or not g["game_id"] for g in games)
+            or len({g["game_id"] for g in games}) != len(games)
+            or any(row["team"] not in starts for row in scoring["ppr"])
+        ):
+            raise ValueError("Invalid projection schedule")
     return payload
 
 

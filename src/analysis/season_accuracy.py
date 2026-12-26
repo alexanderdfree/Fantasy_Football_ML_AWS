@@ -111,6 +111,18 @@ def _pregame_rows(game, publication):
     if data.get("inputs_fetched_at") and _as_utc(data["inputs_fetched_at"]) > generated:
         return []
     # Also respect any earlier start recorded in the archived slate.
+    if "games" in data:
+        matches = [entry for entry in data["games"] if entry.get("game_id") == game.game_id]
+        if len(matches) != 1:
+            return []
+        recorded = matches[0]
+        if (
+            recorded.get("home_team") != game.home_team
+            or recorded.get("away_team") != game.away_team
+            or not recorded.get("kickoff")
+            or max(generated, publication.published_at) >= _as_utc(recorded["kickoff"])
+        ):
+            return []
     for entry in data.get("source_status", {}).get("weather", []):
         if (
             entry.get("game_id") == game.game_id

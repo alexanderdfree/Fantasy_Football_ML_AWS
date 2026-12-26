@@ -106,10 +106,52 @@ _KEYS = ["player_id", "season", "week"]
 _COLUMNS = ["espn_id", "player_name", "position", "season", "week", *_TARGETS]
 
 
-def _normalize_season(
-    payload: dict, season: int, *, week_filter: int | None = None
-) -> pd.DataFrame:
-    """Decode raw projections, optionally isolating the live week before parsing stats."""
+def _decode_projection_targets(pos: str, raw: dict[str, float]) -> dict[str, float]:
+    """Decode ESPN stat IDs after the caller checks the required components."""
+    targets = dict.fromkeys(_TARGETS, 0.0)
+    if pos == "K":
+        targets.update(
+            fg_yard_points=raw["214"] * 0.1,
+            pat_points=raw.get("86", 0.0),
+            fg_misses=raw.get("85", 0.0),
+            xp_misses=raw.get("88", 0.0),
+        )
+    elif pos == "DST":
+        targets.update({name: raw.get(key, 0.0) for name, key in _DST_STATS.items()})
+        # 94 excludes blocked-kick return TDs (93). 105 already combines
+        # defense + special teams, so using it would count returns twice.
+        targets["def_tds"] = raw.get("94", 0.0) + raw.get("93", 0.0)
+        targets["special_teams_tds"] = raw.get("101", 0.0) + raw.get("102", 0.0)
+    else:
+        targets.update({name: raw.get(key, 0.0) for name, key in _OFFENSE_STATS.items()})
+    return targets
+
+
+# Current ESPN weekly K and D/ST forecasts explicitly publish every score
+# component. An incomplete live split must never be scored by filling gaps.
+_LIVE_REQUIRED = {
+    "K": {"214", "86", "85", "88"},
+    "DST": {*_DST_STATS.values(), "93", "94", "101", "102"},
+}
+
+
+def live_special_teams_score(pos: str, stats: dict) -> float | None:
+    """Score only complete, genuine K/DST forecasts. Both ignore reception weight."""
+    required = _LIVE_REQUIRED[pos]
+    if not required.issubset(stats):
+        return None
+    try:
+        raw = {key: float(stats[key]) for key in required}
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(np.isfinite(v) and v >= 0 for v in raw.values()) or not any(raw.values()):
+        return None
+    targets = _decode_projection_targets(pos, raw)
+    return float(predictions_to_fantasy_points(pos, targets))
+
+
+def _normalize_season(payload: dict, season: int, *, live_week: int | None = None) -> pd.DataFrame:
+    """Decode historical splits or one live week with its original team assignments."""
     players = payload.get("players")
     if not isinstance(players, list):
         raise ValueError("ESPN response has no players list")
@@ -121,18 +163,20 @@ def _normalize_season(
         pos = _POS_MAP.get(player.get("defaultPositionId"))
         if pos is None:
             continue
-        espn_id = (
-            _TEAM_MAP.get(player.get("proTeamId"))
-            if pos == "DST"
-            else espn_live._norm_espn_id(player.get("id"))
-        )
+        team_id = player.get("proTeamId")
+        team = _TEAM_MAP.get(team_id)
+        athlete_id = espn_live._norm_espn_id(player.get("id"))
+        espn_id = team if pos == "DST" else athlete_id
         if not espn_id:
             continue
+        if live_week is not None and pos in _LIVE_REQUIRED:
+            if not team or (pos == "DST" and athlete_id != str(-16000 - team_id)):
+                continue
         for split in player.get("stats") or []:
             week = split.get("scoringPeriodId", 0)
             if (
                 split.get("seasonId") != season
-                or (week_filter is not None and week != week_filter)
+                or (live_week is not None and week != live_week)
                 or split.get("statSourceId") != 1
                 or split.get("statSplitTypeId") != 1
                 or not 1 <= week <= (17 if season < 2021 else 18)
@@ -140,6 +184,11 @@ def _normalize_season(
             ):
                 continue
             stats = split.get("stats") or {}
+            # A missing live component must stay ungraded even when the older
+            # historical format would treat its omission as an observed zero.
+            if live_week is not None and pos in _LIVE_REQUIRED:
+                if live_special_teams_score(pos, stats) is None:
+                    continue
             if pos in _REQUIRED_STATS and not _REQUIRED_STATS[pos].issubset(stats):
                 continue
             if pos not in _REQUIRED_STATS and not any(
@@ -151,35 +200,21 @@ def _normalize_season(
             raw = {key: float(value) for key, value in stats.items()}
             if not all(np.isfinite(value) for value in raw.values()):
                 raise ValueError(f"Nonfinite ESPN projection: {season}/{week}/{espn_id}")
-            targets = dict.fromkeys(_TARGETS, 0.0)
-            if pos == "K":
-                targets.update(
-                    fg_yard_points=raw["214"] * 0.1,
-                    pat_points=raw.get("86", 0.0),
-                    fg_misses=raw.get("85", 0.0),
-                    xp_misses=raw.get("88", 0.0),
-                )
-            elif pos == "DST":
-                targets.update({name: raw.get(key, 0.0) for name, key in _DST_STATS.items()})
-                # 94 excludes blocked-kick return TDs (93). 105 already combines
-                # defense + special teams, so using it would count returns twice.
-                targets["def_tds"] = raw.get("94", 0.0) + raw.get("93", 0.0)
-                targets["special_teams_tds"] = raw.get("101", 0.0) + raw.get("102", 0.0)
-            else:
-                targets.update({name: raw.get(key, 0.0) for name, key in _OFFENSE_STATS.items()})
+            targets = _decode_projection_targets(pos, raw)
             if not any(targets.values()):
                 continue
             rows.append(
                 {
                     "espn_id": espn_id,
                     "player_name": player.get("fullName", ""),
+                    "team": team,
                     "position": pos,
                     "season": season,
                     "week": week,
                     **targets,
                 }
             )
-    frame = pd.DataFrame(rows, columns=_COLUMNS)
+    frame = pd.DataFrame(rows, columns=[*_COLUMNS, "team"] if live_week is not None else _COLUMNS)
     if frame.duplicated(["espn_id", "season", "week"]).any():
         raise ValueError("Duplicate ESPN player-week projections")
     return frame

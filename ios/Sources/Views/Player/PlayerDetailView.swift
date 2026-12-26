@@ -10,23 +10,15 @@ struct PlayerDetailView: View {
 
     var body: some View {
         ScrollView {
-            LoadStateView(state: detail.state, retry: { Task { await reload() } }) { detail in
-                VStack(spacing: FFSpacing.lg) {
-                    header(detail)
-                    HStack(spacing: FFSpacing.md) {
-                        StatCard(title: "Season Avg", value: Fmt.num(detail.seasonAvg))
-                        StatCard(title: "Season Total", value: Fmt.num(detail.seasonTotal))
-                    }
-                    Card {
-                        VStack(alignment: .leading, spacing: FFSpacing.md) {
-                            SectionLabel(text: "Weekly Fantasy Points")
-                            PlayerWeeklyChart(weekly: detail.weekly)
-                            ModelLegend(includeActual: true)
-                        }
-                    }
-                    breakdownCard
+            if case .failed(APIError.http(404)) = detail.state,
+               let team = route.liveTeam, let position = route.livePosition {
+                VStack(alignment: .leading, spacing: FFSpacing.lg) {
+                    header(name: route.name ?? "Player", position: position, team: team)
+                    Text("No prior-season game log to chart yet.").foregroundStyle(FFColor.textSecondary)
                 }
                 .padding(FFSpacing.lg)
+            } else {
+                historicalDetail
             }
         }
         .background(FFColor.bgPrimary)
@@ -36,14 +28,37 @@ struct PlayerDetailView: View {
         .task(id: app.scoring) { await reload() }
     }
 
-    private func header(_ detail: PlayerDetail) -> some View {
+    private var historicalDetail: some View {
+        LoadStateView(state: detail.state, retry: { Task { await reload() } }) { detail in
+            let season = detail.season.map { String($0) } ?? "Historical"
+            VStack(spacing: FFSpacing.lg) {
+                header(name: route.name ?? detail.name, position: route.livePosition ?? detail.position,
+                       team: route.liveTeam ?? detail.team)
+                HStack(spacing: FFSpacing.md) {
+                    StatCard(title: "\(season) Avg", value: Fmt.num(detail.seasonAvg))
+                    StatCard(title: "\(season) Total", value: Fmt.num(detail.seasonTotal))
+                }
+                Card {
+                    VStack(alignment: .leading, spacing: FFSpacing.md) {
+                        SectionLabel(text: "\(season) game log and backtest projections")
+                        PlayerWeeklyChart(weekly: detail.weekly)
+                        ModelLegend(includeActual: true)
+                    }
+                }
+                breakdownCard
+            }
+            .padding(FFSpacing.lg)
+        }
+    }
+
+    private func header(name: String, position: String, team: String) -> some View {
         HStack(spacing: FFSpacing.md) {
-            Headshot(name: detail.name, position: detail.position, size: 64)
+            Headshot(name: name, position: position, size: 64)
             VStack(alignment: .leading, spacing: 4) {
-                Text(detail.name).font(.title2.weight(.bold)).foregroundStyle(FFColor.textPrimary)
+                Text(name).font(.title2.weight(.bold)).foregroundStyle(FFColor.textPrimary)
                 HStack(spacing: 6) {
-                    PositionBadge(position: detail.position, size: .caption)
-                    Text(detail.team).font(.subheadline).foregroundStyle(FFColor.textSecondary)
+                    PositionBadge(position: position, size: .caption)
+                    Text(team).font(.subheadline).foregroundStyle(FFColor.textSecondary)
                 }
             }
             Spacer()

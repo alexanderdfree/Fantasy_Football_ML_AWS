@@ -70,6 +70,7 @@ def builder_boundary(monkeypatch, tmp_path):
     schedule = pd.DataFrame(
         {
             "game_id": ["2026_01_LAC_KC"],
+            "kickoff": ["2026-09-13T17:00:00Z"],
             "season": [2026],
             "week": [1],
             "home_team": ["KC"],
@@ -90,7 +91,7 @@ def builder_boundary(monkeypatch, tmp_path):
     monkeypatch.setattr(
         live.live_schedule, "fetch_schedule_context", lambda *args: (schedule, weather)
     )
-    monkeypatch.setattr(espn_live, "espn_to_gsis_map", lambda: {"10": "00-out", "11": "00-rb"})
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", {"10": "00-out", "11": "00-rb"})
     build = Mock(side_effect=AssertionError("Unverified injuries reached feature building"))
     monkeypatch.setattr(live, "build_upcoming_week_frame", build)
     return SimpleNamespace(
@@ -274,6 +275,46 @@ def test_valid_empty_team_reports_are_verified_healthy_not_outages(monkeypatch):
     request.assert_called_once()
 
 
+def test_failed_player_id_feed_cannot_publish_a_partial_fallback_roster(
+    builder_boundary, monkeypatch
+):
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", None)
+    monkeypatch.setattr(espn_live, "_espn_to_crosswalk_alias", None)
+    loader = Mock(
+        side_effect=[
+            ConnectionError("503"),
+            pd.DataFrame({"espn_id": ["10"], "gsis_id": ["00-out"]}),
+        ]
+    )
+    monkeypatch.setattr(live.nfl_source, "player_ids", loader)
+    with pytest.raises(RuntimeError, match="ID crosswalk unavailable"):
+        live.refresh_upcoming_week_cache()
+    assert upcoming.read_cached_artifact() == builder_boundary.good
+    builder_boundary.uploads.assert_not_called()
+    assert espn_live.espn_to_gsis_map() == {"10": "00-out"}
+
+
+def test_publication_uses_calendar_id_and_live_kickoff(builder_boundary):
+    calendar = builder_boundary.schedule
+    scheduled = calendar.assign(game_id="ESPN-123", kickoff="2026-09-13T20:30:00Z")
+    assert live._publication_games(scheduled, calendar) == [
+        {
+            "game_id": "2026_01_LAC_KC",
+            "home_team": "KC",
+            "away_team": "LAC",
+            "kickoff": "2026-09-13T20:30:00Z",
+        }
+    ]
+    for bad in [
+        scheduled.assign(kickoff=None),
+        scheduled.assign(kickoff="2026-09-13T17:00:00"),
+        scheduled.assign(away_team="DET"),
+        pd.concat([scheduled, scheduled]),
+    ]:
+        with pytest.raises(ValueError):
+            live._publication_games(bad, calendar)
+
+
 def test_partial_scheduled_team_roster_preserves_last_good_publication(
     builder_boundary, monkeypatch
 ):
@@ -304,7 +345,7 @@ def _stub_forecast_dependencies(monkeypatch, seen):
     monkeypatch.setattr(live.core, "_prediction_splits", lambda: ({}, pd.DataFrame()))
     monkeypatch.setattr(live.core, "_compute_models_fingerprint", lambda: "test-models")
     monkeypatch.setattr(snapshot_runtime, "_degraded_positions", lambda: [])
-    special = SimpleNamespace(digest="special", source_status={})
+    special = SimpleNamespace(digest="special", source_status={}, redzone=None)
     monkeypatch.setattr(
         live.upcoming_special_teams, "prepare_special_teams", lambda *args, **kwargs: special
     )
@@ -412,6 +453,9 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     assert "00-out" not in {row["player_id"] for row in result["scoring"]["ppr"]}
     assert result["sources"]["injuries"]["source_updated_at"] == payload["timestamp"]
     assert result["sources"]["injuries"]["reported_players"] == 2
+    assert result["games"][0]["kickoff"] == "2026-09-13T17:00:00Z"
+    assert result["sources"]["contracts"]["coverage"]["missing_players"] == 4
+    assert result["sources"]["experts"]["espn"]["coverage"]["ppr"]["K"]["observed"] == 0
     assert result["sources"]["roster"]["status"] == "partial"
     assert result["sources"]["roster"]["recovered_players"] == 1
     assert result["sources"]["roster"]["injury_excluded_players"] == 1
@@ -536,6 +580,7 @@ def test_pinned_roster_supplies_statuses_and_changes_forecast_identity(
         injuries=report,
         inactives=inactive,
         ranks={"00-rb": 2.0},
+        depth_metadata={"status": "partial", "missing_players": 1},
         observed_depth={("KC", "RB", "00-rb"): 2.0},
         source_times={
             key: (datetime.now(UTC) - timedelta(minutes=i)).isoformat()
@@ -572,6 +617,13 @@ def test_pinned_roster_supplies_statuses_and_changes_forecast_identity(
         assert kwargs["inactive_rows"] is inactive.rows
         return active.copy()
 
+    def check_experts(season, week, *, rotowire_loader, espn_loader, **kwargs):
+        assert rotowire_loader.keywords["player_ids_loader"]() is release.tables["crosswalk"]
+        assert espn_loader.keywords["id_map"] is release.ids
+        assert rotowire_loader.keywords["roster"] is espn_loader.keywords["roster"]
+        return None, None, None
+
+    monkeypatch.setattr(live, "_fetch_upcoming_expert_frames", check_experts)
     monkeypatch.setattr(live, "build_upcoming_week_frame", build)
     first = live.refresh_upcoming_week_cache()
     evidence = builder_boundary.archived.call_args.args[0]
@@ -582,6 +634,7 @@ def test_pinned_roster_supplies_statuses_and_changes_forecast_identity(
     assert players["00-qb"]["weekly_depth_starters"] is None
     assert players["00-inactive"]["eligible"] is False
     assert first["roster_release_id"] == "a" * 64
+    assert first["sources"]["depth"] == release.depth_metadata
     assert first["inputs_fetched_at"] == release.as_of
     assert first["sources"]["roster"]["injury_excluded_players"] == 1
     assert first["sources"]["roster"]["gameday_inactive_excluded_players"] == 1

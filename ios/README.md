@@ -98,6 +98,12 @@ residual grids or forecast bands.
 The client accepts the API's v1 version header and legacy responses without a
 header, and rejects unknown major versions before decoding.
 
+Upcoming refreshes every minute while active. A failed refresh keeps the last
+response and shows a warning. The device still hides teams at known scheduled
+kickoffs, leaving games with unknown start times visible. K and DST filters
+follow the remaining projections. Player details keep the live team and
+identify the season of the historical results.
+
 ## App Store v1
 
 The [listing draft](AppStoreMetadata.md) tracks the intended release metadata,
@@ -110,6 +116,5 @@ Version 1 includes no analytics SDK, ads, tracking, accounts or purchases.
 
 ## Not in v1 (future)
 
-- `NWPathMonitor` offline banner, dedicated K/DST live position filters (the API
-  now provides these rows in the All view), iPad layout, widgets, analytics,
-  and verified third-party player imagery.
+- `NWPathMonitor` offline banner, iPad layout, widgets, analytics and verified
+  third-party player imagery.

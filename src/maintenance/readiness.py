@@ -7,6 +7,8 @@ import math
 from datetime import UTC, datetime
 from pathlib import Path
 
+from src.contracts.api import POSITIONS
+from src.contracts.upcoming_status import due_inactive_teams, team_kickoffs
 from src.maintenance.storage import timestamp
 
 _NIGHTLY = "Nightly after completed games; recheck Thursday for NFL stat corrections"
@@ -234,6 +236,96 @@ def archive_checks(raw_dir, seasons=None):
     return checks
 
 
+def _team_list(value):
+    return isinstance(value, list) and all(isinstance(team, str) and team for team in value)
+
+
+def _count(value):
+    return type(value) is int and value >= 0
+
+
+def _inactive_check(source, teams, kickoffs, now):
+    """Recheck the deadline even if no lists were due when the builder ran."""
+    due = due_inactive_teams(kickoffs, now) & teams
+    status = source.get("status")
+    valid = (
+        status in ("available", "partial", "unavailable", "not_needed", "not_posted")
+        and _team_list(source.get("covered_teams"))
+        and _team_list(source.get("missing_teams", []))
+    )
+    missing = set(due)
+    if valid:
+        missing.difference_update(source["covered_teams"])
+        missing.update(source.get("missing_teams", []))
+    unknown = teams - kickoffs.keys()
+    if not valid or status == "unavailable":
+        state = "unavailable"
+    elif missing or unknown or status == "partial":
+        state = "partial"
+    elif not due:
+        state = "not_needed"
+    else:
+        state = "ready"
+    return {
+        "publication_expectation": "Official inactive lists for each team 90 minutes before kickoff",
+        "required": False,
+        "schema": {"status": "valid" if valid else "incompatible"},
+        "coverage": {
+            "due_teams": sorted(due),
+            "missing_teams": sorted(missing),
+            "unknown_kickoff_teams": sorted(unknown),
+        },
+        "readiness": state,
+    }
+
+
+def _context_check(name, source, teams, season):
+    """Use the builder's projected-player denominator, not the entire OTC feed."""
+    status = source.get("status")
+    if name == "depth":
+        expectation = "Current-season depth ranks for projected skill players"
+        missing_teams = source.get("missing_teams", [])
+        valid = _team_list(missing_teams) and _team_list(source.get("covered_teams"))
+        if valid:
+            missing_teams = sorted(set(missing_teams) | (teams - set(source["covered_teams"])))
+        coverage = {
+            "missing_teams": missing_teams,
+            "mapped_players": source.get("mapped_players"),
+            "missing_players": source.get("missing_players"),
+        }
+        valid = valid and _count(coverage["mapped_players"])
+        current = source.get("season") == season
+    else:
+        expectation = "Current-season contracts for projected skill players"
+        coverage = source.get("coverage")
+        coverage = coverage if isinstance(coverage, dict) else {}
+        valid = _count(coverage.get("projected_players"))
+        period = source.get("effective_period")
+        current = isinstance(period, dict) and period.get("season") == season
+    valid = (
+        valid
+        and _count(coverage.get("missing_players"))
+        and status in ("available", "partial", "empty", "unavailable")
+    )
+    if not valid or not current or status in ("unavailable", "empty"):
+        state = "unavailable"
+    elif (
+        coverage["missing_players"]
+        or coverage.get("missing_teams")
+        or (name == "depth" and status == "partial")
+    ):
+        state = "partial"
+    else:
+        state = "ready"
+    return {
+        "publication_expectation": expectation,
+        "required": False,
+        "schema": {"status": "valid" if valid else "incompatible"},
+        "coverage": {**coverage, "wrong_season": not current},
+        "readiness": state,
+    }
+
+
 def live_checks(payload, *, now=None):
     """Validate fetched feed metadata and expert rows from this actual inference run."""
     now = now or datetime.now(UTC)
@@ -243,11 +335,15 @@ def live_checks(payload, *, now=None):
             for name in (
                 "roster",
                 "injuries",
+                "depth",
+                "contracts",
+                "inactives",
                 "practice",
                 "weather",
                 "qbr",
                 "snap_counts",
                 "opportunity",
+                "redzone",
                 "espn",
                 "rotowire",
                 "nflcom",
@@ -255,13 +351,16 @@ def live_checks(payload, *, now=None):
         }
     sources = payload.get("sources", {})
     rows = payload.get("scoring", {}).get("ppr", [])
-    raw_teams = sources.get("roster", {}).get("covered_teams", [])
-    teams = (
-        set(raw_teams)
-        if isinstance(raw_teams, list) and all(isinstance(t, str) for t in raw_teams)
-        else set()
-    )
-    checks = {}
+    raw_teams = (sources.get("roster") or {}).get("covered_teams", [])
+    kickoffs = team_kickoffs(payload)
+    teams = set(raw_teams) if _team_list(raw_teams) else set()
+    teams.update(kickoffs)
+    teams.update(r["team"] for r in rows if isinstance(r.get("team"), str) and r["team"])
+    checks = {
+        name: _context_check(name, sources.get(name) or {}, teams, payload.get("season"))
+        for name in ("depth", "contracts")
+    }
+    checks["inactives"] = _inactive_check(sources.get("inactives") or {}, teams, kickoffs, now)
     for name, expectation, fields, critical in [
         (
             "roster",
@@ -288,7 +387,7 @@ def live_checks(payload, *, now=None):
             False,
         ),
     ]:
-        source = sources.get(name, {})
+        source = sources.get(name) or {}
         missing = [f for f in fields if f not in source]
         item = {
             "publication_expectation": expectation,
@@ -302,11 +401,11 @@ def live_checks(payload, *, now=None):
             item["readiness"] = "blocked" if critical else "unavailable"
             continue
         if name in {"roster", "injuries"}:
-            valid = isinstance(source["covered_teams"], list) and all(
-                isinstance(t, str) for t in source["covered_teams"]
-            )
+            valid = _team_list(source["covered_teams"])
         elif name == "practice":
-            valid = all(type(source[k]) is int and source[k] >= 0 for k in fields)
+            valid = all(_count(source[k]) for k in fields) and _team_list(
+                source.get("invalid_teams", [])
+            )
         else:
             valid = (
                 isinstance(source["coverage"], dict)
@@ -335,14 +434,35 @@ def live_checks(payload, *, now=None):
                 item["readiness"] = "blocked"
                 continue
             item["age_seconds"] = max(0, int(age))
-            if missing_teams or not teams or not -300 <= age <= 4 * 3600:
+            if name == "roster":
+                unresolved = source.get("unresolved_players", [])
+                verified = source.get("weekly_reference_available")
+                item["coverage"].update(
+                    weekly_reference_available=verified,
+                    unresolved_players=len(unresolved) if isinstance(unresolved, list) else None,
+                )
+                if verified is not True or unresolved != [] or source.get("status") == "partial":
+                    item["readiness"] = "partial"
+            else:
+                unmapped = source.get("unmapped_players", 0)
+                item["coverage"]["unmapped_players"] = unmapped
+                if unmapped or not _count(unmapped):
+                    item["readiness"] = "partial"
+            if (
+                missing_teams
+                or not teams
+                or not -300 <= age <= 4 * 3600
+                or source.get("status") in ("unavailable", "empty")
+            ):
                 item["readiness"] = "blocked"
             if name == "injuries" and any(source[k] != payload.get(k) for k in ("season", "week")):
                 item["readiness"] = "blocked"
                 item["coverage"]["wrong_slate"] = True
         elif name == "practice":
             item["coverage"] = {k: source[k] for k in fields}
-            item["readiness"] = "partial" if source["unknown_players"] else "ready"
+            item["coverage"]["invalid_teams"] = source.get("invalid_teams", [])
+            if source["unknown_players"] or source.get("invalid_teams"):
+                item["readiness"] = "partial"
         else:
             item["coverage"] = {"expected_games": source["games"], "by_status": source["coverage"]}
             good = sum(source["coverage"].get(k, 0) for k in ("forecast", "covered_venue"))
@@ -352,6 +472,7 @@ def live_checks(payload, *, now=None):
         ("qbr", "qbr"),
         ("snap_counts", "snap_counts"),
         ("opportunity", "ff_opportunity"),
+        ("redzone", "redzone"),
     ]:
         coverage = history.get("coverage", {}).get(key)
         item = {
@@ -364,19 +485,31 @@ def live_checks(payload, *, now=None):
             "readiness": "not_needed" if not history.get("completed_games") else "unavailable",
         }
         if coverage:
-            valid = all(
-                isinstance(coverage.get(k), int) and coverage[k] >= 0
-                for k in ("expected", "observed")
+            valid = isinstance(coverage, dict) and all(
+                _count(coverage.get(k)) for k in ("expected", "observed")
             )
+            if valid and name == "redzone":
+                valid = (
+                    coverage["observed"] <= coverage["expected"] == history.get("completed_games")
+                )
             item["schema"] = {"status": "valid" if valid else "incompatible"}
             if valid:
-                item["readiness"] = (
-                    "ready" if coverage["observed"] >= coverage["expected"] else "upstream_pending"
-                )
+                if not coverage["expected"]:
+                    item["readiness"] = "not_needed"
+                else:
+                    item["readiness"] = (
+                        "ready"
+                        if coverage["observed"] >= coverage["expected"]
+                        else "upstream_pending"
+                    )
         checks[name] = item
     for name in ("espn", "rotowire", "nflcom"):
         provider = sources.get("experts", {}).get(name, {})
-        eligible = [r for r in rows if r.get("position") in ("QB", "RB", "WR", "TE")]
+        historical = name == "nflcom" and provider.get("status") == "historical_only"
+        supported = set(POSITIONS)
+        if name == "nflcom":
+            supported.discard("DST")
+        eligible = [] if historical else [r for r in rows if r.get("position") in supported]
         observed = [
             r
             for r in eligible
@@ -390,29 +523,32 @@ def live_checks(payload, *, now=None):
             for r in eligible
         )
         positions = sorted({r["position"] for r in observed})
-        historical = provider.get("status") == "historical_only"
-        # Expert feeds need not project every bench player. Record that denominator
-        # without treating ordinary provider eligibility as fabricated zero points.
+        missing_positions = sorted({r["position"] for r in eligible} - set(positions))
+        # A team can roster two kickers. Only one of them needs a forecast.
+        missing_teams = {}
+        for pos in ("K", "DST"):
+            expected = {r["team"] for r in eligible if r["position"] == pos and r.get("team")}
+            covered = {r["team"] for r in observed if r["position"] == pos and r.get("team")}
+            if expected - covered:
+                missing_teams[pos] = sorted(expected - covered)
+        valid = isinstance(provider.get("status"), str) and not invalid_rows
         checks[name] = {
             "publication_expectation": "Current pregame projections, provider-dependent updates",
             "required": False,
-            "schema": {
-                "status": "valid"
-                if isinstance(provider.get("status"), str) and not invalid_rows
-                else "incompatible"
-            },
+            "schema": {"status": "valid" if valid else "incompatible"},
             "coverage": {
                 "eligible_roster_rows": len(eligible),
                 "projected_rows": len(observed),
                 "positions": positions,
-                "missing_positions": sorted({r["position"] for r in eligible} - set(positions)),
+                "missing_positions": missing_positions,
+                "missing_teams": missing_teams,
             },
             "readiness": "not_needed"
             if historical
             else "unavailable"
-            if invalid_rows or not observed
+            if not valid or not observed or provider.get("status") in ("unavailable", "empty")
             else "partial"
-            if len(observed) < len(eligible)
+            if missing_positions or missing_teams
             else "ready",
         }
         if historical:

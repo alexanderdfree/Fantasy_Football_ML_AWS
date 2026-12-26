@@ -77,14 +77,26 @@ enum Fmt {
     }()
     private static let relative = RelativeDateTimeFormatter()
 
-    /// "Updated 8 minutes ago" from an ISO-8601 `generated_at` (with or without
-    /// fractional seconds / timezone). `now` is injectable for tests.
-    static func relativeTime(fromISO string: String?, now: Date = Date()) -> String? {
+    static func isoDate(_ string: String?) -> Date? {
         guard let string else { return nil }
-        let date = iso.date(from: string)
+        return iso.date(from: string)
             ?? isoFractional.date(from: string)
             ?? ISO8601DateFormatter().date(from: string + "Z") // bare "…T…:…" (UTC)
-        guard let date else { return nil }
+    }
+
+    /// ESPN can omit seconds. Only hide a matchup when its time zone is explicit.
+    static func kickoffDate(_ string: String?) -> Date? {
+        guard var value = string,
+              let zone = value.range(of: #"(Z|[+-]\d{2}:\d{2})$"#, options: .regularExpression)
+        else { return nil }
+        if value[..<zone.lowerBound].count == 16 { // yyyy-MM-dd'T'HH:mm
+            value.insert(contentsOf: ":00", at: zone.lowerBound)
+        }
+        return iso.date(from: value) ?? isoFractional.date(from: value)
+    }
+
+    static func relativeTime(fromISO string: String?, now: Date = Date()) -> String? {
+        guard let date = isoDate(string) else { return nil }
         return relative.localizedString(for: date, relativeTo: now)
     }
 }

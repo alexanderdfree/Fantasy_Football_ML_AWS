@@ -146,6 +146,55 @@ def _redzone_cache_row(
 
 
 @pytest.mark.unit
+def test_live_redzone_reuses_complete_team_weeks_in_disposable_cache(tmp_path, monkeypatch):
+    import src.data.redzone_pbp as rz
+    from src.data.release import DataReleaseError, live_source_cache
+
+    played = pd.DataFrame([{"season": 2026, "week": 1, "home_team": "KC", "away_team": "BUF"}])
+    prior = _synthetic_pbp(2026).query("week == 1")
+    rows = rz.aggregate_live_redzone(pd.concat([prior, _synthetic_pbp(2025)]), 2026)
+    assert set(rows.season) == {2026}
+    monkeypatch.setattr(rz.nfl_source, "pbp_data", lambda *a: pytest.fail("duplicate PBP pull"))
+    sealed = tmp_path / "historical"
+    sealed.mkdir()
+    (sealed / ".release.json").write_text("{}")
+    with pytest.raises(DataReleaseError):
+        rz.seed_live_redzone(sealed, 2026, played, rows)
+    assert not list(sealed.glob("*.parquet"))
+    fresh = tmp_path / "live"
+    with live_source_cache(fresh):
+        assert rz.seed_live_redzone(fresh, 2026, played, rows)
+        assert not rz.seed_live_redzone(fresh, 2026, played, rows.assign(redzone_carries=99))
+        result = rz.reconstruct_redzone_from_pbp([2026], cache_dir=fresh)
+    pd.testing.assert_frame_equal(result, rows, check_like=True)
+    assert result.loc[result.recent_team.eq("BUF"), "redzone_carries"].item() == 0
+    assert rz.redzone_coverage(fresh, 2026, played)["status"] == "available"
+
+
+@pytest.mark.unit
+def test_live_redzone_leaves_cache_empty_for_normal_loader_on_partial_data(tmp_path, monkeypatch):
+    import src.data.redzone_pbp as rz
+    from src.data.release import live_source_cache
+
+    played = pd.DataFrame({"season": 2026, "week": [1, 2], "home_team": "KC", "away_team": "BUF"})
+    pbp = _synthetic_pbp(2026)
+    prior = rz.aggregate_live_redzone(pbp.query("week == 1"), 2026)
+    updated = pd.concat([pbp, pbp[pbp.posteam.eq("BUF")].assign(week=2)])
+    monkeypatch.setattr(rz.nfl_source, "pbp_data", lambda *a: updated)
+    with live_source_cache(tmp_path):
+        assert not rz.seed_live_redzone(tmp_path, 2026, played, None)
+        assert not rz.seed_live_redzone(tmp_path, 2026, played, prior)
+        assert not rz.seed_live_redzone(tmp_path, 2026, played.iloc[:1].assign(season=2025), prior)
+        assert not rz.seed_live_redzone(tmp_path, 2026, played.iloc[:1], pd.concat([prior, prior]))
+        partial = rz.aggregate_live_redzone(pbp, 2026)
+        assert not rz.seed_live_redzone(tmp_path, 2026, played, partial)
+        assert not list(tmp_path.glob("*.parquet"))
+        result = rz.reconstruct_redzone_from_pbp([2026], cache_dir=tmp_path)
+    assert result.loc[result.week.eq(2), "redzone_carries"].sum() == 1
+    assert rz.redzone_coverage(tmp_path, 2026, played)["observed"] == 2
+
+
+@pytest.mark.unit
 def test_reconstruct_redzone_from_pbp_happy_path(tmp_path, monkeypatch):
     """Aggregation arithmetic must match hand-computed expectations for the
     synthetic frame (rushing + receiving yardline gates, RZ denominator)."""

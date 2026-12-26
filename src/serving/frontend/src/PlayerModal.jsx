@@ -9,7 +9,7 @@ import { modelColors } from "./lib/chartTheme.js";
 import { useChart } from "./hooks/useChart.js";
 import { TeamLogo } from "./components/TeamLabel.jsx";
 
-function TrendChart({ weekly, theme }) {
+function TrendChart({ weekly, theme, seasonLabel }) {
     const canvasRef = useChart((palette) => {
         const COLORS = modelColors();
         const weeks = weekly.map((w) => `Wk ${w.week}`);
@@ -30,14 +30,14 @@ function TrendChart({ weekly, theme }) {
                 // The modal chart lives in a fixed-height container (.modal .chart-box);
                 // let the canvas fill it instead of Chart.js's default 2:1 aspect ratio.
                 maintainAspectRatio: false,
-                plugins: { title: { display: true, text: "Weekly Fantasy Points: Actual vs Predicted", color: palette.heading } },
+                plugins: { title: { display: true, text: `${seasonLabel} game log and backtest projections`, color: palette.heading } },
                 scales: {
                     y: { beginAtZero: true, grid: { color: palette.grid }, title: { display: true, text: "Fantasy Points", color: palette.text } },
                     x: { grid: { color: palette.grid } },
                 },
             },
         };
-    }, [weekly, theme]);
+    }, [weekly, theme, seasonLabel]);
     return <canvas ref={canvasRef} id="player-chart" />;
 }
 
@@ -60,13 +60,19 @@ export function PlayerModal({ playerId, fallback, scoring, theme, onClose }) {
 
     // Render states: loaded, 404-with-fallback (identity card), failed.
     const useFallback = error?.status === 404 && fallback;
-    const identity = data || (useFallback
+    const identity = data ? {
+        name: fallback?.name || data.name,
+        position: fallback?.position || data.position,
+        team: fallback?.team || data.team,
+        headshot: fallback?.headshot || data.headshot,
+    } : (useFallback
         ? { name: fallback.name || "—", position: fallback.position, team: fallback.team, headshot: fallback.headshot }
         : error
             ? { name: "Error loading player", position: "", team: "", headshot: null }
             : null);
 
     const posTeam = identity ? [identity.position, identity.team].filter(Boolean).join(" - ") : "";
+    const seasonLabel = data?.season ? String(data.season) : "Historical";
     const note = useFallback ? "No prior-season game log to chart yet." : "";
 
     return (
@@ -86,16 +92,16 @@ export function PlayerModal({ playerId, fallback, scoring, theme, onClose }) {
                 </div>
                 <div className="modal-stats">
                     <div className="modal-stat">
-                        <span className="modal-stat-label">Season Avg</span>
+                        <span className="modal-stat-label">{seasonLabel} Avg</span>
                         <span className="modal-stat-value" id="modal-avg">{data ? fmt(data.season_avg) : "--"}</span>
                     </div>
                     <div className="modal-stat">
-                        <span className="modal-stat-label">Season Total</span>
+                        <span className="modal-stat-label">{seasonLabel} Total</span>
                         <span className="modal-stat-value" id="modal-total">{data ? fmt(data.season_total) : "--"}</span>
                     </div>
                 </div>
                 <div className="chart-box">
-                    {data && data.weekly && data.weekly.length > 0 && <TrendChart weekly={data.weekly} theme={theme} />}
+                    {data && data.weekly && data.weekly.length > 0 && <TrendChart weekly={data.weekly} theme={theme} seasonLabel={seasonLabel} />}
                     {note
                         ? <p id="modal-note" className="modal-note">{note}</p>
                         : <p id="modal-note" className="modal-note hidden"></p>}

@@ -225,6 +225,25 @@ def test_publication_requires_both_clocks_and_exact_matchup(invalid):
     assert report["ppr"]["summary"]["ALL"]["models"]["nn"]["mae"] is None
 
 
+def test_explicit_publication_schedule_requires_one_matching_game_before_both_kickoffs():
+    event = game()
+    row = pd.Series(event)
+    pub = publication(player("p", 0))
+    pub.data["games"] = [event]
+    assert len(tracker._pregame_rows(row, pub)) == 1
+    for entries in (
+        [],
+        [event, event],
+        [game(home="BUF")],
+        [game(game_id="wrong")],
+        [game(kickoff=None)],
+        [game(kickoff=START - DAY)],
+        [game(away_team="NYJ")],
+    ):
+        pub.data["games"] = entries
+        assert not tracker._pregame_rows(row, pub)
+
+
 def test_common_rows_real_zero_pending_and_weighted_season_totals():
     schedule = pd.DataFrame(
         [

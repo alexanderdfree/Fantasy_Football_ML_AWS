@@ -132,6 +132,13 @@ jobs:
           PY
           python -m src.prediction.upcoming
 
+      - name: Verify the published forecast reached the public feed
+        if: vars.SERVICE_URL != ''
+        timeout-minutes: 6
+        env:
+          SERVICE_URL: ${{ vars.SERVICE_URL }}
+        run: python -m src.maintenance.check_public --expected data/serving_cache/upcoming_week.json
+
   aws_refresh:
     # After cutover, cron/manual/post-training requests share the AWS publisher.
     if: ${{ vars.AWS_MAINTENANCE_ACTIVE == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}

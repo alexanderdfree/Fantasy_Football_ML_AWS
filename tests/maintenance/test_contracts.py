@@ -268,5 +268,10 @@ def test_watchdog_uses_input_age_even_when_the_http_response_claims_fresh():
     payload["freshness"] = {"status": "fresh"}
     settings = {"bucket": "bucket", "url": "https://example.test"}
     assert control.watchdog(s3, settings, fetcher=lambda _: payload, now=now)["ok"]
+    payload["gameday"] = {"missing_inactive_teams": ["NYJ"]}
+    assert control.watchdog(s3, settings, fetcher=lambda _: payload, now=now)["problems"] == [
+        "Missing due inactive lists for NYJ"
+    ]
+    del payload["gameday"]
     payload["inputs_fetched_at"] = (now - timedelta(hours=5)).isoformat()
     assert not control.watchdog(s3, settings, fetcher=lambda _: payload, now=now)["ok"]

@@ -248,7 +248,7 @@ def test_live_assembler_supplies_roster_population_to_feature_builder(monkeypatc
         .rename(columns={"team": "recent_team"})[["player_id", "position", "recent_team"]]
     )
     slate = pd.DataFrame({"recent_team": ["DAL"], "opponent_team": ["PHI"], "is_home": [0]})
-    monkeypatch.setattr(upcoming_week, "_load_history", lambda *args: history)
+    monkeypatch.setattr(upcoming_week, "_load_history", lambda *args, **kwargs: history)
     monkeypatch.setattr(upcoming_week, "_augment_schedules_cache", lambda *args: None)
     # Exercise the actual assembly and inheritance implementation, keeping unrelated
     # feature engineering outside this small population regression fixture.

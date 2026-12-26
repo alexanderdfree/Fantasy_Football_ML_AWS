@@ -51,6 +51,14 @@ Player details and breakdowns load on demand. [Upcoming projections](src/lib/upc
 and [training runs](src/views/History.jsx) revalidate independently so a failed
 refresh can leave the last successful data visible.
 
+The upcoming board hides games at scheduled kickoff, even if a refresh
+fails. Players with unverified kickoff times stay visible. The board reports
+missing inactive lists in the final 90 minutes. Expand **Expert coverage at
+publication** to check how many rows each provider matched by position and
+scoring format. An unprojected backup has a blank value. Player details keep
+the current team from the live row alongside season-labelled historical
+statistics.
+
 ### NFL rosters
 
 With `FF_ROSTER_MODE=active` and `FF_MODEL_S3_BUCKET` set, the dashboard adds

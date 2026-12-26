@@ -384,6 +384,9 @@ def test_malformed_artifacts_are_rejected(bad):
         lambda p: p.update(sources={"practice": ["bad"]}),
         lambda p: p.update(data_quality={"issues": "bad"}),
         lambda p: p.update(source_status={"weather": {}}),
+        lambda p: p.update(source_status={"multiple_kicker_teams": ["KC", None]}),
+        lambda p: p.update(games=None),
+        lambda p: p.update(games=[{}]),
         lambda p: p["scoring"].update(ppr=[]),
         lambda p: p["scoring"]["ppr"][0].update(name=""),
         lambda p: p["scoring"]["ppr"][0].update(ridge_pred=None),
@@ -397,6 +400,26 @@ def test_invalid_projection_contract_rejected(good, damage):
     damage(good)
     with pytest.raises(ValueError):
         transfer.decode_artifact(encoded(good))
+
+
+def test_game_schedule_is_unambiguous_and_covers_every_projected_team(good):
+    event = {
+        "game_id": "2026_01_LAC_KC",
+        "home_team": "KC",
+        "away_team": "LAC",
+        "kickoff": "2026-09-13T17:00:00Z",
+    }
+    good["games"] = [event]
+    assert transfer.decode_artifact(encoded(good))["games"] == [event]
+    for invalid in (
+        [event, event],
+        [dict(event, kickoff="2026-09-13")],
+        [dict(event, home_team="DAL")],
+        [dict(event, game_id=None)],
+        [event, dict(event, home_team="IND", away_team="CIN")],
+    ):
+        with pytest.raises(ValueError, match="schedule"):
+            transfer.decode_artifact(encoded(dict(good, games=invalid)))
 
 
 def test_optional_models_and_legacy_metadata_are_not_required(good):

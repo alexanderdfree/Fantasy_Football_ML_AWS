@@ -1,8 +1,8 @@
-"""Corroborate inactive live-roster identities with the NFL's current roster.
+"""Corroborate live-roster identities with the NFL's current roster.
 
 The roster table supplies eligibility; profile JSON-LD supplies date of birth.
 Neither a profile's display badge nor a weekly reference alone can establish
-current inactive status. This adapter never creates an active roster member.
+current eligibility. Reinstatement requires affirmative weekly and NFL evidence.
 """
 
 from __future__ import annotations
@@ -24,10 +24,10 @@ from src.data.roster_identity import current_rosters, name_key, player_id
 from src.data.source_result import content_identity
 
 _HEADERS = ["Player", "No", "Pos", "Status", "Height", "Weight", "Experience", "College"]
-# These persistent states are corroborated by current club roster/transaction
-# evidence. A season roster's INA may describe a prior game's inactive list;
-# other status codes need their own verified semantics before being accepted.
+# A season roster's INA may describe a prior game. Temporary exclusions need
+# an additional matching, unambiguous requested-week status.
 _INACTIVE = frozenset({"DEV", "CUT"})
+_WEEKLY_INACTIVE = frozenset({"RES", "INA", "EXE"})
 # Status codes that can corroborate an official NFL.com roster identity for
 # practice-report matching (never used to admit a player to active projections).
 _REPORT_STATUSES = frozenset({"DEV", "CUT", "ACT", "RES", "INA", "EXE", "RET", "SUS"})
@@ -273,6 +273,59 @@ class OfficialRosterVerifier:
             self.errors.append(f"{team} {position} {name}: {exc!r}")
             return None
 
+    def verify_activation(self, player: dict, reference: pd.DataFrame) -> dict | None:
+        """Resolve stale ESPN injured-reserve grouping only with independent ACT evidence."""
+        try:
+            return self._verify(
+                player["recent_team"],
+                player["position"],
+                player["espn_name"],
+                reference,
+                player,
+                allowed_statuses={"ACT"},
+            )
+        except Exception as exc:
+            self.errors.append(f"Roster activation: {exc!r}")
+            return None
+
+    def verify_unlisted_cut(
+        self, player: dict, pid: str, alias: tuple[str, str | None] | None, reference: pd.DataFrame
+    ) -> dict | None:
+        """A primary ID absent from this week's feed can only establish a cut.
+
+        Require ESPN and its ID-bound crosswalk to agree on name and birthday,
+        then verify both against the season roster and official player profile.
+        No synthetic weekly row or inferred activation is created.
+        """
+        try:
+            current = current_rosters(reference, self.season, self.week)
+            name, team, position = player["espn_name"], player["recent_team"], player["position"]
+            incoming = _espn_id(player["espn_id"])
+            birthday = _birthday(player.get("roster_birth_date"))
+            if (
+                current.empty
+                or not incoming
+                or not pid
+                or not name
+                or not alias
+                or not birthday
+                or name_key(alias[0]) != name_key(name)
+                or alias[1] != birthday
+                or current["player_id"].eq(pid).any()
+                or ("espn_id" in current and current["espn_id"].map(_espn_id).eq(incoming).any())
+            ):
+                return None
+            group = current[current["team"].eq(team) & current["position"].eq(position)]
+            for field in ("full_name", "player_name", "player_display_name"):
+                if field in group and group[field].map(name_key).eq(name_key(name)).any():
+                    return None
+            return self._official(
+                team, position, name, pid, birthday, {"CUT"}, "primary_crosswalk_unlisted"
+            )
+        except Exception as exc:
+            self.errors.append(f"Unlisted roster identity: {exc!r}")
+            return None
+
     def _verify(self, team, position, name, reference, espn_player, *, allowed_statuses=_INACTIVE):
         if not isinstance(name, str) or not name.strip():
             return None
@@ -304,6 +357,22 @@ class OfficialRosterVerifier:
         }
         if None in reference_espn or len(reference_espn) > 1:
             return None
+        same_id = current.loc[current["player_id"].eq(pid)]
+        statuses = set(same_id["status"].astype(str)) if "status" in same_id else set()
+        activation = allowed_statuses == {"ACT"}
+        if activation or (allowed_statuses == _INACTIVE and statuses & _WEEKLY_INACTIVE):
+            if not (
+                same_id["team"].map(_team_code).eq(team).all()
+                and same_id["position"].eq(position).all()
+                and set(same_id["birth_date"].map(_birthday)) == {birthday}
+                and len(statuses) == 1
+            ):
+                return None
+            if activation:
+                if statuses != {"ACT"} or espn_player is None or not reference_espn:
+                    return None
+            else:
+                allowed_statuses = statuses
         if espn_player is not None:
             incoming = _espn_id(espn_player.get("espn_id"))
             espn_birthday = _birthday(espn_player.get("roster_birth_date"))
@@ -316,7 +385,9 @@ class OfficialRosterVerifier:
                 or (reference_espn and reference_espn != {incoming})
             ):
                 return None
-            if espn_birthday != birthday:
+            if (activation or "EXE" in allowed_statuses) and espn_birthday != birthday:
+                return None
+            if activation or espn_birthday != birthday:
                 # Only tolerate a typo if this week's entire reference binds
                 # each identifier uniquely to the other, even across teams.
                 if reference_espn != {incoming}:
@@ -326,6 +397,11 @@ class OfficialRosterVerifier:
                     return None
                 if set(weekly_ids.loc[current["player_id"].eq(pid)].dropna()) != {incoming}:
                     return None
+        return self._official(
+            team, position, name, pid, birthday, allowed_statuses, "weekly_roster"
+        )
+
+    def _official(self, team, position, name, pid, birthday, allowed_statuses, identity_source):
         team_name = self._team_name(team)
         if not isinstance(team_name, str) or not team_name:
             return None
@@ -398,6 +474,7 @@ class OfficialRosterVerifier:
             "position": position,
             "name": row["name"],
             "status": row["status"],
+            "identity_source": identity_source,
             "provider": "NFL.com official team roster and player profile",
             "roster_url": roster_url,
             "profile_url": profile_url,
@@ -408,7 +485,9 @@ class OfficialRosterVerifier:
             "profile_sha256": profile_page.sha256,
             "value_kind": (
                 "official_roster_inactive_identity"
-                if row["status"] in _INACTIVE
+                if row["status"] in _INACTIVE or allowed_statuses <= _WEEKLY_INACTIVE
+                else "official_roster_activation"
+                if allowed_statuses == {"ACT"}
                 else "official_roster_report_identity"
             ),
         }

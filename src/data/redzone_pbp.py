@@ -19,12 +19,15 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from pathlib import Path
 
 import pandas as pd
 
 from src.config import CACHE_DIR
+from src.contracts.upcoming_status import coverage
 from src.data import nfl_source
 from src.data.cache_io import atomic_write_parquet, cache_signature, cached_parquet_has_columns
+from src.data.live_build import require_mutable_live_cache
 from src.data.release import assert_source_fetch_allowed
 
 # Feature columns the current implementation produces (excluding the four
@@ -163,9 +166,89 @@ def _aggregate_one_season(pbp: pd.DataFrame) -> pd.DataFrame:
     merged["redzone_target_share"] = (merged["redzone_targets"] / denom.where(denom > 0)).fillna(
         0.0
     )
-    merged.drop(columns=["team_rz_pass_attempts"], inplace=True)
+    return merged.drop(columns=["team_rz_pass_attempts"])
 
-    return merged
+
+def _cache_path(cache_dir: str, seasons: list[int]) -> str:
+    return os.path.join(cache_dir, f"redzone_pbp_v2_{cache_signature(seasons)}.parquet")
+
+
+def aggregate_live_redzone(pbp: pd.DataFrame, season: int) -> pd.DataFrame | None:
+    """Reuse the pregame K/DST pull without requiring optional fields for K/DST."""
+    if not set(nfl_source.PBP_REDZONE_COLS).issubset(pbp):
+        return None
+    current = pbp.loc[pbp["season"].eq(season), list(nfl_source.PBP_REDZONE_COLS)]
+    if current.empty:
+        return None
+    try:
+        return _aggregate_one_season(current)
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        print(f"[upcoming_week] cannot reuse K/DST red-zone data: {exc!r}")
+        return None
+
+
+def _team_weeks(rows: pd.DataFrame, season: int) -> set:
+    return set(
+        rows.loc[rows["season"].eq(season), ["week", "recent_team"]].itertuples(
+            index=False, name=None
+        )
+    )
+
+
+def seed_live_redzone(
+    cache_dir: str, season: int, played: pd.DataFrame, redzone: pd.DataFrame | None
+) -> bool:
+    """Seed only the disposable history cache, leaving gaps for the normal loader.
+
+    Every completed team-week must have an observed rusher or target. A
+    possession recorded only on a kick suffices for K/DST but not for this.
+    """
+    if played.empty or redzone is None or not _REQUIRED_RZ_PBP_COLUMNS.issubset(redzone):
+        return False
+    rows = redzone.loc[:, sorted(_REQUIRED_RZ_PBP_COLUMNS)]
+    expected = {
+        (game.week, team)
+        for game in played.itertuples()
+        for team in (game.home_team, game.away_team)
+    }
+    if (
+        ("season" in played and not played["season"].eq(season).all())
+        or rows.isna().any().any()
+        or not rows["season"].eq(season).all()
+        or rows.duplicated(["player_id", "week", "recent_team"]).any()
+        or _team_weeks(rows, season) != expected
+    ):
+        return False
+    path = _cache_path(cache_dir, [season])
+    if Path(path).exists() or Path(cache_dir).resolve() == Path(CACHE_DIR).resolve():
+        return False
+    require_mutable_live_cache(cache_dir)
+    assert_source_fetch_allowed(path)
+    atomic_write_parquet(rows, path)
+    return True
+
+
+def redzone_coverage(cache_dir: str, season: int, played: pd.DataFrame) -> dict:
+    """Count games with actual rush/target aggregates for both teams.
+
+    The one-season extractor only persists successful reads. It emits rows
+    for all rushers and targeted receivers even when their red-zone usage
+    was zero. Check those rows before the downstream missing-to-zero fill.
+    """
+    path = _cache_path(cache_dir, [season])
+    if played.empty or not Path(path).is_file():
+        return coverage(0, len(played))
+    try:
+        rows = pd.read_parquet(path, columns=sorted(_REQUIRED_RZ_PBP_COLUMNS)).dropna()
+    except (OSError, KeyError, ValueError) as exc:
+        print(f"[upcoming_week] red-zone coverage unavailable: {exc!r}")
+        return coverage(0, len(played))
+    teams = _team_weeks(rows, season)
+    observed = sum(
+        (game.week, game.home_team) in teams and (game.week, game.away_team) in teams
+        for game in played.itertuples()
+    )
+    return coverage(observed, len(played))
 
 
 def reconstruct_redzone_from_pbp(
@@ -194,7 +277,7 @@ def reconstruct_redzone_from_pbp(
         cache_dir = CACHE_DIR
     # v2 invalidates schema-compatible caches built before the no-play,
     # kneel-down and two-point-attempt exclusions.
-    cache_path = f"{cache_dir}/redzone_pbp_v2_{cache_signature(seasons)}.parquet"
+    cache_path = _cache_path(cache_dir, seasons)
     if os.path.exists(cache_path) and cached_parquet_has_columns(
         cache_path, _REQUIRED_RZ_PBP_COLUMNS
     ):

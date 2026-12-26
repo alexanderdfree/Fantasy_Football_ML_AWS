@@ -144,6 +144,74 @@ def test_verified_persistent_official_statuses_establish_exclusion(sources, stat
     assert verify(sources)["status"] == status
 
 
+@pytest.mark.parametrize("status", ["RES", "INA"])
+def test_temporary_exclusion_requires_same_week_confirmation_and_verified_id(sources, status):
+    sources.pages[ROSTER_URL] = roster_html(status=status)
+    sources.reference["status"] = status
+    assert verify(sources, espn=True)["status"] == status
+    sources.espn["roster_birth_date"] = "2001-03-19"
+    assert verify(sources, espn=True) is None
+    sources.reference["espn_id"] = "4431580"
+    assert verify(sources, espn=True)["status"] == status
+    sources.reference = pd.concat([sources.reference, sources.reference.assign(status="ACT")])
+    assert verify(sources, espn=True) is None
+
+
+def test_exempt_exclusion_requires_current_week_match_and_strict_birthday(sources):
+    sources.pages[ROSTER_URL] = roster_html(status="EXE")
+    sources.reference["status"] = "EXE"
+    sources.reference["espn_id"] = "4431580"
+    assert verify(sources, espn=True)["status"] == "EXE"
+    sources.espn["roster_birth_date"] = "2001-03-19"
+    assert verify(sources, espn=True) is None
+
+
+def test_only_strict_concordant_identity_can_establish_activation(sources):
+    verifier = official.OfficialRosterVerifier(2026, 6)
+    sources.pages[ROSTER_URL] = roster_html(status="ACT")
+    sources.reference["status"] = "ACT"
+    assert verifier.verify_activation(sources.espn, sources.reference) is None
+    sources.reference["espn_id"] = "4431580"
+    result = verifier.verify_activation(sources.espn, sources.reference)
+    assert result["status"] == "ACT"
+    assert result["value_kind"] == "official_roster_activation"
+    for mutation in (
+        {"birth_date": "2001-03-19"},
+        {"status": "RES"},
+        {"espn_id": "123"},
+        {"team": "GB"},
+    ):
+        conflict = pd.concat([sources.reference, sources.reference.assign(**mutation)])
+        assert verifier.verify_activation(sources.espn, conflict) is None
+    sources.espn["roster_birth_date"] = "2001-03-19"
+    assert verifier.verify_activation(sources.espn, sources.reference) is None
+
+
+@pytest.mark.parametrize("status", ["ACT", "CUT", "RES"])
+def test_unlisted_cut_requires_crosswalk_and_profile_identity(sources, status):
+    sources.pages[ROSTER_URL] = roster_html(status=status)
+    current = sources.reference.assign(full_name="Teammate", player_id="00-0000001")
+    verifier = official.OfficialRosterVerifier(2026, 6)
+    alias = ("Miller Moss", "2002-03-19")
+
+    def check(ref=current, bound=alias):
+        return verifier.verify_unlisted_cut(sources.espn, "00-0041172", bound, ref)
+
+    result = check()
+    if status == "CUT":
+        assert result["status"] == status
+        assert result["identity_source"] == "primary_crosswalk_unlisted"
+    else:
+        assert result is None
+    assert check(bound=None) is None
+    assert check(bound=("Miller Moss", "2001-03-19")) is None
+    assert check(bound=("Someone Else", "2002-03-19")) is None
+    assert check(current.assign(full_name="Miller Moss")) is None
+    assert check(current.assign(espn_id="4431580")) is None
+    assert check(current.assign(player_id="00-0041172", team="LAC")) is None
+    assert check(current.iloc[:0]) is None
+
+
 @pytest.mark.parametrize(
     "status",
     ["ACT", "INA", "RES", "EXE", "RET", "SUS", "TRC", "TRD", "UNKNOWN", "", "active", "DEV ACT"],

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Horizontally-scrollable position filter (ALL / QB … DST). `disabled` greys
-/// out positions (e.g. K/DST on the Upcoming screen — "coming soon").
+/// out positions with no rows in the current feed.
 struct PositionPills: View {
     @Binding var selection: Position? // nil == ALL
     var includeAll: Bool = true

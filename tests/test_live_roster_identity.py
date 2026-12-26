@@ -85,7 +85,7 @@ def test_repeat_refresh_revalidates_recovered_eligibility(sources, status):
 
 
 @pytest.mark.parametrize("primary_crosswalk", [False, True])
-@pytest.mark.parametrize("status", ["DEV", "CUT"])
+@pytest.mark.parametrize("status", ["DEV", "CUT", "RES", "INA"])
 def test_current_official_inactive_identity_becomes_attributed_exclusion(
     sources, monkeypatch, primary_crosswalk, status
 ):
@@ -174,7 +174,7 @@ def test_official_eligibility_cannot_bypass_a_missing_identity_match(
         ("player_id", "00-0099999"),
     ],
 )
-def test_crosswalk_does_not_fetch_official_pages_without_an_exact_inactive_conflict(
+def test_crosswalk_distinguishes_absent_week_from_conflicting_player(
     sources, monkeypatch, column, value
 ):
     _, reference = sources
@@ -189,7 +189,114 @@ def test_crosswalk_does_not_fetch_official_pages_without_an_exact_inactive_confl
         rosters_df=reference,
         official_roster_verifier=SimpleNamespace(verify_inactive_identity=verify),
     )
-    assert frame.player_id.tolist() == ["00-0040598"]
+    if column in {"team", "position", "player_id"}:
+        assert frame.empty
+        assert frame.attrs["source_metadata"]["unresolved_players"][0]["reason"] == (
+            "missing_weekly_identity" if column == "player_id" else "conflicting_weekly_affiliation"
+        )
+    else:
+        assert frame.player_id.tolist() == ["00-0040598"]
+    verify.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["RES", "INA", "EXE", "SUS", "RET", "UNKNOWN"])
+def test_primary_id_cannot_override_nonactive_weekly_evidence(sources, monkeypatch, status):
+    _, reference = sources
+    reference["status"] = status
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", {"4431346": "00-0040598"})
+    frame = fetch(reference)
+    assert frame.empty
+    assert frame.attrs["source_metadata"]["unresolved_players"][0]["reason"] == (
+        "eligibility_unconfirmed:" + status
+    )
+
+
+@pytest.mark.parametrize("status", ["ACT", "RES", "INA"])
+def test_stale_team_assignment_cannot_win_by_iteration_order(sources, monkeypatch, status):
+    payload, reference = sources
+    reference["status"] = status
+    reference["espn_id"] = "4431346"
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", {"4431346": "00-0040598"})
+    for teams in ({"9": "GB", "8": "DET"}, {"8": "DET", "9": "GB"}):
+        frame = espn_live.fetch_active_rosters(teams, season=2026, week=1, rosters_df=reference)
+        if status == "ACT":
+            assert frame.recent_team.tolist() == ["GB"]
+        else:
+            assert frame.empty
+        assert frame.attrs["source_metadata"]["status"] == "partial"
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_primary_absent_from_current_week_is_not_presumed_active(sources, monkeypatch, confirmed):
+    _, reference = sources
+    reference = reference.assign(full_name="Another Player", player_id="00-0012345")
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", {"4431346": "00-0040598"})
+    monkeypatch.setattr(
+        espn_live, "_espn_to_crosswalk_alias", {"4431346": ("Mark Redman", "2002-01-20")}
+    )
+    cut = {"player_id": "00-0040598", "status": "CUT"}
+    verify = Mock(return_value=cut if confirmed else None)
+    frame = espn_live.fetch_active_rosters(
+        {"9": "GB"},
+        season=2026,
+        week=1,
+        rosters_df=reference,
+        official_roster_verifier=SimpleNamespace(verify_unlisted_cut=verify),
+    )
+    assert frame.empty
+    verify.assert_called_once()
+    meta = frame.attrs["source_metadata"]
+    assert meta["verified_exclusions"] == ([cut] if confirmed else [])
+    assert bool(meta["unresolved_players"]) is not confirmed
+
+
+@pytest.mark.parametrize("primary", [False, True])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_ir_return_requires_official_active_identity(sources, monkeypatch, primary, confirmed):
+    payload, reference = sources
+    payload["athletes"][0]["position"] = "injuredReserveOrOut"
+    reference["espn_id"] = "4431346"
+    if primary:
+        monkeypatch.setattr(espn_live, "_espn_to_gsis", {"4431346": "00-0040598"})
+    evidence = {"player_id": "00-0040598", "status": "ACT"}
+    verify = Mock(return_value=evidence if confirmed else None)
+    result = espn_live.fetch_active_rosters(
+        {"9": "GB"},
+        season=2026,
+        week=1,
+        rosters_df=reference,
+        official_roster_verifier=SimpleNamespace(verify_activation=verify),
+    )
+    verify.assert_called_once()
+    meta = result.attrs["source_metadata"]
+    if confirmed:
+        assert result.player_id.tolist() == ["00-0040598"]
+        assert meta["verified_activations"] == [evidence]
+        assert result.attrs["recovered_ids"] == ({} if primary else {"4431346": "00-0040598"})
+    else:
+        assert result.empty
+        assert meta["unresolved_players"][0]["reason"] == "activation_unconfirmed"
+
+
+@pytest.mark.parametrize("group", ["injuredReserveOrOut", "practiceSquad", "suspended"])
+def test_ir_return_cannot_bypass_dob_or_reinstate_other_inactive_groups(
+    sources, monkeypatch, group
+):
+    payload, reference = sources
+    payload["athletes"][0]["position"] = group
+    if group == "injuredReserveOrOut":
+        reference["birth_date"] = "2002-01-22"
+    reference["espn_id"] = "4431346"
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", {"4431346": "00-0040598"})
+    verify = Mock(side_effect=AssertionError("Invalid reinstatement"))
+    result = espn_live.fetch_active_rosters(
+        {"9": "GB"},
+        season=2026,
+        week=1,
+        rosters_df=reference,
+        official_roster_verifier=SimpleNamespace(verify_activation=verify),
+    )
+    assert result.empty
     verify.assert_not_called()
 
 
@@ -254,17 +361,30 @@ def test_build_local_recovery_reaches_depth_and_expert_consumers(sources, monkey
     ids = frame.attrs["recovered_ids"]
     monkeypatch.setattr(espn_live, "_get_json", lambda *args, **kwargs: {})
     monkeypatch.setattr(
-        espn_live, "_parse_depthchart", lambda _: [{"espn_id": "4431346", "order": 2}]
+        espn_live,
+        "_parse_depthchart",
+        lambda _: [{"espn_id": "4431346", "position": "TE", "order": 2}],
     )
     monkeypatch.setattr(
         espn_live,
         "_parse_fantasy_projections",
         lambda *args: [
-            {"espn_id": "4431346", "position": "TE", "ppr_total": 2.5, "receptions": 1.0}
+            {
+                "espn_id": "4431346",
+                "position": "TE",
+                "team": "GB",
+                "team_id": "9",
+                "ppr_total": 2.5,
+                "receptions": 1.0,
+            }
         ],
     )
-    assert espn_live.fetch_depth_chart_ranks(2026, {"9": "GB"}, id_map=ids) == {"00-0040598": 2.0}
-    points = espn_live.fetch_fantasy_projections(2026, 1, id_map=ids)
+    assert espn_live.fetch_depth_chart_ranks(2026, {"9": "GB"}, id_map=ids, roster=frame) == {
+        "00-0040598": 2.0
+    }
+    points = espn_live.fetch_fantasy_projections(
+        2026, 1, id_map=ids, roster=frame, team_id_to_code={"9": "GB"}
+    )
     assert points.player_id.tolist() == ["00-0040598"]
     assert points.espn_ppr_total.tolist() == [2.5]
     assert "4431346" not in espn_live.espn_to_gsis_map()
@@ -298,6 +418,16 @@ def test_ambiguous_same_name_and_birthday_remains_unresolved(sources):
     frame = fetch(reference)
     assert frame.empty
     assert frame.attrs["source_metadata"]["unresolved_players"][0]["reason"] == "ambiguous_identity"
+
+
+def test_fallback_identity_requires_unambiguous_team(sources):
+    _, reference = sources
+    frame = fetch(pd.concat([reference, reference.assign(team="LA")]))
+    assert frame.empty
+    assert (
+        frame.attrs["source_metadata"]["unresolved_players"][0]["reason"]
+        == "conflicting_weekly_affiliation"
+    )
 
 
 @pytest.mark.parametrize("birthday", ["2002-01-21", None])
