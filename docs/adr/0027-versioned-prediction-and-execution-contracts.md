@@ -234,7 +234,11 @@ evidence, not asserted as timeless performance guarantees here.
   Reuse the verified response digest for conditional requests. A background
   poll can reuse a recently verified, unchanged file inventory between periodic
   full scans. Keep pointer and revocation checks, and always verify bytes for
-  request reads, installation and worker hydration. [Capacity checks](../../infra/aws/README.md)
+  request reads, installation and worker hydration. A request delayed by
+  concurrent hydration pins the newly published generation under the cache
+  lock. Reuse one default player-list body per application only while its
+  immutable snapshot matches. Recheck revocation on each response.
+  [Capacity checks](../../infra/aws/README.md)
   exercise worker reload and snapshot refresh before an optional task-size change.
 
 - 2026-09-11: Bridge legacy health checks through an explicit readiness query

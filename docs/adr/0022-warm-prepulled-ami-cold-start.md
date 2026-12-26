@@ -69,9 +69,8 @@ limited to application code can reuse cached dependencies.
 - **`imageId` directly in `computeResources`.** Simpler, but on AWS's deprecation
   path for ECS-on-EC2 and gives no home for version pinning; the launch template
   is the supported, future-proof path and matches the prior-art reconcile.
-- **Always-on warm pool (`minvCpus > 0`).** Keeps a host hot to avoid provision +
-  pull entirely, but pays for idle GPU Spot capacity continuously; the AMI gets
-  most of the win at zero idle cost.
+- **Always-on warm pool (`minvCpus > 0`).** A running host can avoid provisioning
+  and pulling an image. It also incurs idle GPU Spot cost between runs.
 - **Bottlerocket GPU AMI.** Changes OS family (driver baking, agent
   customization, debugging surface); higher risk than baking layers onto the
   existing AL2023 ECS-GPU lineage.
@@ -80,7 +79,9 @@ limited to application code can reuse cached dependencies.
 
 - 2026-12-26 · Bind bakes to the GPU digest and split dependency manifests.
   Also require no median increase in first-job execution or pipeline time
-  for either GPU family. Keep live activation gated on a passing full canary.
+  for either GPU family. The [full Spot trial](../../todo/validation/aws-resources-2026-12-26.md#warm-image)
+  reproduced slower execution on both families despite shorter pulls. Keep
+  stock hosts. The measured candidate is ineligible for activation.
 
 - 2026-12-25 · Make the measured controller the sole activation path, require
   runtime and artifact evidence for every position, and verify cleanup job

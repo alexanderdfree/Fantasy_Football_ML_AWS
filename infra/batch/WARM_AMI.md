@@ -91,8 +91,14 @@ investigate, compare each cold/warm pair's `jobs.RB.lifecycle` with
 in the Batch log group to compare the `batch_resources` CPU, memory and disk
 counters on images with that instrumentation. Execution includes process
 startup and upload. The pipeline is a subset. Do not add those timings.
-An incomplete or slower run cannot justify a switch. The default workflow
-does not change volume settings or enable paid snapshot acceleration.
+An incomplete or slower run cannot justify a switch.
+
+The [December full trial](../../todo/validation/aws-resources-2026-12-26.md#warm-image)
+saved about 69 seconds of pull time but added 28–38 seconds to median paired
+turnaround. Keep the stock image. A separate initialization pilot also showed
+why a launch-template field alone cannot establish the effective disk setting.
+The Batch-generated template omitted the requested rate and the attached
+volume used default initialization. The controller leaves volume settings alone.
 
 Remove the retired `FF_BATCH_AMI_ID` override from setup invocations. Use the
 controller for activation and retain the original activation receipt for rollback.

@@ -119,6 +119,10 @@ verify the pins through that workflow before relying on subsequent rollouts.
 
 ## Compare serving task sizes
 
+The [two-zone Fargate Spot trial](../../todo/validation/aws-resources-2026-12-26.md#serving)
+compares warm reads, refreshes and worker replacement separately. Account for
+the first serialization on each worker and generation when sizing a task.
+
 The default remains 2 vCPU and 8 GiB per task. Compare smaller candidates with
 the [offline capacity diagnostic](../../src/analysis/serving_capacity.py)
 before a production change. Use a local Linux Docker engine with cgroup v2

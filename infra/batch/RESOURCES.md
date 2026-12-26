@@ -91,6 +91,9 @@ selection unchanged during comparisons.
 
 ## Evidence to collect
 
+See the [December Spot validation](../../todo/validation/aws-resources-2026-12-26.md)
+for measured resource use, failed controls and the scope of each comparison.
+
 - Join the `batch_resources_start` and `batch_resources` JSON records in
   `/aws/batch/job` by job ID and attempt. Account for each reclaim and OOM.
   An absent end record leaves peaks unknown. CPU-seconds include waited-for
