@@ -45,22 +45,22 @@ DEFAULT_OPP_ATTN_MAX_SEQ_LEN: int = 17
 DEFAULT_SELECTION_METRIC = "fantasy_rmse_ppr"
 
 
+def position_targets(position: str) -> set[str]:
+    from src.shared.aggregate_targets import DST_TARGETS, K_TARGETS, POSITION_TARGET_MAP
+
+    return set({"K": K_TARGETS, "DST": DST_TARGETS, **POSITION_TARGET_MAP}[position])
+
+
 def selection_metric_for(family: str, targets, requested: str | None, *, position=None) -> str:
     """Resolve implicit selectors after target overrides, preserving explicit choices."""
-    from src.shared.aggregate_targets import (
-        DST_TARGETS,
-        K_TARGETS,
-        POSITION_TARGET_MAP,
-        infer_position,
-    )
+    from src.shared.aggregate_targets import infer_position
 
     if position is None:
         complete = infer_position(targets) is not None
     else:
         # WR and TE share a formula. A reduced RB recipe can also contain
         # exactly those four receiving heads without being a complete RB.
-        expected = {"K": K_TARGETS, "DST": DST_TARGETS, **POSITION_TARGET_MAP}[position]
-        complete = set(targets) == set(expected)
+        complete = set(targets) == position_targets(position)
     if requested == DEFAULT_SELECTION_METRIC and not complete:
         raise ValueError(f"{family}_selection_metric requires a complete position target set")
     if requested is not None:

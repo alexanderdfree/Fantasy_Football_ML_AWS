@@ -56,6 +56,7 @@ def run_trajectory(
     selection_metric=None,
     epoch_callback=None,
     plateau=False,
+    require_checkpoint=False,
 ):
     model = ScriptedPredictions(predictions)
     epochs, rows = next(iter(model.predictions.values())).shape
@@ -76,6 +77,7 @@ def run_trajectory(
         patience=patience,
         log_every=1,
         epoch_callback=epoch_callback,
+        require_checkpoint=require_checkpoint,
         # ``None`` exercises the default for the supplied target set.
         **({} if selection_metric is None else {"selection_metric": selection_metric}),
     )
@@ -177,6 +179,12 @@ def test_invalid_dst_head_without_a_finite_epoch_has_no_checkpoint():
     assert selected["score"] is None
     assert selected["validation_metrics"] == {}
     assert selected["validation_curve"] == [None]
+
+
+def test_scored_fit_cannot_return_unselected_weights(monkeypatch):
+    monkeypatch.delenv("FF_NN_FIXED_EPOCHS", raising=False)
+    with pytest.raises(RuntimeError, match="No finite validation checkpoint"):
+        run_trajectory({"yards": [[float("nan")] * 3]}, require_checkpoint=True)
 
 
 def test_perfect_validation_has_zero_rmse():

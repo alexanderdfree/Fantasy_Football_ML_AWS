@@ -364,6 +364,11 @@ def _run_nn_training(
         allow_cuda_graph=attention != "nested",
         selection_metric=selection_metric_for("nn", targets, cfg.get("nn_selection_metric")),
         use_amp=cfg.get("nn_use_amp", False),
+        require_checkpoint=(
+            not cfg.get("fit_without_score")
+            or cfg.get("_artifact_branch") == "nn"
+            or cfg.get("train_refit_policy", {}).get("role") == "forward"
+        ),
         **({"refit": True} if budget is not None else {}),
     )
     if budget is not None:

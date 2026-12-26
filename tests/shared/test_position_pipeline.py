@@ -12,6 +12,7 @@ from src.shared.position_pipeline import (
     validate_pipeline_config,
 )
 from src.shared.registry import ALL_POSITIONS, get_config, inference_nn_kwargs, position_config
+from src.training.contracts import resolve_recipe
 
 pytestmark = pytest.mark.unit
 
@@ -90,6 +91,7 @@ def test_minimal_recipe_and_optional_attention_scheduler():
         huber_deltas={"passing_yards": 1.0},
     )
     defaults = build_pipeline_config("QB", pc)
+    assert resolve_recipe("QB", defaults)["targets"] == ["passing_yards"]
     assert defaults.keys() >= REQUIRED_PIPELINE_CFG_KEYS
     assert defaults["ridge_selection_metric"] == "raw_rmse"
     assert defaults["nn_selection_metric"] == "weighted_rmse"
@@ -116,6 +118,10 @@ def test_reduced_targets_resolve_after_overrides_and_reject_explicit_ppr(positio
         build_pipeline_config(position, replace(pc, targets=targets)),
         build_pipeline_config(position, pc, targets=targets),
     ):
+        recipe = resolve_recipe(position, reduced, require_runtime=False)
+        assert list(recipe["targets"]) == targets
+        for key in ("nn_non_negative_targets", "head_losses", "gated_targets", "loss_weights"):
+            assert set(recipe.get(key) or ()) <= set(targets)
         assert reduced["ridge_selection_metric"] == "raw_rmse"
         assert reduced["nn_selection_metric"] == "weighted_rmse"
         assert reduced["lgbm_selection_metric"] == "raw_rmse"
@@ -126,6 +132,11 @@ def test_reduced_targets_resolve_after_overrides_and_reject_explicit_ppr(positio
         key = f"{family}_selection_metric"
         with pytest.raises(PipelineConfigError, match=key):
             build_pipeline_config(position, pc, targets=targets, **{key: "fantasy_rmse_ppr"})
+    invalid = build_pipeline_config(
+        position, pc, targets=targets, nn_non_negative_targets={pc.targets[-1]}
+    )
+    with pytest.raises(PipelineConfigError, match="unknown targets"):
+        resolve_recipe(position, invalid, require_runtime=False)
     assert (
         build_pipeline_config(position, pc, targets=targets, ridge_selection_metric="raw_mae")[
             "ridge_selection_metric"

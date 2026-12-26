@@ -864,6 +864,7 @@ class MultiHeadTrainer:
         selection_metric=None,
         allow_cuda_graph=True,
         refit=False,
+        require_checkpoint=False,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -890,6 +891,7 @@ class MultiHeadTrainer:
         if selection_metric not in SELECTION_HISTORY_KEYS:
             raise ValueError(f"Unknown NN selection metric: {selection_metric}")
         self.selection_metric = selection_metric
+        self.require_checkpoint = require_checkpoint
         if selection_metric == "fantasy_rmse_ppr" and self.selection_position is None:
             raise ValueError(
                 "Fantasy-point selection requires a complete known position target set"
@@ -1627,6 +1629,13 @@ class MultiHeadTrainer:
             }
             return history
         selected_epoch = len(history["val_selection_metric"]) if _fixed_epochs else self.best_epoch
+        # Low-level diagnostics and unscored tuning need the missing score
+        # to describe or prune a bad trial. Never score or save its weights.
+        if self.require_checkpoint and (
+            not selected_epoch
+            or not np.isfinite(history["val_selection_metric"][selected_epoch - 1])
+        ):
+            raise RuntimeError("No finite validation checkpoint selected for scoring or export")
         history["checkpoint_selection"] = {
             "metric": self.selection_metric,
             "scoring_format": "ppr" if self.selection_metric == "fantasy_rmse_ppr" else None,

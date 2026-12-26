@@ -15,7 +15,7 @@ import pytest
 from src.analysis import significance as sig
 from src.benchmarking import benchmark
 from src.shared.comparison_scoring import ACTUAL_BASIS, scoring_components
-from src.shared.comparison_truth import attach_comparison_actuals
+from src.shared.comparison_truth import SOURCE_AVAILABLE, SOURCE_BASIS, attach_comparison_actuals
 
 pytestmark = pytest.mark.unit
 
@@ -105,7 +105,7 @@ def test_missing_reporting_evidence_never_uses_full_fantasy_points(monkeypatch, 
     elif unavailable == "head":
         del frame["pred_ridge_def_sacks"]
     elif unavailable == "mask":
-        frame["actual_projected_source_available"] = False
+        frame[SOURCE_AVAILABLE] = False
     else:
         frame["actual_projected_total"] = np.nan
 
@@ -114,6 +114,29 @@ def test_missing_reporting_evidence_never_uses_full_fantasy_points(monkeypatch, 
     assert benchmark._significance_block("DST", raw) is None
     with pytest.raises(ValueError, match="certified reporting actuals"):
         sig.run_for_position("DST")
+
+
+@pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
+@pytest.mark.parametrize("missing", [SOURCE_AVAILABLE, SOURCE_BASIS, "position"])
+def test_reporting_metadata_alone_cannot_certify_prefill_observations(position, missing):
+    frame = _report_frame(position).drop(columns=missing)
+    # A finite zero-filled training target can still have reporting metadata.
+    frame["actual_projected_total"] = frame["actual_projected_total"].fillna(0)
+    assert sig.bootstrap_pipeline_result(position, {"test_df": frame}) is None
+
+
+@pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
+def test_prefill_evidence_must_match_each_rows_position_and_scoring_basis(position):
+    frame = _report_frame(position)
+    other = "TE" if position == "WR" else "WR"
+    frame.loc[0, SOURCE_BASIS] = f"{other}:{ACTUAL_BASIS}"
+    frame.loc[1, SOURCE_BASIS] = f"{position}:old_scoring"
+    assert sig.bootstrap_pipeline_result(position, {"test_df": frame}) is None
+
+    frame[SOURCE_BASIS] = f"{position}:{ACTUAL_BASIS}"
+    frame.loc[0, "position"] = other
+    result = sig.bootstrap_pipeline_result(position, {"test_df": frame}, n_boot=10)
+    assert result["n_rows"] == 1
 
 
 def _synth_test_df(

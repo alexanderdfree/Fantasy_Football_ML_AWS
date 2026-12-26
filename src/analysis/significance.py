@@ -560,13 +560,21 @@ def bootstrap_pipeline_result(
     """
     from src.shared.comparison_scoring import ACTUAL_BASIS, scoring_components
     from src.shared.comparison_truth import ACTUAL_BASIS as REPORT_BASIS
-    from src.shared.comparison_truth import ACTUAL_METADATA, SOURCE_AVAILABLE
+    from src.shared.comparison_truth import (
+        ACTUAL_METADATA,
+        SOURCE_AVAILABLE,
+        SOURCE_BASIS,
+        _source_basis,
+    )
     from src.shared.evaluation_cohorts import regular_season_rows
     from src.shared.pipeline import _reporting_scored
 
     frame = result.get("test_df")
     truth = "actual_projected_total"
-    if frame is None or truth not in frame:
+    # The configured-target fallback also writes ACTUAL_METADATA, even when
+    # its target arrays already contain fills. Require the raw source evidence.
+    required = {truth, "position", SOURCE_AVAILABLE, SOURCE_BASIS}
+    if frame is None or not required.issubset(frame.columns):
         return None
     metadata = frame.attrs.get(ACTUAL_METADATA) or {}
     if (
@@ -583,9 +591,12 @@ def bootstrap_pipeline_result(
     if reference not in pred_columns:
         return None
     values = scored[[truth, *pred_columns.values()]].to_numpy(dtype=float, na_value=np.nan)
-    paired = np.isfinite(values).all(axis=1)
-    if SOURCE_AVAILABLE in scored:
-        paired &= scored[SOURCE_AVAILABLE].eq(True).fillna(False).to_numpy(dtype=bool)
+    certified = (
+        scored["position"].eq(position)
+        & scored[SOURCE_BASIS].eq(_source_basis(position))
+        & scored[SOURCE_AVAILABLE].eq(True)
+    )
+    paired = np.isfinite(values).all(axis=1) & certified.fillna(False).to_numpy(dtype=bool)
     scored = scored.loc[paired]
     if scored.empty:
         return None
