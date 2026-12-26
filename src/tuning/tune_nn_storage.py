@@ -48,6 +48,20 @@ SCOPE_ROOTS: dict[str, str] = {
 }
 
 
+# The corrected hurdle mean changes validation PPR RMSE for reception heads.
+# Keep the v3 and v4 studies addressable and preserve the identities of positions
+# without that head. Batch launch and collection must stay torch-free.
+_RECEPTION_ROOTS = {
+    "full": "scheduler_v5_fp_rmse_ppr_v1",
+    "history": "history_v5_fp_rmse_ppr_v1",
+}
+
+
+def study_root(pos: str, scope: str = "full") -> str:
+    roots = _RECEPTION_ROOTS if pos.upper() in ("RB", "WR", "TE") else SCOPE_ROOTS
+    return roots[scope]
+
+
 def resolve_search_space_version(
     parallel_backend: str = "thread",
     *,
@@ -57,9 +71,8 @@ def resolve_search_space_version(
 ) -> str:
     """Storage namespace for the execution profile.
 
-    ``root`` selects the sampled search space and objective (``scheduler_v4_fp_rmse_ppr_v1``
-    for full scope, ``history_v4_fp_rmse_ppr_v1`` for ``--scope history``); the mps/graph/full
-    suffixes below are applied to it. CUDA-graph/MPS tuning follows a different
+    ``root`` selects the position-specific model recipe, search space and objective.
+    The mps/graph/full suffixes below are applied to it. CUDA-graph/MPS tuning follows a different
     training trajectory from the eager local default. Keep those studies separate so
     Batch graph-enabled results never resume from an older eager study DB.
 
@@ -120,7 +133,7 @@ def resolve_batch_storage_versions(
             backend,
             cuda_graph=cuda_graph and not stacked,
             full_graph=cuda_graph_full and not stacked,
-            root=SCOPE_ROOTS[scope],
+            root=study_root(pos, scope),
         )
         profile = version + (f"_ens{pos_width}x{stacked_epochs}" if stacked else "")
         if release:
@@ -134,7 +147,7 @@ def nn_protocol(origin, release, seed, width):
     return study_protocol(origin, release, folds=1, seeds=range(seed, seed + max(1, width)))
 
 
-def verify_search_result(entry, *, origin, release=None, version=None):
+def verify_search_result(entry, *, position, origin, release=None, version=None):
     """Check the persisted protocol against the request and its storage identity."""
     from src.orchestration.datasets import require_id
 
@@ -153,18 +166,31 @@ def verify_search_result(entry, *, origin, release=None, version=None):
     profile = stored.rpartition("_dev")[0]
     if not profile or stored != study_version(profile, protocol) or (version and version != stored):
         raise ValueError("Unexpected development storage version")
+    # Run-ID and local collection have no requested profile to compare against.
+    # An explicit version may still select a historical development study.
+    if version is None and not any(
+        profile == root or profile.startswith(f"{root}_")
+        for root in (study_root(position, scope) for scope in SCOPE_ROOTS)
+    ):
+        raise ValueError(f"Unexpected development study root for {position}")
     if entry.get("objective_metric") != OBJECTIVE_METRIC or entry.get("scoring_format") != "ppr":
         raise ValueError("Unexpected tuning objective or scoring format")
     return dataset
 
 
-def study_name(pos: str, version: str = SEARCH_SPACE_VERSION) -> str:
+def study_name(pos: str, version: str | None = None) -> str:
+    if version is None:
+        version = study_root(pos)
     return f"nn_{version}_{pos.lower()}"
 
 
-def study_db_path(pos: str, version: str = SEARCH_SPACE_VERSION) -> str:
+def study_db_path(pos: str, version: str | None = None) -> str:
+    if version is None:
+        version = study_root(pos)
     return f"tune_nn_{version}_{pos.lower()}.db"
 
 
-def s3_key_prefix(pos: str, version: str = SEARCH_SPACE_VERSION) -> str:
+def s3_key_prefix(pos: str, version: str | None = None) -> str:
+    if version is None:
+        version = study_root(pos)
     return f"{s3_prefix(version)}/{pos.lower()}"

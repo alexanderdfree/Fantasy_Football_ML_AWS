@@ -184,6 +184,8 @@ class PositionConfig:
     huber_deltas: dict[str, float] = field(default_factory=dict)
     poisson_targets: list[str] = field(default_factory=list)
     gated_targets: list[str] = field(default_factory=list)
+    # Persisted in each newly trained gated head; legacy checkpoints remain legacy.
+    nn_correct_ztnb_mean: bool = True
 
     # === LR scheduler (cosine_warm_restarts | onecycle) ===
     scheduler_type: str = "cosine_warm_restarts"
@@ -330,6 +332,13 @@ def nn_kwargs(cfg):
     )
 
 
+def effective_head_losses(cfg) -> dict[str, str]:
+    """Mirror MultiTargetLoss precedence without changing the source recipe."""
+    losses = dict(cfg.get("head_losses") or {})
+    losses.update(dict.fromkeys(cfg.get("poisson_targets") or (), "poisson_nll"))
+    return losses
+
+
 def attention_kwargs(cfg, *, nested):
     """Map a training recipe or position defaults to the same model arguments.
 
@@ -368,6 +377,8 @@ def attention_kwargs(cfg, *, nested):
             gated=cfg.get("attn_gated", False),
             gate_hidden=cfg.get("attn_gate_hidden", 16),
             gated_targets=cfg.get("gated_targets"),
+            head_losses=effective_head_losses(cfg),
+            correct_ztnb_mean=cfg.get("nn_correct_ztnb_mean", True),
             no_history_embedding=cfg.get("attn_no_history_embedding", False),
         )
     return kwargs

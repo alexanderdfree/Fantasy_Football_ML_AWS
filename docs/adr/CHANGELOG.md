@@ -1,5 +1,7 @@
 # ADR Changelog
 
+- 2026-12-26 · Isolate RB, WR and TE tuning studies after correcting reception expectations. · (PR #1608) · → ADR-0015
+
 - 2026-12-26 · Pin league-wide roster releases for forecasts, grading and the player directory. · (PR pending) · → ADR-0031
 
 - 2026-12-26 · Share seasonal play-by-play downloads within one data refresh. · (PR #1687) · → ADR-0026
@@ -52,6 +54,10 @@
 - 2026-09-25 · Comparison verdicts grade the served model (ADR-0003 head selection) against the best expert with the best-of-four gap as context; season-leader and expert-reference cohorts carry no verdict; the backtest information set is disclosed on the tab and Timeline · (PR #1641) · → ADR-0024
 
 - 2026-09-25 · Fairness re-audit — all-zero provider rows count as missing; NFL.com offense, a stale RotoWire copy, is no longer graded; forecast-free depth-chart and prior-season headline cohorts; a secondary RotoWire reference (ESPN for K, v4); paired bootstrap intervals with a both-metrics winner rule; Timeline graded on RotoWire+ESPN with edge intervals; 2025 labelled a development-season backtest; cache schema 12 · (PR #1595) · → ADR-0024
+
+- 2026-09-24 · Deliver the corrected ZTNB expectation after technical checks despite disclosed historical forecast regressions; preserve legacy checkpoint interpretation · (PR #1608) · → ADR-0005
+
+- 2026-09-18 · Correct the gated hurdle head's reception expectation to the zero-truncated NB mean with checkpointed legacy semantics (isolated from #1575; historical proposal) · (PR #1608) · → ADR-0005
 
 - 2026-09-23 · Enforce DST synthetic-export cache compatibility before loading and preserve observed zero opponent counts · (PR #1599) · → ADR-0029
 

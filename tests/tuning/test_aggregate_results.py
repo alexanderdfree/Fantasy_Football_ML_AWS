@@ -342,3 +342,24 @@ def test_workflow_retries_preserve_only_same_dispatch_successes(tmp_path, monkey
         result.unlink()
         aggregate_results.main()
         assert set(json.loads(result.read_text())) == {"QB", "K"}
+
+
+@pytest.mark.parametrize("scope", ["full", "history"])
+def test_collection_rejects_wrong_reception_law_unless_explicit(monkeypatch, tmp_path, scope):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FF_TUNE_RUN_ID", raising=False)
+    monkeypatch.delenv("TUNE_NN_STORAGE_VERSION", raising=False)
+    monkeypatch.setenv("FF_DATA_RELEASE", "a" * 64)
+    result = _development_result("WR")
+    # Same data, seeds, origin and execution mode, but a v4 reception recipe.
+    legacy = resolve_batch_storage_versions(["QB"], scope=scope, release="a" * 64)["QB"]
+    result["WR"]["storage_version"] = legacy
+    (tmp_path / "tune_nn_wr_results.json").write_text(json.dumps(result))
+    args = ["aggregate_results", "--no-s3", "--positions", "WR", "--origin", "2023"]
+    monkeypatch.setattr("sys.argv", args)
+    with pytest.raises(ValueError, match="study root for WR"):
+        aggregate_results.main()
+    assert not (tmp_path / "tune_nn_results.json").exists()
+    monkeypatch.setattr("sys.argv", [*args, "--search-space-version", legacy])
+    aggregate_results.main()
+    assert json.loads((tmp_path / "tune_nn_results.json").read_text()) == result

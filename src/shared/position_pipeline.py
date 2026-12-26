@@ -116,6 +116,7 @@ _COMMON_FIELDS = (
     "nn_selection_metric",
     "nn_use_amp",
     "nn_bounded_flag_range",
+    "nn_correct_ztnb_mean",
     "train_attention_nn",
     "attn_d_model",
     "attn_n_heads",
@@ -218,7 +219,7 @@ def build_pipeline_config(
         cfg.update(attn_gate_hidden=pc.attn_gate_hidden, attn_gate_weight=pc.attn_gate_weight)
     if pos != Position.QB:
         cfg["lgbm_max_depth"] = pc.lgbm_max_depth
-    if pos == Position.DST:
+    if pos == Position.DST or pc.poisson_targets:
         cfg["poisson_targets"] = pc.poisson_targets
     if pos == Position.RB:
         cfg["two_stage_targets"] = pc.two_stage_targets if pc.td_model_type == "two_stage" else {}

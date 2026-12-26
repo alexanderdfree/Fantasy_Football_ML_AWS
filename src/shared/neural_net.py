@@ -1,5 +1,6 @@
 """Generic multi-head neural network for fantasy point decomposition."""
 
+import math
 import os
 
 import numpy as np
@@ -8,6 +9,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.prediction.bundle import record_constructor
+from src.shared.count_math import (
+    _count_loss_inputs,
+    _log1p_div_minus_one,
+    _log_exprel,
+    _nb2_zero_mass_terms,
+)
 from src.shared.position_config import attention_kwargs, nn_kwargs
 
 
@@ -232,20 +239,74 @@ def _build_backbone(
     return nn.Sequential(*blocks)
 
 
+def ztnb2_conditional_mean(mu: torch.Tensor, log_alpha: torch.Tensor) -> torch.Tensor:
+    """E[Y | Y > 0] for NB-2 with untruncated mean mu and dispersion alpha.
+
+    Share the likelihood's effective parameters and stable zero-mass terms.
+    Evaluate the mean in log space: materializing alpha or dividing by a tiny
+    positive mass can overflow even when the mean and gradients are finite.
+    Probability arithmetic uses at least FP32, preserving FP64 callers.
+    """
+    return _ztnb2_log_conditional_mean(mu, log_alpha).exp()
+
+
+def _ztnb2_log_conditional_mean(mu: torch.Tensor, log_alpha: torch.Tensor) -> torch.Tensor:
+    """Log conditional mean, also usable before multiplying a small hurdle gate."""
+    mu, log_alpha = _count_loss_inputs(mu, log_alpha)
+    mu, log_alpha, r, z = _nb2_zero_mass_terms(mu, log_alpha)
+    log_product = mu.log() + log_alpha
+    small_product = log_product < math.log(0.001)
+    product = torch.exp(
+        torch.where(small_product, log_product, torch.full_like(log_product, math.log(0.001)))
+    )
+    # mu/z = alpha*mu/log1p(alpha*mu). Near zero, the series preserves
+    # the dispersion gradient instead of subtracting equal log derivatives.
+    log_mu_over_z = torch.where(
+        small_product,
+        -torch.log1p(_log1p_div_minus_one(product)),
+        log_product - r.log(),
+    )
+    # For P(0) <= 1/2, differentiating two log(z) terms would cancel
+    # almost the entire dispersion gradient. Differentiate log(1-P(0))
+    # directly there. Bound the unused branch away from log(0) as well.
+    direct = z >= math.log(2)
+    safe_z = torch.where(direct, z, torch.ones_like(z))
+    log_survival = torch.log1p(-torch.exp(-safe_z))
+    return torch.where(direct, mu.log() - log_survival, log_mu_over_z - _log_exprel(-z))
+
+
+def history_predictions_numpy(preds: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
+    """Convert one eager or stacked history prediction to CPU reporting arrays."""
+    result = {k: v.cpu().numpy() for k, v in preds.items()}
+    suffix = "_value_conditional_mean"
+    for key, values in result.items():
+        if key.endswith(suffix) and not np.isfinite(values).all():
+            # A tiny gate can keep the forecast finite even when the
+            # positive mean overflows FP32. Only retry this diagnostic
+            # on the CPU, where FP64 is available even for MPS callers.
+            name = key.removesuffix(suffix)
+            result[key] = ztnb2_conditional_mean(
+                torch.from_numpy(result[f"{name}_value_mu"]).double(),
+                torch.from_numpy(result[f"{name}_value_log_alpha"]).double(),
+            ).numpy()
+    return result
+
+
 class GatedHead(nn.Module):
     """Two-stage hurdle head for zero-inflated count prediction.
 
     Stage 1 (gate): P(Y > 0) via sigmoid over ``gate_logit``.
-    Stage 2 (value): the rate ``mu = E[Y | Y > 0]`` via Softplus on one trunk
+    Stage 2 (value): a positive NB-2 rate ``mu`` via Softplus on one trunk
     output, plus a per-sample ``log_alpha`` on the other. ``log_alpha`` is the
     NegBin-2 dispersion (``var = mu + exp(log_alpha) * mu^2``); it's unused by
     Poisson-hurdle losses but exposed on every GatedHead so the loss layer can
     choose its family without widening the module API.
 
     Forward returns ``(expected, gate_logit, mu, log_alpha)``:
-        expected    = sigmoid(gate_logit) * mu   — E[Y] for reporting/metrics
+        expected    = gate * conditional NB mean when correct_ztnb_mean=True;
+                      gate * mu for other loss families / legacy checkpoints
         gate_logit  = pre-sigmoid logit          — BCE target
-        mu          = E[Y | Y > 0], softplus + 1e-6 floor so log(mu) is finite
+        mu          = untruncated NB mean, softplus + 1e-6 floor
         log_alpha   = per-sample NegBin-2 log-dispersion, real-valued
 
     Value and dispersion share a single trunk so the extra capacity for
@@ -253,8 +314,20 @@ class GatedHead(nn.Module):
     is stored in the prediction dict; Poisson-family losses ignore log_alpha.
     """
 
-    def __init__(self, in_dim: int, gate_hidden: int = 16, value_hidden: int = 48):
+    def __init__(
+        self,
+        in_dim: int,
+        gate_hidden: int = 16,
+        value_hidden: int = 48,
+        *,
+        correct_ztnb_mean: bool = False,
+    ):
         super().__init__()
+        self.correct_ztnb_mean = correct_ztnb_mean
+        # A tensor keeps state_dict cloning, weights_only loading, and stacked
+        # training compatible. Forward branches on the load-time Python flag,
+        # never a device .item() that would break CUDA capture / vmap.
+        self.register_buffer("_ztnb_mean_version", torch.tensor(int(correct_ztnb_mean)))
         self.gate = nn.Sequential(
             nn.Linear(in_dim, gate_hidden),
             nn.ReLU(),
@@ -270,6 +343,20 @@ class GatedHead(nn.Module):
         )
         self.value_log_alpha = nn.Linear(value_hidden, 1)
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        key = prefix + "_ztnb_mean_version"
+        version = state_dict[key].item() if key in state_dict else 0
+        if version not in (0, 1):
+            raise RuntimeError(f"Unsupported gated-head expectation version: {version}")
+        self.correct_ztnb_mean = bool(version)
+        if key not in state_dict:
+            state_dict[key] = self._ztnb_mean_version.new_tensor(0)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -277,8 +364,31 @@ class GatedHead(nn.Module):
         trunk = self.value_trunk(x)
         mu = self.value_mu(trunk).squeeze(-1) + 1e-6
         log_alpha = self.value_log_alpha(trunk).squeeze(-1)
-        expected = torch.sigmoid(gate_logit) * mu
+        if self.correct_ztnb_mean:
+            log_mean = _ztnb2_log_conditional_mean(mu, log_alpha)
+            expected = (F.logsigmoid(gate_logit.to(log_mean.dtype)) + log_mean).exp()
+        else:
+            expected = torch.sigmoid(gate_logit) * mu
         return expected, gate_logit, mu, log_alpha
+
+
+def load_warm_start_state(model: nn.Module, state_dict: dict) -> None:
+    """Reuse weights for a new fit while retaining its requested output recipe.
+
+    Inference and early-stop restoration honor checkpoint semantics. A warm
+    start is a new training run, so an old checkpoint must not silently disable
+    the new fit's configured expectation correction.
+    """
+    modes = {
+        name: head.correct_ztnb_mean
+        for name, head in model.named_modules()
+        if isinstance(head, GatedHead)
+    }
+    model.load_state_dict(state_dict)
+    for name, head in model.named_modules():
+        if name in modes:
+            head.correct_ztnb_mean = modes[name]
+            head._ztnb_mean_version.fill_(int(modes[name]))
 
 
 class MultiHeadNet(nn.Module):
@@ -609,6 +719,8 @@ class MultiHeadNetWithHistory(nn.Module):
         opp_game_dim: int | None = None,
         no_history_embedding: bool = False,
         backbone_norm: str | None = None,
+        head_losses: dict[str, str] | None = None,
+        correct_ztnb_mean: bool = True,
     ):
         super().__init__()
         self.target_names = target_names
@@ -763,6 +875,9 @@ class MultiHeadNetWithHistory(nn.Module):
                     in_dim=head_in_dim,
                     gate_hidden=gate_hidden,
                     value_hidden=h,
+                    correct_ztnb_mean=(
+                        correct_ztnb_mean and (head_losses or {}).get(name) == "hurdle_negbin"
+                    ),
                 )
             else:
                 self.heads[name] = nn.Sequential(
@@ -888,6 +1003,10 @@ class MultiHeadNetWithHistory(nn.Module):
                 preds[f"{name}_gate_logit"] = gate_logit
                 preds[f"{name}_value_mu"] = mu
                 preds[f"{name}_value_log_alpha"] = log_alpha
+                if head.correct_ztnb_mean and not self.training:
+                    # Positive-only diagnostics need the conditional mean. Keep
+                    # the NLL rate separate and avoid dividing by a tiny gate.
+                    preds[f"{name}_value_conditional_mean"] = ztnb2_conditional_mean(mu, log_alpha)
             else:
                 val = head(head_input).squeeze(-1)
                 preds[name] = apply_non_negative(val, name, self.non_negative_targets)
@@ -943,7 +1062,7 @@ class MultiHeadNetWithHistory(nn.Module):
                 opp_h = torch.FloatTensor(X_opp_history).to(device)
                 opp_m = torch.BoolTensor(opp_history_mask).to(device)
             preds = self.forward(s, h, m, opp_h, opp_m)
-            return {k: v.cpu().numpy() for k, v in preds.items()}
+            return history_predictions_numpy(preds)
 
 
 class MultiHeadNetWithNestedHistory(nn.Module):

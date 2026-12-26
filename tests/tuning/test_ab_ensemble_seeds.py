@@ -63,6 +63,23 @@ def test_stacked_validation_pools_rows_then_roots_each_member():
 
 
 _TARGETS = ["a", "b"]
+_LOSS_PARITY_CASES = [
+    ({}, {}),  # plain heads
+    *[
+        (
+            {"attn_gated": True},
+            {"head_losses": {"a": loss, "b": "huber"}, "gated_targets": ["a"]},
+        )
+        for loss in ("hurdle_poisson", "hurdle_negbin")
+    ],
+]
+
+
+def _parity_lr(cfg):
+    # Use the TE attention rate for the gated count paths. At 1e-2 (10x TE),
+    # FP32 Adam amplifies sub-ULP reduction noise into divergent gate logits
+    # on Apple Silicon. Keep the existing strict gradient and output tolerances.
+    return 1e-3 if cfg.get("attn_gated") else 1e-2
 
 
 def _tiny_cfg(**overrides) -> dict:
@@ -108,7 +125,7 @@ def _criterion(cfg, **kwargs) -> MultiTargetLoss:
     )
 
 
-def _synthetic(n=24, static_dim=5, game_dim=3, seq=4, batch_size=8):
+def _synthetic(n=24, static_dim=5, game_dim=3, seq=4, batch_size=8, count_targets=()):
     torch.manual_seed(7)
     feats = (
         torch.randn(n, static_dim),
@@ -116,6 +133,10 @@ def _synthetic(n=24, static_dim=5, game_dim=3, seq=4, batch_size=8):
         torch.ones(n, seq, dtype=torch.bool),
     )
     y = {t: torch.randn(n).abs() for t in _TARGETS}
+    # Hurdle likelihoods require integer event counts. Keep the same random
+    # draws for other targets, and cover both the zero gate and positive law.
+    for target in count_targets:
+        y[target] = torch.arange(n, dtype=torch.float32).remainder(3)
     loader = _GPUResidentBatcher(
         feature_tensors=feats, y_dict=y, batch_size=batch_size, shuffle=True, drop_last=True
     )
@@ -151,6 +172,29 @@ def _test_capture(feats):
             None,
         )
     }
+
+
+def test_stacked_positive_mean_matches_eager_for_extreme_dispersion():
+    cfg = _tiny_cfg(attn_gated=True, gated_targets=["a"], head_losses={"a": "hurdle_negbin"})
+    models = _build_models(cfg, n_members=2)
+    with torch.no_grad():
+        for model, log_alpha in zip(models, (100, 0), strict=True):
+            head = model.heads["a"]
+            for parameter in head.parameters():
+                parameter.zero_()
+            head.value_mu[0].bias.fill_(np.log(np.expm1(1 - 1e-6)))
+            head.value_log_alpha.bias.fill_(log_alpha)
+            head.gate[-1].bias.fill_(np.log(100) - 100 if log_alpha else 0)
+    feats = (torch.zeros(2, 5), torch.ones(2, 3, 3), torch.ones(2, 3, dtype=torch.bool))
+    device = torch.device("cpu")
+    stacked = predict_stacked(*stack_models(models, device), _test_capture(feats), device)
+    for model, result in zip(models, stacked, strict=True):
+        eager = model.predict_numpy(*(x.numpy() for x in feats), device)
+        for key in ("a", "a_value_conditional_mean"):
+            assert np.isfinite(result[key]).all()
+            assert result[key].dtype == eager[key].dtype
+            np.testing.assert_array_equal(result[key], eager[key])
+    np.testing.assert_allclose(stacked[0]["a_value_conditional_mean"], np.exp(100) / 100, rtol=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -196,11 +240,7 @@ def test_clip_per_member_matches_clip_grad_norm():
 @pytest.mark.parametrize(
     "cfg_overrides,criterion_kwargs",
     [
-        ({}, {}),  # plain heads
-        (
-            {"attn_gated": True, "gated_targets": ["a"]},
-            {"head_losses": {"a": "hurdle_poisson", "b": "huber"}, "gated_targets": ["a"]},
-        ),
+        *_LOSS_PARITY_CASES,
         ({"attn_use_alibi_bias": True}, {}),  # exercises the buffer path
     ],
 )
@@ -214,11 +254,11 @@ def test_stacked_matches_sequential(cfg_overrides, criterion_kwargs, monkeypatch
     # Match apply_ensemble_env before constructing either arm. The eager
     # BatchNorm default adds running statistics that stacked fits never use.
     monkeypatch.setenv("FF_NN_NORM", "layer")
-    cfg = _tiny_cfg(**cfg_overrides)
-    feats, y, loader = _synthetic()
+    cfg = _tiny_cfg(**cfg_overrides, **criterion_kwargs)
+    feats, y, loader = _synthetic(count_targets=criterion_kwargs.get("gated_targets", ()))
     models = _build_models(cfg, n_members=2)
     criterion = _criterion(cfg, **criterion_kwargs)
-    captures = _captures_for(models, criterion, loader)
+    captures = _captures_for(models, criterion, loader, lr=_parity_lr(cfg))
     device = torch.device("cpu")
 
     # Tier (a): untrained forward parity, tight.
@@ -255,7 +295,8 @@ def test_stacked_matches_sequential(cfg_overrides, criterion_kwargs, monkeypatch
     assert not np.allclose(stacked_preds[0][any_key], stacked_preds[1][any_key])
 
 
-def test_single_batch_grad_parity():
+@pytest.mark.parametrize("cfg_overrides,criterion_kwargs", _LOSS_PARITY_CASES)
+def test_single_batch_grad_parity(cfg_overrides, criterion_kwargs):
     """Protocol tier (b), real path: POST-CLIP GRADIENTS on one batch —
     stacked member grads must match per-model eager grads tightly — and then
     post-Adam-step params must match on the WELL-CONDITIONED mask. At step 1
@@ -267,10 +308,10 @@ def test_single_batch_grad_parity():
     test_adam_step_parity_with_injected_grads (noise-free grads)."""
     import torch.func as tf
 
-    cfg = _tiny_cfg()
-    feats, y, loader = _synthetic()
+    cfg = _tiny_cfg(**cfg_overrides, **criterion_kwargs)
+    feats, y, loader = _synthetic(count_targets=criterion_kwargs.get("gated_targets", ()))
     models = _build_models(cfg, n_members=2)
-    criterion = _criterion(cfg)
+    criterion = _criterion(cfg, **criterion_kwargs)
 
     template = copy.deepcopy(models[0]).to("meta")
     template.train()
@@ -305,7 +346,7 @@ def test_single_batch_grad_parity():
             )
 
     # Masked post-Adam-step param parity (the restored real-path check).
-    hp = {"lr": 1e-2, "weight_decay": 1e-4, "betas": (0.9, 0.999), "eps": 1e-8}
+    hp = {"lr": _parity_lr(cfg), "weight_decay": 1e-4, "betas": (0.9, 0.999), "eps": 1e-8}
     torch.optim.AdamW(list(params.values()), foreach=True, **hp).step()
     checked = 0
     for i, m in enumerate(models):
@@ -323,7 +364,8 @@ def test_single_batch_grad_parity():
     assert checked > 0  # the mask must not silently empty the check
 
 
-def test_adam_step_parity_with_injected_grads():
+@pytest.mark.parametrize("cfg_overrides,criterion_kwargs", _LOSS_PARITY_CASES)
+def test_adam_step_parity_with_injected_grads(cfg_overrides, criterion_kwargs):
     """The well-conditioned reformulation of post-Adam-step parity: with
     IDENTICAL injected gradients (no kernel-order noise) one stacked
     foreach-AdamW over [N, *shape] params must equal N independent AdamWs
@@ -335,7 +377,7 @@ def test_adam_step_parity_with_injected_grads():
     for Adam's sign-like step-1 ill-conditioning near g=0) could not."""
     import torch.func as tf
 
-    cfg = _tiny_cfg()
+    cfg = _tiny_cfg(**cfg_overrides, **criterion_kwargs)
     models = _build_models(cfg, n_members=3)
     seq_models = [copy.deepcopy(m) for m in models]
     seq_named = [dict(m.named_parameters()) for m in seq_models]

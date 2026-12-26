@@ -73,6 +73,7 @@ from src.tuning.tune_nn_storage import (  # noqa: E402
     SCOPE_ROOTS,
     resolve_batch_storage_versions,
     s3_prefix,
+    study_root,
 )
 
 # tune_nn --scope values (mirror tune_nn._DEFAULT_SCOPE / _HISTORY_SCOPE). The
@@ -357,22 +358,32 @@ def _print_plan(
         )
 
 
-def _check_image_study_root(image_sha: str, scope: str) -> None:
+def _check_image_study_root(image_sha: str, scope: str, positions: list[str]) -> None:
     """Check the pinned worker's namespace without executing historical code."""
     path = "src/tuning/tune_nn_storage.py"
     source = subprocess.check_output(["git", "show", f"{image_sha}:{path}"])
     key = "HISTORY_SEARCH_SPACE_VERSION" if scope == SCOPE_HISTORY else "SEARCH_SPACE_VERSION"
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == key for target in node.targets
-        ):
-            if ast.literal_eval(node.value) == SCOPE_ROOTS[scope]:
-                return
-            break
-    raise ValueError(
-        f"Batch image {image_sha} does not use the expected {scope} study root "
-        f"{SCOPE_ROOTS[scope]}. Select a matching training image before submitting."
-    )
+    declared = {
+        target.id: ast.literal_eval(node.value)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name) and target.id in {key, "_RECEPTION_ROOTS"}
+    }
+    # The first Torch 2.16 images have the current base root but no corrected
+    # reception recipe. They are still compatible with QB/K/DST-only jobs.
+    expected = {SCOPE_ROOTS[scope], *(study_root(pos, scope) for pos in positions)}
+    for root in expected:
+        actual = (
+            declared.get(key)
+            if root == SCOPE_ROOTS[scope]
+            else declared.get("_RECEPTION_ROOTS", {}).get(scope)
+        )
+        if actual != root:
+            raise ValueError(
+                f"Batch image {image_sha} does not use the expected {scope} study root "
+                f"{root}. Select a matching training image before submitting."
+            )
 
 
 def _check_worker_protocol(source: str, module: str) -> None:
@@ -571,7 +582,7 @@ def main():
     batch_client = boto3.client("batch", region_name=AWS_REGION)
     s3 = boto3.client("s3", region_name=AWS_REGION)
     binding = resolve_launch_binding(batch_client, s3, positions, gpu_only=True)
-    _check_image_study_root(binding["image_sha"], args.scope)
+    _check_image_study_root(binding["image_sha"], args.scope, positions)
     _check_search_protocol(binding["image_sha"])
     release = pin_data_release(s3, source_ref=binding["image_sha"])
     if release == "legacy":
