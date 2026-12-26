@@ -1,9 +1,27 @@
 import { test, expect } from "@playwright/test";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { buildPreview } from "../preview/build.mjs";
 
 const template = new URL("../../templates/index.html", import.meta.url);
+
+test("the portable file preserves the original bytes and order of its assets", async () => {
+    const html = buildPreview();
+    const assets = [
+        "../../static/css/style.css",
+        "../../static/js/vendor/chart.umd.min.js",
+        "samples.js",
+        "../../static/js/app.js",
+    ];
+    const urls = [...html.matchAll(/(?:src|href)="data:([^;]+);base64,([^"]+)"/g)];
+    expect(urls).toHaveLength(assets.length);
+    for (const [index, file] of assets.entries()) {
+        const [, mime, payload] = urls[index];
+        expect(mime).toBe(file.endsWith(".css") ? "text/css" : "text/javascript");
+        const original = await readFile(new URL(`../preview/${file}`, import.meta.url));
+        expect(Buffer.from(payload, "base64").equals(original), file).toBe(true);
+    }
+});
 
 async function watchOffline(page) {
     const errors = [];
