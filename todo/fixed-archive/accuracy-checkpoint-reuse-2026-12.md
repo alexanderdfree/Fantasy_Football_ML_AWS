@@ -1,4 +1,4 @@
-# Accuracy reports could reuse predictions from a previous checkpoint
+### [FIXED] An equal-size checkpoint replacement could reuse stale accuracy results
 
 During the RMSE rollout, the Spot unit suite reproduced a cache hit after
 replacing the weights. A same-size rewrite within one filesystem clock tick
