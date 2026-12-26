@@ -197,6 +197,7 @@ IGNORED_FIELDS: frozenset[str] = frozenset(
         "lgbm_num_leaves",
         "lgbm_max_depth",
         "lgbm_subsample",
+        "lgbm_subsample_freq",
         "lgbm_colsample_bytree",
         "lgbm_reg_lambda",
         "lgbm_reg_alpha",

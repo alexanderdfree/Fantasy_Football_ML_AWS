@@ -293,6 +293,15 @@ def _prepare_cv_folds(pos, cfg):
 # ---------------------------------------------------------------------------
 
 
+def _trial_recipe(params):
+    """Carry fixed trial choices through CV, holdout and recipe export."""
+    return {
+        **params,
+        "selection_metric": "fantasy_rmse_ppr",
+        "subsample_freq": 1 if params.get("subsample", 1.0) < 1.0 else 0,
+    }
+
+
 def _make_objective(
     folds_data,
     targets,
@@ -328,6 +337,7 @@ def _make_objective(
                 min_split_gain=trial.suggest_float("min_split_gain", 0.0, 0.5),
                 objective=lgbm_objective,
             )
+            params = _trial_recipe(params)
 
             # --- Evaluate across CV folds and seeds ---
             fold_rmses = []
@@ -341,7 +351,6 @@ def _make_objective(
                             target_names=targets,
                             seed=seed,
                             n_jobs=leased_n_jobs,
-                            selection_metric="fantasy_rmse_ppr",
                             **params,
                         )
                         model.fit(
@@ -664,6 +673,8 @@ def _format_config_lines(pos, best_params):
         "num_leaves",
         "max_depth",
         "subsample",
+        "subsample_freq",
+        "selection_metric",
         "colsample_bytree",
         "reg_lambda",
         "reg_alpha",
@@ -681,9 +692,8 @@ def _format_config_lines(pos, best_params):
             val = best_params[param]
             if isinstance(val, str):
                 lines.append(f'lgbm_{param}="{val}",')
-            elif isinstance(val, float):
-                lines.append(f"lgbm_{param}={val:.6g},")
             else:
+                # Preserve full precision. Rounding 0.9999999 to 1 disables bagging.
                 lines.append(f"lgbm_{param}={val},")
     return "\n".join(lines)
 
@@ -693,7 +703,7 @@ def _trial_to_params(trial):
     p = trial.params.copy()
     if not p.pop("use_max_depth", True):
         p["max_depth"] = -1
-    return p
+    return _trial_recipe(p)
 
 
 # ---------------------------------------------------------------------------
