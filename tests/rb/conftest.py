@@ -1,47 +1,10 @@
-"""Shared fixtures for RB tests.
-
-The standard make_sim_df / sim_df_default / make_ranking_df / make_tensors /
-make_splits / make_position_df fixtures get installed by
-``register_standard_fixtures`` (see ``tests/shared/position_fixtures.py``);
-RB historically calls its ranking-df factory ``make_ranking_df`` and the
-sim-df shortcut ``sim_df_default``, so we pass those names through.
-RB-specific helpers (multi-week player-games frame, single-row target row,
-fumble DataFrame, synthetic pipeline dataset, Ridge training data factory)
-stay here.
-"""
+"""Fixtures for RB tests."""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 import pytest
-
-from src.rb.config import POSITION_CONFIG
-from tests.shared.position_fixtures import (
-    register_position_markers,
-    register_standard_fixtures,
-)
-
-# RB scoring scale: ~20 fantasy points typical.
-SCORING_SCALE = 20
-
-
-def pytest_configure(config):
-    register_position_markers(config)
-
-
-register_standard_fixtures(
-    globals(),
-    scoring_scale=SCORING_SCALE,
-    id_prefix="P",
-    targets=POSITION_CONFIG.targets,
-    stat_col="rushing_yards",
-    rng_kind="legacy",
-    install_default_shortcuts=True,
-    ranking_fixture_name="make_ranking_df",
-    sim_default_fixture_name="sim_df_default",
-)
-
 
 # ---------------------------------------------------------------------------
 # RB-specific fixtures (not generalisable across positions)
@@ -88,12 +51,6 @@ def _build_player_games(
     )
 
 
-@pytest.fixture(scope="session")
-def make_player_games():
-    """Factory for multi-week single-player DataFrames (RB feature inputs)."""
-    return _build_player_games
-
-
 def _build_row(**overrides) -> pd.DataFrame:
     """Single-row RB DataFrame with sensible defaults. fantasy_points auto-computed."""
     defaults = {
@@ -133,34 +90,6 @@ def _build_row(**overrides) -> pd.DataFrame:
     return pd.DataFrame([defaults])
 
 
-@pytest.fixture(scope="session")
-def make_rb_row():
-    """Factory for single-row RB target inputs."""
-    return _build_row
-
-
-@pytest.fixture(scope="session")
-def simple_ridge_data():
-    """20 samples x 5 features with RB-scale raw-stat targets.
-
-    Used by RidgeMultiTarget tests. Scales match realistic RB raw stats so
-    per-target alpha grids exercise numerics near the post-migration units.
-    """
-    np.random.seed(42)
-    n, d = 20, 5
-    X = np.random.randn(n, d).astype(np.float32)
-    y_dict = {
-        "rushing_tds": (np.random.rand(n) * 2).astype(np.float32),
-        "receiving_tds": (np.random.rand(n) * 1).astype(np.float32),
-        "rushing_yards": (np.random.rand(n) * 100).astype(np.float32),
-        "receiving_yards": (np.random.rand(n) * 60).astype(np.float32),
-        "receptions": (np.random.rand(n) * 6).astype(np.float32),
-        "fumbles_lost": (np.random.rand(n) * 1).astype(np.float32),
-    }
-    return X, y_dict
-
-
-# ---------------------------------------------------------------------------
 # Synthetic RB dataset for E2E pipeline / regression tests
 # ---------------------------------------------------------------------------
 

@@ -29,7 +29,7 @@ def test_every_production_recipe_resolves_without_changing_values(position):
     cfg = get_config(position)
     recipe = resolve_recipe(position, cfg, require_runtime=False)
     assert isinstance(recipe, ResolvedRecipe)
-    assert list(recipe.model.targets) == cfg["targets"]
+    assert recipe["targets"] == cfg["targets"]
     assert recipe["get_feature_columns_fn"]() == cfg["get_feature_columns_fn"]()
     for key in ("nn_lr", "nn_backbone_layers", "loss_weights", "huber_deltas"):
         assert recipe[key] == cfg[key]
@@ -47,7 +47,7 @@ def test_recipe_detaches_nested_containers_and_resolved_feature_order():
     assert recipe["loss_weights"][cfg["targets"][0]] not in {999, 111}
     assert recipe["get_feature_columns_fn"]() == ["a", "b"]
     with pytest.raises(FrozenInstanceError):
-        recipe.features.columns = ("b", "a")
+        recipe.position = "WR"
 
 
 def test_unknown_override_rejected_and_extension_namespace_supported():
@@ -78,15 +78,13 @@ def test_invalid_recipes_fail_before_training(mutate, match):
         resolve_recipe("RB", cfg)
 
 
-def test_prepared_dataset_and_result_preserve_legacy_access():
+def test_prepared_dataset_and_result_preserve_metadata():
     frame = pd.DataFrame({"a": [1.0]})
     frame.attrs["preprocessing_state"] = {"fill": {"a": 0.0}}
     matrix = frame.to_numpy()
     prepared = PreparedDataset(
         matrix, matrix, matrix, {}, {}, {}, frame, frame, frame, ("a",), "snapshot"
     )
-    assert len(prepared) == 10
-    assert prepared[-1] == ["a"]
     assert prepared.preprocessing == frame.attrs["preprocessing_state"]
     result = TrainingResult(
         {"per_target_preds": {"nn": {"a": np.ones(1)}}, "nn_metrics": {"mae": 1}},
@@ -99,6 +97,7 @@ def test_prepared_dataset_and_result_preserve_legacy_access():
     assert result.metrics == {"nn_metrics": {"mae": 1}}
     restored = pickle.loads(pickle.dumps(result))
     assert restored.prepared.data_id == "snapshot"
+    assert restored.prepared.feature_columns == ("a",)
     np.testing.assert_array_equal(restored.predictions["nn"]["a"], np.ones(1))
 
 

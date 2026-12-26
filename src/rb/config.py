@@ -1,17 +1,7 @@
-"""RB hyperparameters bundled in a single :class:`PositionConfig`.
-
-Downstream consumers (training pipeline, serving, tests) read from the
-exported ``POSITION_CONFIG`` exclusively. ``CONFIG_TINY`` and
-``ATTN_STATIC_CATEGORIES`` remain at module level — the former is picked up
-by ``tests/_pipeline_e2e_utils.build_tiny_config('RB')`` and
-``src/shared/run_pipeline_factory.py``'s ``--tiny`` CLI path via a
-``getattr(config_mod, "CONFIG_TINY", None)`` lookup; the latter by the
-attention-static whitelist test.
-"""
+"""RB model settings. The CLI and E2E tests share the CONFIG_TINY overrides."""
 
 from src.shared.position_config import (
     DEFAULT_ATTN_STATIC_CATEGORIES,
-    DEFAULT_ENET_L1_RATIOS,
     PositionConfig,
     alpha_grid,
     derive_attn_static_features,
@@ -198,10 +188,10 @@ ATTN_STATIC_CATEGORIES = DEFAULT_ATTN_STATIC_CATEGORIES
 
 # === Tiny config for end-to-end smoke tests ===
 # Shrunk overrides layered on top of ``build_pipeline_config("RB",
-# POSITION_CONFIG)`` by ``tests/_pipeline_e2e_utils.py::build_tiny_config``.
+# POSITION_CONFIG)`` by ``src/shared/run_pipeline_factory.py::build_tiny_config``.
 # The generic NN/scheduler knobs (``nn_backbone_layers``, ``nn_head_hidden``,
 # ``nn_epochs``, ``nn_batch_size``, ``nn_patience``, etc.) live in
-# ``tests/_pipeline_e2e_utils.py::_TINY_OVERRIDES`` so they're shared across
+# ``src/shared/run_pipeline_factory.py::_TINY_OVERRIDES`` so they're shared across
 # every position — duplicating them here would risk drift if a future tightening
 # of the test budget bumps one and not the other. Only the RB-specific shrinks
 # (per-target Ridge alpha grids, equalized loss weights, Huber deltas) stay
@@ -247,8 +237,6 @@ POSITION_CONFIG = PositionConfig(
     # PCR: 80 components retains 99.8% variance, drops condition number from
     # 1.8e8 to 49.8. Both yard targets improve ~0.002 MAE.
     ridge_pca_components=80,
-    train_elasticnet=False,
-    enet_l1_ratios=list(DEFAULT_ENET_L1_RATIOS),
     # === Neural Net ===
     # [128, 64] two-layer backbone — single [128] was underfitting (early stop
     # epoch 54, flat val loss from epoch 3). Added depth + larger heads + less

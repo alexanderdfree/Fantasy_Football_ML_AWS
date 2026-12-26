@@ -309,7 +309,7 @@ class MultiTargetLoss(nn.Module):
 
         ``forward`` calls this and ``.item()``s each component for backward
         compatibility with callers that expect float values
-        (``tests/{te,dst}/test_training.py::test_components_are_scalars``).
+        (``tests/shared/test_position_models.py::PositionModelChecks::test_loss_components_and_gradients``).
         """
         per_target_losses = {}
         # FP32 accumulator on purpose: under AMP autocast the per-target losses
@@ -349,7 +349,7 @@ class MultiTargetLoss(nn.Module):
     def forward(self, preds: dict, targets: dict) -> tuple:
         combined, tensor_components = self._compute_loss_components(preds, targets)
         # Preserve the historical float-valued ``components`` contract that
-        # ``tests/{te,dst}/test_training.py::test_components_are_scalars``
+        # ``tests/shared/test_position_models.py::PositionModelChecks::test_loss_components_and_gradients``
         # depends on. The val branch in ``MultiHeadTrainer.train`` calls
         # ``_compute_loss_components`` directly to keep tensors on-device.
         components = {k: v.item() for k, v in tensor_components.items()}

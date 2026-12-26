@@ -109,14 +109,14 @@ def _generate_season(season, seed, n_players=25, n_weeks=17):
 def _tiny_config():
     """Shrunk copy of CONFIG for E2E smoke.
 
-    Thin wrapper around ``tests._pipeline_e2e_utils.build_tiny_config('QB')``
+    Thin wrapper around ``src.shared.run_pipeline_factory.build_tiny_config('QB')``
     so this file and ``tests/qb/test_run_cv_pipeline.py`` (which re-imports
     this helper) stay aligned with the canonical tiny-config shape. The
     previous local override (2-layer ``[8]`` backbone, batch_size=16,
     cosine_t_mult=1) diverged from the shared spec by a hair; consolidating
     here removes "two definitions of tiny QB config".
     """
-    from tests._pipeline_e2e_utils import build_tiny_config
+    from src.shared.run_pipeline_factory import build_tiny_config
 
     return build_tiny_config("QB")
 

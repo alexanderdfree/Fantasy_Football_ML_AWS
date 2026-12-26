@@ -42,9 +42,7 @@ def test_numerical_package_moves_preserve_full_dependency_scope(package):
     "path",
     [
         "src/artifacts/model_sync.py",
-        "src/artifacts/artifact_gc.py",
-        "src/shared/model_sync.py",
-        "src/shared/artifact_gc.py",
+        "src/artifacts/gc.py",
         "src/contracts/comparison.py",
     ],
 )
@@ -446,6 +444,8 @@ class TestComputeTestShards:
             "conftest.py",
             "tests/conftest.py",
             "tests/_pipeline_e2e_utils.py",
+            "tests/shared/position_fixtures.py",
+            "tests/shared/test_position_models.py",
             "tests/__init__.py",
             "tests/fixtures/snap.parquet",
             "pyproject.toml",
@@ -513,10 +513,9 @@ class TestComputeTestShards:
         "path",
         [
             "src/serving/app.py",
-            "src/serving/core.py",
             "src/serving/state.py",
             "src/serving/routes.py",
-            "src/serving/comparison.py",
+            "src/serving/wiki.py",
             "tests/test_app.py",
             "tests/test_app_boot.py",
             "tests/test_app_comparison.py",

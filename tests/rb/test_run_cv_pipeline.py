@@ -11,7 +11,7 @@ consumers (``benchmark.py``, ``summarize_pipeline_result``) read.
 
 The same fixture also serves as a regression guard against drift between
 ``run_pipeline`` and ``run_cv_pipeline`` — they share most of the inner
-machinery (``_prepare_train_val``, ``_train_nn``, ``RidgeMultiTarget``) so
+machinery (``_prepare_position_data``, ``_train_nn``, ``RidgeMultiTarget``) so
 config-key renames or new mandatory cfg entries surface here first.
 
 Unlike the QB CV test (which synthesizes data), RB slices the real
@@ -39,7 +39,7 @@ import torch
 
 from src.rb.config import POSITION_CONFIG
 from src.shared.pipeline import run_cv_pipeline
-from tests._pipeline_e2e_utils import build_tiny_config
+from src.shared.run_pipeline_factory import build_tiny_config
 from tests._skip_helpers import require_splits
 
 SPLITS_DIR = Path(__file__).resolve().parents[2] / "data" / "splits"

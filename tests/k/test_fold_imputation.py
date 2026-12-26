@@ -85,10 +85,10 @@ def test_actual_origin_training_matrix_ignores_heldout_vegas_lines(native_source
     changed.loc[changed.season.eq(2023), "total_line"] += 200
     current["schedules"] = changed
     perturbed = _prepared_origin()
-    np.testing.assert_array_equal(baseline[0], perturbed[0])
-    np.testing.assert_array_equal(baseline[1], perturbed[1])
-    for name in baseline[3]:
-        np.testing.assert_array_equal(baseline[3][name], perturbed[3][name])
+    np.testing.assert_array_equal(baseline.X_train, perturbed.X_train)
+    np.testing.assert_array_equal(baseline.X_val, perturbed.X_val)
+    for name in baseline.y_train:
+        np.testing.assert_array_equal(baseline.y_train[name], perturbed.y_train[name])
 
 
 def test_origin_imputed_training_rows_respond_to_training_values(native_sources):
@@ -98,10 +98,10 @@ def test_origin_imputed_training_rows_respond_to_training_values(native_sources)
     changed.loc[changed.season.le(2021), "total_line"] += 10
     current["schedules"] = changed
     perturbed = _prepared_origin()
-    missing = baseline[6].season.eq(2019) & baseline[6].week.eq(1)
-    columns = [baseline[9].index(column) for column in CONTEXT]
+    missing = baseline.train.season.eq(2019) & baseline.train.week.eq(1)
+    columns = [baseline.feature_columns.index(column) for column in CONTEXT]
     np.testing.assert_allclose(
-        perturbed[0][missing][:, columns] - baseline[0][missing][:, columns],
+        perturbed.X_train[missing][:, columns] - baseline.X_train[missing][:, columns],
         np.tile([10.0, 5.0], (int(missing.sum()), 1)),
         rtol=0,
         atol=0,
@@ -116,7 +116,7 @@ def test_fully_observed_origin_is_unchanged_by_heldout_values(native_sources):
     changed = healthy.copy()
     changed.loc[changed.season.eq(2023), "total_line"] += 200
     current["schedules"] = changed
-    np.testing.assert_array_equal(baseline[0], _prepared_origin()[0])
+    np.testing.assert_array_equal(baseline.X_train, _prepared_origin().X_train)
 
 
 def test_public_cv_preserves_missing_context_until_each_real_fold(native_sources, monkeypatch):
@@ -132,17 +132,17 @@ def test_public_cv_preserves_missing_context_until_each_real_fold(native_sources
         assert full.loc[missing, CONTEXT].isna().all().all()
         for _, train, val in expanding_window_folds(full, min_train_season=2015):
             prepared = _prepare_position_data(position, cfg, train, val)
-            mask = prepared[6].season.eq(2019) & prepared[6].week.eq(1)
+            mask = prepared.train.season.eq(2019) & prepared.train.week.eq(1)
             for column in CONTEXT:
-                assert prepared[6].loc[mask, column].eq(train[column].median()).all()
+                assert prepared.train.loc[mask, column].eq(train[column].median()).all()
             inspected.append(prepared)
         # Shared CV uses this same config at its final refit boundary.
         train = full[full.season.isin(native.TRAIN_SEASONS)]
         val = full[full.season.isin(native.VAL_SEASONS)]
         final = _prepare_position_data(position, cfg, train, val, test)
-        mask = final[6].season.eq(2019) & final[6].week.eq(1)
+        mask = final.train.season.eq(2019) & final.train.week.eq(1)
         for column in CONTEXT:
-            assert final[6].loc[mask, column].eq(train[column].median()).all()
+            assert final.train.loc[mask, column].eq(train[column].median()).all()
         return "checked"
 
     original_fill = native.CONFIG["fill_nans_fn"]

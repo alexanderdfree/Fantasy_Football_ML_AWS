@@ -223,7 +223,8 @@ def test_attn_static_features_survive_build_position_features(pos: str, tmp_path
     require_splits(splits_root)
 
     from src.shared.feature_build import build_position_features
-    from tests._pipeline_e2e_utils import build_tiny_config, load_tiny_splits
+    from src.shared.run_pipeline_factory import build_tiny_config
+    from tests._pipeline_e2e_utils import load_tiny_splits
 
     train, val, test = load_tiny_splits(pos)
     cfg = build_tiny_config(pos)

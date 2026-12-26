@@ -39,7 +39,6 @@ def alpha_grid(low: float, high: float, n: int = 15) -> list[float]:
 
 
 DEFAULT_OPP_ATTN_MAX_SEQ_LEN: int = 17
-DEFAULT_ENET_L1_RATIOS: tuple[float, ...] = (0.3, 0.5, 0.7)
 
 # Default INCLUDE_FEATURES category whitelist for the attention NN's static
 # branch on QB / RB / WR / TE. Rolling / ewma / trend / share / specific
@@ -120,7 +119,7 @@ class PositionConfig:
     # as a data-loader pre-filter.
     min_games_per_season: int | None = None
 
-    # === Ridge / ElasticNet ===
+    # === Ridge ===
     ridge_alpha_grids: dict[str, list[float]] = field(default_factory=dict)
     ridge_pca_components: int | None = None
     ridge_cv_folds: int | None = None
@@ -130,8 +129,6 @@ class PositionConfig:
     # opt-in via ``src/tuning/ab_classical_selection.py``).
     ridge_selection_metric: str = "raw_mae"
     cv_split_column: str | None = None
-    train_elasticnet: bool = False
-    enet_l1_ratios: list[float] = field(default_factory=lambda: list(DEFAULT_ENET_L1_RATIOS))
 
     # === Neural Net (core architecture) ===
     nn_backbone_layers: list[int] = field(default_factory=list)

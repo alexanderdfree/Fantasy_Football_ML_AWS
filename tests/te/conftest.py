@@ -1,47 +1,10 @@
-"""Shared fixtures for TE tests — installs the standard position fixtures
-bound to TE's scoring scale and target list. Generic factories live in
-``tests/shared/position_fixtures.py``.
-
-TE matches the QB/RB/K/DST pattern: the generic ``register_standard_fixtures``
-helper installs ``make_sim_df`` / ``make_test_df`` / ``make_tensors`` /
-``make_splits`` / ``make_position_df`` (plus default shortcuts ``sim_df`` /
-``test_df``). Only the TE-specific tiny synthetic dataset used by E2E and
-regression tests stays here.
-"""
+"""Fixtures for TE tests."""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 import pytest
-
-from src.te.config import POSITION_CONFIG
-from tests.shared.position_fixtures import (
-    register_position_markers,
-    register_standard_fixtures,
-)
-
-# TE fantasy points typically span 0-15 (lower than WRs).
-SCORING_SCALE = 15
-
-
-def pytest_configure(config):
-    register_position_markers(
-        config,
-        extra=[("slow", "excluded from default run")],
-    )
-
-
-register_standard_fixtures(
-    globals(),
-    scoring_scale=SCORING_SCALE,
-    id_prefix="TE",
-    targets=POSITION_CONFIG.targets,
-    stat_col="receiving_yards",
-    rng_kind="default",
-    install_default_shortcuts=True,
-)
-
 
 # ---------------------------------------------------------------------------
 # TE-specific: target-row factory and tiny synthetic dataset for E2E + regression
@@ -74,52 +37,6 @@ def _build_te_row(**overrides) -> pd.DataFrame:
             compute_fantasy_points(pd.DataFrame([defaults]), SCORING_PPR).iloc[0]
         )
     return pd.DataFrame([defaults])
-
-
-@pytest.fixture(scope="session")
-def te_player_games_factory():
-    """Factory for multi-week TE game DataFrames used by feature-compute tests."""
-
-    def _make(
-        player_id: str = "T1",
-        season: int = 2023,
-        n_weeks: int = 5,
-        receptions: int = 4,
-        targets: int = 6,
-        receiving_yards: int = 55,
-        receiving_air_yards: int = 70,
-        receiving_yards_after_catch: int = 20,
-        receiving_epa: float = 1.5,
-        receiving_first_downs: int = 3,
-        receiving_tds: int = 1,
-        recent_team: str = "KC",
-        carries: int = 0,
-        redzone_targets: float = 1.0,
-        redzone_target_share: float = 0.2,
-    ) -> pd.DataFrame:
-        # ``carries`` + ``redzone_targets`` / ``redzone_target_share`` feed the red-zone /
-        # opportunity boom block in src/te/features.py (#1061 parity with RB/WR).
-        return pd.DataFrame(
-            {
-                "player_id": [player_id] * n_weeks,
-                "season": [season] * n_weeks,
-                "week": list(range(1, n_weeks + 1)),
-                "receptions": [receptions] * n_weeks,
-                "targets": [targets] * n_weeks,
-                "receiving_yards": [receiving_yards] * n_weeks,
-                "receiving_air_yards": [receiving_air_yards] * n_weeks,
-                "receiving_yards_after_catch": [receiving_yards_after_catch] * n_weeks,
-                "receiving_epa": [receiving_epa] * n_weeks,
-                "receiving_first_downs": [receiving_first_downs] * n_weeks,
-                "receiving_tds": [receiving_tds] * n_weeks,
-                "recent_team": [recent_team] * n_weeks,
-                "carries": [carries] * n_weeks,
-                "redzone_targets": [redzone_targets] * n_weeks,
-                "redzone_target_share": [redzone_target_share] * n_weeks,
-            }
-        )
-
-    return _make
 
 
 @pytest.fixture(scope="session")

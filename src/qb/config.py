@@ -1,18 +1,7 @@
-"""QB hyperparameters bundled in a single :class:`PositionConfig`.
-
-Downstream consumers (training pipeline, serving, tests) read from the
-exported ``POSITION_CONFIG`` exclusively. ``CONFIG_TINY`` and
-``ATTN_STATIC_CATEGORIES`` remain at module level — the former is picked up
-by ``tests/_pipeline_e2e_utils.build_tiny_config('QB')`` (and by
-``src/shared/run_pipeline_factory.py``'s ``--tiny`` CLI path) via a
-``getattr(config_mod, "CONFIG_TINY", None)`` lookup; the latter by the
-attention-static whitelist test. Private helper variables stay scoped to
-construction.
-"""
+"""QB model settings. The CLI and E2E tests share the CONFIG_TINY overrides."""
 
 from src.shared.position_config import (
     DEFAULT_ATTN_STATIC_CATEGORIES,
-    DEFAULT_ENET_L1_RATIOS,
     PositionConfig,
     alpha_grid,
     derive_attn_static_features,
@@ -180,10 +169,10 @@ ATTN_STATIC_CATEGORIES = DEFAULT_ATTN_STATIC_CATEGORIES
 
 # === Tiny config for end-to-end smoke tests ===
 # Shrunk overrides layered on top of ``build_pipeline_config("QB",
-# POSITION_CONFIG)`` by ``tests/_pipeline_e2e_utils.py::build_tiny_config``.
+# POSITION_CONFIG)`` by ``src/shared/run_pipeline_factory.py::build_tiny_config``.
 # The generic NN/scheduler knobs (``nn_backbone_layers``, ``nn_head_hidden``,
 # ``nn_epochs``, ``nn_batch_size``, ``nn_patience``, etc.) live in
-# ``tests/_pipeline_e2e_utils.py::_TINY_OVERRIDES`` so they're shared across
+# ``src/shared/run_pipeline_factory.py::_TINY_OVERRIDES`` so they're shared across
 # every position. Only the QB-specific shrinks stay here:
 #   * per-target Ridge alpha grids collapsed to one alpha,
 #   * loss weights mirroring the production 1/delta MSE rebalance on the
@@ -234,12 +223,6 @@ POSITION_CONFIG = PositionConfig(
         "interceptions": _ALPHA_COUNTS,
         "fumbles_lost": _ALPHA_COUNTS,
     },
-    # === ElasticNet (optional parallel linear baseline) — off by default.
-    # When enabled, reuses ridge_alpha_grids and searches over enet_l1_ratios.
-    # Skips PCA on purpose: L1 on a rotated basis doesn't zero original
-    # features, so PCA defeats the reason to pick ElasticNet.
-    train_elasticnet=False,
-    enet_l1_ratios=list(DEFAULT_ENET_L1_RATIOS),
     # === Neural Net (2012+ dataset: wider backbone, relaxed regularization) ===
     nn_backbone_layers=[128],
     nn_head_hidden=32,

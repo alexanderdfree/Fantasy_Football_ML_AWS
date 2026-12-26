@@ -6,7 +6,6 @@ attention-pipeline tests import them by name.
 """
 
 from src.shared.position_config import (
-    DEFAULT_ENET_L1_RATIOS,
     PositionConfig,
     alpha_grid,
 )
@@ -180,8 +179,6 @@ POSITION_CONFIG = PositionConfig(
     ridge_cv_folds=3,
     ridge_refine_points=0,
     cv_split_column="season",
-    train_elasticnet=False,
-    enet_l1_ratios=list(DEFAULT_ENET_L1_RATIOS),
     # 2015-2025 dataset: more data allows a larger model.
     nn_backbone_layers=[64, 32],
     nn_head_hidden=16,

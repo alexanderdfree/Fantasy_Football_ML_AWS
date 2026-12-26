@@ -2,7 +2,7 @@
 
 ``src/benchmarking/parallel_train.py`` fans the six positions out as one process each
 on a many-core CUDA box. The hazard is CPU oversubscription during each position's
-*CPU-heavy stages* — the Ridge/ElasticNet alpha-CV (``joblib.Parallel(prefer="threads")``)
+*CPU-heavy stages* — the Ridge alpha-CV (``joblib.Parallel(prefer="threads")``)
 and LightGBM (``LGBM_N_JOBS`` threads). The original orchestrator handed each worker a
 static slice of physical cores at launch, baking ``LGBM_N_JOBS`` / ``LOKY_MAX_CPU_COUNT``
 into env that is **immutable post-spawn**. So when a fast position finished and freed its

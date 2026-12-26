@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import CACHE_DIR
+from src.evaluation import MODEL_COLUMNS
 from src.shared.comparison_scoring import (
     ACTUAL_BASIS,
     comparison_actuals,
@@ -29,14 +30,6 @@ KEYS = ["player_id", "season", "week"]
 DEPTH_CHART_COLUMN = "depth_chart_rank"
 PRIOR_IMPORTANCE_COLUMN = "prior_season_mean_shared_component_points"
 TEAM_UNIT_POSITIONS = frozenset({"K", "DST"})
-MODEL_COLUMNS = {
-    "Ridge": "pred_ridge_total",
-    "NN": "pred_nn_total",
-    "Attention NN": "pred_attn_nn_total",
-    "LightGBM": "pred_lgbm_total",
-    "ElasticNet": "pred_enet_total",
-    "TabPFN": "pred_tabpfn_total",
-}
 
 
 def regular_season_rows(frame: pd.DataFrame) -> pd.DataFrame:

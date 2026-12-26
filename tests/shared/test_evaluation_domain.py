@@ -25,23 +25,6 @@ def sample():
     )
 
 
-def test_legacy_metric_exports_preserve_callable_identity():
-    from src.analysis import cohort_analysis, significance
-    from src.shared import evaluation
-
-    assert evaluation.compute_metrics is metrics.compute_metrics
-    for name in (
-        "available_models",
-        "per_model_metrics",
-        "bucket_model_table",
-        "bias_corrected_mae",
-        "best_model",
-    ):
-        assert getattr(cohort_analysis, name) is getattr(metrics, name)
-    assert significance.pred_columns_from_test_df is metrics.pred_columns_from_test_df
-    assert significance.CANONICAL_PRED_COLUMNS is metrics.CANONICAL_PRED_COLUMNS
-
-
 def test_metrics_retain_error_sign_empty_and_invalid_input_behavior():
     frame = sample()
     result = metrics.per_model_metrics(frame)["Ridge"]

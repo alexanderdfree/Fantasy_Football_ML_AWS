@@ -1,43 +1,6 @@
-"""Shared fixtures for WR tests — installs the standard position fixtures
-bound to WR's scoring scale and target list. Generic factories live in
-``tests/shared/position_fixtures.py``.
-
-WR matches the QB/RB/K/DST pattern: the generic ``register_standard_fixtures``
-helper installs ``make_sim_df`` / ``make_test_df`` / ``make_tensors`` /
-``make_splits`` / ``make_position_df`` (plus default shortcuts ``sim_df`` /
-``test_df``). Only the WR-specific ``wr_player_games_factory`` stays here.
-"""
+"""Fixtures for WR tests."""
 
 import pandas as pd
-import pytest
-
-from src.wr.config import POSITION_CONFIG
-from tests.shared.position_fixtures import (
-    register_position_markers,
-    register_standard_fixtures,
-)
-
-# WR fantasy points typically land in the 0-20 PPR range.
-SCORING_SCALE = 20
-
-
-def pytest_configure(config):
-    register_position_markers(
-        config,
-        extra=[("slow", "excluded from the default local run")],
-    )
-
-
-register_standard_fixtures(
-    globals(),
-    scoring_scale=SCORING_SCALE,
-    id_prefix="WR",
-    targets=POSITION_CONFIG.targets,
-    stat_col="receiving_yards",
-    rng_kind="default",
-    install_default_shortcuts=True,
-)
-
 
 # ---------------------------------------------------------------------------
 # WR-specific fixtures (not generic across positions)
@@ -100,11 +63,7 @@ def make_wr_player_games(
 ) -> pd.DataFrame:
     """Build a multi-week single-player WR DataFrame matching feature inputs.
 
-    Module-level helper consumed both by ``wr_player_games_factory`` (the
-    pytest fixture) and by ``install_parameterized_features`` in
-    ``tests/wr/test_features.py`` (which runs at import time and can't
-    resolve fixtures). Single source of truth for the canonical WR
-    multi-week row layout. ``carries`` + ``redzone_targets`` /
+    ``carries`` + ``redzone_targets`` /
     ``redzone_target_share`` feed the red-zone / opportunity boom block in
     ``_compute_features`` (carries default 0 — WR rushing is rare).
     """
@@ -126,14 +85,3 @@ def make_wr_player_games(
             "recent_team": [recent_team] * n_weeks,
         }
     )
-
-
-@pytest.fixture(scope="session")
-def wr_player_games_factory():
-    """Factory for multi-week WR game DataFrames used by feature-compute tests.
-
-    Thin fixture wrapper over the module-level :func:`make_wr_player_games`
-    so import-time consumers (the parameterized-features harness) and
-    fixture consumers (in-test factories) share the same implementation.
-    """
-    return make_wr_player_games

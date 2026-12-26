@@ -1,40 +1,8 @@
-"""Shared fixtures for K (Kicker) tests.
-
-The standard make_sim_df / sim_df / make_test_df / test_df / make_tensors /
-make_splits fixtures get installed by ``register_standard_fixtures`` (see
-``tests/shared/position_fixtures.py``); only kicker-specific helpers remain
-here — ``make_kicker_games`` (per-week stat frame for feature tests) and
-the tiny synthetic dataset used by E2E / regression tests.
-"""
+"""Fixtures for K tests."""
 
 import numpy as np
 import pandas as pd
 import pytest
-
-from src.k.config import POSITION_CONFIG
-from tests.shared.position_fixtures import (
-    register_position_markers,
-    register_standard_fixtures,
-)
-
-# Kickers typically score 5-15 fantasy points per game; FG driven.
-SCORING_SCALE = 12.0
-
-
-def pytest_configure(config):
-    register_position_markers(config)
-
-
-register_standard_fixtures(
-    globals(),
-    scoring_scale=SCORING_SCALE,
-    id_prefix="K",
-    targets=POSITION_CONFIG.targets,
-    stat_col="passing_yards",  # K uses the default; not consumed by K tests
-    rng_kind="default",
-    install_default_shortcuts=True,
-)
-
 
 # ---------------------------------------------------------------------------
 # K-specific fixtures (not generic)

@@ -5,7 +5,6 @@ Downstream consumers read from the exported ``POSITION_CONFIG`` exclusively.
 """
 
 from src.shared.position_config import (
-    DEFAULT_ENET_L1_RATIOS,
     PositionConfig,
     alpha_grid,
 )
@@ -157,8 +156,6 @@ POSITION_CONFIG = PositionConfig(
     # 38 features (21 specific + 17 contextual) → 20 PCA components;
     # removes collinear dimensions before Ridge fit.
     ridge_pca_components=20,
-    train_elasticnet=False,
-    enet_l1_ratios=list(DEFAULT_ENET_L1_RATIOS),
     nn_backbone_layers=[128, 64],
     nn_head_hidden=32,
     nn_head_hidden_overrides={
