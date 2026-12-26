@@ -193,9 +193,9 @@ position's scoring rules after predicting the raw heads.
 
 #### `class LightGBMMultiTarget`
 
-The six production configurations use regression. Validation data enables
-per-target early stopping by default. The optional joint selector fits the
-tree budget and evaluates tree prefixes against validation PPR RMSE.
+The six production configurations use regression. The default selector fits
+the tree budget and jointly selects each head's tree count by validation PPR
+RMSE. Explicit `per_target` selection uses independent early stopping.
 
 ### 3.3 `src/shared/neural_net.py`
 
@@ -242,18 +242,14 @@ configured hurdle losses. K uses MSE on its four heads.
 
 #### `class MultiHeadTrainer`
 
-`train(train_loader, val_loader, n_epochs)` returns training history. Distinguish
-the training loss, the checkpoint selection metric and the tuning objective.
-
-| Production selector | Default criterion |
-|---|---|
-| `ridge_selection_metric` | `raw_mae` per target across validation folds |
-| `nn_selection_metric` | `weighted_mae` on validation heads |
-| `lgbm_selection_metric` | `per_target` early stopping |
-
-The [NN tuner](../src/tuning/tune_nn.py) and
-[LightGBM tuner](../src/tuning/tune_lgbm.py) optimize PPR RMSE. A tuning study
-does not switch the production selectors or turn fantasy totals into targets.
+`train(train_loader, val_loader, n_epochs)` returns training history. For
+ordinary training, `val_fantasy_rmse_ppr` tracks validation Full PPR RMSE
+by epoch and `checkpoint_selection` records the retained epoch, metric and
+score. Both NNs default to `fantasy_rmse_ppr` for checkpoint selection.
+The plateau scheduler follows validation loss. See the
+[selection settings](../agent-guides/modeling.md#training-selection-and-tuning)
+for Ridge, LightGBM and earlier policies, and [ADR-0015](adr/0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md)
+for eager and stacked tuning objectives.
 
 <a id="make_dataloadersx_train-y_train_dict-x_val-y_val_dict-batch_size"></a>
 
@@ -284,7 +280,7 @@ describes bundle verification, the legacy reader and snapshot publication.
 
 #### `compute_metrics(y_true, y_pred) -> dict`
 
-[The metrics module](../src/evaluation/metrics.py) returns `mae`, `rmse` and
+[The metrics module](../src/evaluation/metrics.py) returns `rmse`, `mae` and
 `r2`. R² is undefined with fewer than two observations.
 [Shared evaluation](../src/shared/evaluation.py) re-exports this function.
 `compute_target_metrics` reports individual target units and errors, optional
@@ -319,9 +315,9 @@ on the reporting frame. The function groups by season and week when both exist.
   with enough players. Actual leaders define ranking hits only.
 - `season_summary` pools the supplied rows for each model.
 
-#### `plot_weekly_accuracy(sim_results, position, save_path) -> None`
+#### `plot_weekly_accuracy(sim_results, position, save_path, *, metric="rmse") -> None`
 
-Plots weekly MAE and top-K hit rate using the simulation result.
+Plots weekly RMSE and top-K hit rate. Pass `metric="mae"` for absolute error.
 
 ## 6. Explainability
 

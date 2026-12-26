@@ -8,6 +8,10 @@
 
 - 2026-12-26 · Pin league-wide roster releases for forecasts, grading and the player directory. · (PR #1691) · → ADR-0031
 
+- 2026-12-26 · Track 2026 ESPN and Sleeper accuracy on the published pregame scoring basis · (PR pending) · → ADR-0018
+
+- 2026-12-26 · Default model selection and accuracy reports to RMSE, align eager tuning with the retained checkpoint and keep paired RMSE and MAE verdicts · (PR pending) · → ADR-0002, ADR-0015, ADR-0024
+
 - 2026-12-26 · Share seasonal play-by-play downloads within one data refresh. · (PR #1687) · → ADR-0026
 
 - 2026-12-26 · Upgrade Python to 3.15, Torch to 2.16 with CUDA 13.2, and the dashboard toolchain to Node.js 26 LTS · (PR #1685) · → ADR-0008, ADR-0015, ADR-0017, ADR-0023

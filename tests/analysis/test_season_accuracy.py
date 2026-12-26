@@ -343,3 +343,75 @@ def test_conditional_publication_preserves_last_good_games():
             with pytest.raises(ValueError):
                 tracker.publish(s3, "bucket", "key", body)
             s3.put_object.assert_not_called()
+
+
+def test_expert_native_scores_and_coverage_are_independent_of_model_heads():
+    players = [
+        dict(player(pid, 7), espn_pred=es, rotowire_pred=rw, nflcom_pred=30)
+        for pid, es, rw in (("a", 2, 10), ("b", 8, None), ("empty", 0, 0), ("dnp", 2, 3))
+    ]
+    pub = publication(*players)
+    pub.data["scoring"]["ppr"][0]["nn_pred"] = None
+    res = actuals((1, "a", "NE", 20), (1, "b", "NE", 7), (1, "empty", "NE", 4))
+    for fmt in SCORING_FORMATS:
+        res[f"espn_actual_{fmt}"] = [0, 12, 0]
+        res[f"sleeper_actual_{fmt}"] = [15, 0, 0]
+    res["espn_actual_standard"] = [0, 10, 0]
+    data, rows = tracker.build_report(pd.DataFrame([game()]), res, {START: pub}, START + DAY)
+    tracker.decode_report(json.dumps(data, allow_nan=False).encode())
+    summary = data["ppr"]["summary"]["ALL"]
+    assert summary["n"] == 2
+    experts = summary["experts"]
+    assert experts["espn"] == dict(n=2, projected=3, rmse=round(math.sqrt(10), 4), mae=3, bias=-1)
+    assert experts["sleeper"] == dict(n=1, projected=2, rmse=5, mae=5, bias=-5)
+    assert experts["nflcom"] == dict(n=0, projected=0, rmse=None, mae=None, bias=None)
+    assert data["standard"]["summary"]["WR"]["experts"]["espn"]["rmse"] == 2
+    week = data["ppr"]["weeks"][0]
+    assert week["by_position"]["WR"]["experts"] == experts
+    assert week["games"][0]["experts"]["sleeper"] == {"n": 1, "projected": 2}
+    assert rows.loc[rows.espn_matched, "player_id"].tolist() == ["a", "b"]
+
+
+def test_missing_native_coverage_and_legacy_sleeper_never_use_model_points():
+    row = dict(player("a", 2), espn_pred=4, rotowire_pred=3)
+    results = actuals((1, "a", "NE", 4))
+    pub = publication(row)
+    data, _ = tracker.build_report(pd.DataFrame([game()]), results, {START: pub}, START + DAY)
+    for key in ("sleeper", "espn"):
+        assert data["ppr"]["summary"]["ALL"]["experts"][key] == dict(
+            n=0, projected=1, rmse=None, mae=None, bias=None
+        )
+    for fmt in SCORING_FORMATS:
+        results[f"sleeper_actual_{fmt}"] = 2
+        results[f"espn_actual_{fmt}"] = 3
+    early = publication(row, when=START - 3 * DAY)
+    early.data["scoring"]["half_ppr"][0]["espn_pred"] = None
+    data, _ = tracker.build_report(pd.DataFrame([game()]), results, {START: early}, START + DAY)
+    assert data["ppr"]["summary"]["ALL"]["n"] == 1
+    for values in data["ppr"]["summary"]["ALL"]["experts"].values():
+        assert values["projected"] == 0 and values["rmse"] is None
+
+
+@pytest.mark.parametrize("invalid", ["missing", "total", "nonfinite", "nflcom", "negative"])
+def test_expert_coverage_and_integrity_are_checked_across_formats(invalid):
+    row = dict(player("a", 7), espn_pred=8)
+    res = actuals((1, "a", "NE", 7))
+    for fmt in SCORING_FORMATS:
+        res[f"espn_actual_{fmt}"] = 0
+    data, _ = tracker.build_report(
+        pd.DataFrame([game()]), res, {START: publication(row)}, START + DAY
+    )
+    week = data["half_ppr"]["weeks"][0]
+    match invalid:
+        case "missing":
+            del week["by_position"]["WR"]["experts"]
+        case "total":
+            week["games"][0]["experts"]["espn"]["n"] = 0
+        case "nonfinite":
+            week["by_position"]["WR"]["experts"]["espn"]["bias"] = float("inf")
+        case "nflcom":
+            week["by_position"]["WR"]["experts"]["nflcom"]["projected"] = 1
+        case "negative":
+            week["by_position"]["ALL"]["experts"]["espn"]["rmse"] = -1
+    with pytest.raises(ValueError):
+        tracker.decode_report(json.dumps(data).encode())

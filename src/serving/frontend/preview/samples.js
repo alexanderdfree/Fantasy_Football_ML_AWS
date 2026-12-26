@@ -74,23 +74,39 @@
     // Use the same four illustrative weeks as Past results. These are fictional
     // matchups and times, so there is no production artifact identifier.
     function seasonTracker(scoring) {
-        const rows = past[scoring];
+        const rows = past[scoring].map(row => ({ ...row, sleeper_pred: row.espn_pred + 0.5 }));
+        const providers = ["espn", "sleeper", "nflcom"];
         const stats = (group) => keyed(["ALL", ...positions], (position) => {
             const selected = position === "ALL" ? group : group.filter((row) => row.position === position);
-            return { n: selected.length, projected: selected.length, models: keyed(models, (model) => {
-                const { mae, rmse, bias } = measure(selected, model);
-                return { mae, rmse, bias };
-            }) };
+            const offense = selected.filter(row => ["QB", "RB", "WR", "TE"].includes(row.position));
+            const metrics = (sample, source) => {
+                if (!sample.length) return { rmse: null, mae: null, bias: null };
+                const { rmse, mae, bias } = measure(sample, source);
+                return { rmse, mae, bias };
+            };
+            return {
+                n: selected.length, projected: selected.length,
+                models: keyed(models, model => metrics(selected, model)),
+                experts: keyed(providers, source => {
+                    const sample = source === "nflcom" ? [] : offense;
+                    return { n: sample.length, projected: sample.length, ...metrics(sample, source) };
+                }),
+            };
         });
         return {
             schema_version: 1, season: 2026, scoring, as_of: "2026-10-06T12:00:00Z", summary: stats(rows),
             weeks: weeks.map((week, i) => {
                 const date = new Date(Date.UTC(2026, 8, 13 + i * 7)).toISOString().slice(0, 10);
                 const group = rows.filter((row) => row.week === week);
-                return { week, by_position: stats(group), games: [{
+                const by_position = stats(group);
+                return { week, by_position, games: [{
                     game_id: `sample-${week}`, away_team: "West", home_team: "East",
                     kickoff: `${date}T17:00:00Z`, generated_at: `${date}T16:25:00Z`, published_at: `${date}T16:30:00Z`,
                     completed: true, status: "graded", n: group.length, projected: group.length,
+                    experts: keyed(providers, source => {
+                        const { n, projected } = by_position.ALL.experts[source];
+                        return { n, projected };
+                    }),
                     revision: "sample", sha256: null,
                 }] };
             }),

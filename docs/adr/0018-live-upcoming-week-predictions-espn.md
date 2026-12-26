@@ -224,7 +224,7 @@ development backtest and a prospective study of one frozen model.
   identifier (team for D/ST). Use the values stored in each scoring format.
   All four model columns share one complete sample. An unmatched projection
   stays in the coverage denominator. A verified zero stays in both counts.
-  Missing game stats stay pending. Season MAE, RMSE and signed bias pool
+  Missing game stats stay pending. Season RMSE, MAE and signed bias pool
   individual errors, so a short week has proportionally less weight.
 - [Actual scores](../../src/analysis/season_actuals.py) use the same raw
   targets as the model totals. D/ST includes scoreboard points allowed.
@@ -232,6 +232,17 @@ development backtest and a prospective study of one frozen model.
   [expert comparison contract](0024-fair-comparison-and-evaluation-cohorts.md)
   across all six positions. The tracker excludes provider comparisons and
   winner claims. It reports coverage for the published rows only.
+- Grade ESPN and Sleeper separately on their own offensive player-weeks.
+  Use only the archived totals in all three formats. Exclude all-zero
+  placeholders. ESPN uses [observed weekly stock-league points](../../src/analysis/season_espn_results.py)
+  with the same reception adjustments as its pregame projections. Sleeper
+  (RotoWire) uses the nine offensive scoring components including total
+  fumbles lost. Require complete observed components. The first two Week 1
+  publications predate the verified full offensive scoring change in #1566.
+  Exclude those Sleeper rows. Preserve game-level counts for each source
+  when refreshing the report. The [2026 NFL Fantasy migration](https://espnpressroom.com/feature/nfl-fantasy-is-moving-to-espn-fantasy-your-questions-answered/)
+  and absence of independent archived NFL.com forecasts leave that source
+  unavailable. Never assign it ESPN's results.
 - Flask serves one precomputed report at `/api/season_accuracy?scoring=ppr`.
   The [refresh workflow](../../.github/workflows/season-accuracy.yml) processes
   late stats independently of training, deployment and the live slate.
@@ -276,6 +287,9 @@ source observation time.
   matched source coverage. New publications record game times, canonical matchup
   IDs, the input signature, the selected data release and the model bundle IDs
   used for inference. (PR #1692)
+
+- **2026-12-26** — Add native ESPN and Sleeper grades to the 2026 tracker,
+  including separate denominators and publication checks. Default to RMSE.
 
 - **2026-12-26** — Preserve immutable forecast observations and pregame cohort
   membership at successful publication for prospective evaluation. (PR pending.)

@@ -12,29 +12,47 @@ const modelLabels = { ridge: "Ridge", nn: "Neural Net", attn_nn: "Attention NN",
 function trackerFixture(scoring) {
     // One exact QB forecast and one WR miss. Only the WR's error changes with scoring.
     const miss = { ppr: 6, half_ppr: 5, standard: 4 }[scoring];
-    const stats = (n, projected, mae = null, rmse = mae) => ({
+    const expert = errors => {
+        const n = errors.length;
+        const mean = values => values.reduce((a, b) => a + b, 0) / n;
+        return {
+            n, projected: n, rmse: n ? Math.sqrt(mean(errors.map(e => e ** 2))) : null,
+            mae: n ? mean(errors.map(Math.abs)) : null, bias: n ? mean(errors) : null,
+        };
+    };
+    const stats = (n, projected, mae = null, rmse = mae, espn = [], sleeper = []) => ({
         n, projected, models: Object.fromEntries(models.map(m => [m, { mae, rmse, bias: mae }])),
+        experts: { espn: expert(espn), sleeper: expert(sleeper), nflcom: expert([]) },
+    });
+    const counts = (espn, sleeper) => ({
+        espn: { n: espn, projected: espn }, sleeper: { n: sleeper, projected: sleeper }, nflcom: { n: 0, projected: 0 },
     });
     const none = stats(0, 0);
     const empty = { ALL: none, QB: none, RB: none, WR: none, TE: none, K: none, DST: none };
-    const graded = { ...empty, ALL: stats(2, 2, miss / 2, miss / Math.SQRT2), QB: stats(1, 1, 0), WR: stats(1, 1, miss) };
+    const wrError = -miss - 2;
+    const graded = {
+        ...empty, ALL: stats(2, 2, miss / 2, miss / Math.SQRT2, [0, wrError], [0]),
+        QB: stats(1, 1, 0, 0, [0], [0]), WR: stats(1, 1, miss, miss, [wrError]),
+    };
+    // This game's official ESPN result arrived before the model's observed stats.
+    const pending = stats(0, 1, null, null, [3]);
     const game = {
         game_id: "2026_01_BUF_KC", away_team: "BUF", home_team: "KC", completed: true,
         kickoff: "2026-09-13T17:00:00Z", published_at: "2026-09-13T16:45:00Z", generated_at: "2026-09-13T16:42:00Z",
-        revision: "abcdef0", sha256: "a".repeat(64), status: "graded", n: 2, projected: 2,
+        revision: "abcdef0", sha256: "a".repeat(64), status: "graded", n: 2, projected: 2, experts: counts(2, 1),
     };
     return {
         schema_version: 1, season: 2026, as_of: "2026-09-21T12:00:00Z", scoring,
-        summary: { ...graded, ALL: { ...graded.ALL, projected: 3 }, TE: stats(0, 1) },
+        summary: { ...graded, ALL: stats(2, 3, miss / 2, miss / Math.SQRT2, [0, wrError, 3], [0]), TE: pending },
         weeks: [
             { week: 1, by_position: graded, games: [game] },
-            { week: 2, by_position: { ...empty, ALL: stats(0, 1), TE: stats(0, 1) }, games: [
+            { week: 2, by_position: { ...empty, ALL: pending, TE: pending }, games: [
                 { ...game, game_id: "2026_02_NE_MIA", away_team: "NE", home_team: "MIA",
                     kickoff: "2026-09-20T17:00:00Z", published_at: "2026-09-20T16:35:00Z", generated_at: "2026-09-20T16:30:00Z",
-                    status: "pending_results", n: 0, projected: 1 },
+                    status: "pending_results", n: 0, projected: 1, experts: counts(1, 0) },
                 { game_id: "2026_02_NYJ_IND", away_team: "NYJ", home_team: "IND", completed: true,
                     kickoff: "2026-09-20T17:00:00Z", published_at: null, generated_at: null,
-                    revision: null, sha256: null, status: "no_publication", n: 0, projected: 0 },
+                    revision: null, sha256: null, status: "no_publication", n: 0, projected: 0, experts: counts(0, 0) },
             ] },
         ],
     };
@@ -449,7 +467,8 @@ test("season tracking preserves real zeroes, publication gaps and scoring change
     await page.goto("/#season-accuracy");
     const ridge = page.locator('#season-summary [data-model="ridge"] .season-value');
     const positions = page.locator("#season-position-filter");
-    await expect(ridge).toHaveText("3.00");
+    await expect(page.locator("#season-metric-filter .active")).toHaveText("RMSE");
+    await expect(ridge).toHaveText("4.24");
     await expect(page.locator("#season-summary")).toContainText("2 / 3 player-weeks");
     await expect(page.locator("#season-chart")).toBeVisible();
     await page.locator("#season-week-1 button").click();
@@ -459,8 +478,8 @@ test("season tracking preserves real zeroes, publication gaps and scoring change
     await expect(page.locator("#season-games-2")).toContainText("Awaiting results");
     await expect(page.locator("#season-games-2")).toContainText("No pregame forecast");
     await expect(page.locator("#season-week-2")).not.toContainText("0.00");
-    await page.locator("#season-metric-filter").getByRole("button", { name: "RMSE" }).click();
-    await expect(ridge).toHaveText("4.24");
+    await page.locator("#season-metric-filter").getByRole("button", { name: "MAE" }).click();
+    await expect(ridge).toHaveText("3.00");
     await positions.getByRole("button", { name: "QB" }).click();
     await expect(ridge).toHaveText("0.00");
     await positions.getByRole("button", { name: "TE" }).click();
@@ -470,6 +489,68 @@ test("season tracking preserves real zeroes, publication gaps and scoring change
     await expect(ridge).toHaveText("6.00");
     await page.locator("#scoring-filter").getByRole("button", { name: "Standard" }).click();
     await expect(ridge).toHaveText("4.00");
+});
+
+test("season expert filters use each provider's own scoring, chart, games and coverage", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await localAPI(page);
+    await page.goto("/#season-accuracy");
+    const sources = page.getByRole("group", { name: "Forecast source" });
+    const positions = page.locator("#season-position-filter");
+    const metric = page.locator("#season-metric-filter");
+    const summary = page.locator("#season-summary");
+    const value = summary.locator(".season-value");
+    const chart = () => page.evaluate(() => window.Chart.getChart("season-chart")?.data.datasets.map(s => s.data));
+    await positions.getByRole("button", { name: "K", exact: true }).click();
+    await sources.getByRole("button", { name: "ESPN" }).click();
+    await expect(positions.locator(".active")).toHaveText("All");
+    await expect(positions.locator("button")).toHaveText(["All", "QB", "RB", "WR", "TE"]);
+    await expect(value).toHaveText("4.93");
+    await expect(summary).toContainText("Bias -1.67");
+    await expect(summary).toContainText("3 / 3 player-weeks");
+    await expect(summary).toContainText("2 / 3 completed games");
+    await expect(page.locator("#season-week-1")).toContainText("5.66");
+    await page.locator("#season-week-2 button").click();
+    await expect(page.locator("#season-games-2")).toContainText("Graded");
+    await expect(page.locator("#season-games-2")).toContainText("1 / 1");
+    await expect(page.locator("#season-games-2")).toContainText("16:35");
+    await expect(page.locator("#season-games-2")).not.toContainText("Awaiting results");
+    await metric.getByRole("button", { name: "MAE" }).click();
+    await expect(value).toHaveText("3.67");
+    await expect.poll(chart).toEqual([[4, 3]]);
+    await sources.getByRole("button", { name: "Sleeper (RotoWire)" }).click();
+    await expect(value).toHaveText("0.00");
+    await expect(summary).toContainText("1 / 1 player-weeks");
+    await expect(summary).toContainText("1 / 3 completed games");
+    await expect(page.locator("#season-games-2")).toContainText("No eligible projection");
+    await expect(page.locator("#season-week-2")).not.toContainText("0.00");
+    await expect.poll(chart).toEqual([[0, null]]);
+    await documentFits(page);
+    await sources.getByRole("button", { name: "NFL.com" }).click();
+    await expect(page.locator(".season-unavailable")).toContainText("NFL.com accuracy is unavailable");
+    await expect(page.locator(".season-unavailable a")).toHaveAttribute("href", /espnpressroom\.com/);
+    await expect(page.locator("#season-summary, #season-weeks, #season-chart")).toHaveCount(0);
+    await sources.getByRole("button", { name: "ESPN" }).click();
+    await positions.getByRole("button", { name: "WR" }).click();
+    await expect(value).toHaveText("8.00");
+    await page.locator("#scoring-filter").getByRole("button", { name: "Standard" }).click();
+    await expect(value).toHaveText("6.00");
+    await sources.getByRole("button", { name: "Models" }).click();
+    await expect(positions.getByRole("button", { name: "DST" })).toBeVisible();
+    await expect(value).toHaveCount(4);
+});
+
+test("model-only 2026 reports keep expert results unavailable", async ({ page }) => {
+    await localAPI(page);
+    const body = JSON.stringify(trackerFixture("ppr"), (key, value) => key === "experts" ? undefined : value);
+    await page.route("**/api/season_accuracy?*", route => route.fulfill({ contentType: "application/json", body }));
+    await page.goto("/#season-accuracy");
+    await expect(page.locator("#season-week-1")).toBeVisible();
+    for (const name of ["ESPN", "Sleeper (RotoWire)"]) {
+        await page.locator("#season-source-filter").getByRole("button", { name }).click();
+        await expect(page.locator(".season-unavailable")).toContainText(`${name} accuracy is unavailable`);
+        await expect(page.locator("#season-summary, #season-weeks, #season-chart")).toHaveCount(0);
+    }
 });
 
 test("the tracker flags a failed refresh and drops old grades if the selected report is invalid", async ({ page }) => {

@@ -26,7 +26,7 @@ Ridge proxy can even reverse the direction of a change.
    known-bad case. Built splits drop no-snap rows, while the `rosters` cache
    retains listed and benched players (#611).
 4. **Compare the data directly.** Inspect frames, feature order, configuration
-   and fingerprints. Equal deterministic Ridge MAE cannot establish identity.
+   and fingerprints. Equal deterministic Ridge errors cannot establish identity.
    A constant or nearly constant test feature can map to about −4σ after
    scaling. To test an offline split-builder change, rebuild and compare the
    affected inputs in isolation. A runtime-only A/B will miss it.
@@ -47,9 +47,10 @@ on a GPU.
 
 - **Report variation across seeds.** A targeted NN fix needs a consistent
   subgroup direction across at least two seeds. The seed-42 win in #596 was
-  flat at seed 123. For eager fantasy-point MAE A/Bs, use three seeds and
-  report mean ± standard deviation. Increase to 5–8 seeds for a difference
-  inside that spread. The [backbone normalization study](../docs/adr/0002-multi-target-decomposition-with-shared-nn-backbone.md)
+  flat at seed 123. For eager fantasy-point A/Bs, use three matched seeds and
+  report the mean ± standard deviation of paired deltas in PPR RMSE and MAE.
+  Increase to 5–8 seeds for a difference inside that spread. The
+  [backbone normalization study](../docs/adr/0002-multi-target-decomposition-with-shared-nn-backbone.md)
   went from −0.022 ± 0.019 to +0.007 ± 0.034 at eight seeds.
 - **Define the scoring basis.** Use `result["test_df"]` for subgroup analysis.
   The [default A/B metric](../src/tuning/ab_harness.py) calls
@@ -58,9 +59,10 @@ on a GPU.
   use the certified `actual_projected_total` and matching model components.
   DST needs rescoring from raw heads because its normal total includes the
   points-allowed tier.
-- **Hold the slice fixed.** Compare MAE deltas within the same rows. Include
-  signed bias (prediction minus actual) because a low-scoring subgroup can
-  have lower MAE simply from target skew.
+- **Hold the slice fixed.** Lead with RMSE and report MAE and signed bias
+  (prediction minus actual) on the same rows. For pooled RMSE, take the square
+  root of the mean squared error across rows. Averaging weekly RMSEs gives
+  each week equal weight and can change the result.
 - **Label synthetic diagnostics.** [Synthetic histories](../docs/adr/0029-synthetic-player-history-diagnostics.md)
   probe saved models' responses with no observed outcomes. Never use them
   as accuracy evidence or training labels.
@@ -150,7 +152,7 @@ on the same regular-season player-weeks for every graded source. Label the
    nor `elite_top24` (prior-season importance) uses a graded forecast.
    Use those for headlines. `weekly_reference_top24` is secondary because selecting
    by archived RotoWire projections (ESPN for K) can penalize the selector.
-   Never use each model's own top-N pool for cross-source MAE. Actual weekly
+   Never use each model's own top-N pool for cross-source errors. Actual weekly
    leaders support ranking and seasonal leaders are retrospective. Report
    missing cohorts explicitly in serialized Batch and local results.
 5. **Grade the served model.** Follow the **Upcoming projections** ranking order in
@@ -159,7 +161,7 @@ on the same regular-season player-weeks for every graded source. Label the
    The [paired bootstrap](../src/shared/comparison_uncertainty.py) resamples
    players with all their weeks together and selects the best expert on
    each draw. A winner requires the 95% intervals for served model minus
-   best expert to exclude zero in the same direction for MAE and RMSE.
+   best expert to exclude zero in the same direction for RMSE and MAE.
    Show the best-of-four gap only as context. Give no interval or verdict
    for `top12`, `top30` or `weekly_reference_top24`, and no verdict when
    the served comparison is missing.

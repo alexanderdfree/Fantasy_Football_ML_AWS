@@ -94,6 +94,12 @@ test("the standalone file works away from the checkout without sibling assets or
         if (name === "2026 season tracker") {
             await page.locator("#season-week-1 button").click();
             await expect(page.locator("#season-games-1")).toContainText("West at East");
+            for (const name of ["ESPN", "Sleeper (RotoWire)"]) {
+                await page.locator("#season-source-filter").getByRole("button", { name }).click();
+                await expect(page.locator("#season-summary")).toContainText("16 / 16 player-weeks");
+                await expect(page.locator("#season-summary .season-value")).toHaveCount(1);
+                await expect(page.locator("#season-games-1")).toContainText("4 / 4");
+            }
             await expect(page.locator(".preview-banner")).toContainText("Sample data only");
         }
         if (name === "Past results") {
