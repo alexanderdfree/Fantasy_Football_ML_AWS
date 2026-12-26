@@ -39,7 +39,7 @@ pre-kickoff only 2024+ NFL.com / 2018+ RotoWire). Loader shipped + wired
 ([src/analysis/fftoday_loader.py](../src/analysis/fftoday_loader.py) →
 `analysis_expert_comparison._build_experts`, PR #1376). Steps, in order:
 1. ~~Per-source backfill vet (mandatory before trust)~~ — **DONE 2026-07-06, verdict CLEAN on the
-   FULL archive.** The hvpkod near-exact-match test (`expert_uncertainty.lookahead_seasons`) over all
+   FULL archive.** The hvpkod near-exact-match test (`analysis_expert_comparison.lookahead_seasons`) over all
    13 seasons 2013–2025 × QB/RB/WR/TE (n=36,788 joined rows; actuals = the S3-mirrored
    `weekly_2012_2025.parquet` scored through `_position_actuals`): per-season near-exact fractions
    **2.5–9.4%** (flag threshold 30%), residual σ **5.6–9.3** (a backfilled feed reads σ≈0),

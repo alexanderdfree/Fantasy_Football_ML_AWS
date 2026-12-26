@@ -249,6 +249,12 @@ to the corrected primary metric without rerunning their evaluation.
 
 ## Changelog
 
+- 2026-12-26 · [Comparison scoring](../../src/shared/comparison_scoring.py)
+  governs the remaining diagnostic joins. Retire the standalone NFL.com
+  grading and static comparison generator. Historical reports link to the
+  code that produced them. Live comparison still requires matching rows,
+  components and source eligibility.
+
 - 2026-09-25 — Headline the served model: the row verdict grades `SERVED_MODEL`
   (ADR-0003 head selection) against the best expert, with the best-of-four gap
   as context; `top12`, `top30` and `weekly_reference_top24` carry no verdict;

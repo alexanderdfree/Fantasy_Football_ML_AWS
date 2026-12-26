@@ -66,6 +66,9 @@ repairs. The failed September 17 campaign remains separate historical evidence.
 
 ## Read-only reproduction
 
+Use a separate checkout of `90498539e6d6` for the archived verifier
+(`src/analysis/audit_development_report.py`) and its tests. That version
+includes the original position modules and the redacted public index.
 Set `S3_BUCKET` to the original artifact bucket, including for offline receipt
 verification. The public index uses a placeholder for that bucket.
 
@@ -86,6 +89,6 @@ verification additionally requires per-column prepared/scaler proofs and actual
 attention train/validation/test input equality. No missing cohort is waived.
 The original experiment Git objects must remain available to verify source bridges.
 
-This extraction includes only four read-only verifier modules, their 52 no-fit
+The pinned extraction included only four read-only verifier modules, their 52 no-fit
 tests, exact run plans and compact evidence. It excludes experimental trainers,
 candidate math, observer installation and production configuration changes.

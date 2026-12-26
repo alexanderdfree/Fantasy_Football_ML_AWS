@@ -225,6 +225,12 @@ evidence, not asserted as timeless performance guarantees here.
 
 ## Changelog
 
+- 2026-12-26 · Local builds and maintenance share one four-file snapshot
+  manifest and conditional publisher. Local publication reads a committed
+  generation. Maintenance publishes verified staged bytes. Position runner
+  modules bind their position to shared entrypoints. Callers resolve current
+  inference settings through `get_inference_spec`.
+
 - 2026-09-11: Bridge legacy health checks through an explicit readiness query
   while retaining a 200-only matcher and strict new-task artifact readiness
   (PR #1577).

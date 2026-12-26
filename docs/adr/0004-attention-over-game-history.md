@@ -103,6 +103,11 @@ these information regimes and records the production-pipeline evidence.
 
 ## Changelog
 
+- 2026-12-26 · The [same constructor options](../../src/shared/position_config.py)
+  drive training and pre-bundle reconstruction. Bundled models still use the
+  recorded constructor. A single trainer consumes the ordered inputs of all
+  three network types. Nested kick attention continues to skip graph capture.
+
 - **2026-09-10** — Restore the intended historical QB participation proxy using
   corrected source data, and select upcoming QB roles with eligible pregame depth
   ranks before computing inheritance. Keep RB/WR/TE behavior unchanged and retain

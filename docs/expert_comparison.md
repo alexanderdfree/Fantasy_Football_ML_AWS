@@ -146,10 +146,9 @@ FantasyPros aggregates projections from 40+ expert sources. A 2012 analysis foun
 
 ## NFL.com Head-to-Head Baseline
 
-The [NFL.com baseline script](../src/analysis/analysis_nflcom_baseline.py)
-produces an on-demand `nflcom_baseline.json` report. The archive below
-predates the source-independence audit. The current script skips K and DST,
-and the dashboard excludes NFL.com at every position.
+The retired NFL.com baseline (`90498539e6d6:src/analysis/analysis_nflcom_baseline.py`)
+and the archive below predate the source-independence audit. NFL.com remains
+display-only. Neither the dashboard nor the research commands grade this source.
 
 The original analysis joined [hvpkod/NFL-Data](https://github.com/hvpkod/NFL-Data)
 to [nflverse weekly stats](https://github.com/nflverse/nflverse-data) by
@@ -195,7 +194,8 @@ The same-sample significance tests below confirm the eyeball read: QB/RB/WR/TE a
 ### Significance-tested head-to-head (`analysis_expert_comparison.py`)
 
 The [paired research script](../src/analysis/analysis_expert_comparison.py)
-scores each expert on its own intersection with the model, using shared
+scores RotoWire, ESPN and the internal FFToday benchmark separately against
+the attention NN on each source’s intersection with the model, using shared
 components for both forecasts and actuals. Different experts can therefore
 have different sample sizes. The tab uses one common sample across its
 graded sources. The research output includes the following diagnostics.
@@ -204,7 +204,7 @@ graded sources. The research output includes the following diagnostics.
 - **Ranking** quality — top-K hit-rate and Spearman ρ — because fantasy is a selection problem and rank metrics are loss-agnostic.
 - A **paired significance test** — a player-clustered bootstrap CI on ΔMAE / ΔRMSE (primary) plus a Diebold-Mariano test with the Harvey-Leybourne-Newbold small-sample correction (Diebold & Mariano 1995). This is what separates a real edge from run-to-run noise.
 
-Because it restricts to the model ∩ NFL.com sample, its per-position N and NFL.com MAE differ slightly from the baseline table above (which is on the full NFL.com-matched set).
+The historical example below used the intersection of model and NFL.com rows, a smaller sample than the baseline table above.
 
 **QB 2025 head-to-head** (n = 663 common player-weeks; model = the served attention NN, scored from the 2026-07-05 predictions-cache snapshot; regenerated 2026-07-13):
 
@@ -222,9 +222,9 @@ earlier QB MAE gap (6.596 vs 5.756, Δ +0.840, DM p = 8.6e-7) involved
 Regeneration and retraining brought full-pool QB MAE to 5.83 in the serving
 cache and 5.79 in the July 5 benchmark.
 
-The script's default loader runs each selected position pipeline. To run
-`python -m src.analysis.analysis_expert_comparison`, isolate the output paths
-first. The report defaults to PPR and `TEST_SEASONS` and writes
+Run `python -m src.analysis.analysis_expert_comparison` to evaluate each
+position using a fresh fit with isolated outputs. The report defaults
+to PPR and `TEST_SEASONS` and writes
 `analysis_output/expert_comparison.json`. Re-running on a later checkout uses
 that checkout's recipe and inputs.
 
@@ -290,10 +290,11 @@ The following **2025 ESPN results** were measured on source-specific samples. Th
 
 **Provenance limit:** ESPN does not document immutable kickoff snapshots. Fractional forecasts and substantial forecast errors argue against wholesale box-score substitution in the checked data, but do not prove point-in-time integrity. Missing projections stay missing. The 2023 Week 1 exclusion must remain unless a separately verified archive fills it. The 2018–2021 QB archive contains many tiny backup forecasts, so a naive near-exact-error threshold can mistake that cohort for backfilled actuals.
 
-[The static summary builder](../src/analysis/build_comparison_summary.py)
-writes source statistics and retrospective leader sets. Its stored accuracy
-values and IDs do not drive dashboard grading. To reproduce that grading,
-use the published prediction table and the matching archived reference.
+The retired static summary builder (`90498539e6d6:src/analysis/build_comparison_summary.py`)
+wrote per-source statistics and retrospective leader sets. Dashboard grading
+uses the published prediction table and matching archived reference. The
+[reference builder](../src/scripts/build_evaluation_reference.py) ranks a
+single source for each position, ESPN for K and RotoWire for the other five.
 
 The [off-container builder](../src/prediction/build_snapshot.py) checks
 provider completeness before publishing a serving generation. Recovery
@@ -426,7 +427,7 @@ DST landed via commit `cc0c627` with a 10-target attention model (sacks, INTs, f
 
 2. **The lowest MAE varied by position and run.** In May, the Multi-Head NN led at QB, the Attention NN at RB, TE and DST, LightGBM at WR and Ridge at K. In the July benchmark, LightGBM moved ahead at QB, Attention NN at WR and Multi-Head NN at TE. These retrospective minima do not identify the model selected for a future game.
 
-3. **Dated research snapshot (2026-07-13; it grades NFL.com offense and K, both since excluded).** The live tab's paired intervals (2026-09-25 replay of generation `a475355f`) find every cohort row a statistical tie for the best of four models, while the served models lose WR (all rows) on both metrics and trail the best expert on RMSE alone at RB and TE; the first out-of-sample record (2026 weeks 1–2, pre-kickoff archived forecasts, a session replay not yet committed) has the Attention NN behind RotoWire by +0.26 MAE [+0.10, +0.43] pooled, with the served WR model LightGBM +0.49 and the Attention NN +0.52 at WR. As of that snapshot: **no expert held a significant MAE edge at any position on the then-served artifacts; the experts' surviving edge was the boom/bust tail + rank ordering at RB/WR.** NFL.com, RotoWire (via Sleeper), and FFToday all publish scoring-grade raw projections we can join to actuals. On 2025 (served attention NN, 2026-07-05 predictions-cache snapshot, regenerated 2026-07-13) the paired significance test (player-clustered bootstrap CI + Diebold-Mariano) shows **every ΔMAE CI at QB/RB/WR/TE either spanning zero or favoring the model, against all three experts** — including QB vs NFL.com (Δ +0.133, p = 0.24), where earlier revisions reported a decisive loss (Δ +0.840, p = 8.6e-7) that traced to the pre-regen stale QB serving artifacts ([todo/expert-gap-investigation-2026-06.md](../todo/expert-gap-investigation-2026-06.md) §2/§6), and RB/WR vs RotoWire (Δ +0.075 / +0.011, p = 0.20 / 0.81), previously significant losses from the same era. The only significant MAE separations now run **in the model's favor**: TE vs FFToday (Δ −0.18, DM p = 0.03, CI excluding zero — the model's first significant same-sample win at a skill position) and, more tentatively, K vs NFL.com (Δ −0.165, DM p = 0.04, though the primary bootstrap CI grazes zero on MAE; the RMSE CI does exclude it). The model **ties RotoWire on DST** (Δ −0.04, p = 0.49) — a head-to-head only Sleeper enables. What remains statistically real for the experts is the **RMSE + ordering edge at RB/WR**: vs RotoWire ΔRMSE +0.23 / +0.25 (DM p ≤ 8.4e-4) with Spearman trailing at both, and vs NFL.com ΔRMSE +0.12 at WR (p = 0.015) — the boom/bust-tail + rank-ordering gap the multi-season rolling-origin study replicates every season. Expert strength still orders NFL.com > RotoWire > FFToday. Four scripts back this: `src/analysis/analysis_nflcom_baseline.py` (NFL.com vs actuals), `src/data/expert_sources.py` (RotoWire ingest), `src/analysis/fftoday_loader.py` (FFToday archive ingest, vet-gated), and `src/analysis/analysis_expert_comparison.py` (same-sample model-vs-each-expert with ranking + paired bootstrap / Diebold-Mariano significance). Reports regenerate on demand; none is committed.
+3. **Dated research snapshot (2026-07-13; it grades NFL.com offense and K, both since excluded).** The live tab's paired intervals (2026-09-25 replay of generation `a475355f`) find every cohort row a statistical tie for the best of four models, while the served models lose WR (all rows) on both metrics and trail the best expert on RMSE alone at RB and TE; the first out-of-sample record (2026 weeks 1–2, pre-kickoff archived forecasts, a session replay not yet committed) has the Attention NN behind RotoWire by +0.26 MAE [+0.10, +0.43] pooled, with the served WR model LightGBM +0.49 and the Attention NN +0.52 at WR. As of that snapshot: **no expert held a significant MAE edge at any position on the then-served artifacts; the experts' surviving edge was the boom/bust tail + rank ordering at RB/WR.** NFL.com, RotoWire (via Sleeper), and FFToday all publish scoring-grade raw projections we can join to actuals. On 2025 (served attention NN, 2026-07-05 predictions-cache snapshot, regenerated 2026-07-13) the paired significance test (player-clustered bootstrap CI + Diebold-Mariano) shows **every ΔMAE CI at QB/RB/WR/TE either spanning zero or favoring the model, against all three experts** — including QB vs NFL.com (Δ +0.133, p = 0.24), where earlier revisions reported a decisive loss (Δ +0.840, p = 8.6e-7) that traced to the pre-regen stale QB serving artifacts ([todo/expert-gap-investigation-2026-06.md](../todo/expert-gap-investigation-2026-06.md) §2/§6), and RB/WR vs RotoWire (Δ +0.075 / +0.011, p = 0.20 / 0.81), previously significant losses from the same era. The only significant MAE separations now run **in the model's favor**: TE vs FFToday (Δ −0.18, DM p = 0.03, CI excluding zero — the model's first significant same-sample win at a skill position) and, more tentatively, K vs NFL.com (Δ −0.165, DM p = 0.04, though the primary bootstrap CI grazes zero on MAE; the RMSE CI does exclude it). The model **ties RotoWire on DST** (Δ −0.04, p = 0.49) — a head-to-head only Sleeper enables. What remains statistically real for the experts is the **RMSE + ordering edge at RB/WR**: vs RotoWire ΔRMSE +0.23 / +0.25 (DM p ≤ 8.4e-4) with Spearman trailing at both, and vs NFL.com ΔRMSE +0.12 at WR (p = 0.015) — the boom/bust-tail + rank-ordering gap the multi-season rolling-origin study replicates every season. Expert strength still orders NFL.com > RotoWire > FFToday. Four historical scripts backed this snapshot, including the retired baseline (`90498539e6d6:src/analysis/analysis_nflcom_baseline.py`) (NFL.com vs actuals), `src/data/expert_sources.py` (RotoWire ingest), `src/analysis/fftoday_loader.py` (FFToday archive ingest, vet-gated), and `src/analysis/analysis_expert_comparison.py` (same-sample model-vs-each-expert with ranking + paired bootstrap / Diebold-Mariano significance).
 
 4. **Other expert sites largely publish relative rankings, not per-game error.** FantasyPros ranks experts 1st/2nd/3rd by position — its "accuracy gap" is converted to z-scores before aggregation, so no raw MAE/RMSE is surfaced. FFA *does* compute the full error suite: its [2013 post](https://fantasyfootballanalytics.net/2013/05/the-best-fantasy-football-projections.html) published raw R²/MAE/RMSE (e.g., NFL.com RMSE 62.47, FantasyPros 45.36), but those are **single-league, full-season totals** (not per-game), and its current per-game MAE/RMSE lives behind the FFA Insider paywall. So a like-for-like *per-game* numeric comparison against those sources isn't possible from free, citable data — though our results fall within the ranges where professional projection systems operate. (DFS/industry sources — 4for4, Establish The Run, Subvertadown, PFF — publish "most accurate" marketing with no citable raw error metric.)
 

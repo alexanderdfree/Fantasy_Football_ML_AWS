@@ -136,9 +136,10 @@ installation is explicit.
 ## Dashboard history
 
 - **Project → Training runs** needs benchmark JSON mirrored to S3.
-  [`_maybe_upload_to_s3`](../src/benchmarking/benchmark.py) reads
+  [`upload_history`](../src/benchmarking/benchmark.py) reads
   `FF_MODEL_S3_BUCKET` and `FF_MODEL_S3_PREFIX`. Use `--no-sync` to skip
-  the upload while keeping local outputs. Keep this helper out of
+  the upload while keeping local outputs. CI requires a successful upload.
+  Keep this helper out of
   `src/shared/` to avoid retraining all positions.
 - For notable model releases, tuning waves or fleet retrains, update the
   [owner-curated changelog](../src/serving/release_changelog.json) from the

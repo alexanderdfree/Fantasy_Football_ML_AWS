@@ -184,6 +184,15 @@ undocumented and carries no assumed publication or availability guarantee. See
 
 ## Changelog
 
+- **2026-12-26** — Each [forecast job](../../src/prediction/upcoming.py)
+  reads the sealed history once and shares split loading, expert scoring and
+  row serialization with the historical builder. It skips historical results
+  and expert retrieval. Retire the in-process history cache and signature
+  skip left from the former builder poller. Each job records its input
+  signature and requires a successful configured upload. The serving poller
+  still downloads published artifacts. See the [overlay tests](../../tests/test_live_data_overlay.py)
+  and [publication checks](../../tests/test_app_live_publication.py).
+
 - **2026-12-25** — Scope `build_upcoming_week_frame` history checks strictly to `week < target_week` so early-window same-week games do not block mid-week refreshes before nightly box scores publish; add official NFL.com 90-minute gameday inactives (`src/data/official_inactives.py`) with `INA` role-inheritance parity and `:47` gameday refresh ticks; repair Atlanta (`event-detail-info--container`) and Indianapolis (`nfl-c-custom-promo__body`) roof HTML parsers; add `espn_id`-bound crosswalk name aliases, explicit `rosters_weekly` `espn_id` corroboration for ESPN DOB typos, and `verify_report_identity` for unprojected practice-report identities; auto-close stale `[refresh-splits]` alert issues on green recovery. (PR pending.)
 - **2026-12-26** — Retire the unused standalone K/DST weather lookup. All six
   positions share the verified schedule. A single validated ESPN injury report

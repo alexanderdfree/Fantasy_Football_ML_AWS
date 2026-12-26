@@ -47,9 +47,8 @@ checkpointing**; the launcher collects and aggregates.
   `tune_nn.main()` dispatches on `FF_TUNE_AB_SPEC` (the PR #1142
   `FF_TUNE_ENSEMBLE_AB` pattern — the image ENTRYPOINT is pinned to
   `src.batch.train`, and editing that file fires a retrain). The entry pulls
-  data via tune_nn's `_ensure_data_from_s3`, resolves the spec, and runs this
-  position's variant × seed cells through the harness's `run_cell` (chdir +
-  tmp-dir isolated — served `{pos}/outputs` are never written), uploading each
+  data via [ensure_data_from_s3](../../src/tuning/_execution.py). Each
+  position runs its variant × seed grid in isolated output directories, uploading each
   result to `s3://{bucket}/ab_runs/{run_id}/cells/{POS}-{variant}-{seed}.json`
   on completion. A Spot reclaim resumes: Batch's retry re-enters, lists the
   prefix, and skips completed cells.
@@ -143,6 +142,12 @@ tests: [tests/tuning/test_ab_batch.py](../../tests/tuning/test_ab_batch.py),
 
 ## Changelog
 
+- 2026-12-26 · [Batch execution](../../src/tuning/ab_batch.py) owns checkpoint
+  upload and resume for A/B and eager ablation jobs. The two launchers share
+  submission and collection, preserving their environment variables, result
+  formats and prefixes. The eager module must accept a single-position grid
+  and a three-argument summary. The two-stage batch-size sweep remains local.
+
 - **2026-09-17** — Extracted optional verified digest pins for A/B job definitions
   from repair commit `15b61c88`, retaining the full source-SHA tag and recording
   both pins in the run manifest. The original implementation ran in isolated
@@ -165,7 +170,7 @@ tests: [tests/tuning/test_ab_batch.py](../../tests/tuning/test_ab_batch.py),
   (config-injection ablations like `ablate_attn_arch`, distinct from the
   frame-injection `ab_harness` specs): sibling launcher
   [src/tuning/launch_ablate.py](../../src/tuning/launch_ablate.py) + container
-  entry [src/tuning/ablate_batch.py](../../src/tuning/ablate_batch.py) ride the
+  entry `90498539e6d6:src/tuning/ablate_batch.py` ride the
   same `--mode=tune` dispatch via a new `FF_TUNE_ABLATE_MOD` env flag, reuse the
   `ff-ab-job` clone + per-cell S3 checkpoint/resume, and aggregate through the
   ablation module's own `print_summary`. Motivated by `selfattn`, which can't

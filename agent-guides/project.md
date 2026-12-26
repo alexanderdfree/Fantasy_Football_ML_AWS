@@ -10,10 +10,10 @@ attention inputs. All six train an attention NN.
 | Position file | What to check |
 |---|---|
 | `config.py` | Production `POSITION_CONFIG`, including feature lists, heads, losses and hyperparameters. `CONFIG_TINY` supplies test overrides. |
-| `data.py` | Position loading, row filters and split handling |
+| [position_data.py](../src/shared/position_data.py) | Offense filters and raw-stat targets, K/DST data bindings and fold preparation |
 | `features.py` | Position-specific feature engineering and imputation |
-| `targets.py` | Raw-stat target construction and comparison truth |
-| `run_pipeline.py` | Local `run()` and `run_cv()` wrappers around the shared pipeline |
+| `data.py` and `targets.py` (K/DST only) | Native source reconstruction and position-specific targets |
+| `run_pipeline.py` | Bind `run()` and `run_cv()` to the [shared runners](../src/shared/run_pipeline_factory.py) |
 
 For a shared change, trace [configuration](../src/shared/position_config.py)
 through [pipeline assembly](../src/shared/position_pipeline.py), the
@@ -31,7 +31,7 @@ its owning package.
 | Season boundaries, positions, scoring dictionaries, `TOP_K_RANKING` | [src/config.py](../src/config.py) |
 | Source adapters, loading, preprocessing, temporal splits and releases | [src/data/](../src/data), especially `loader.py`, `preprocessing.py`, `split.py` and `release.py` |
 | General features and history arrays | [engineer.py](../src/features/engineer.py) and [feature_build.py](../src/shared/feature_build.py) |
-| Training, holdout and cross-validation | [pipeline.py](../src/shared/pipeline.py), [NN trainers and losses](../src/shared/training.py), [resolved recipes, run contexts, outputs and reuse](../src/training) |
+| Training, holdout and cross-validation | [pipeline.py](../src/shared/pipeline.py), [NN trainer and losses](../src/shared/training.py), [resolved recipes, run contexts, outputs and reuse](../src/training) |
 | Model implementations | [models.py](../src/shared/models.py) for linear, tree, baseline, two-stage and ordinal models, [neural_net.py](../src/shared/neural_net.py) for NN factories, attention and gates |
 | Fantasy scoring, reports and comparisons | [aggregate_targets.py](../src/shared/aggregate_targets.py), [metrics and evaluation records](../src/evaluation), [position reports](../src/shared/evaluation.py), [backtests](../src/shared/backtest.py) and [comparison rules](validation.md#evaluation-cohorts) |
 | Model bundles, frame preparation and inference | [src/prediction/](../src/prediction), including `bundle.py`, `frames.py`, `predictor.py`, `historical.py`, `build_snapshot.py` and `upcoming.py` |
@@ -80,10 +80,9 @@ Use `--mode benchmark` or `--mode test` for the other two checks.
 2. Extend [Position](../src/shared/position.py), `src/config.py` and the
    dependency-free list in `scope_positions.py`. Registry dispatch and
    [Batch training](../src/batch/train.py) use `Position.values()` via the registry.
-3. Update the all-position list and dispatch validation in
-   [the shared detection workflow](../.github/workflows/_detect-positions.yml)
-   for Batch and EC2 rollback. Check downstream workflow matrices, prediction
-   and API consumers for fixed position sets.
+3. [Shared detection](../.github/workflows/_detect-positions.yml) reads the
+   default position list from `scope_positions.py`. Check dispatch validation,
+   downstream matrices, prediction and API consumers for fixed position sets.
 4. Run the [scope tests](../tests/scripts/test_scope_positions.py),
-   [registry checks](../tests/shared/test_registry_coverage.py), affected
+   [registry checks](../tests/shared/test_registry.py), affected
    position tests and [production-path validation](validation.md#production-path).
