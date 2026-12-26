@@ -127,6 +127,7 @@ def _config_fingerprint(cfg: dict) -> dict:
 
     return {
         "callbacks": {name: _callable_fingerprint(cfg[name]) for name in _CALLBACK_KEYS},
+        "feature_helpers": _feature_helpers(cfg["add_features_fn"]),
         "feature_cols": list(cfg["get_feature_columns_fn"]()),
         "specific_features": list(cfg.get("specific_features") or []),
         "targets": list(cfg.get("targets") or []),
@@ -141,6 +142,23 @@ def _config_fingerprint(cfg: dict) -> dict:
         "attn_history_stats": list(cfg.get("attn_history_stats") or []),
         "opp_attn_history_stats": list(cfg.get("opp_attn_history_stats") or []),
         "opp_attn_kind": cfg.get("opp_attn_kind", "defense"),
+    }
+
+
+def _feature_helpers(fn: Callable) -> dict:
+    """Bind feature builders that the split wrapper looks up by name.
+
+    WR and TE both call a module-level _compute_features partial. Its bound
+    position can change without changing the wrapper's code or defaults.
+    """
+    if isinstance(fn, partial):
+        fn = fn.func
+    if not inspect.isfunction(fn):
+        return {}
+    return {
+        name: _callable_fingerprint(helper)
+        for name, helper in inspect.getclosurevars(fn).globals.items()
+        if inspect.isfunction(helper) or isinstance(helper, partial)
     }
 
 
@@ -223,7 +241,7 @@ def _side_input_fingerprint() -> dict:
 def preparation_identity(position: str, cfg: dict) -> str:
     """Shared recipe/side-input identity for feature caches and tuning memos."""
     payload = {
-        "version": 2,
+        "version": 3,
         "config": _config_fingerprint(cfg),
         "recipe": _recipe_fingerprint(position, cfg),
         "side_inputs": _side_input_fingerprint(),
