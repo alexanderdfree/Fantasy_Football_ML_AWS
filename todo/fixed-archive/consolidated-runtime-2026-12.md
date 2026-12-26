@@ -20,6 +20,8 @@ through position scoring. Share targeted and aggregate refresh logic, invalidate
 a failed generation and its comparison together. Keep healthy positions on the
 originating worker and retry when the failed position's sentinel advances. Identified
 downloads need the matching receipt. Unbound downloads use approved generations.
+Benchmark collection verifies the staged metrics before accepting each generation
+so missing or unreadable metrics can fall back to the prior approved model.
 Retain the old Sleeper input only when the selected Git tree contains it.
 
 **Prediction replay follow-up**  At `eea8ceb5`, an old inference specification

@@ -158,6 +158,8 @@ def test_newer_global_head_cannot_replace_own_download_or_benchmark(monkeypatch,
     del s3.objects[receipts.run_receipt_key("models", SOURCE, "QB", RUN_ID)]
     with pytest.raises(Exception, match="NoSuchKey"):
         launch.download_artifacts(["QB"], s3_client=s3)
+    with pytest.raises(Exception, match="NoSuchKey"):
+        benchmark.download_metrics(["QB"])
 
 
 def test_explicit_download_only_retains_latest_retrieval(monkeypatch):

@@ -307,12 +307,28 @@ def _try_key(
     return {"key": key, "bytes": len(data), "secs": round(time.time() - t0, 2)}
 
 
-def _resolve_manifest_extract(s3_client, bucket: str, prefix: str, pos: str, dest: Path) -> dict:
+def _read_benchmark_metrics(staged: Path, pos: str) -> dict:
+    try:
+        metrics = json.loads((staged / "benchmark_metrics.json").read_bytes())
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise RuntimeError(f"{pos}: unreadable benchmark_metrics.json") from error
+    if not isinstance(metrics, dict) or not metrics or metrics.get("position", pos) != pos:
+        raise RuntimeError(f"{pos}: invalid or mismatched benchmark_metrics.json")
+    return metrics
+
+
+def _resolve_manifest_extract(
+    s3_client, bucket: str, prefix: str, pos: str, dest: Path | None
+) -> dict:
     """Walk stable → previous_stable, extracting the first approved key that
     successfully downloads + untars into ``dest``. Shared by both the boot-time
     sync (``_sync_one``, extracts into the live ``models/`` dir) and the
     in-flight refresh path (``refresh_position``, extracts into a temporary
     ``models.new/`` so the swap can be atomic).
+
+    With ``dest=None``, read benchmark metrics from staging instead of
+    installing a model. Only accept a generation with readable metrics for
+    this position. Model-only consumers do not require a metrics file.
 
     V2 ``stable`` entries remain approved during migration. Neither ``current``
     nor ``previous`` establishes approval; those slots deliberately include
@@ -359,10 +375,13 @@ def _resolve_manifest_extract(s3_client, bucket: str, prefix: str, pos: str, des
             with tempfile.TemporaryDirectory(prefix="model-sync-") as staging:
                 staged = Path(staging) / "models"
                 r = _try_key(s3_client, bucket, entry["key"], staged, entry.get("sha256"))
-                if dest.exists():
-                    shutil.rmtree(dest)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(staged, dest)
+                if dest is None:
+                    r["metrics"] = _read_benchmark_metrics(staged, pos)
+                else:
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(staged, dest)
         except (ClientError, tarfile.TarError, RuntimeError, OSError, EOFError) as e:
             # ``EOFError`` covers truncated-gzip from ``gzip.py``; ``tarfile.TarError``
             # covers "not a gzip file" / corrupt header; ``ClientError`` handles

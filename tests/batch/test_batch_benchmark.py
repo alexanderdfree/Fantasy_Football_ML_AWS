@@ -55,6 +55,40 @@ def test_download_latest_metrics_uses_only_verified_approved_artifacts(monkeypat
     assert benchmark.download_metrics(["QB"]) == expected
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "invalid", [None, b"{", b"\xff", b"[]", b"{}", b'{"position":"K","mae":1}']
+)
+def test_metrics_validated_before_accepting_approved_generation(monkeypatch, invalid):
+    from src.artifacts.model_sync import manifest_key
+    from src.batch import benchmark
+    from tests.orchestration.test_datasets import MemoryS3
+    from tests.shared._helpers import make_tarball
+
+    monkeypatch.delenv("FF_LEGACY_RUN_ID", raising=False)
+    monkeypatch.delenv("FF_BUILD_PLAN_ID", raising=False)
+    monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
+    s3 = MemoryS3()
+    monkeypatch.setattr(benchmark.boto3, "client", lambda *args, **kwargs: s3)
+    # Both stable archives extract cleanly. Only QB has an approved fallback.
+    for pos in ("QB", "RB"):
+        manifest = {
+            "schema_version": 3,
+            "stable": {"key": "bad"},
+            "current": {"key": "candidate"},
+        }
+        if pos == "QB":
+            manifest["previous_stable"] = {"key": "previous"}
+        s3.objects[manifest_key("models", pos)] = json.dumps(manifest).encode()
+    s3.objects["bad"] = make_tarball({} if invalid is None else {"benchmark_metrics.json": invalid})
+    metrics = {"position": "QB", "mae": 6.3}
+    s3.objects["previous"] = make_tarball({"benchmark_metrics.json": json.dumps(metrics).encode()})
+    s3.objects["candidate"] = make_tarball({"benchmark_metrics.json": b'{"mae":0}'})
+    with mock.patch.object(s3, "get_object", wraps=s3.get_object) as requests:
+        assert benchmark.download_metrics(["QB", "RB"]) == {"QB": metrics}
+    assert "candidate" not in {call.kwargs["Key"] for call in requests.call_args_list}
+
+
 # --------------------------------------------------------------------------
 # find_git_sha_divergence — coherency check
 # --------------------------------------------------------------------------

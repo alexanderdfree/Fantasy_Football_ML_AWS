@@ -804,17 +804,15 @@ def download_position(s3, bucket, position, *, model_dir=None):
     prefix = os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/") or "models"
     plan = os.environ.get("FF_BUILD_PLAN_ID")
     run = os.environ.get("FF_LEGACY_RUN_ID")
-    with tempfile.TemporaryDirectory(prefix="batch-output-") as temp:
-        if not plan and not run:
-            destination = model_dir or Path(temp) / "models"
-            try:
-                _resolve_manifest_extract(s3, bucket, prefix, position, destination)
-                if model_dir is None:
-                    return json.loads((destination / "benchmark_metrics.json").read_text())
-            except (RuntimeError, FileNotFoundError) as error:
-                print(f"[{position}] WARNING: approved artifact unavailable: {error}")
+    if not plan and not run:
+        try:
+            result = _resolve_manifest_extract(s3, bucket, prefix, position, model_dir)
+            return result.get("metrics")
+        except (RuntimeError, FileNotFoundError) as error:
+            print(f"[{position}] WARNING: approved artifact unavailable: {error}")
             return None
 
+    with tempfile.TemporaryDirectory(prefix="batch-output-") as temp:
         archive = Path(temp) / "model.tar.gz"
         if run:
             _, _, source = require_training_identity()
