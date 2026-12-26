@@ -136,7 +136,7 @@ def test_submit_tune_job_builds_expected_command():
     # *_graphfull namespace so they never mix with model-only-graph studies.
     assert env["FF_CUDA_GRAPH_FULL"] == "1"
     assert env["FF_COMPILE"] == "0"
-    assert env["TUNE_NN_STORAGE_VERSION"] == "scheduler_v3_fp_rmse_ppr_v1_mps_graphfull"
+    assert env["TUNE_NN_STORAGE_VERSION"] == "scheduler_v4_fp_rmse_ppr_v1_mps_graphfull"
     assert kwargs["timeout"] == {"attemptDurationSeconds": 7200}
     # Retry strategy comes from launch.py — Spot interruptions retry, other
     # errors exit fast.
@@ -186,8 +186,8 @@ def test_submit_tune_job_stacked_default_per_position():
 
 def test_submit_tune_job_history_scope_sets_env_and_namespace():
     """--scope history rides FF_TUNE_SCOPE (fixed ENTRYPOINT can't take --scope)
-    and lands in the separate history_v3_fp_rmse_ppr_v1 root; with the default stacked width
-    that's history_v3_fp_rmse_ppr_v1_mps_ens24x30."""
+    and lands in the separate history_v4_fp_rmse_ppr_v1 root; with the default stacked width
+    that's history_v4_fp_rmse_ppr_v1_mps_ens24x30."""
     from src.tuning.ab_ensemble_seeds import DEFAULT_STACKED_SEEDS
 
     batch = MagicMock()
@@ -200,7 +200,7 @@ def test_submit_tune_job_history_scope_sets_env_and_namespace():
         for e in batch.submit_job.call_args.kwargs["containerOverrides"]["environment"]
     }
     assert env["FF_TUNE_SCOPE"] == "history"
-    assert env["TUNE_NN_STORAGE_VERSION"] == "history_v3_fp_rmse_ppr_v1_mps_ens24x30"
+    assert env["TUNE_NN_STORAGE_VERSION"] == "history_v4_fp_rmse_ppr_v1_mps_ens24x30"
 
 
 def test_submit_tune_job_full_scope_omits_scope_env():
@@ -217,7 +217,7 @@ def test_submit_tune_job_full_scope_omits_scope_env():
 
 def test_submit_tune_job_history_root_applies_when_eager():
     """The history root applies regardless of stacking — eager lands in
-    history_v3_fp_rmse_ppr_v1_mps_graphfull (graphs on)."""
+    history_v4_fp_rmse_ppr_v1_mps_graphfull (graphs on)."""
     batch = MagicMock()
     batch.submit_job.return_value = {"jobId": "j"}
     launch_tune.submit_tune_job(
@@ -228,7 +228,7 @@ def test_submit_tune_job_history_root_applies_when_eager():
         for e in batch.submit_job.call_args.kwargs["containerOverrides"]["environment"]
     }
     assert env["FF_TUNE_SCOPE"] == "history"
-    assert env["TUNE_NN_STORAGE_VERSION"] == "history_v3_fp_rmse_ppr_v1_mps_graphfull"
+    assert env["TUNE_NN_STORAGE_VERSION"] == "history_v4_fp_rmse_ppr_v1_mps_graphfull"
 
 
 def test_submit_tune_job_history_scope_rejects_non_flat_position():
@@ -456,7 +456,7 @@ def test_batch_namespaces_match_effective_container_mode(position, width, graph)
             return_value=env["FF_CUDA_GRAPH"] == "1" and env["FF_CUDA_GRAPH_FULL"] == "1",
         ),
     ):
-        version, _, _ = tune_nn._resolve_storage_version("mps")
+        version, _, _ = tune_nn._resolve_storage_version("mps", position=position)
     if container_width:
         version += f"_ens{container_width}x30"
     assert env["TUNE_NN_STORAGE_VERSION"] == version

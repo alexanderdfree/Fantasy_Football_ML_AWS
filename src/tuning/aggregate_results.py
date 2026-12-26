@@ -27,10 +27,9 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.tuning.tune_nn_storage import (  # noqa: E402
-    SEARCH_SPACE_VERSION,
     resolve_batch_storage_versions,
     s3_key_prefix,
-    s3_prefix,
+    study_root,
 )
 
 ALL_TUNABLE_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
@@ -160,14 +159,14 @@ def main():
         default=os.environ.get("FF_S3_BUCKET", "").strip() or os.environ.get("S3_BUCKET", ""),
         help=(
             "S3 bucket holding the per-position results.json under "
-            f"{s3_prefix(SEARCH_SPACE_VERSION)}/{{pos}}/ "
+            "tune_nn/{version}/{pos}/ "
             "(default: $FF_S3_BUCKET or $S3_BUCKET)"
         ),
     )
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument(
         "--search-space-version",
-        default=os.environ.get("TUNE_NN_STORAGE_VERSION", SEARCH_SPACE_VERSION),
+        default=os.environ.get("TUNE_NN_STORAGE_VERSION"),
         help=(
             "Storage namespace under tune_nn/ to aggregate; explicit historical "
             "names remain supported. Use --batch-cuda-graph to match current Batch defaults."
@@ -212,6 +211,8 @@ def main():
                 positions,
                 cuda_graph=args.batch_cuda_graph.strip().lower() in {"1", "true", "yes", "on"},
             )
+        elif versions is None:
+            versions = {pos: study_root(pos) for pos in positions}
         paths = _download_from_s3(args.bucket, positions, args.local_dir, versions)
 
     merged = _merge_results(paths)

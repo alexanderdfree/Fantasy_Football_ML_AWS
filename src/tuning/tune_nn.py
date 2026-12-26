@@ -50,7 +50,7 @@ production recipe (attention sizing, lr, batch, scheduler, AND the static
 backbone) at the position's POSITION_CONFIG. Isolating those two axes is
 deliberate: the history effects are small (~2-3%), and v1 — which co-tuned lr
 + sizing alongside them — let lr dominate the objective and swamp them
-(GH #1239). It lands in the separate ``history_v3_fp_rmse_ppr_v1`` study namespace and
+(GH #1239). It lands in a separate history study namespace and
 supports QB/RB/WR/TE only. The Batch route carries it via ``FF_TUNE_SCOPE``
 (the fixed ENTRYPOINT can't take ``--scope``), set by ``launch_tune --scope``.
 
@@ -120,12 +120,6 @@ from src.tuning.tune_nn_storage import (
     OBJECTIVE_METRIC,
 )
 from src.tuning.tune_nn_storage import (
-    SCOPE_ROOTS as _SCOPE_ROOTS,
-)
-from src.tuning.tune_nn_storage import (
-    SEARCH_SPACE_VERSION as _DEFAULT_SEARCH_SPACE_VERSION,
-)
-from src.tuning.tune_nn_storage import (
     resolve_search_space_version as _resolve_search_space_version,
 )
 from src.tuning.tune_nn_storage import (
@@ -136,6 +130,9 @@ from src.tuning.tune_nn_storage import (
 )
 from src.tuning.tune_nn_storage import (
     study_name as _study_name,
+)
+from src.tuning.tune_nn_storage import (
+    study_root as _study_root,
 )
 
 _DEFAULT_SCOPE = "full"
@@ -282,7 +279,7 @@ def _force_eager_for_concurrent_thread_trials(parallel_backend: str, n_jobs: int
     Deliberately overrides an explicit ``FF_CUDA_GRAPH=1`` (that is the exact
     config the measured job crashed under). Must run BEFORE
     ``_resolve_storage_version`` so the study lands in the eager namespace
-    (``scheduler_v3_fp_rmse_ppr_v1``) the trials will actually train under.
+    the trials will actually train under.
     """
     if parallel_backend != _THREAD_BACKEND or n_jobs <= 1 or not _cuda_graph_enabled():
         return False
@@ -307,13 +304,14 @@ def _resolve_storage_version(
     parallel_backend: str,
     scope: str = _DEFAULT_SCOPE,
     *,
+    position: str,
     stacked_n: int = 0,
     stacked_epochs: int = 30,
 ) -> tuple[str, bool, bool]:
     """Storage namespace for this run, plus the capture decision it keys on.
 
-    ``scope`` selects the search-space root (``scheduler_v3_fp_rmse_ppr_v1`` for full,
-    ``history_v3_fp_rmse_ppr_v1`` for ``--scope history``) so the two never share a study DB.
+    Scope and position select the root. Corrected reception models must never
+    resume legacy trials, even when their sampled parameters are identical.
 
     Stacked trials always disable graphs; read-only lookups must use that same
     namespace even though they do not apply the ensemble training environment.
@@ -335,7 +333,7 @@ def _resolve_storage_version(
             parallel_backend,
             cuda_graph=cuda_graph,
             full_graph=full_graph,
-            root=_SCOPE_ROOTS.get(scope, _DEFAULT_SEARCH_SPACE_VERSION),
+            root=_study_root(position, scope),
         )
         + (f"_ens{stacked_n}x{stacked_epochs}" if stacked else ""),
         cuda_graph,
@@ -1329,7 +1327,7 @@ def main(argv=None):
             "recipe (attention sizing, lr, batch, scheduler, and the static "
             "backbone) at the position's config, so the small history effects "
             "aren't swamped by the lr/sizing nuisances that confounded v1. "
-            "History-scope studies live in the separate history_v3_fp_rmse_ppr_v1 namespace and "
+            "History-scope studies use separate namespaces and "
             "support QB/RB/WR/TE only (flat history). Pairs with stacked seeds for "
             "cheap seed-robust evaluation. Env default: FF_TUNE_SCOPE (the Batch route)."
         ),
@@ -1430,7 +1428,7 @@ def main(argv=None):
         action="store_true",
         help=(
             "Batch/Spot mode: round-trip the SQLite study DB to "
-            f"s3://$S3_BUCKET/tune_nn/{_DEFAULT_SEARCH_SPACE_VERSION}/{{pos}}/study.db "
+            "s3://$S3_BUCKET/tune_nn/{version}/{pos}/study.db "
             "so a Spot interruption can be resumed on Batch's retry. On startup "
             "we pull the DB if it exists; after each trial completes we "
             "re-upload it; a SIGTERM handler does a final upload before exit. "
@@ -1523,9 +1521,6 @@ def main(argv=None):
     # Order matters: the eager-force mutates FF_CUDA_GRAPH[_FULL], and the storage
     # resolver below keys the study namespace off cuda_graph[_full]_enabled().
     _force_eager_for_concurrent_thread_trials(parallel_backend, n_jobs)
-    storage_version, cuda_graph, cuda_graph_full = _resolve_storage_version(
-        parallel_backend, scope, stacked_n=stacked_n, stacked_epochs=stacked_epochs
-    )
 
     if not args.print_best:
         ensure_data_from_s3()
@@ -1533,6 +1528,13 @@ def main(argv=None):
     all_results: dict[str, dict] = {}
 
     for pos in positions:
+        storage_version, cuda_graph, cuda_graph_full = _resolve_storage_version(
+            parallel_backend,
+            scope,
+            position=pos,
+            stacked_n=stacked_n,
+            stacked_epochs=stacked_epochs,
+        )
         study_name = _study_name(pos, storage_version)
         db_path = _study_db_path(pos, storage_version)
 

@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+from src.evaluation.metrics import metric_arrays
 from src.shared.aggregate_targets import infer_position, predictions_to_fantasy_points
 from src.shared.count_math import (
     _count_loss_inputs,
@@ -1463,6 +1464,7 @@ class MultiHeadTrainer:
                 if n_val_samples > 0:
                     y_pred_all = torch.cat(all_preds[k]).cpu().numpy()
                     y_true_all = torch.cat(all_targets[k]).cpu().numpy()
+                    y_true_all, y_pred_all = metric_arrays(y_true_all, y_pred_all)
                     val_preds[k] = y_pred_all
                     val_targets[k] = y_true_all
                     errors = y_pred_all - y_true_all

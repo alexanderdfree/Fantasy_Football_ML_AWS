@@ -60,9 +60,11 @@ stat targets. Keep studies separate by objective and execution regime.
   from `attn_history_stats` for QB/RB/WR/TE. Keep learning rate, attention
   sizing, batch, scheduler and static backbone fixed at `POSITION_CONFIG`.
   Joint tuning previously masked the smaller history effects (#1239).
-  [Study storage](../src/tuning/tune_nn_storage.py) uses separate roots
-  `history_v3_fp_rmse_ppr_v1` and `scheduler_v3_fp_rmse_ppr_v1` for history
-  and full scope. Preserve prior studies.
+  [Study storage](../src/tuning/tune_nn_storage.py) separates history and full
+  scope. RB, WR and TE use `history_v4_fp_rmse_ppr_v1` and
+  `scheduler_v4_fp_rmse_ppr_v1` because their corrected reception expectations
+  change validation scores. Unaffected positions retain v3. Preserve prior
+  studies and use the position-specific namespace when aggregating results.
 - Preview Batch tuning without submitting a job with
   `python -m src.tuning.launch_tune --positions RB --scope history --dry-run`.
   Omit `--dry-run` only for an authorized launch.

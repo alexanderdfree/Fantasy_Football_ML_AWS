@@ -174,6 +174,29 @@ def _test_capture(feats):
     }
 
 
+def test_stacked_positive_mean_matches_eager_for_extreme_dispersion():
+    cfg = _tiny_cfg(attn_gated=True, gated_targets=["a"], head_losses={"a": "hurdle_negbin"})
+    models = _build_models(cfg, n_members=2)
+    with torch.no_grad():
+        for model, log_alpha in zip(models, (100, 0), strict=True):
+            head = model.heads["a"]
+            for parameter in head.parameters():
+                parameter.zero_()
+            head.value_mu[0].bias.fill_(np.log(np.expm1(1 - 1e-6)))
+            head.value_log_alpha.bias.fill_(log_alpha)
+            head.gate[-1].bias.fill_(np.log(100) - 100 if log_alpha else 0)
+    feats = (torch.zeros(2, 5), torch.ones(2, 3, 3), torch.ones(2, 3, dtype=torch.bool))
+    device = torch.device("cpu")
+    stacked = predict_stacked(*stack_models(models, device), _test_capture(feats), device)
+    for model, result in zip(models, stacked, strict=True):
+        eager = model.predict_numpy(*(x.numpy() for x in feats), device)
+        for key in ("a", "a_value_conditional_mean"):
+            assert np.isfinite(result[key]).all()
+            assert result[key].dtype == eager[key].dtype
+            np.testing.assert_array_equal(result[key], eager[key])
+    np.testing.assert_allclose(stacked[0]["a_value_conditional_mean"], np.exp(100) / 100, rtol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # Per-member clip
 # ---------------------------------------------------------------------------

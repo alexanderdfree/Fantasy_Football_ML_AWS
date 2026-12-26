@@ -1,5 +1,7 @@
 # ADR Changelog
 
+- 2026-12-26 · Isolate RB, WR and TE tuning studies after correcting reception expectations. · (PR #1608) · → ADR-0015
+
 - 2026-12-26 · Share the final holdout fit and the offense target builder. · (PR #1682) · → ADR-0002
 - 2026-12-26 · Give training and checkpoint reconstruction one argument mapping. · (PR #1682) · → ADR-0004
 - 2026-12-26 · Build each upcoming forecast once per offline invocation. · (PR #1682) · → ADR-0018

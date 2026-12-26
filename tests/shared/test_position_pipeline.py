@@ -11,7 +11,7 @@ from src.shared.position_pipeline import (
     build_pipeline_config,
     validate_pipeline_config,
 )
-from src.shared.registry import ALL_POSITIONS, position_config
+from src.shared.registry import ALL_POSITIONS, get_config, inference_nn_kwargs, position_config
 
 pytestmark = pytest.mark.unit
 
@@ -22,6 +22,7 @@ def test_production_settings_and_overrides(position):
     cfg = build_pipeline_config(position, pc)
     assert cfg.keys() >= REQUIRED_PIPELINE_CFG_KEYS
     assert pc.nn_bounded_flag_range is cfg["nn_bounded_flag_range"] is None
+    assert ("poisson_targets" in cfg) is (position == "DST")
 
     # Test both the shipped values and an enabled flag. Otherwise silently
     # dropping a default-off setting can pass train/inference parity tests.
@@ -31,6 +32,32 @@ def test_production_settings_and_overrides(position):
         assert cfg[name] == getattr(pc, name)
         assert overridden[name] is True
     assert overridden["nn_epochs"] == 1 and cfg["nn_epochs"] != 1
+
+
+@pytest.mark.parametrize("position", ["RB", "WR", "TE"])
+@pytest.mark.parametrize("override", [False, True])
+def test_reception_output_law_matches_effective_loss(position, override):
+    from src.shared.neural_net import build_multihead_net_with_history
+    from src.shared.training import MultiTargetLoss
+
+    poisson_targets = ["receptions"] if override else []
+    cfg = dict(get_config(position), poisson_targets=poisson_targets)
+    criterion = MultiTargetLoss(
+        cfg["targets"],
+        cfg["loss_weights"],
+        head_losses=cfg["head_losses"],
+        gated_targets=cfg["gated_targets"],
+        poisson_targets=poisson_targets,
+    )
+    model = build_multihead_net_with_history(cfg, static_dim=2, game_dim=2, targets=cfg["targets"])
+    pc = replace(position_config(position), poisson_targets=poisson_targets)
+    assert build_pipeline_config(position, pc).get("poisson_targets", []) == poisson_targets
+    _, served = inference_nn_kwargs(pc)
+    expected = "poisson_nll" if override else "hurdle_negbin"
+    assert criterion.head_losses["receptions"] == served["head_losses"]["receptions"] == expected
+    assert model.heads["receptions"].correct_ztnb_mean is (not override)
+    assert not model.heads["receiving_tds"].correct_ztnb_mean
+    assert cfg["head_losses"]["receptions"] == "hurdle_negbin"
 
 
 def test_required_keys_and_full_missing_list():

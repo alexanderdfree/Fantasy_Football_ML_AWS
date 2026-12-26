@@ -46,6 +46,20 @@ SCOPE_ROOTS: dict[str, str] = {
 }
 
 
+# The corrected hurdle mean changes validation PPR RMSE for reception heads.
+# Keep the v3 studies addressable and preserve the identities of positions
+# without that head. Batch launch and collection must stay torch-free.
+_RECEPTION_ROOTS = {
+    "full": "scheduler_v4_fp_rmse_ppr_v1",
+    "history": "history_v4_fp_rmse_ppr_v1",
+}
+
+
+def study_root(pos: str, scope: str = "full") -> str:
+    roots = _RECEPTION_ROOTS if pos.upper() in ("RB", "WR", "TE") else SCOPE_ROOTS
+    return roots[scope]
+
+
 def resolve_search_space_version(
     parallel_backend: str = "thread",
     *,
@@ -55,9 +69,8 @@ def resolve_search_space_version(
 ) -> str:
     """Storage namespace for the execution profile.
 
-    ``root`` selects the sampled search space and objective (``scheduler_v3_fp_rmse_ppr_v1``
-    for full scope, ``history_v3_fp_rmse_ppr_v1`` for ``--scope history``); the mps/graph/full
-    suffixes below are applied to it. CUDA-graph/MPS tuning follows a different
+    ``root`` selects the position-specific model recipe, search space and objective.
+    The mps/graph/full suffixes below are applied to it. CUDA-graph/MPS tuning follows a different
     training trajectory from the eager local default. Keep those studies separate so
     Batch graph-enabled results never resume from an older eager study DB.
 
@@ -115,19 +128,25 @@ def resolve_batch_storage_versions(
             backend,
             cuda_graph=cuda_graph and not stacked,
             full_graph=cuda_graph_full and not stacked,
-            root=SCOPE_ROOTS[scope],
+            root=study_root(pos, scope),
         )
         versions[pos] = version + (f"_ens{pos_width}x{stacked_epochs}" if stacked else "")
     return versions
 
 
-def study_name(pos: str, version: str = SEARCH_SPACE_VERSION) -> str:
+def study_name(pos: str, version: str | None = None) -> str:
+    if version is None:
+        version = study_root(pos)
     return f"nn_{version}_{pos.lower()}"
 
 
-def study_db_path(pos: str, version: str = SEARCH_SPACE_VERSION) -> str:
+def study_db_path(pos: str, version: str | None = None) -> str:
+    if version is None:
+        version = study_root(pos)
     return f"tune_nn_{version}_{pos.lower()}.db"
 
 
-def s3_key_prefix(pos: str, version: str = SEARCH_SPACE_VERSION) -> str:
+def s3_key_prefix(pos: str, version: str | None = None) -> str:
+    if version is None:
+        version = study_root(pos)
     return f"{s3_prefix(version)}/{pos.lower()}"

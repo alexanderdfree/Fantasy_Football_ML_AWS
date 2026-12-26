@@ -428,9 +428,34 @@ def test_trial_to_params_rejects_stale_scheduler_mismatch():
 
 
 def test_study_storage_is_versioned_for_scheduler_search_space():
-    assert tune_nn._study_name("RB") == "nn_scheduler_v3_fp_rmse_ppr_v1_rb"
-    assert tune_nn._study_db_path("RB") == "tune_nn_scheduler_v3_fp_rmse_ppr_v1_rb.db"
-    assert tune_nn._s3_key_prefix("RB") == "tune_nn/scheduler_v3_fp_rmse_ppr_v1/rb"
+    assert tune_nn._study_name("RB") == "nn_scheduler_v4_fp_rmse_ppr_v1_rb"
+    assert tune_nn._study_db_path("RB") == "tune_nn_scheduler_v4_fp_rmse_ppr_v1_rb.db"
+    assert tune_nn._s3_key_prefix("RB") == "tune_nn/scheduler_v4_fp_rmse_ppr_v1/rb"
+
+
+@pytest.mark.parametrize("pos", ["RB", "WR", "TE"])
+@pytest.mark.parametrize("scope, root", [("full", "scheduler"), ("history", "history")])
+@pytest.mark.parametrize("width", [0, 4])
+def test_corrected_reception_studies_do_not_resume_legacy_trials(
+    monkeypatch, pos, scope, root, width
+):
+    from src.tuning.tune_nn_storage import resolve_batch_storage_versions
+
+    monkeypatch.setattr(tune_nn, "_cuda_graph_enabled", lambda: True)
+    monkeypatch.setattr(tune_nn, "_cuda_graph_full_enabled", lambda: True)
+    version, _, _ = tune_nn._resolve_storage_version("mps", scope, position=pos, stacked_n=width)
+    suffix = "_mps_ens4x30" if width else "_mps_graphfull"
+    legacy = f"{root}_v3_fp_rmse_ppr_v1{suffix}"
+    assert version == f"{root}_v4_fp_rmse_ppr_v1{suffix}"
+    assert resolve_batch_storage_versions(["QB", pos], scope=scope, stacked_seeds=width) == {
+        "QB": legacy,
+        pos: version,
+    }
+    assert tune_nn._study_name(pos, legacy) == f"nn_{legacy}_{pos.lower()}"
+    assert tune_nn._study_db_path(pos, legacy) == f"tune_nn_{legacy}_{pos.lower()}.db"
+    assert tune_nn._s3_key_prefix(pos, legacy) == f"tune_nn/{legacy}/{pos.lower()}"
+    for key in (tune_nn._study_name, tune_nn._study_db_path, tune_nn._s3_key_prefix):
+        assert key(pos, version) != key(pos, legacy)
 
 
 def test_mps_graph_storage_profile_is_separate_from_eager():
@@ -470,24 +495,24 @@ def test_resolve_storage_version_follows_live_capture_decision(monkeypatch):
     provenance."""
     monkeypatch.setattr(tune_nn, "_cuda_graph_enabled", lambda: True)
     monkeypatch.setattr(tune_nn, "_cuda_graph_full_enabled", lambda: False)
-    assert tune_nn._resolve_storage_version("thread") == (
+    assert tune_nn._resolve_storage_version("thread", position="QB") == (
         "scheduler_v3_fp_rmse_ppr_v1_graph",
         True,
         False,
     )
-    assert tune_nn._resolve_storage_version("mps") == (
+    assert tune_nn._resolve_storage_version("mps", position="QB") == (
         "scheduler_v3_fp_rmse_ppr_v1_mps_graph",
         True,
         False,
     )
 
     monkeypatch.setattr(tune_nn, "_cuda_graph_full_enabled", lambda: True)
-    assert tune_nn._resolve_storage_version("thread") == (
+    assert tune_nn._resolve_storage_version("thread", position="QB") == (
         "scheduler_v3_fp_rmse_ppr_v1_graphfull",
         True,
         True,
     )
-    assert tune_nn._resolve_storage_version("mps") == (
+    assert tune_nn._resolve_storage_version("mps", position="QB") == (
         "scheduler_v3_fp_rmse_ppr_v1_mps_graphfull",
         True,
         True,
@@ -495,13 +520,13 @@ def test_resolve_storage_version_follows_live_capture_decision(monkeypatch):
 
     monkeypatch.setattr(tune_nn, "_cuda_graph_enabled", lambda: False)
     # full requires the base gate: full-true + graph-false -> eager namespace.
-    assert tune_nn._resolve_storage_version("thread") == (
+    assert tune_nn._resolve_storage_version("thread", position="QB") == (
         "scheduler_v3_fp_rmse_ppr_v1",
         False,
         True,
     )
     monkeypatch.setattr(tune_nn, "_cuda_graph_full_enabled", lambda: False)
-    assert tune_nn._resolve_storage_version("mps") == (
+    assert tune_nn._resolve_storage_version("mps", position="QB") == (
         "scheduler_v3_fp_rmse_ppr_v1_mps",
         False,
         False,
@@ -519,12 +544,18 @@ def test_resolve_storage_version_ignores_env_when_capture_disagrees(monkeypatch)
     monkeypatch.setenv("FF_CUDA_GRAPH", "1")
     monkeypatch.setattr(tune_nn, "_cuda_graph_enabled", lambda: False)
     monkeypatch.setattr(tune_nn, "_cuda_graph_full_enabled", lambda: False)
-    assert tune_nn._resolve_storage_version("mps")[0] == "scheduler_v3_fp_rmse_ppr_v1_mps"
+    assert (
+        tune_nn._resolve_storage_version("mps", position="QB")[0]
+        == "scheduler_v3_fp_rmse_ppr_v1_mps"
+    )
     # sm_80+ box + env unset: autodetect captures -> graph namespace.
     monkeypatch.delenv("FF_CUDA_GRAPH", raising=False)
     monkeypatch.setattr(tune_nn, "_cuda_graph_enabled", lambda: True)
     monkeypatch.setattr(tune_nn, "_cuda_graph_full_enabled", lambda: False)
-    assert tune_nn._resolve_storage_version("thread")[0] == "scheduler_v3_fp_rmse_ppr_v1_graph"
+    assert (
+        tune_nn._resolve_storage_version("thread", position="QB")[0]
+        == "scheduler_v3_fp_rmse_ppr_v1_graph"
+    )
 
 
 def test_concurrent_thread_trials_force_eager(monkeypatch, capsys):

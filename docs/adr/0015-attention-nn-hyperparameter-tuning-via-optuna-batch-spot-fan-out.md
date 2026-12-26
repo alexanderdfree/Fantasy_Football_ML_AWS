@@ -53,8 +53,12 @@ and eager trials for K/DST. Validate candidate settings against an eager
 production baseline before adopting them.
 
 **Study identity and restart.** [Storage naming](../../src/tuning/tune_nn_storage.py)
-separates the full and history objectives (`scheduler_v3_fp_rmse_ppr_v1` and
-`history_v3_fp_rmse_ppr_v1`), execution profile and stacked-seed regime.
+separates full and history objectives, reception expectation, execution
+profile and stacked-seed regime. RB, WR and TE use `scheduler_v4_fp_rmse_ppr_v1`
+and `history_v4_fp_rmse_ppr_v1`. QB, K and DST retain the applicable v3
+namespaces. Keep legacy RB, WR and TE studies available for explicit historical
+reads. Their completed trials used the previous reception expectation and
+cannot count toward a corrected study's budget.
 A Batch job checkpoints SQLite to
 `s3://{bucket}/tune_nn/{version}/{pos}/study.db`. Thread mode uploads after
 each trial. In MPS mode the parent uploads periodically and at completion.
@@ -98,6 +102,10 @@ PR #272 added Batch fan-out, checkpointing and the workflow. Extending
 
 ## Changelog
 
+- **2026-12-26** — Start separate full and history studies for the corrected
+  reception expectation in RB, WR and TE (#1608). The selection objective
+  remains validation PPR RMSE. Local and Batch runs resolve study names by
+  position, as does result collection.
 - **2026-09-18** — Tuning objective is validation PPR fantasy-point RMSE for the eager, stacked and history scopes (`tune_nn` forces `nn_selection_metric="fantasy_rmse_ppr"` per trial and the trainer's `epoch_callback` now reports the selection score; `tune_lgbm` averages fold/seed PPR RMSE with `selection_metric="fantasy_rmse_ppr"` in `lgbm_ppr_rmse_v1*` studies). NN studies move to `scheduler_v3_fp_rmse_ppr_v1*` / `history_v3_fp_rmse_ppr_v1*` (#1614's `scheduler_v3` / `history_v3` isolation roots plus this objective suffix); the `scheduler_v2*`, `scheduler_v3*`, `history_v2*`, `history_v3*` and `lgbm_seedavg_v1*` studies are orphaned, not migrated. `retune-nn-batch.yml` now aggregates the per-position namespaces `launch_tune` actually submits (`aggregate_results --batch-cuda-graph`, #1614's `resolve_batch_storage_versions`); it previously hard-coded `scheduler_v2_mps[_graph]`, which the stacked (`_ens24x30`) and full-graph (`_graphfull`) submit defaults never wrote. Production `POSITION_CONFIG` selectors are unchanged (ADR-0002, 2026-09-18). Ported from PR #1568.
 - **2026-09-10** — Upgrade Optuna to 5.0.0 while preserving the previous
   TPE sampler settings explicitly at all three production construction sites.

@@ -154,3 +154,12 @@ FP32. At the NumPy reporting boundary, recompute an overflowing conditional
 mean from its original parameters in CPU FP64. Accumulate the diagnostic
 errors in FP64 and scale extreme residuals before squaring. This leaves the
 training graph and the reported gate-weighted forecast unchanged.
+
+For low zero probability the log survival expression now preserves the small
+dispersion gradient. Eager and stacked reporting use the same conversion.
+Extreme marginal predictions also need wider host-side error reductions for
+checkpoint selection. The output law follows the effective loss after Poisson
+overrides. RB, WR and TE start fresh tuning studies under ADR-0015, so a
+completed legacy trial cannot satisfy the new trial budget. The reception
+experiment checks its supported positions before submission, imports training
+dependencies in the worker and reloads artifacts on the cell's device.
