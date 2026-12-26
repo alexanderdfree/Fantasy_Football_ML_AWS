@@ -24,6 +24,9 @@
 ### [FIXED] Upcoming source coverage lost practice identities and London's weather
 [Read the incident record](fixed-archive/live-source-coverage-2026-10.md).
 
+### [FIXED] A practice cutoff could retain a withdrawn projection
+[Read the incident record](fixed-archive/practice-forecast-identity-2026-12.md).
+
 ### [FIXED] refresh-splits died seven times on the first play-by-play request of the D/ST pass
 [Read the incident record](fixed-archive/nflverse-pbp-first-request-hang-2026-09.md).
 
