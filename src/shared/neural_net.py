@@ -1,5 +1,7 @@
 """Generic multi-head neural network for fantasy point decomposition."""
 
+import copy
+import math
 import os
 
 import numpy as np
@@ -8,6 +10,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.prediction.bundle import record_constructor
+from src.shared.count_math import (
+    _count_loss_inputs,
+    _log1p_div_minus_one,
+    _log_exprel,
+    _nb2_zero_mass_terms,
+)
+from src.shared.position_config import poisson_log_rate_targets
 
 
 def apply_non_negative(val: torch.Tensor, name: str, non_negative: set) -> torch.Tensor:
@@ -20,6 +29,70 @@ def apply_non_negative(val: torch.Tensor, name: str, non_negative: set) -> torch
     if name in non_negative:
         return torch.clamp(val, min=0.0)
     return val
+
+
+def _checkpoint_uses_log_rate(marker: torch.Tensor | None) -> bool:
+    version = marker.item() if marker is not None else 0
+    if version not in (0, 1):
+        raise RuntimeError(f"Unsupported Poisson log-rate version: {version}")
+    return bool(version)
+
+
+class PoissonLogRateHead(nn.Sequential):
+    """Plain head MLP whose output is a log-rate, with checkpointed semantics.
+
+    Linear parameter keys match the legacy Sequential. An old checkpoint has
+    no marker and must keep its raw-rate/clamp interpretation when loaded by
+    new serving code; otherwise merely deploying code would change forecasts.
+    """
+
+    def __init__(self, *layers):
+        super().__init__(*layers)
+        self.register_buffer("_log_rate_version", torch.tensor(True))
+        self.uses_log_rate = True
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        key = prefix + "_log_rate_version"
+        if key not in state_dict:
+            state_dict[key] = self._log_rate_version.new_tensor(False)
+        # Resolve once at load time, not via a tensor-dependent branch in the
+        # forward pass (which also runs under vmap and CUDA graph capture).
+        self.uses_log_rate = _checkpoint_uses_log_rate(state_dict[key])
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+
+def initialize_poisson_heads(model: nn.Module, y_train: dict) -> None:
+    """Start new log-rate heads at their TRAIN-only event means."""
+    with torch.no_grad():
+        for name, head in model.heads.items():
+            if isinstance(head, PoissonLogRateHead) and head.uses_log_rate:
+                rate = max(float(np.mean(y_train[name])), 1e-6)
+                head[-1].weight.zero_()
+                head[-1].bias.fill_(float(np.log(rate)))
+
+
+def _store_plain_head_prediction(preds, name, head, raw, non_negative):
+    if isinstance(head, PoissonLogRateHead) and head.uses_log_rate:
+        # Keep the log-rate for numerically stable Poisson NLL. Training on
+        # exp(raw) with log_input=False loses corrective gradients once the
+        # rate falls below the loss's epsilon (or underflows under AMP).
+        log_rate = raw.float()
+        preds[name] = log_rate.exp()
+        preds[f"{name}_log_rate"] = log_rate
+    else:
+        preds[name] = apply_non_negative(raw, name, non_negative)
+
+
+def _configured_log_rate_targets(cfg: dict) -> set[str]:
+    return poisson_log_rate_targets(
+        cfg.get("head_losses") or {},
+        cfg.get("poisson_targets") or (),
+        enabled=cfg.get("nn_poisson_log_rate", True),
+    )
 
 
 def _apply_history_dropout(mask: torch.Tensor, rate: float, training: bool) -> torch.Tensor:
@@ -231,20 +304,51 @@ def _build_backbone(
     return nn.Sequential(*blocks)
 
 
+def ztnb2_conditional_mean(mu: torch.Tensor, log_alpha: torch.Tensor) -> torch.Tensor:
+    """E[Y | Y > 0] for NB-2 with untruncated mean mu and dispersion alpha.
+
+    Share the likelihood's effective parameters and stable zero-mass terms.
+    Evaluate the mean in log space: materializing alpha or dividing by a tiny
+    positive mass can overflow even when the mean and gradients are finite.
+    Probability arithmetic uses at least FP32, preserving FP64 callers.
+    """
+    return _ztnb2_log_conditional_mean(mu, log_alpha).exp()
+
+
+def _ztnb2_log_conditional_mean(mu: torch.Tensor, log_alpha: torch.Tensor) -> torch.Tensor:
+    """Log conditional mean, also usable before multiplying a small hurdle gate."""
+    mu, log_alpha = _count_loss_inputs(mu, log_alpha)
+    mu, log_alpha, r, z = _nb2_zero_mass_terms(mu, log_alpha)
+    log_product = mu.log() + log_alpha
+    small_product = log_product < math.log(0.001)
+    product = torch.exp(
+        torch.where(small_product, log_product, torch.full_like(log_product, math.log(0.001)))
+    )
+    # mu/z = alpha*mu/log1p(alpha*mu). Near zero, the series preserves
+    # the dispersion gradient instead of subtracting equal log derivatives.
+    log_mu_over_z = torch.where(
+        small_product,
+        -torch.log1p(_log1p_div_minus_one(product)),
+        log_product - r.log(),
+    )
+    return log_mu_over_z - _log_exprel(-z)
+
+
 class GatedHead(nn.Module):
     """Two-stage hurdle head for zero-inflated count prediction.
 
     Stage 1 (gate): P(Y > 0) via sigmoid over ``gate_logit``.
-    Stage 2 (value): the rate ``mu = E[Y | Y > 0]`` via Softplus on one trunk
+    Stage 2 (value): a positive NB-2 rate ``mu`` via Softplus on one trunk
     output, plus a per-sample ``log_alpha`` on the other. ``log_alpha`` is the
     NegBin-2 dispersion (``var = mu + exp(log_alpha) * mu^2``); it's unused by
     Poisson-hurdle losses but exposed on every GatedHead so the loss layer can
     choose its family without widening the module API.
 
     Forward returns ``(expected, gate_logit, mu, log_alpha)``:
-        expected    = sigmoid(gate_logit) * mu   — E[Y] for reporting/metrics
+        expected    = gate * conditional NB mean when correct_ztnb_mean=True;
+                      gate * mu for other loss families / legacy checkpoints
         gate_logit  = pre-sigmoid logit          — BCE target
-        mu          = E[Y | Y > 0], softplus + 1e-6 floor so log(mu) is finite
+        mu          = untruncated NB mean, softplus + 1e-6 floor
         log_alpha   = per-sample NegBin-2 log-dispersion, real-valued
 
     Value and dispersion share a single trunk so the extra capacity for
@@ -252,8 +356,20 @@ class GatedHead(nn.Module):
     is stored in the prediction dict; Poisson-family losses ignore log_alpha.
     """
 
-    def __init__(self, in_dim: int, gate_hidden: int = 16, value_hidden: int = 48):
+    def __init__(
+        self,
+        in_dim: int,
+        gate_hidden: int = 16,
+        value_hidden: int = 48,
+        *,
+        correct_ztnb_mean: bool = False,
+    ):
         super().__init__()
+        self.correct_ztnb_mean = correct_ztnb_mean
+        # A tensor keeps state_dict cloning, weights_only loading, and stacked
+        # training compatible. Forward branches on the load-time Python flag,
+        # never a device .item() that would break CUDA capture / vmap.
+        self.register_buffer("_ztnb_mean_version", torch.tensor(int(correct_ztnb_mean)))
         self.gate = nn.Sequential(
             nn.Linear(in_dim, gate_hidden),
             nn.ReLU(),
@@ -269,6 +385,20 @@ class GatedHead(nn.Module):
         )
         self.value_log_alpha = nn.Linear(value_hidden, 1)
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        key = prefix + "_ztnb_mean_version"
+        version = state_dict[key].item() if key in state_dict else 0
+        if version not in (0, 1):
+            raise RuntimeError(f"Unsupported gated-head expectation version: {version}")
+        self.correct_ztnb_mean = bool(version)
+        if key not in state_dict:
+            state_dict[key] = self._ztnb_mean_version.new_tensor(0)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -276,8 +406,49 @@ class GatedHead(nn.Module):
         trunk = self.value_trunk(x)
         mu = self.value_mu(trunk).squeeze(-1) + 1e-6
         log_alpha = self.value_log_alpha(trunk).squeeze(-1)
-        expected = torch.sigmoid(gate_logit) * mu
+        if self.correct_ztnb_mean:
+            log_mean = _ztnb2_log_conditional_mean(mu, log_alpha)
+            expected = (F.logsigmoid(gate_logit.to(log_mean.dtype)) + log_mean).exp()
+        else:
+            expected = torch.sigmoid(gate_logit) * mu
         return expected, gate_logit, mu, log_alpha
+
+
+def load_warm_start_state(model: nn.Module, state_dict: dict) -> None:
+    """Reuse weights for a new fit while retaining its requested output recipe.
+
+    Inference and early-stop restoration honor checkpoint semantics. A warm
+    start is a new training run, so an old checkpoint must not silently disable
+    the new fit's configured expectation or reinterpret a saved Poisson link.
+    """
+    modes = {
+        name: head.correct_ztnb_mean
+        for name, head in model.named_modules()
+        if isinstance(head, GatedHead)
+    }
+    # A re-saved legacy head has an explicit False marker. Plain raw-rate
+    # heads have no buffer at all, so adapt only this key before strict load.
+    transfer = copy.copy(state_dict)
+    reset = []
+    for name, head in getattr(model, "heads", {}).items():
+        if not isinstance(head, nn.Sequential):
+            continue
+        key = f"heads.{name}._log_rate_version"
+        was_log = _checkpoint_uses_log_rate(transfer.pop(key, None))
+        requested = isinstance(head, PoissonLogRateHead) and head.uses_log_rate
+        if isinstance(head, PoissonLogRateHead):
+            transfer[key] = head._log_rate_version
+        if was_log != requested:
+            # Output weights cannot be reinterpreted across links. Preserve
+            # the new fit's initialization while checking all saved shapes.
+            reset.append((head[-1], copy.deepcopy(head[-1].state_dict())))
+    model.load_state_dict(transfer)
+    for layer, initialization in reset:
+        layer.load_state_dict(initialization)
+    for name, head in model.named_modules():
+        if name in modes:
+            head.correct_ztnb_mean = modes[name]
+            head._ztnb_mean_version.fill_(int(modes[name]))
 
 
 class MultiHeadNet(nn.Module):
@@ -287,7 +458,7 @@ class MultiHeadNet(nn.Module):
         Input (N features)
             -> Shared backbone [Linear -> BN -> ReLU -> Dropout] x len(backbone_layers)
             -> One head per target: Linear -> ReLU -> Linear -> squeeze
-            -> Clamp >= 0 on non-negative targets
+            -> Poisson log-rate or per-head non-negative clamp
     """
 
     @record_constructor
@@ -301,6 +472,7 @@ class MultiHeadNet(nn.Module):
         head_hidden_overrides: dict = None,
         non_negative_targets: set = None,
         backbone_norm: str | None = None,
+        log_rate_targets: set[str] | None = None,
     ):
         super().__init__()
         self.target_names = target_names
@@ -323,7 +495,8 @@ class MultiHeadNet(nn.Module):
         self.heads = nn.ModuleDict()
         for name in target_names:
             h = overrides.get(name, head_hidden)
-            self.heads[name] = nn.Sequential(
+            head_cls = PoissonLogRateHead if name in (log_rate_targets or ()) else nn.Sequential
+            self.heads[name] = head_cls(
                 nn.Linear(backbone_out_dim, h),
                 nn.ReLU(),
                 nn.Linear(h, 1),
@@ -334,7 +507,7 @@ class MultiHeadNet(nn.Module):
         preds = {}
         for name, head in self.heads.items():
             val = head(shared).squeeze(-1)
-            preds[name] = apply_non_negative(val, name, self.non_negative_targets)
+            _store_plain_head_prediction(preds, name, head, val, self.non_negative_targets)
         return preds
 
     def predict_numpy(self, X: np.ndarray, device: torch.device) -> dict:
@@ -608,6 +781,9 @@ class MultiHeadNetWithHistory(nn.Module):
         opp_game_dim: int | None = None,
         no_history_embedding: bool = False,
         backbone_norm: str | None = None,
+        head_losses: dict[str, str] | None = None,
+        correct_ztnb_mean: bool = True,
+        log_rate_targets: set[str] | None = None,
     ):
         super().__init__()
         self.target_names = target_names
@@ -762,9 +938,13 @@ class MultiHeadNetWithHistory(nn.Module):
                     in_dim=head_in_dim,
                     gate_hidden=gate_hidden,
                     value_hidden=h,
+                    correct_ztnb_mean=(
+                        correct_ztnb_mean and (head_losses or {}).get(name) == "hurdle_negbin"
+                    ),
                 )
             else:
-                self.heads[name] = nn.Sequential(
+                head_cls = PoissonLogRateHead if name in (log_rate_targets or ()) else nn.Sequential
+                self.heads[name] = head_cls(
                     nn.Linear(head_in_dim, h),
                     nn.ReLU(),
                     nn.Linear(h, 1),
@@ -887,9 +1067,13 @@ class MultiHeadNetWithHistory(nn.Module):
                 preds[f"{name}_gate_logit"] = gate_logit
                 preds[f"{name}_value_mu"] = mu
                 preds[f"{name}_value_log_alpha"] = log_alpha
+                if head.correct_ztnb_mean and not self.training:
+                    # Positive-only diagnostics need the conditional mean. Keep
+                    # the NLL rate separate and avoid dividing by a tiny gate.
+                    preds[f"{name}_value_conditional_mean"] = ztnb2_conditional_mean(mu, log_alpha)
             else:
                 val = head(head_input).squeeze(-1)
-                preds[name] = apply_non_negative(val, name, self.non_negative_targets)
+                _store_plain_head_prediction(preds, name, head, val, self.non_negative_targets)
         return preds
 
     def attention_entropy_loss(self) -> torch.Tensor | None:
@@ -992,6 +1176,7 @@ class MultiHeadNetWithNestedHistory(nn.Module):
         condition_queries_on_static: bool = False,
         game_dim: int = 0,
         backbone_norm: str | None = None,
+        log_rate_targets: set[str] | None = None,
     ):
         super().__init__()
         self.target_names = target_names
@@ -1096,7 +1281,8 @@ class MultiHeadNetWithNestedHistory(nn.Module):
         self.heads = nn.ModuleDict()
         for name in target_names:
             h = overrides.get(name, head_hidden)
-            self.heads[name] = nn.Sequential(
+            head_cls = PoissonLogRateHead if name in (log_rate_targets or ()) else nn.Sequential
+            self.heads[name] = head_cls(
                 nn.Linear(head_in_dim, h),
                 nn.ReLU(),
                 nn.Linear(h, 1),
@@ -1164,8 +1350,9 @@ class MultiHeadNetWithNestedHistory(nn.Module):
         for i, name in enumerate(self.target_names):
             history_vec = self.history_norms[i](history_per_target[:, i, :])
             head_input = torch.cat([shared_static, history_vec], dim=-1)
-            val = self.heads[name](head_input).squeeze(-1)
-            preds[name] = apply_non_negative(val, name, self.non_negative_targets)
+            head = self.heads[name]
+            val = head(head_input).squeeze(-1)
+            _store_plain_head_prediction(preds, name, head, val, self.non_negative_targets)
         return preds
 
     def attention_entropy_loss(self) -> torch.Tensor | None:
@@ -1232,6 +1419,7 @@ def build_multihead_net(
         dropout=cfg["nn_dropout"],
         head_hidden_overrides=cfg.get("nn_head_hidden_overrides"),
         non_negative_targets=cfg.get("nn_non_negative_targets"),
+        log_rate_targets=_configured_log_rate_targets(cfg),
     )
 
 
@@ -1262,6 +1450,7 @@ def build_multihead_net_with_history(
         dropout=cfg["nn_dropout"],
         head_hidden_overrides=cfg.get("nn_head_hidden_overrides"),
         non_negative_targets=cfg.get("nn_non_negative_targets"),
+        log_rate_targets=_configured_log_rate_targets(cfg),
         project_kv=cfg.get("attn_project_kv", False),
         use_positional_encoding=cfg.get("attn_positional_encoding", False),
         max_seq_len=cfg.get("attn_max_seq_len", 17),
@@ -1283,6 +1472,8 @@ def build_multihead_net_with_history(
         condition_queries_on_static=cfg.get("attn_condition_queries_on_static", False),
         opp_game_dim=opp_game_dim,
         no_history_embedding=cfg.get("attn_no_history_embedding", False),
+        head_losses=cfg.get("head_losses"),
+        correct_ztnb_mean=cfg.get("nn_correct_ztnb_mean", True),
     )
 
 
@@ -1315,6 +1506,7 @@ def build_multihead_net_with_nested_history(
         dropout=cfg["nn_dropout"],
         head_hidden_overrides=cfg.get("nn_head_hidden_overrides"),
         non_negative_targets=cfg.get("nn_non_negative_targets"),
+        log_rate_targets=_configured_log_rate_targets(cfg),
         project_kv=cfg.get("attn_project_kv", False),
         use_positional_encoding=cfg.get("attn_positional_encoding", False),
         max_games=max_games,

@@ -137,7 +137,11 @@ def compute_target_metrics(
 
 
 def build_gate_info(preds: dict, gated_targets: list[str]) -> dict | None:
-    """Extract gate_logit + value_mu from a preds dict for gated targets.
+    """Extract gate logits and conditional forecasts for positive-only metrics.
+
+    Keep the existing ``value_mu`` metric key. A corrected hurdle head reports
+    its conditional mean separately because the likelihood still needs the
+    untruncated rate. Legacy checkpoints and direct-mean heads use that rate.
 
     Returns ``None`` when no gated targets are supplied (lets callers pass the
     return straight to ``compute_target_metrics(..., gate_info=...)`` without
@@ -149,7 +153,7 @@ def build_gate_info(preds: dict, gated_targets: list[str]) -> dict | None:
     info = {}
     for t in gated_targets:
         gl = preds.get(f"{t}_gate_logit")
-        mu = preds.get(f"{t}_value_mu")
+        mu = preds.get(f"{t}_value_conditional_mean", preds.get(f"{t}_value_mu"))
         if gl is not None and mu is not None:
             info[t] = {"gate_logit": np.asarray(gl), "value_mu": np.asarray(mu)}
     return info or None
