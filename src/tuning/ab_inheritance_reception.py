@@ -21,6 +21,7 @@ import pandas as pd
 import torch
 
 from src.analysis.artifact_eval import build_test_df_from_artifacts
+from src.data.split import read_splits
 from src.features.engineer import get_attn_static_columns
 from src.shared.artifact_integrity import unwrap_state_dict
 from src.shared.comparison_scoring import comparison_actuals
@@ -158,9 +159,7 @@ def metric_fn(result, position):
 
     # Reconstruct the just-saved artifacts with the same loaders/factories
     # used by serving; saved legacy modes must override current new defaults.
-    splits = [
-        pd.read_parquet(context.splits_dir / f"{name}.parquet") for name in ("train", "val", "test")
-    ]
+    splits = read_splits(context.splits_dir)
     # Cached predictions would skip reloading the just-saved checkpoint.
     restored = build_test_df_from_artifacts(position, *splits, model_dir=str(model_dir), fresh=True)
     keys = ["player_id", "season", "week"]

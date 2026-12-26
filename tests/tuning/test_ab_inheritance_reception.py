@@ -59,7 +59,8 @@ def test_cached_fit_preserves_cell_identity_and_reloads_saved_models(tmp_path, m
         frame[f"pred_{family}_total"] = 11.0
     reference = frame.assign(position="WR", reference_rank=1, reference_version=REFERENCE_VERSION)
     monkeypatch.setattr(spec, "load_reference", lambda **kwargs: reference)
-    monkeypatch.setattr(pd, "read_parquet", lambda path: frame)
+    split = pd.concat([frame.assign(season_type="REG"), frame.assign(season_type="POST")])
+    monkeypatch.setattr(pd, "read_parquet", lambda path: split)
     model_dir = context.output_dir("WR") / "models"
     model_dir.mkdir(parents=True)
     # Only inspect the already encoded column to avoid fitting a fixture.
@@ -83,7 +84,9 @@ def test_cached_fit_preserves_cell_identity_and_reloads_saved_models(tmp_path, m
     torch.save(markers, model_dir / spec.INFERENCE_REGISTRY["WR"]["attn_nn_file"])
     reload_options = []
 
-    def reconstruct(*args, **kwargs):
+    def reconstruct(position, *splits, **kwargs):
+        assert position == "WR" and len(splits) == 3
+        assert all(part.season_type.tolist() == ["REG"] for part in splits)
         reload_options.append(kwargs)
         return frame.copy()
 
@@ -104,10 +107,14 @@ def test_cuda_auto_mode_keeps_artifact_observer_eager(monkeypatch, tmp_path):
 
     monkeypatch.setattr("src.shared.utils.cuda_enabled", lambda: True)
     calls = []
-    monkeypatch.setattr(ab_harness, "run_sequential", lambda *args: calls.append("eager") or [])
-    monkeypatch.setattr(ab_harness, "run_sequential_stacked", lambda *args: pytest.fail("stacked"))
+
+    def capture_units(resolved, units, data_dir, stacked_epochs):
+        calls.extend(units)
+        return []
+
+    monkeypatch.setattr(ab_harness, "run_sequential", capture_units)
     ab_harness.run_ab(spec, positions=["WR"], seeds=[42], data_dir=str(tmp_path), jobs=1)
-    assert calls == ["eager"]
+    assert calls == [ab_harness.Cell("WR", variant.name, 42) for variant in spec.VARIANTS]
     with pytest.raises(ValueError, match="does not support stacked"):
         ab_harness.run_ab(
             spec,
