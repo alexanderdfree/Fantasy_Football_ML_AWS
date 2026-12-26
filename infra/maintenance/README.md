@@ -54,6 +54,31 @@ checks. Source availability alone does not establish eligibility for
 
 ## Install and rehearse
 
+The [maintenance runtime workflow](../../.github/workflows/maintenance-image.yml)
+offers two manual operations on `main`. Use them after the serving deployment
+for that revision succeeds. The default `build` operation keeps the existing
+runtime update behavior.
+
+- Choose `install-shadow` once. It requires the public HTTPS origin in
+  `SERVICE_URL`, a stable matching serving image and public ECS networking.
+  It uses the serving service's subnets, security groups and role references,
+  saves the template under `maintenance/templates/<sha>/` and calls
+  CloudFormation CreateStack. An existing stack is never replaced. The new
+  stack has shadow output and disabled schedules.
+- Choose `rehearse-shadow` for the same revision. The
+  [operator](../../src/maintenance/shadow.py) checks stack mode, schedule state,
+  bucket and runtime before each job. It runs inference with source checks
+  first, then weekly preparation and inference on the staged release. It
+  checks the returned receipts and reports elapsed times. Inspect the worker
+  logs, outputs and coverage as in step 4 below before any cutover.
+
+The operator needs permission to describe the serving service, create the stack
+and its resources, and start and inspect Step Functions executions. Neither
+manual operation enables schedules or changes the production publisher.
+
+For installation with operator credentials outside GitHub Actions, follow
+these steps.
+
 1. Build the worker and matching control package with
    [Build maintenance runtime](../../.github/workflows/maintenance-image.yml)
    on the intended commit. This workflow
@@ -206,6 +231,12 @@ workflow should resume. Keep the shared lease configured while any AWS writer
 can still execute.
 
 ## Validation
+
+Player name variants are a fallback for unresolved snap identities. A missing
+name cache counts as unused only when a hydrated release from the same data
+producer omits it from the verified manifest and its identity crosswalk still
+matches. A missing declared cache, unusable crosswalk or unverified archive
+blocks publication.
 
 `tests/maintenance/` covers corrupt staging, omitted positions, scoring-format
 disagreement, stale inputs, duplicate deliveries, changed model manifests,

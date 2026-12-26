@@ -6,6 +6,15 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Build as usual, create a disabled shadow stack, or rehearse both shadow jobs
+        type: choice
+        default: build
+        options:
+          - build
+          - install-shadow
+          - rehearse-shadow
 
 permissions:
   contents: read
@@ -21,7 +30,9 @@ env:
 
 jobs:
   build:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.operation == 'build' || github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
@@ -56,5 +67,18 @@ jobs:
           echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
           echo "SOURCE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
       - name: Update an installed runtime after its matching serving deployment
+        if: github.event_name == 'workflow_run' || inputs.operation == 'build'
         # First installation is explicit; existing mode/schedules/network settings are preserved.
         run: python3 -m src.maintenance.update_runtime --stack "$STACK_NAME" --image "$IMAGE_URI" --source-sha "$SOURCE_SHA"
+      - name: Run a manual shadow operation
+        if: github.event_name == 'workflow_dispatch' && inputs.operation != 'build'
+        env:
+          OPERATION: ${{ inputs.operation }}
+          SERVICE_URL: ${{ vars.SERVICE_URL }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$SOURCE_SHA" == "$GITHUB_SHA" ]]
+          if [[ "$OPERATION" == install-shadow ]]; then
+            aws s3 cp infra/maintenance/template.yaml "s3://$S3_BUCKET/maintenance/templates/$SOURCE_SHA/template.yaml" --only-show-errors
+          fi
+          python3 -m src.maintenance.shadow "$OPERATION"
