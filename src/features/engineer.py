@@ -641,7 +641,8 @@ def _build_inheritance_features(
             continue
         is_top[winners] = 1.0
         if out_set:
-            out_roles = np.array([role_before(pos, g, si, wi) for g in out_set])
+            # Keep floating-point summation independent of the process hash seed.
+            out_roles = np.array([role_before(pos, g, si, wi) for g in sorted(out_set)])
             inh[winners] = out_roles[out_roles > top_role].sum()
 
     if missing_groups:
