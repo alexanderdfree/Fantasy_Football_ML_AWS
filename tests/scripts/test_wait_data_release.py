@@ -201,6 +201,24 @@ def test_remote_shell_validates_bucket_before_starting_ec2(name, job):
     assert any("-e S3_BUCKET=$S3_BUCKET" in step.get("run", "") for step in steps)
 
 
+@pytest.mark.parametrize(
+    ("name", "job"), [("ablate-rb-gate.yml", "ablate"), ("retune-lgbm.yml", "retune")]
+)
+def test_ec2_diagnostics_pin_the_selected_image_release_before_starting_the_host(name, job):
+    steps = workflow(name)["jobs"][job]["steps"]
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    image = next(step for step in steps if step.get("id") == "img")
+    gate = next(step for step in steps if "src.scripts.wait_data_release" in step.get("run", ""))
+    start = next(step for step in steps if "aws ec2 start-instances" in step.get("run", ""))
+    assert steps.index(checkout) < steps.index(image) < steps.index(gate) < steps.index(start)
+    assert checkout["with"]["fetch-depth"] == 0
+    assert "src.scripts.resolve_training_image ec2" in image["run"]
+    assert gate["env"]["IMAGE_SHA"] == "${{ steps.img.outputs.image_sha }}"
+    assert '--revision "$IMAGE_SHA"' in gate["run"]
+    assert '--bucket "$S3_BUCKET"' in gate["run"] and "--pin-training" in gate["run"]
+    assert "if" not in gate and not gate.get("continue-on-error")
+
+
 def test_deploy_gate_precedes_all_running_service_changes():
     steps = workflow("deploy.yml")["jobs"]["deploy"]["steps"]
     gate_index = next(

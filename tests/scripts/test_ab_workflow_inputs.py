@@ -98,7 +98,7 @@ def test_ab_workflow_rejects_non_canonical_variant_names_before_launch(tmp_path,
     assert not (tmp_path / "injected").exists()
 
 
-def _run_rb_assembly(tmp_path, seed):
+def _run_ec2_assembly(tmp_path, seed, *, job="ablate", release="b" * 64):
     params = tmp_path / "params.json"
     calls = tmp_path / "aws-calls"
     path = _command(
@@ -109,10 +109,15 @@ def _run_rb_assembly(tmp_path, seed):
         "pathlib.Path(os.environ['AWS_CALLS']).write_text('called')\n"
         "print('local-command-id')\n",
     )
-    step = _step("ablate-rb-gate.yml", "ablate", "Run ablation via docker")
+    workflow, label = {
+        "ablate": ("ablate-rb-gate.yml", "Run ablation via docker"),
+        "retune": ("retune-lgbm.yml", "Run Optuna retune via docker"),
+    }[job]
+    step = _step(workflow, job, label)
+    assert step["env"]["IMAGE"] == "${{ steps.img.outputs.image_uri }}"
+    assert step["env"]["IMAGE_SHA"] == "${{ steps.img.outputs.image_sha }}"
     body = (
         step["run"]
-        .replace("${{ steps.img.outputs.uri }}", "registry.invalid/ff-training:test")
         .replace("${{ steps.inst.outputs.id }}", "i-local-test")
         .replace("${{ github.sha }}", "a" * 40)
         .replace("/tmp/ssm-params.json", str(params))
@@ -125,6 +130,16 @@ def _run_rb_assembly(tmp_path, seed):
             "PATH": path,
             "AWS_CALLS": str(calls),
             "INPUT_SEED": seed,
+            "INPUT_SEEDS": "42,43,44",
+            "INPUT_POSITIONS": "RB WR",
+            "INPUT_N_TRIALS": "10",
+            "INPUT_TIMEOUT_SEC": "0",
+            "S3_BUCKET": "example-bucket",
+            "IMAGE": "registry.invalid/ff-training@sha256:" + "c" * 64,
+            "IMAGE_SHA": "d" * 40,
+            "FF_DATA_RELEASE": release,
+            "FF_DATASET_ID": release,
+            "FF_DATA_FORMAT": "data-release-v1",
             "AWS_REGION": "us-east-1",
             "GITHUB_OUTPUT": str(tmp_path / "outputs"),
         },
@@ -135,9 +150,36 @@ def _run_rb_assembly(tmp_path, seed):
     return result, params, calls
 
 
+@pytest.mark.parametrize("job", ["ablate", "retune"])
+def test_ec2_diagnostic_passes_pinned_image_and_release_to_worker(tmp_path, job):
+    result, params, calls = _run_ec2_assembly(tmp_path, "42", job=job)
+    assert result.returncode == 0, result.stderr
+    assert calls.exists()
+    command = json.loads(params.read_text())["commands"][0]
+    image = "registry.invalid/ff-training@sha256:" + "c" * 64
+    assert f"docker pull {image}" in command
+    docker = command.split("docker run ", 1)[1].splitlines()[0]
+    options, args = docker.split(f" {image} ", 1)
+    assert "-e S3_BUCKET=example-bucket" in options
+    assert "-e FF_DATA_RELEASE=" + "b" * 64 in options
+    assert "-e FF_DATASET_ID=" + "b" * 64 in options
+    assert "-e FF_DATA_FORMAT=data-release-v1" in options
+    assert "-e FF_TRAIN_GIT_SHA=" + "d" * 40 in options
+    assert f"-e FF_TRAIN_IMAGE_ID={image}" in options
+    assert ("--ablation rb-gate" if job == "ablate" else "-m src.tuning.tune_lgbm RB WR") in args
+
+
+@pytest.mark.parametrize("job", ["ablate", "retune"])
+def test_ec2_diagnostic_missing_release_never_submits(tmp_path, job):
+    result, _, calls = _run_ec2_assembly(tmp_path, "42", job=job, release="")
+    assert result.returncode != 0
+    assert "FF_DATA_RELEASE" in result.stderr
+    assert not calls.exists()
+
+
 @pytest.mark.parametrize("seed,expected", [("", "42"), ("0", "0"), ("123", "123")])
 def test_rb_ablation_assembles_valid_seed(tmp_path, seed, expected):
-    result, params, calls = _run_rb_assembly(tmp_path, seed)
+    result, params, calls = _run_ec2_assembly(tmp_path, seed)
     assert result.returncode == 0, result.stderr
     assert calls.exists()
     command = json.loads(params.read_text())["commands"][0]
@@ -146,7 +188,7 @@ def test_rb_ablation_assembles_valid_seed(tmp_path, seed, expected):
 
 @pytest.mark.parametrize("seed", ["-1", "1.5", "42; touch injected", "$(touch injected)", "42\n0"])
 def test_rb_ablation_rejects_seed_before_ssm_assembly(tmp_path, seed):
-    result, params, calls = _run_rb_assembly(tmp_path, seed)
+    result, params, calls = _run_ec2_assembly(tmp_path, seed)
     assert result.returncode != 0
     assert "Invalid seed" in result.stderr
     assert not params.exists()

@@ -42,7 +42,6 @@ permissions:
 env:
   S3_BUCKET: ${{ secrets.S3_BUCKET }}
   AWS_REGION: ${{ vars.AWS_REGION }}
-  ECR_REPOSITORY: ff-training
 
 jobs:
   retune:
@@ -77,11 +76,27 @@ jobs:
           fi
           echo "id=$ID" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve ECR image URI
+      - uses: actions/checkout@v7
+        with:
+          # The currently published image may predate the workflow checkout.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install image resolver dependency
+        run: python -m pip install -c requirements.txt boto3
+
+      - name: Resolve immutable training image
         id: img
+        run: python -m src.scripts.resolve_training_image ec2
+
+      - name: Pin the image's data release before starting EC2
+        env:
+          IMAGE_SHA: ${{ steps.img.outputs.image_sha }}
         run: |
-          ACCT=$(aws sts get-caller-identity --query Account --output text)
-          echo "uri=$ACCT.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:latest" >> "$GITHUB_OUTPUT"
+          python -m src.scripts.wait_data_release --bucket "$S3_BUCKET" \
+            --revision "$IMAGE_SHA" --timeout-seconds 30 --pin-training
 
       - name: Start instance (no-op if already running)
         run: |
@@ -111,6 +126,8 @@ jobs:
         # variables here instead of being string-spliced into the script
         # source by GitHub Actions.
         env:
+          IMAGE: ${{ steps.img.outputs.image_uri }}
+          IMAGE_SHA: ${{ steps.img.outputs.image_sha }}
           INPUT_POSITIONS: ${{ github.event.inputs.positions }}
           INPUT_N_TRIALS: ${{ github.event.inputs.n_trials }}
           INPUT_SEEDS: ${{ github.event.inputs.seeds }}
@@ -120,19 +137,18 @@ jobs:
           N_TRIALS="${INPUT_N_TRIALS:-50}"
           SEEDS="${INPUT_SEEDS:-42,43,44}"
           TIMEOUT_SEC="${INPUT_TIMEOUT_SEC:-0}"
-          IMAGE="${{ steps.img.outputs.uri }}"
-          if ! printf '%s' "$SEEDS" | grep -Eq '^[0-9]+(,[0-9]+)*$'; then
+          if [[ ! "$SEEDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
             echo "Invalid seeds: $SEEDS"
             echo "Expected a comma-separated list of non-negative integers, e.g. 42,43,44."
             exit 1
           fi
           # Validate the other inputs the same way before they're spliced into
           # the remote SSM bash command below (positions/n_trials/timeout_sec).
-          if ! printf '%s' "$N_TRIALS" | grep -Eq '^[0-9]+$'; then
+          if [[ ! "$N_TRIALS" =~ ^[0-9]+$ ]]; then
             echo "Invalid n_trials: $N_TRIALS (expected a non-negative integer)"
             exit 1
           fi
-          if ! printf '%s' "$TIMEOUT_SEC" | grep -Eq '^[0-9]+$'; then
+          if [[ ! "$TIMEOUT_SEC" =~ ^[0-9]+$ ]]; then
             echo "Invalid timeout_sec: $TIMEOUT_SEC (expected a non-negative integer; 0 = no cap)"
             exit 1
           fi
@@ -162,6 +178,11 @@ jobs:
             --entrypoint python \
             -e S3_BUCKET=$S3_BUCKET \
             -e S3_DATA_PREFIX=data \
+            -e FF_DATA_RELEASE=${FF_DATA_RELEASE:?} \
+            -e FF_DATASET_ID=${FF_DATASET_ID:?} \
+            -e FF_DATA_FORMAT=${FF_DATA_FORMAT:?} \
+            -e FF_TRAIN_GIT_SHA=$IMAGE_SHA \
+            -e FF_TRAIN_IMAGE_ID=$IMAGE \
             -e LOG_EVERY=10 \
             -e AWS_DEFAULT_REGION=$AWS_REGION \
             -v /opt/ff/scratch/input:/opt/ml/input/data/training \
@@ -218,7 +239,7 @@ jobs:
             --region "$AWS_REGION" || true
 
       - name: Stream retune output to Actions log
-        if: always()
+        if: always() && steps.tune.outputs.command_id != ''
         run: |
           OUT=$(aws ssm get-command-invocation \
             --command-id "${{ steps.tune.outputs.command_id }}" \
@@ -235,7 +256,7 @@ jobs:
             printf '%s\n' "$OUT" | tail -80
             echo '```'
             echo ''
-            echo 'Full log: CloudWatch `/ff/training` (Actions-runner output is truncated at ~24KB).'
+            echo 'The full log is in CloudWatch under /ff/training. Actions truncates the output at about 24 KB.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download results from S3

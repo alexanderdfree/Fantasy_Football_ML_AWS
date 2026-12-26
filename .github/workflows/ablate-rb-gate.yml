@@ -32,7 +32,6 @@ permissions:
 env:
   S3_BUCKET: ${{ secrets.S3_BUCKET }}
   AWS_REGION: ${{ vars.AWS_REGION }}
-  ECR_REPOSITORY: ff-training
 
 jobs:
   ablate:
@@ -64,11 +63,27 @@ jobs:
           fi
           echo "id=$ID" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve ECR image URI
+      - uses: actions/checkout@v7
+        with:
+          # The currently published image may predate the workflow checkout.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install image resolver dependency
+        run: python -m pip install -c requirements.txt boto3
+
+      - name: Resolve immutable training image
         id: img
+        run: python -m src.scripts.resolve_training_image ec2
+
+      - name: Pin the image's data release before starting EC2
+        env:
+          IMAGE_SHA: ${{ steps.img.outputs.image_sha }}
         run: |
-          ACCT=$(aws sts get-caller-identity --query Account --output text)
-          echo "uri=$ACCT.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:latest" >> "$GITHUB_OUTPUT"
+          python -m src.scripts.wait_data_release --bucket "$S3_BUCKET" \
+            --revision "$IMAGE_SHA" --timeout-seconds 30 --pin-training
 
       - name: Start instance (no-op if already running)
         run: |
@@ -110,13 +125,14 @@ jobs:
         # interpolation into shell — matches PR #258's hardening pattern for
         # the train workflows.
         env:
+          IMAGE: ${{ steps.img.outputs.image_uri }}
+          IMAGE_SHA: ${{ steps.img.outputs.image_sha }}
           INPUT_SEED: ${{ github.event.inputs.seed }}
         run: |
           SEED="${INPUT_SEED:-42}"
           case "$SEED" in
             ""|*[!0-9]*) echo "Invalid seed (expected a non-negative integer)" >&2; exit 1 ;;
           esac
-          IMAGE="${{ steps.img.outputs.uri }}"
           # Compose the docker run with the same env + mounts ff-train uses
           # (see infra/ec2/user-data.sh). SSM's AWS-RunShellScript runs via
           # /bin/sh = dash on Ubuntu, which doesn't support bash's
@@ -135,6 +151,11 @@ jobs:
           flock -xn -E 99 /var/lock/ff-train.lock docker run --rm --gpus all \
             -e S3_BUCKET=$S3_BUCKET \
             -e S3_DATA_PREFIX=data \
+            -e FF_DATA_RELEASE=${FF_DATA_RELEASE:?} \
+            -e FF_DATASET_ID=${FF_DATASET_ID:?} \
+            -e FF_DATA_FORMAT=${FF_DATA_FORMAT:?} \
+            -e FF_TRAIN_GIT_SHA=$IMAGE_SHA \
+            -e FF_TRAIN_IMAGE_ID=$IMAGE \
             -e LOG_EVERY=1 \
             -e REQUIRE_GPU=1 \
             -e AWS_DEFAULT_REGION=$AWS_REGION \
@@ -193,7 +214,7 @@ jobs:
             --region "$AWS_REGION" || true
 
       - name: Stream ablation output to Actions log
-        if: always()
+        if: always() && steps.ablate.outputs.command_id != ''
         run: |
           OUT=$(aws ssm get-command-invocation \
             --command-id "${{ steps.ablate.outputs.command_id }}" \
