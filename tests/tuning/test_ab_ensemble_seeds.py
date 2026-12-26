@@ -204,13 +204,16 @@ def test_clip_per_member_matches_clip_grad_norm():
         ({"attn_use_alibi_bias": True}, {}),  # exercises the buffer path
     ],
 )
-def test_stacked_matches_sequential(cfg_overrides, criterion_kwargs):
+def test_stacked_matches_sequential(cfg_overrides, criterion_kwargs, monkeypatch):
     """Protocol tier (a): step-0 stacked forward ≡ per-model forward (tight).
     Tier (b): after ONE identical optimizer step, per-member params ≡
     sequential params (tight — proves the loop math). Tier (c): after 2
     trained epochs, predictions agree loosely — fp32 vmap kernel-order
     (batched matmul vs mm reduction order) compounds over steps, the same
     sub-ULP-amplification physics documented for CUDA graphs (ADR-0017)."""
+    # Match apply_ensemble_env before constructing either arm. The eager
+    # BatchNorm default adds running statistics that stacked fits never use.
+    monkeypatch.setenv("FF_NN_NORM", "layer")
     cfg = _tiny_cfg(**cfg_overrides)
     feats, y, loader = _synthetic()
     models = _build_models(cfg, n_members=2)
