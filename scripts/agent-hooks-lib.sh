@@ -188,7 +188,15 @@ agent_hooks_promote_worktree_splits() {
     echo "splits promote: sealed data snapshot detected; refresh raw and splits together using a coherent release download or rebuild" >&2
     return 0
   fi
-  if [ -L "$wt_splits" ] || [ ! -d "$wt_splits" ]; then
+  # Check both ends of every copy before writing the first split. A link
+  # in the parent can otherwise redirect cp into an unrelated dataset.
+  for f in data data/splits data/splits/{train,val,test}.parquet; do
+    if [ -L "$wt/$f" ] || [ -L "$parent/$f" ]; then
+      echo "splits promote: symlink at $f in worktree or parent; skipping all splits" >&2
+      return 0
+    fi
+  done
+  if [ ! -d "$wt_splits" ]; then
     echo "splits promote: worktree has no local data/splits (shares the parent's)" >&2
     return 0
   fi

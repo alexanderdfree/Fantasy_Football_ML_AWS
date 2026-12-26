@@ -344,6 +344,9 @@ The original headings remain here so existing fragment links still resolve.
 ### [FIXED] Codex hooks compared unresolved paths and treated failed PR commands as successful
 [Read the incident record](fixed-archive/codex-hook-path-and-result-validation-2026-09.md).
 
+### [FIXED] Split promotion could write through a symlink in the parent checkout
+[Read the incident record](fixed-archive/split-promotion-symlinks-2026-12.md).
+
 ### [FIXED] LGBM Optuna tuning now uses leased core pooling and 3-seed trial scoring
 [Read the incident record](fixed-archive/fixed-lgbm-optuna-tuning-now-uses-leased-core-pooling-and-3-seed-trial-scori-1618e1d1.md).
 
