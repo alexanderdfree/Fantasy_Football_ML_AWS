@@ -385,3 +385,136 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     assert live._last_signature == result["input_signature"]
     builder_boundary.uploads.assert_called_once_with()
     request.assert_called_once()
+
+
+def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritance(
+    builder_boundary, monkeypatch
+):
+    builder_boundary.roster = pd.concat(
+        [
+            builder_boundary.roster,
+            pd.DataFrame(
+                [
+                    {
+                        "player_id": "00-ina",
+                        "position": "RB",
+                        "recent_team": "KC",
+                        "espn_name": "Gameday Scratch",
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    payload = injury_payload(items=[injury_item()])
+    monkeypatch.setattr(espn_live, "_get_json", lambda *args: payload)
+    monkeypatch.setattr(live.nfl_source, "rosters_weekly", lambda *args: pd.DataFrame())
+    monkeypatch.setattr(
+        espn_live, "fetch_active_rosters", lambda *args, **kwargs: builder_boundary.roster
+    )
+    monkeypatch.setattr(espn_live, "fetch_depth_chart_ranks", lambda *args, **kwargs: {})
+    ina_rows = pd.DataFrame(
+        [
+            {
+                "player_id": "00-ina",
+                "position": "RB",
+                "team": "KC",
+                "season": 2026,
+                "week": 1,
+                "status": "INA",
+            }
+        ]
+    )
+    inactives_meta = {
+        "status": "available",
+        "inactive_players": 1,
+        "covered_teams": ["KC"],
+        "source_result": {
+            "status": "available",
+            "content_id": "inact-1",
+            "coverage": {"inactive_players": 1},
+        },
+    }
+    monkeypatch.setattr(
+        live.official_inactives,
+        "fetch_official_inactives",
+        lambda *args, **kwargs: SimpleNamespace(
+            inactive_ids={"00-ina"}, rows=ina_rows, metadata=inactives_meta
+        ),
+    )
+    monkeypatch.setattr(
+        live.practice_reports,
+        "fetch_practice_report",
+        lambda *args, **kwargs: SimpleNamespace(values={}, metadata={"unknown_players": 0}),
+    )
+    monkeypatch.setattr(
+        live.live_sources,
+        "fetch_contract_features",
+        lambda *args: pd.DataFrame(columns=live.live_sources.CONTRACT_FEATURE_COLUMNS),
+    )
+    monkeypatch.setattr(
+        live, "_fetch_upcoming_expert_frames", lambda *args, **kwargs: (None, None, None)
+    )
+    monkeypatch.setattr(live.core, "_ensure_base_data", lambda: None)
+    monkeypatch.setattr(live.core, "_compute_models_fingerprint", lambda: "test-models")
+    monkeypatch.setattr(live.core, "_degraded_positions", lambda: [])
+    monkeypatch.setattr(live.app_pkg.current_state(), "cache", {"k_kicks_df": pd.DataFrame()})
+    monkeypatch.setattr(
+        live.upcoming_special_teams,
+        "prepare_special_teams",
+        lambda *args, **kwargs: SimpleNamespace(digest="special", source_status={}),
+    )
+    seen = {}
+
+    def build(season, week, slate, roster, **kwargs):
+        seen["roster"] = roster.copy()
+        seen["inactive_rows"] = kwargs["inactive_rows"].copy()
+        seen["availability"] = live._availability_rosters(
+            season, week, roster, kwargs["rosters_df"], inactive_rows=kwargs["inactive_rows"]
+        )
+        frame = roster.copy()
+        frame.attrs["live_history_sources"] = {"completed_games": 0, "coverage": {}}
+        return frame
+
+    monkeypatch.setattr(live, "build_upcoming_week_frame", build)
+
+    def infer(frame, roster, slate, season, week, **kwargs):
+        result = pd.concat(
+            [
+                roster,
+                pd.DataFrame(
+                    [
+                        {
+                            "player_id": "KC",
+                            "position": "DST",
+                            "recent_team": "KC",
+                            "espn_name": "Kansas City",
+                        }
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
+        result["season"] = season
+        result["week"] = week
+        result["player_display_name"] = result["espn_name"]
+        for scoring in ("ppr", "half_ppr", "standard"):
+            for model in ("ridge", "nn", "attn_nn", "lgbm"):
+                result[_pred_col(model, scoring)] = 12.5
+        return result
+
+    monkeypatch.setattr(live, "run_upcoming_inference", infer)
+    monkeypatch.setattr(
+        live.roster_meta,
+        "attach_age_and_rookie",
+        lambda results, **kwargs: results.assign(age=25, is_rookie=False),
+    )
+
+    result = live.refresh_upcoming_week_cache(force=True)
+    assert "00-ina" not in set(seen["roster"]["player_id"])
+    assert "00-ina" not in {row["player_id"] for row in result["scoring"]["ppr"]}
+    avail = seen["availability"].set_index("player_id")
+    assert avail.loc["00-ina", "status"] == "INA"
+    assert avail.loc["00-rb", "status"] == "ACT"
+    assert result["sources"]["roster"]["gameday_inactive_excluded_players"] == 1
+    assert result["sources"]["inactives"] == inactives_meta

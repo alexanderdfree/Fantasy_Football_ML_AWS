@@ -1,5 +1,8 @@
 # Fixed archive — index
 
+### [FIXED] Mid-week completed games froze upcoming refreshes and Week 16 live source gaps degraded coverage
+[Read the incident record](fixed-archive/live-midweek-inactives-coverage-2026-12.md).
+
 ### [FIXED] Live snap history lacked a verified actual-observation fallback
 [Read the incident record](fixed-archive/live-sleeper-snap-fallback-2026-10.md).
 

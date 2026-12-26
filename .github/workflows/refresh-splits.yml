@@ -575,6 +575,21 @@ jobs:
             gh issue create --title "$TITLE" --body "$BODY" || true
           fi
 
+      - name: Close stale-splits issue on recovery
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RELEASE_ID: ${{ steps.publish.outputs.release_id }}
+        run: |
+          set +e
+          TITLE="[refresh-splits] run failed — S3 splits going stale"
+          EXISTING=$(gh issue list --state open --search 'refresh-splits run failed in:title' --json number,title --jq "[.[] | select(.title == \"$TITLE\")][0].number" 2>/dev/null)
+          if [ -n "$EXISTING" ]; then
+            BODY=$(printf 'Resolved by green refresh-splits run: %s (release `%s`). S3 data/splits/ is back in sync with main.' "$RUN_URL" "$RELEASE_ID")
+            gh issue close "$EXISTING" --comment "$BODY" || true
+          fi
+
       - name: Summary
         if: always()
         env:

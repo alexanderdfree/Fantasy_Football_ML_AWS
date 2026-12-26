@@ -358,3 +358,114 @@ def test_identity_resolution_does_not_modify_reference(sources):
     player = espn_live._parse_roster_players(copy.deepcopy(payload), "GB")[0]
     assert resolve_player(player, current_rosters(reference, 2026, 1))[0] == "00-0040598"
     pd.testing.assert_frame_equal(reference, before)
+
+
+def test_crosswalk_name_alias_recovers_active_player_when_gsis_missing(monkeypatch):
+    payload = {
+        "season": {"year": 2026},
+        "athletes": [
+            {
+                "position": "offense",
+                "items": [
+                    {
+                        "id": "4691889",
+                        "displayName": "Greg Desrosiers Jr.",
+                        "position": {"abbreviation": "RB"},
+                        "dateOfBirth": "2001-03-27T08:00Z",
+                    }
+                ],
+            }
+        ],
+    }
+    reference = pd.DataFrame(
+        [
+            {
+                "season": 2026,
+                "week": 16,
+                "team": "LAC",
+                "position": "RB",
+                "player_id": "00-0041376",
+                "full_name": "Gregory Desrosiers",
+                "birth_date": "2001-03-27",
+                "status": "ACT",
+            }
+        ]
+    )
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", None)
+    monkeypatch.setattr(espn_live, "_espn_to_crosswalk_alias", None)
+    monkeypatch.setattr(
+        espn_live.nfl_source,
+        "player_ids",
+        lambda: pd.DataFrame(
+            [
+                {
+                    "espn_id": 4691889.0,
+                    "gsis_id": float("nan"),
+                    "name": "Gregory Desrosiers",
+                    "birthdate": "2001-03-27",
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(espn_live, "_get_json", lambda _: payload)
+    frame = espn_live.fetch_active_rosters(
+        {"24": "LAC"}, season=2026, week=16, rosters_df=reference
+    )
+    assert frame.player_id.tolist() == ["00-0041376"]
+    assert frame.attrs["recovered_ids"] == {"4691889": "00-0041376"}
+    assert frame.attrs["source_metadata"]["status"] == "available"
+
+
+def test_explicit_weekly_espn_id_resolves_dev_conflict_despite_espn_dob_typo(monkeypatch):
+    payload = {
+        "season": {"year": 2026},
+        "athletes": [
+            {
+                "position": "offense",
+                "items": [
+                    {
+                        "id": "3047876",
+                        "displayName": "KhaDarel Hodge",
+                        "position": {"abbreviation": "WR"},
+                        "dateOfBirth": "1995-01-03T08:00Z",
+                    }
+                ],
+            }
+        ],
+    }
+    reference = pd.DataFrame(
+        [
+            {
+                "season": 2026,
+                "week": 16,
+                "team": "SF",
+                "position": "WR",
+                "player_id": "00-0034854",
+                "espn_id": "3047876",
+                "full_name": "KhaDarel Hodge",
+                "birth_date": "1994-01-03",
+                "status": "DEV",
+            }
+        ]
+    )
+    monkeypatch.setattr(espn_live, "_espn_to_gsis", {"3047876": "00-0034854"})
+    monkeypatch.setattr(espn_live, "_espn_to_crosswalk_alias", {})
+    monkeypatch.setattr(espn_live, "_get_json", lambda _: payload)
+    evidence = {
+        "player_id": "00-0034854",
+        "team": "SF",
+        "position": "WR",
+        "status": "DEV",
+    }
+    verify = Mock(return_value=evidence)
+    frame = espn_live.fetch_active_rosters(
+        {"25": "SF"},
+        season=2026,
+        week=16,
+        rosters_df=reference,
+        official_roster_verifier=SimpleNamespace(verify_inactive_identity=verify),
+    )
+    assert frame.empty
+    assert frame.attrs["source_metadata"]["unresolved_players"] == []
+    assert frame.attrs["source_metadata"]["verified_exclusions"] == [evidence]
+    verify.assert_called_once()
