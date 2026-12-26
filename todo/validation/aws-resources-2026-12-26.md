@@ -8,10 +8,52 @@ a service canary. No production cutover was part of this test.
 
 [Machine-readable measurements](../../benchmark_history/audits/2026-12-26-aws-validation.json)
 include input and image identities, stage timings, CPU, memory and disk
-counters, and per-zone latency. The [CPU run after #1682](../../benchmark_history/2026-12-26T06-01-50_278bd6eb.json)
-records the first integration's training source fingerprints. The experiments used
+counters, per-zone latency, and the fingerprints and metrics of intermediate
+CPU runs. Only the original baseline and latest six-position run from these
+experiments appear as separate entries in benchmark history. The experiments used
 us-east-1. Training, packing, canaries and application tasks used Spot.
 Image builds and helper tasks are separate from training timings.
+
+## Current integration
+
+The [six-position CPU run](../../benchmark_history/2026-12-26T06-57-07_903e9a1e.json)
+on `903e9a1e` includes the chronological fitting rules from #1683.
+A fresh Fargate Spot run used its verified producer archive with the
+`6e79abf2` CPU runtime, yielding release `d1f700fb…`. The 155 files
+matched their hashes. Its 56 producer inputs and six training fingerprints
+match the source in `c6f0885b`. The benchmark reports all 17 cohort records
+for each position on the retrospective 2025 split. It does not grade a
+prospective forecast. See #1680 for the final paired CUDA comparison
+against `2788a3d1` on these same inputs.
+
+The updated packing and AMI validators check partial and empty populations,
+coverage, rankings and per-model counts. The earlier AMI measurements below
+remain ineligible under both their original performance gate and the expanded
+cohort contract. The controller also checks the effective worker settings,
+producer, registry, idle fleet and nonterminating update policy.
+
+## Python 3.15 and the shared refresh implementation
+
+The image pair in Actions run `51910758927` uses `6e79abf2` with Python
+3.15, Torch 2.16 and CUDA 13.2. It incorporates #1687's grouped histories,
+parallel loaders and early release of intermediate frames. Each historical
+season has one lock and one temporary Parquet file with only the columns
+needed by the three play-by-play consumers. The PR also retains deterministic
+role summation, batched team concentration calculations and verified atomic
+file installation.
+
+The six-position CPU benchmark on `6e79abf2` used release `46c6a2b1…`. The CPU image built it from a fresh provider
+capture on 4 vCPU / 16 GiB Fargate Spot. It verified all 155 files and all
+56 producer hashes, including the workflow file. Split construction took
+3.4 seconds, and the producer took 26.2 seconds. The preceding Python 3.15
+capture before #1687 took 34.7 and 89.6 seconds respectively. These timings
+include changes from both PRs, independent provider requests and different
+placements. They cannot isolate the effect of #1680 on the new base.
+
+All three Parquet splits matched byte for byte across the two captures immediately before and after #1687. The 68 other byte differences were 66 provider retrieval times,
+the weekly reference creation time, and the ordering of the 66,453 contract
+rows. Each contract key was unique. All columns matched after sorting by
+player and season.
 
 ## Revisions and inputs
 
@@ -32,9 +74,7 @@ producer hashes verified. The original snap feed now includes 23,832
 supplemental 2012 records. Split sizes were 75,548 train, 7,385 validation
 and 7,417 test rows before position-specific loaders. Of 6,365 matched
 2013 player-position-weeks, 5,056 now include prior-season mean snap
-percentage, up from zero on the older capture. The [six-position CPU
-run](../../benchmark_history/2026-12-26T06-26-13_8e333f04.json) used
-the updated release. Capture and construction
+percentage, up from zero on the older capture. The `8e333f04` CPU run used the updated release. Capture and construction
 took 99.8 seconds, including 41.4 seconds to build splits. Earlier timings and
 counts below pertain to their original input cohorts.
 
@@ -75,9 +115,12 @@ scoring, selected checkpoints, ranking and subgroup results. Compare
 makes no accuracy winner claim. Summed times across parallel workers are
 work measurements, not elapsed fleet time.
 
-The PR description records the additional same-host L4 comparison on
-the updated release. Use its named revisions to distinguish that comparison
-from the two earlier runs below.
+**After #1681, before the runtime upgrade** — All 18 pairs on `96a8ac15…`
+(`0d3f8688` vs `8e333f04`) matched on the complete 480,000 raw predictions
+and 95,532 totals per arm, inputs, metrics, cohorts and selections. Each arm
+recorded 139,348 graph replays. Summed training-cell time fell from 717.29
+to 474.66 seconds and preparation fell from 244.0 to 22.5 seconds. #1687
+subsequently incorporated much of the optimization into the baseline.
 
 **After #1682** — On release `51dff820…`, all 18 same-host
 L4 pairs (`ec139c39` vs `278bd6eb`) used independent eager fits with
@@ -138,6 +181,15 @@ the wrong source SHA and no task role. Preflight rejected both attempts before
 training. The early observer timeout retained the last observed status. Both
 attempts recorded start and failure events, exit code 2 and the matching
 attempt number. A real Spot reclamation could suppress the last sample.
+
+A Python 3.15 RB smoke on `6e79abf2` verified all three ECS digests.
+The CPU image was 681 MB compressed versus 3,751 MB for the CUDA image
+(81.9% smaller). The L4 worker reused the CPU worker's prepared frame.
+The 2 vCPU / 3,584 MiB CPU merge loaded the GPU-trained models, passed
+the prediction smoke check and used 0.347 GiB peak cgroup memory. It ran
+for 3.7 seconds. End-to-end time was 275 seconds including GPU startup.
+A separate single-seed QB smoke on L4 matched all model results against
+`c1612f4e`. Preparation was 1.0 second in both arms.
 
 ## GPU packing
 
@@ -201,6 +253,13 @@ expert data. Subsequent offline hydration made zero network attempts and
 verified the snapshot, its ETag and all 84 model, scoring and position
 combinations. The approval records and serving pointer were unchanged.
 
+The same checks ran again after the dependency upgrade on `6740a493` with
+release `5557f1dd…`. The ARM64 image used Torch 2.16.0+cpu. Its 155 files
+and six single-download model pins were intact. The builder produced one
+23,743,499-byte generation in 19.4 seconds using 21.09 CPU-seconds and a
+2.168 GiB cgroup lifetime peak. All 84 slices passed. This check preceded
+the #1687 changes to data loading.
+
 ## Serving
 
 The first ARM64 Fargate Spot sweep exercised all four task sizes. Follow-up
@@ -234,7 +293,16 @@ On `3d079c84`, a targeted two-zone Spot run verified 660 responses each
 from `/ready` and `/health?readiness=1`. All 1,320 headers matched their
 bodies, including 520 during refresh and 240 during worker replacement.
 The subsequent integration keeps #1681's shared request-capture helper.
-Local regression tests check cold and warm publication races on that code.
+Its `8e333f04` rerun also passed all 1,320 readiness checks, with 3,960
+timed requests and 48 extra probes across the two zones. Local regression
+tests check cold and warm publication races on that code.
+
+On the upgraded Python 3.15 ARM64 image (`6e79abf2`), all 3,960 timed
+requests and 48 additional probes passed. In particular, 1,320 readiness
+responses matched their generation headers, 378 player-list responses and
+330 snapshots matched their expected bytes. At 1 vCPU / 2 GiB, warm
+post-reload full-list p95 was 12.4 and 14.4 ms. The shorter readiness test
+used a different request mix from the earlier six-task performance comparison.
 
 ## Resource lifecycle
 

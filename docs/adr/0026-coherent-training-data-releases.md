@@ -128,9 +128,10 @@ Identity sources are part of the release rather than a per-run network lookup.
   cache, identity matching and retry rules. The reference builder reads its
   providers directly. The release waiter reads literal producer membership
   from the image revision without executing that revision’s code.
-- 2026-12-26 · Reuse season-level play-by-play projections only within one
-  [refresh](../../src/data/build.py). Retain each consumer's
-  source capture and schema. Validate all changed files before installing
+
+- 2026-12-26 · Bound the [refresh](../../src/data/build.py) cache with
+  temporary projected Parquet files and serialize concurrent downloads of
+  the same season. Other seasons can load in parallel. Check all changed files before installing
   them by atomic rename, using a destination-side temporary copy on EXDEV.
   Publish the seal after installation.
 

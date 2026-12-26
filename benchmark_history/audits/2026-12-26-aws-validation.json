@@ -3583,6 +3583,160 @@
       "disk_write_bytes": 144379904
     },
     "split_construction_s": 41.4,
+    "gpu": {
+      "source": {
+        "base": "0d3f8688beabae12c73145bd86bb913ba8c21085",
+        "pr": "8e333f04d93fa955ce917c79fc2f9bc70b6fac61"
+      },
+      "comparison": "fresh 0d3f8688beabae12c73145bd86bb913ba8c21085 vs 8e333f04d93fa955ce917c79fc2f9bc70b6fac61 on the same candidate release in isolated L4 containers",
+      "seeds": [
+        42,
+        43,
+        44
+      ],
+      "n_pairs": 18,
+      "phase_totals": {
+        "base": {
+          "preparation": 244.0,
+          "wall": 717.29
+        },
+        "pr": {
+          "preparation": 22.5,
+          "wall": 474.655
+        }
+      },
+      "test_rows_per_seed": 7961,
+      "raw_predictions_per_arm": 480000,
+      "total_predictions_per_arm": 95532,
+      "replays": {
+        "base": 139348,
+        "pr": 139348
+      },
+      "pair_summary": {
+        "inputs_equal": 18,
+        "float32_matrices_and_targets_equal": 18,
+        "raw_and_totals_equal": 18,
+        "cohorts_equal": 18,
+        "metrics_equal": 18,
+        "selection_equal": 18
+      },
+      "dataset_id": "96a8ac159bde1990f86b303e645c83a33c7669cf12832500c52330222c79f630",
+      "per_seed_summed_cell_s": {
+        "base": {
+          "wall": [
+            238.201,
+            239.352,
+            239.737
+          ],
+          "preparation": [
+            80.9,
+            81.5,
+            81.6
+          ]
+        },
+        "pr": {
+          "wall": [
+            157.491,
+            158.166,
+            158.998
+          ],
+          "preparation": [
+            7.5,
+            7.5,
+            7.5
+          ]
+        }
+      },
+      "matched_host_pairs": 18,
+      "median_preparation_s": {
+        "QB": {
+          "base": 7.3,
+          "pr": 1.3
+        },
+        "RB": {
+          "base": 29.3,
+          "pr": 2.2
+        },
+        "WR": {
+          "base": 27.2,
+          "pr": 1.8
+        },
+        "TE": {
+          "base": 17.0,
+          "pr": 1.6
+        },
+        "K": {
+          "base": 0.3,
+          "pr": 0.3
+        },
+        "DST": {
+          "base": 0.3,
+          "pr": 0.3
+        }
+      },
+      "cohort_counts_by_position": {
+        "QB": {
+          "elite_top24": 280,
+          "inheritor": 98,
+          "questionable": 9,
+          "returning": 123,
+          "seasonal_actual_top24": 372,
+          "week1": 34,
+          "weekly_actual_top24": 687,
+          "weekly_depth_starters": 496,
+          "weekly_reference_top24": 432
+        },
+        "RB": {
+          "elite_top24": 347,
+          "inheritor": 102,
+          "questionable": 65,
+          "returning": 201,
+          "seasonal_actual_top24": 399,
+          "week1": 107,
+          "weekly_actual_top24": 1759,
+          "weekly_depth_starters": 686,
+          "weekly_reference_top24": 432
+        },
+        "WR": {
+          "elite_top24": 325,
+          "inheritor": 92,
+          "questionable": 108,
+          "returning": 333,
+          "seasonal_actual_top24": 386,
+          "week1": 166,
+          "weekly_actual_top24": 2768,
+          "weekly_depth_starters": 1474,
+          "weekly_reference_top24": 432
+        },
+        "TE": {
+          "elite_top24": 337,
+          "inheritor": 72,
+          "questionable": 48,
+          "returning": 194,
+          "seasonal_actual_top24": 363,
+          "week1": 95,
+          "weekly_actual_top24": 1660,
+          "weekly_depth_starters": 514,
+          "weekly_reference_top24": 432
+        },
+        "K": {
+          "elite_top24": 305,
+          "seasonal_actual_top24": 361,
+          "week1": 29,
+          "weekly_actual_top24": 479,
+          "weekly_depth_starters": 479,
+          "weekly_reference_top24": 380
+        },
+        "DST": {
+          "elite_top24": 408,
+          "seasonal_actual_top24": 408,
+          "week1": 32,
+          "weekly_actual_top24": 544,
+          "weekly_depth_starters": 544,
+          "weekly_reference_top24": 432
+        }
+      }
+    },
     "snap_coverage": {
       "release": "96a8ac159bde1990f86b303e645c83a33c7669cf12832500c52330222c79f630",
       "source": "raw/snap_counts_2012_2025.parquet",
@@ -3614,6 +3768,1354 @@
         "prior_comparable_rows": 6365,
         "prior_snap_changed_rows": 5056
       }
+    },
+    "readiness": {
+      "utc_date": "2026-12-26",
+      "image": "sha256:12c73c182a452b5f36d3e9ec03a0f75d891f1a06ad29604989212bd02e9c441a",
+      "source": "8e333f04d93fa955ce917c79fc2f9bc70b6fac61",
+      "dataset": "6d0f749344273104c92e26c4a6013a494ea18637e1990621d3163ae902b21669",
+      "generations": [
+        "218dd08659ae488efadad55b1500ca86a9f43d11d0e723f1402891f1f8c6ec2b",
+        "8037606ba16be5a1cccef90452a44e761b4e42794a2f2ec2f2cceb1ea0638751"
+      ],
+      "reference_bodies": {
+        "218dd08659ae488efadad55b1500ca86a9f43d11d0e723f1402891f1f8c6ec2b": {
+          "sha256": "3b778ece4bc58d6698d45c3f6af926f4396980273538f837ff99e9e5d8d5fc69",
+          "bytes": 6658103,
+          "players": 7961
+        },
+        "8037606ba16be5a1cccef90452a44e761b4e42794a2f2ec2f2cceb1ea0638751": {
+          "sha256": "dcf0fb6aeaa2a4401c8ed635914226bb3d13c537880580a8a04a604afb589fbd",
+          "bytes": 6658799,
+          "players": 7961
+        }
+      },
+      "timed_requests": 3960,
+      "probe_requests": 48,
+      "failures": 0,
+      "missing_data_headers": {
+        "1-2-a": {},
+        "1-2-b": {}
+      },
+      "notes": [
+        "Each isolated ARM64 Spot task used 1 vCPU, 2 GiB, and two Gunicorn workers. The separate 2-vCPU Spot driver called private IPs at 12 requests/s plus a 24 requests/s burst.",
+        "Every API reply required a generation. Full-list and snapshot bytes were verified against the claimed generation. Readiness required 200 with a ready body for a known generation, and a matching generation header when present. Both old and new generations were allowed only during handoff. HUP, steady state and burst required the current generation.",
+        "No ALB or production service updates. One placement per zone."
+      ],
+      "profiles": [
+        {
+          "zone": "us-east-1a",
+          "worker_replacement": true,
+          "reload_s": 0.84,
+          "peak_mib": 861.5,
+          "worker_coverage": {
+            "before_reload": [
+              67,
+              57
+            ],
+            "after_reload": [
+              31,
+              34
+            ],
+            "gunicorn_first_per_worker_generation_ms": {
+              "n": 6,
+              "minimum": 549.12,
+              "p50": 574.86,
+              "p95": 657.64,
+              "maximum": 657.64
+            },
+            "gunicorn_subsequent_ms": {
+              "n": 183,
+              "minimum": 4.03,
+              "p50": 7.68,
+              "p95": 11.39,
+              "maximum": 16.9
+            }
+          },
+          "phases": {
+            "baseline": {
+              "total": 240,
+              "actual_rps": 12.05,
+              "p95_ms": 52.4,
+              "p99_ms": 83.3,
+              "full_list_p95_ms": 602.8,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "218dd08659ae": 40
+                  },
+                  "headers": {
+                    "218dd08659ae": 40
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "218dd08659ae": 40
+                  },
+                  "headers": {
+                    "218dd08659ae": 40
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "transition": {
+              "total": 780,
+              "actual_rps": 12.01,
+              "p95_ms": 51.9,
+              "p99_ms": 52.8,
+              "full_list_p95_ms": 12.5,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "218dd08659ae": 97,
+                    "8037606ba16b": 33
+                  },
+                  "headers": {
+                    "218dd08659ae": 97,
+                    "8037606ba16b": 33
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "218dd08659ae": 96,
+                    "8037606ba16b": 34
+                  },
+                  "headers": {
+                    "218dd08659ae": 96,
+                    "8037606ba16b": 34
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "refreshed": {
+              "total": 180,
+              "actual_rps": 12.07,
+              "p95_ms": 52.0,
+              "p99_ms": 52.7,
+              "full_list_p95_ms": 12.2,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "reload": {
+              "total": 360,
+              "actual_rps": 12.03,
+              "p95_ms": 53.0,
+              "p99_ms": 234.1,
+              "full_list_p95_ms": 554.5,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 60
+                  },
+                  "headers": {
+                    "8037606ba16b": 60
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 60
+                  },
+                  "headers": {
+                    "8037606ba16b": 60
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "reloaded": {
+              "total": 180,
+              "actual_rps": 12.07,
+              "p95_ms": 51.9,
+              "p99_ms": 52.6,
+              "full_list_p95_ms": 12.1,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "burst": {
+              "total": 240,
+              "actual_rps": 24.1,
+              "p95_ms": 52.0,
+              "p99_ms": 53.0,
+              "full_list_p95_ms": 12.0,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 40
+                  },
+                  "headers": {
+                    "8037606ba16b": 40
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 40
+                  },
+                  "headers": {
+                    "8037606ba16b": 40
+                  },
+                  "mismatches": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "zone": "us-east-1b",
+          "worker_replacement": true,
+          "reload_s": 1.03,
+          "peak_mib": 918.5,
+          "worker_coverage": {
+            "before_reload": [
+              58,
+              65
+            ],
+            "after_reload": [
+              35,
+              31
+            ],
+            "gunicorn_first_per_worker_generation_ms": {
+              "n": 6,
+              "minimum": 411.12,
+              "p50": 449.06,
+              "p95": 715.31,
+              "maximum": 715.31
+            },
+            "gunicorn_subsequent_ms": {
+              "n": 183,
+              "minimum": 5.13,
+              "p50": 7.57,
+              "p95": 13.14,
+              "maximum": 39.88
+            }
+          },
+          "phases": {
+            "baseline": {
+              "total": 240,
+              "actual_rps": 12.05,
+              "p95_ms": 52.3,
+              "p99_ms": 73.9,
+              "full_list_p95_ms": 479.7,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "218dd08659ae": 40
+                  },
+                  "headers": {
+                    "218dd08659ae": 40
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "218dd08659ae": 40
+                  },
+                  "headers": {
+                    "218dd08659ae": 40
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "transition": {
+              "total": 780,
+              "actual_rps": 12.01,
+              "p95_ms": 52.3,
+              "p99_ms": 54.2,
+              "full_list_p95_ms": 14.3,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "218dd08659ae": 48,
+                    "8037606ba16b": 82
+                  },
+                  "headers": {
+                    "218dd08659ae": 48,
+                    "8037606ba16b": 82
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "218dd08659ae": 47,
+                    "8037606ba16b": 83
+                  },
+                  "headers": {
+                    "218dd08659ae": 47,
+                    "8037606ba16b": 83
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "refreshed": {
+              "total": 180,
+              "actual_rps": 12.06,
+              "p95_ms": 52.2,
+              "p99_ms": 53.6,
+              "full_list_p95_ms": 17.5,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "reload": {
+              "total": 360,
+              "actual_rps": 12.03,
+              "p95_ms": 52.9,
+              "p99_ms": 224.2,
+              "full_list_p95_ms": 424.0,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 60
+                  },
+                  "headers": {
+                    "8037606ba16b": 60
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 60
+                  },
+                  "headers": {
+                    "8037606ba16b": 60
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "reloaded": {
+              "total": 180,
+              "actual_rps": 12.06,
+              "p95_ms": 52.3,
+              "p99_ms": 55.3,
+              "full_list_p95_ms": 15.7,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 30
+                  },
+                  "headers": {
+                    "8037606ba16b": 30
+                  },
+                  "mismatches": 0
+                }
+              }
+            },
+            "burst": {
+              "total": 240,
+              "actual_rps": 24.09,
+              "p95_ms": 52.7,
+              "p99_ms": 55.2,
+              "full_list_p95_ms": 13.7,
+              "readiness": {
+                "/ready": {
+                  "bodies": {
+                    "8037606ba16b": 40
+                  },
+                  "headers": {
+                    "8037606ba16b": 40
+                  },
+                  "mismatches": 0
+                },
+                "/health?readiness=1": {
+                  "bodies": {
+                    "8037606ba16b": 40
+                  },
+                  "headers": {
+                    "8037606ba16b": 40
+                  },
+                  "mismatches": 0
+                }
+              }
+            }
+          }
+        }
+      ],
+      "/ready": {
+        "requests": 660,
+        "absent_headers": 0,
+        "mismatched_headers": 0
+      },
+      "/health?readiness=1": {
+        "requests": 660,
+        "absent_headers": 0,
+        "mismatched_headers": 0
+      }
     }
-  }
+  },
+  "runtime_upgrade": {
+    "producer_capture": {
+      "source": "f33bce95ba4bc42a79c974e762e5aff1cf14591b",
+      "capture": true,
+      "dataset": "5557f1dd30f1f2b9cbc05b98ebd5910c6f61ac6f12c9962ef8308ea0f83a160a",
+      "producer": "cb0f23681f1d6c6aaf7bdc06de420ec626f7e6804ab368ed375011a729ae2df0",
+      "files": 155,
+      "stats": {
+        "wall_sec": 89.6,
+        "cpu_sec_self": 97.2,
+        "cpu_sec_children": 0.0,
+        "cpu_sec_total": 97.15,
+        "cpu_util_cores": 1.08,
+        "cpu_peak_self_cores": 3.95,
+        "sample_interval_sec": 0.5,
+        "peak_rss_self_gb": 3.273,
+        "peak_rss_children_gb": 0.0,
+        "cgroup_peak_gb": 3.178,
+        "cgroup_lifetime_peak_gb": 3.193,
+        "filesystem_peak_used_gb": 11.177,
+        "filesystem_min_free_gb": 8.26,
+        "disk_read_bytes": 0,
+        "disk_write_bytes": 146874368
+      },
+      "snap_rows_2012": 23832
+    },
+    "maintenance": {
+      "architecture": "aarch64",
+      "archive_reads": {
+        "DST": 1,
+        "K": 1,
+        "QB": 1,
+        "RB": 1,
+        "TE": 1,
+        "WR": 1
+      },
+      "blocked_mutations": [],
+      "build_external_dns": {
+        "github.com": 1,
+        "raw.githubusercontent.com": 91,
+        "release-assets.githubusercontent.com": 1
+      },
+      "bytes": {
+        "fingerprint.json": 44035,
+        "metrics.json": 273395,
+        "predictions.parquet": 2195618,
+        "snapshot.json": 21230451
+      },
+      "capacity": "FARGATE_SPOT",
+      "checks": [
+        "one approved download per position, keys/etags unchanged, all released bytes intact",
+        "single verified local generation, exact staged bytes",
+        "control.staged_cache verified offline",
+        "3 formats x 4 models x 7 slices, MAE/RMSE/R2, snapshot and comparison contracts",
+        "artifact-only offline hydration and response digest"
+      ],
+      "cpu": "4096",
+      "finished_at": "2026-12-25 22:42:51.753000-08:00",
+      "generation_count": 1,
+      "image_digest": "sha256:25dbb58d1994156233d62c3dfa28608c9bfd9994c256a10e17cb51b7b7f89745",
+      "image_regime": "linux/arm64",
+      "image_size_bytes": 507203748,
+      "memory_mib": "16384",
+      "metrics_verified": 84,
+      "model_bytes": 3662058,
+      "models_plan_id": "ebb81da64f53d4dfcb4eb6c766dc9c7850b228f8d13e985f1b635415700fb057",
+      "models_source_sha": "a6789df964677557a5b989e7a657accd1ae0ef75",
+      "offline_attempts": 0,
+      "passed": true,
+      "pins": "03cbe120439d70bcddc86fe127af2d1b13d7d6eccdc915a8cd58d2a4de177cd8",
+      "ppr": {
+        "attn_nn": {
+          "mae": 3.9715,
+          "r2": 0.4413,
+          "rmse": 5.672
+        },
+        "lgbm": {
+          "mae": 4.0305,
+          "r2": 0.4527,
+          "rmse": 5.6139
+        },
+        "nn": {
+          "mae": 3.9739,
+          "r2": 0.4462,
+          "rmse": 5.6473
+        },
+        "ridge": {
+          "mae": 4.0559,
+          "r2": 0.4247,
+          "rmse": 5.7557
+        }
+      },
+      "producer": "cb0f23681f1d6c6aaf7bdc06de420ec626f7e6804ab368ed375011a729ae2df0",
+      "pull_seconds": 12.871,
+      "release": "5557f1dd30f1f2b9cbc05b98ebd5910c6f61ac6f12c9962ef8308ea0f83a160a",
+      "release_files": 155,
+      "rows": {
+        "DST": 544,
+        "K": 543,
+        "QB": 687,
+        "RB": 1759,
+        "TE": 1660,
+        "WR": 2768
+      },
+      "sha256": {
+        "fingerprint.json": "1c0bf4879b2d82112f11562ab36a23de7648396f41b65a49db7e88d7f8b75603",
+        "metrics.json": "2678ac9d4709613ef0271475d85feb9611395cc0f1a6cbf46bf48ddb3575e2f0",
+        "predictions.parquet": "595ca5daa0cf50b305771fb2350d5c0048e785fe10acf7b58ed42ffa7eac1d79",
+        "snapshot.json": "e9220721af76295330d2fe8bc6e427a30f8330813e7c9c76ba92d9e5b482e21a"
+      },
+      "source": "6740a4938a3182064d86baf3a1c5ea31ac585b48",
+      "staged_bytes": 23743499,
+      "stats": {
+        "cgroup_lifetime_peak_gb": 2.168,
+        "cgroup_peak_gb": 2.102,
+        "cpu_peak_self_cores": 2.16,
+        "cpu_sec_children": 0.0,
+        "cpu_sec_self": 21.1,
+        "cpu_sec_total": 21.09,
+        "cpu_util_cores": 1.09,
+        "disk_read_bytes": 0,
+        "disk_write_bytes": 193114112,
+        "filesystem_min_free_gb": 16.642,
+        "filesystem_peak_used_gb": 2.795,
+        "peak_rss_children_gb": 0.129,
+        "peak_rss_self_gb": 2.181,
+        "sample_interval_sec": 0.2,
+        "wall_sec": 19.4
+      },
+      "task_seconds": 33.199,
+      "total_rows": 7961,
+      "validation_script_sha": "c413cf0addbdf5be4d5a78ebb1010b80f846e8ab4ea548446c6da0d89c7fe8e6",
+      "versions": {
+        "packages": {
+          "lightgbm": "4.7.0",
+          "nflreadpy": "0.2.0",
+          "numpy": "2.5.5",
+          "pandas": "3.1.2",
+          "scikit-learn": "1.10.0",
+          "torch": "2.16.0+cpu"
+        },
+        "python": "3.15.3",
+        "uv": "uv 0.14.0 (aarch64-unknown-linux-musl)"
+      }
+    },
+    "native_build": {
+      "archive_sha256": "8cbd5f604a4db7db8ae116e820ad781674c7536a5ca51deb27d0f225e36a02ae",
+      "archive_bytes": 1748101,
+      "files": 398,
+      "commit": "6740a4938a3182064d86baf3a1c5ea31ac585b48",
+      "producer": "cb0f23681f1d6c6aaf7bdc06de420ec626f7e6804ab368ed375011a729ae2df0",
+      "producer_files": 55,
+      "dockerfile": "c6c86f912c663d18439aee8eac8d52899010c46dbe3a6ed2f6569c3d77bfd469",
+      "inputs": {
+        ".github/workflows/refresh-splits.yml": "325722d9f9ce1966149576f51aabfd3a3d70daffd860e33900f5263247e3a05b",
+        "pyproject.toml": "350cc791515d06133d383d9db12f236c2c11bfb1ed678b9ef85be6d102dd7f2e",
+        "requirements.txt": "5b542bb58ebe2547c3c1447340a2af1100958f289cb9bd731393dc8f6634a568",
+        "src/batch/Dockerfile.train": "c6c86f912c663d18439aee8eac8d52899010c46dbe3a6ed2f6569c3d77bfd469",
+        "src/batch/Dockerfile.train.dockerignore": "2a837772064110ed59d74b3e3aac20e0b5e90df54852dd09a2153593be76820f",
+        "src/batch/requirements-common.txt": "5645aab3b554f7daf6fe12506171c4a5c6afceb30a2fbe59a124c13f01fdd083",
+        "src/batch/requirements-torch-cpu.txt": "e5e202788914e213c0984ad937edb4bfdf7b25af6bdf188decbd1d9672eac83e",
+        "src/batch/requirements-torch-gpu.txt": "98174deb4c5cdbaa349fd2d62839f2ecd3da52c606d99089d772a777e086d636",
+        "src/batch/requirements.txt": "ab7b14738e32bf193e942c1f33bf8bbd9e19e5af9aae43ed29c8afa506bcfe56"
+      },
+      "platform": "linux/amd64",
+      "hardware": "m6i.xlarge",
+      "instances": 1,
+      "spot": true,
+      "region": "us-east-1",
+      "docker_versions": [
+        "Docker 25.0.18",
+        "/usr/bin/aws",
+        "github.com/docker/buildx 0.12.2-m.2 e9943654268c252e90db95362d82b047b5b1c66d"
+      ],
+      "registry_mode": "Public Docker Hub fallback. Upstream index digests matched the ECR base cache before launch.",
+      "bases": [
+        {
+          "repo": "nvidia/cuda",
+          "tag": "13.2.1-base-ubuntu24.04",
+          "ecr": "sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5",
+          "public": "sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5"
+        },
+        {
+          "repo": "library/ubuntu",
+          "tag": "24.04",
+          "ecr": "sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09",
+          "public": "sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
+        }
+      ],
+      "results": {
+        "cpu": {
+          "arch": "x86_64",
+          "cuda_build": false,
+          "cuda_device_available": false,
+          "device": "cpu",
+          "packages": 14,
+          "producer": "cb0f23681f1d6c6aaf7bdc06de420ec626f7e6804ab368ed375011a729ae2df0",
+          "producer_files": 55,
+          "python": "3.15.3",
+          "source": "6740a4938a3182064d86baf3a1c5ea31ac585b48",
+          "torch_cuda": null,
+          "torch_libs": [],
+          "versions": {
+            "boto3": "1.45.8",
+            "joblib": "1.6.0",
+            "lightgbm": "4.7.0",
+            "matplotlib": "3.11.2",
+            "mord": "0.7",
+            "nflreadpy": "0.2.0",
+            "numpy": "2.5.5",
+            "optuna": "5.1.0",
+            "pandas": "3.1.2",
+            "polars": "2.2.0",
+            "pyarrow": "27.0.0",
+            "scikit-learn": "1.10.0",
+            "scipy": "1.18.1",
+            "torch": "2.16.0+cpu"
+          },
+          "local_image_config_digest": "sha256:248cc6b231fd9a6d86e0ead3a6ae387c967af076fb0195424bf38c7072596cb3",
+          "uncompressed_image_bytes": 2158121541,
+          "uv_check": true,
+          "build_duration_s": 155
+        },
+        "gpu": {
+          "arch": "x86_64",
+          "cuda_build": true,
+          "cuda_device_available": false,
+          "device": "gpu",
+          "packages": 14,
+          "producer": "cb0f23681f1d6c6aaf7bdc06de420ec626f7e6804ab368ed375011a729ae2df0",
+          "producer_files": 55,
+          "python": "3.15.3",
+          "source": "6740a4938a3182064d86baf3a1c5ea31ac585b48",
+          "torch_cuda": "13.2",
+          "torch_libs": [
+            "libtorch_cuda.so",
+            "libc10_cuda.so"
+          ],
+          "versions": {
+            "boto3": "1.45.8",
+            "joblib": "1.6.0",
+            "lightgbm": "4.7.0",
+            "matplotlib": "3.11.2",
+            "mord": "0.7",
+            "nflreadpy": "0.2.0",
+            "numpy": "2.5.5",
+            "optuna": "5.1.0",
+            "pandas": "3.1.2",
+            "polars": "2.2.0",
+            "pyarrow": "27.0.0",
+            "scikit-learn": "1.10.0",
+            "scipy": "1.18.1",
+            "torch": "2.16.0+cu132"
+          },
+          "local_image_config_digest": "sha256:71fd5d65e824f76c7c2a8421395264031a5063758a88eedd42b0e4eab44ad8a3",
+          "uncompressed_image_bytes": 7444439431,
+          "uv_check": true,
+          "build_duration_s": 165
+        }
+      },
+      "notes": [
+        "Temporary source object version was encrypted and restricted to the project bucket. All 398 archive members matched the requested revision Git blobs and the archive had no Git metadata.",
+        "An isolated native CPU Spot instance built both variants. No GPU devices were allocated. CUDA-enabled PyTorch and its shared-library imports are packaging checks only.",
+        "No candidate image was pushed or deployed. Native build duration includes overlapping builds and is not a training benchmark."
+      ],
+      "cleanup": {
+        "instance": {
+          "state": "terminated",
+          "volumes": 0,
+          "spot_state": "cancelled"
+        },
+        "source_versions_remaining": 0,
+        "snapshots_created": 0,
+        "images_published": 0
+      }
+    }
+  },
+  "after_1687": {
+    "sha": "6e79abf224fe36fd764b12d20365e78e0d0da7ac",
+    "release": "46c6a2b19301e21ae9d5d2df66dab8d7e8e231f4439eecc7053126911a381f9f",
+    "producer": "e9c9dd405320a8ae7a890930489c974977bc98d70d6def02ec354ce8fa47d399",
+    "sources": 56,
+    "files": 155,
+    "snap_rows_2012": 23832,
+    "images": {
+      "ff-training-cpu": {
+        "digest": "sha256:b3a2c41028ab67ad68e34258e0d1e2fe48163286b5d6b61a8668fbf9218500f1",
+        "compressed_bytes": 680644326
+      },
+      "ff-training": {
+        "digest": "sha256:77bfde3ba7a43838c889cc8ef680a421b83557bc6fdc3379e6821c849d35ccea",
+        "compressed_bytes": 3750529510
+      }
+    },
+    "build": "51910758927",
+    "capacity": "FARGATE_SPOT",
+    "stats": {
+      "wall_sec": 26.2,
+      "cpu_sec_self": 36.9,
+      "cpu_sec_children": 0.0,
+      "cpu_sec_total": 36.93,
+      "cpu_util_cores": 1.41,
+      "cpu_peak_self_cores": 3.95,
+      "sample_interval_sec": 0.5,
+      "peak_rss_self_gb": 3.114,
+      "peak_rss_children_gb": 0.0,
+      "cgroup_peak_gb": 2.885,
+      "cgroup_lifetime_peak_gb": 3.054,
+      "filesystem_peak_used_gb": 3.385,
+      "filesystem_min_free_gb": 16.052,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 146878464
+    },
+    "rb_split": {
+      "capacity": "Spot",
+      "cleanup": {
+        "checked": "2026-12-26T06:54:52.455357+00:00",
+        "deleted_bytes": 8555380,
+        "deleted_count": 5,
+        "inactive_revisions": 2,
+        "retained_bytes": 1071151,
+        "retained_count": 6
+      },
+      "commit": "6e79abf224fe36fd764b12d20365e78e0d0da7ac",
+      "dataset": "46c6a2b19301e21ae9d5d2df66dab8d7e8e231f4439eecc7053126911a381f9f",
+      "date": "2026-12-26",
+      "files": 155,
+      "images": {
+        "cpu": {
+          "compressed_bytes": 680644326,
+          "digest": "sha256:b3a2c41028ab67ad68e34258e0d1e2fe48163286b5d6b61a8668fbf9218500f1"
+        },
+        "gpu": {
+          "compressed_bytes": 3750529510,
+          "digest": "sha256:77bfde3ba7a43838c889cc8ef680a421b83557bc6fdc3379e6821c849d35ccea"
+        }
+      },
+      "input_contract": {
+        "producer_inputs": 56,
+        "pyarrow": "27.0.0",
+        "python_minor": "3.15",
+        "torch_cpu": "2.16.0+cpu",
+        "torch_gpu": "2.16.0+cu132"
+      },
+      "interpretation": [
+        "Each verified request used explicit bucket selection, a single plan binding, role-specific images, the default one-shot cache policy, opt-in shared preparation and compact merge. No history append or production promotion.",
+        "RB only, one seed on the integrated Python 3.15 code path. The CPU image exercised the production load-and-predict smoke with the GPU-trained neural weights. A smoke does not establish numerical equivalence across dependency regimes.",
+        "Per-branch preparation and fit times are sums across jobs, not elapsed spans. Linux process write counters exclude image pulls. Device observations sample the NN pipeline every 500 ms.",
+        "The current immutable plan contract requires commit-tagged job definitions. The launcher resolved ECR digests before submission, and the actual ECS runtime digests were checked independently. CPU package versions are the source pins, the CUDA version and GPU wheel version were also observed in the training log."
+      ],
+      "observed": {
+        "cuda": "13.2",
+        "cuda_device_available": true,
+        "merge_smoke": "PASS",
+        "optimizer_tail_captures": 2,
+        "task_digests_matched": true,
+        "torch_gpu": "2.16.0+cu132"
+      },
+      "producer": "e9c9dd405320a8ae7a890930489c974977bc98d70d6def02ec354ce8fa47d399",
+      "redaction": "Excluded private AWS resources, object paths, job references and logs. Digests identify original execution inputs and model outputs.",
+      "runs": {
+        "smoke": {
+          "branches": {
+            "cpu": {
+              "attempts": 1,
+              "cpu_sec": 17.69,
+              "fit_s": 4.2,
+              "host_count": 1,
+              "instance_types": {
+                "c8a.xlarge": 1
+              },
+              "jobs": 1,
+              "max_cgroup_gib": 1.462,
+              "memory_mib": 7500,
+              "preparation_s": 1.3,
+              "pull_s_median": 15.698,
+              "run_s_median": 11.4,
+              "storage_writes_bytes": 163930112,
+              "vcpus": 4.0
+            },
+            "merge": {
+              "attempts": 1,
+              "cpu_sec": 1.26,
+              "host_count": 1,
+              "instance_types": {
+                "c8a.xlarge": 1
+              },
+              "jobs": 1,
+              "max_cgroup_gib": 0.347,
+              "memory_mib": 3584,
+              "pull_s_median": 0.031,
+              "run_s_median": 3.7,
+              "storage_writes_bytes": 16121856,
+              "vcpus": 2.0
+            },
+            "nn": {
+              "attempts": 1,
+              "cpu_sec": 14.43,
+              "fit_s": 8.6,
+              "gpu_models": {
+                "RB": "NVIDIA L4"
+              },
+              "host_count": 1,
+              "instance_types": {
+                "g6.xlarge": 1
+              },
+              "jobs": 1,
+              "max_cgroup_gib": 2.104,
+              "memory_mib": 15000,
+              "peak_sampled_vram_mib": 466,
+              "preparation_s": 0.8,
+              "pull_s_median": 74.484,
+              "run_s_median": 18.2,
+              "storage_writes_bytes": 196136960,
+              "vcpus": 4.0
+            }
+          },
+          "checks": {
+            "RB": {
+              "cohort_counts": {
+                "elite_top24": 347,
+                "inheritor": 102,
+                "questionable": 65,
+                "returning": 201,
+                "seasonal_actual_top24": 399,
+                "week1": 107,
+                "weekly_actual_top24": 1759,
+                "weekly_reference_top24": 432
+              },
+              "cohort_status": {
+                "elite_top24": "available",
+                "seasonal_actual_top24": "available",
+                "weekly_actual_top24": "available",
+                "weekly_reference_top24": "available"
+              },
+              "evaluation_id": "b0306374ce20c01e924b883afae035f3735ae250675f5609976eccf1cfece9e1",
+              "handoff": {
+                "cpu": {
+                  "result": "offered",
+                  "seconds": 0.6508
+                },
+                "nn": {
+                  "bytes": 8646026,
+                  "result": "hit",
+                  "seconds": 0.6427
+                }
+              },
+              "receipt_sha": "2a67e9ccf80030116ab769bea8da38b027cc3db5388ed3b16a50226e41173fee",
+              "smoke": true,
+              "total": {
+                "attn_nn": {
+                  "mae": 3.8473,
+                  "rmse": 5.7897
+                },
+                "lgbm": {
+                  "mae": 3.973,
+                  "rmse": 5.7222
+                },
+                "nn": {
+                  "mae": 3.8443,
+                  "rmse": 5.7348
+                },
+                "ridge": {
+                  "mae": 3.9749,
+                  "rmse": 6.083
+                }
+              },
+              "training_id": "9cd0502fdf5cec134be07b94684c86963da9027a6565cc94860704518c875b71"
+            }
+          },
+          "jobs": 3,
+          "plan": "608628fd476594be56def1eddf8765d3d9914f2f8307003740f69ca6a3fd4730",
+          "span_s": 275.276
+        }
+      },
+      "seed": 42,
+      "summary": {
+        "attempts": 3,
+        "handoffs": {
+          "hit": 1
+        },
+        "smoke_tests_passed": 1,
+        "total_jobs": 3,
+        "verified_receipts": 1
+      }
+    },
+    "serving": {
+      "image": "sha256:dfcd94dd3054053b6a7d2b1a7c71fb9d454e06fe66d9ecf310f7087ae16d2e9c",
+      "source": "6e79abf224fe36fd764b12d20365e78e0d0da7ac",
+      "generations": [
+        "218dd08659ae488efadad55b1500ca86a9f43d11d0e723f1402891f1f8c6ec2b",
+        "8037606ba16be5a1cccef90452a44e761b4e42794a2f2ec2f2cceb1ea0638751"
+      ],
+      "timed_requests": 3960,
+      "probe_requests": 48,
+      "failures": 0,
+      "runtime": {
+        "python": "3.15.3",
+        "architecture": "aarch64",
+        "pyarrow": "27.0.0"
+      },
+      "/ready": {
+        "requests": 660,
+        "absent_headers": 0,
+        "mismatched_headers": 0
+      },
+      "/health?readiness=1": {
+        "requests": 660,
+        "absent_headers": 0,
+        "mismatched_headers": 0
+      },
+      "placement": "One Linux ARM64 Fargate Spot task per zone, 1 vCPU / 2 GiB each, two Gunicorn workers per task; separate 2-vCPU driver on private IPs. No ALB.",
+      "control": "Uncached, cached and explicit sorting fallback reads inside the exact image matched both archived 7,961-row Python 3.12 response digests. Live headers and full list and snapshot bytes were verified for the claimed generation.",
+      "checks": {
+        "throughput": "12 offered requests/s per task, then a 24 requests/s burst; rates measured for each fixed-size workload.",
+        "headers": "Every API reply required a generation. Readiness required the selected generation in the JSON response and consistency with any header. Both generations allowed only during S3 handoff.",
+        "traffic": "Generation handoff under load and graceful replacement of both workers per task. No production writes or public traffic."
+      },
+      "tasks": [
+        {
+          "az": "us-east-1a",
+          "memory_peak_mib": 1003.7,
+          "reload_s": 1.06,
+          "verified_both_worker_replacements": true,
+          "transition": {
+            "total": 780,
+            "actual_rps": 12.01,
+            "p95_ms": 52.3,
+            "p99_ms": 53.2,
+            "full_list_p95_ms": 12.7
+          },
+          "reload": {
+            "total": 360,
+            "actual_rps": 12.03,
+            "p95_ms": 52.3,
+            "p99_ms": 183.7,
+            "full_list_p95_ms": 525.3
+          },
+          "reloaded": {
+            "total": 180,
+            "actual_rps": 12.07,
+            "p95_ms": 52.0,
+            "p99_ms": 52.6,
+            "full_list_p95_ms": 12.4
+          },
+          "burst": {
+            "total": 240,
+            "actual_rps": 24.09,
+            "p95_ms": 52.1,
+            "p99_ms": 52.6,
+            "full_list_p95_ms": 12.3
+          }
+        },
+        {
+          "az": "us-east-1b",
+          "memory_peak_mib": 984.9,
+          "reload_s": 1.03,
+          "verified_both_worker_replacements": true,
+          "transition": {
+            "total": 780,
+            "actual_rps": 12.01,
+            "p95_ms": 53.1,
+            "p99_ms": 55.3,
+            "full_list_p95_ms": 15.7
+          },
+          "reload": {
+            "total": 360,
+            "actual_rps": 12.03,
+            "p95_ms": 53.5,
+            "p99_ms": 264.1,
+            "full_list_p95_ms": 399.8
+          },
+          "reloaded": {
+            "total": 180,
+            "actual_rps": 12.06,
+            "p95_ms": 53.1,
+            "p99_ms": 54.0,
+            "full_list_p95_ms": 14.4
+          },
+          "burst": {
+            "total": 240,
+            "actual_rps": 24.09,
+            "p95_ms": 53.0,
+            "p99_ms": 54.4,
+            "full_list_p95_ms": 15.2
+          }
+        }
+      ],
+      "verified_default_full_list_responses": 378,
+      "verified_snapshot_responses": 330,
+      "cleanup": {
+        "tasks_stopped": 3,
+        "successful_tasks": 3,
+        "s3_versions_removed": 20,
+        "definitions_delete_requested": 3,
+        "revisions_awaiting_aws_deletion": 3,
+        "verified": {
+          "sg_gone": true,
+          "repo_gone": true,
+          "logs_gone": true,
+          "s3_versions_gone": true,
+          "cluster_gone": true
+        }
+      }
+    },
+    "capture_comparison": {
+      "split_byte_identity": {
+        "train": true,
+        "val": true,
+        "test": true
+      },
+      "provider_metadata_retrieved_at_only": 66,
+      "reference_generated_at_only": true,
+      "contracts_order_only_unique_rows": 66453
+    },
+    "qb_spot_smoke": {
+      "pos": "QB",
+      "seed": 42,
+      "inputs_equal": true,
+      "float32_matrices_and_targets_equal": true,
+      "raw_and_totals_equal": true,
+      "cohorts_equal": true,
+      "metrics_equal": true,
+      "selection_equal": true,
+      "test_rows": 687,
+      "targets": 24,
+      "cohort_counts": {
+        "elite_top24": 280,
+        "inheritor": 98,
+        "questionable": 9,
+        "returning": 123,
+        "seasonal_actual_top24": 372,
+        "week1": 34,
+        "weekly_actual_top24": 687,
+        "weekly_depth_starters": 496,
+        "weekly_reference_top24": 432
+      },
+      "arms": {
+        "base": {
+          "source": "c1612f4e10be4aac4bd4fd746eb6c49995d8ae70",
+          "gpu": "NVIDIA L4",
+          "data": "46c6a2b19301e21ae9d5d2df66dab8d7e8e231f4439eecc7053126911a381f9f",
+          "replays": {
+            "_GraphedFullStep.replay": 6451,
+            "_GraphedValPass.replay": 211
+          },
+          "preparation": 1.0,
+          "wall": 19.587648446999992
+        },
+        "pr": {
+          "source": "6e79abf224fe36fd764b12d20365e78e0d0da7ac",
+          "gpu": "NVIDIA L4",
+          "data": "46c6a2b19301e21ae9d5d2df66dab8d7e8e231f4439eecc7053126911a381f9f",
+          "replays": {
+            "_GraphedFullStep.replay": 6451,
+            "_GraphedValPass.replay": 211
+          },
+          "preparation": 1.0,
+          "wall": 19.84279604800001
+        }
+      }
+    }
+  },
+  "post_1683": {
+    "sha": "903e9a1e1e0e606d4f8e2bb20f1bef3bbeeb14f0",
+    "release": "d1f700fbcd3aaa173f2ce89bb9dd575d30b15a7190de5a7fb84eca5f23fb1b1f",
+    "producer": "9e14261bec1ddc3885a73462a143a8b70ce7ed31650baa16018c7d1a88d2f5f7",
+    "sources": 56,
+    "files": 155,
+    "snap_rows_2012": 23832,
+    "stats": {
+      "wall_sec": 37.9,
+      "cpu_sec_self": 52.9,
+      "cpu_sec_children": 0.0,
+      "cpu_sec_total": 52.87,
+      "cpu_util_cores": 1.39,
+      "cpu_peak_self_cores": 3.95,
+      "sample_interval_sec": 0.5,
+      "peak_rss_self_gb": 3.155,
+      "peak_rss_children_gb": 0.0,
+      "cgroup_peak_gb": 3.079,
+      "cgroup_lifetime_peak_gb": 3.111,
+      "filesystem_peak_used_gb": 3.385,
+      "filesystem_min_free_gb": 16.052,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 146980864
+    },
+    "capacity": "FARGATE_SPOT",
+    "runtime": "6e79abf224fe36fd764b12d20365e78e0d0da7ac",
+    "training_source": "c6f0885bdf522b2734e4e8d231daad29ef004382",
+    "workflow": "51912402341"
+  },
+  "intermediate_cpu_checks": [
+    {
+      "source": "c3baec3d",
+      "note": "PR 1680 \u00b7 local CPU, canonical Fargate candidate 6d95d099, seed 42",
+      "run_id": "2026-12-26T05:39:43_c3baec3d",
+      "sha256": "57315f438a5dc6b7c31413366d01d55db9ab38e6f8aa785ddd51f009154f0bbc",
+      "code_fingerprints": {
+        "QB": "5b1ca0423472088a86d8cc18261bd29cd3c8a5340d9785b056d5c92b89bdc027",
+        "RB": "f0b0cfb164ced5c8d60857d06d06d858bffe453994eb1c55c5a8bbe7ae8b13b1",
+        "WR": "e6728a4fe4d6de9aef8816809ff2a355c17d1be2b5a3d3d0c004b455aa07c920",
+        "TE": "4a57d8d47d8e4e9f469006262da03ccd7af67da423d7e0f69460ac051fb6e24b",
+        "K": "eaf5d57079d7d02349151b41ced32afee3368d0bcb18eb6f1f5df4773adb8598",
+        "DST": "b27c239c7a3bf8fbc645a91acb42b304f7e1663b03d64bbd06ec3d46a3dc3ec0"
+      },
+      "total_wall_sec": 116.5,
+      "mae": {
+        "QB": {
+          "ridge": 5.729,
+          "nn": 5.648,
+          "attn_nn": 5.689,
+          "lgbm": 5.693
+        },
+        "RB": {
+          "ridge": 3.977,
+          "nn": 3.88,
+          "attn_nn": 3.807,
+          "lgbm": 3.969
+        },
+        "WR": {
+          "ridge": 4.116,
+          "nn": 3.922,
+          "attn_nn": 3.937,
+          "lgbm": 4.013
+        },
+        "TE": {
+          "ridge": 2.852,
+          "nn": 2.826,
+          "attn_nn": 2.848,
+          "lgbm": 2.938
+        },
+        "K": {
+          "ridge": 4.04,
+          "nn": 4.124,
+          "attn_nn": 4.168,
+          "lgbm": 4.069
+        },
+        "DST": {
+          "ridge": 5.458,
+          "nn": 5.391,
+          "attn_nn": 5.332,
+          "lgbm": 5.41
+        }
+      }
+    },
+    {
+      "source": "278bd6eb",
+      "note": "PR 1680 after 1682. Six-position production CPU check on SHA-verified Fargate Spot producer replay. Fresh eager fits with feature cache disabled.",
+      "run_id": "2026-12-26T06:01:50_278bd6eb",
+      "sha256": "c32a5df552d99133b179719116573e5e9c0303972bac1168e8ffc9b18a335271",
+      "code_fingerprints": {
+        "QB": "e2d51af2639a1067e413d25782a0d920106e7c45a4a345ee58aad70c455ec85e",
+        "RB": "d71adc6e811c8e5206466363106527615c3160b9fa60ed9cab2c804dd9f4586a",
+        "WR": "00c950baa3129ba13d1ea13cb82e7ba2387bf50e227c98bcc69dcebb5f9167ae",
+        "TE": "06929b32ba3b241357dc61008a7569cca620d548144f72e60bbe2867c8616872",
+        "K": "2a02d9406b1e4e757d184ac98a15ff97a965464e6f94e516f168b12d937f893c",
+        "DST": "d784617a91f7b44d89b1b95551cbf72cf7f3b222ad46710c0f31d80b852a7e69"
+      },
+      "total_wall_sec": 179.6,
+      "mae": {
+        "QB": {
+          "ridge": 5.729,
+          "nn": 5.648,
+          "attn_nn": 5.689,
+          "lgbm": 5.693
+        },
+        "RB": {
+          "ridge": 3.977,
+          "nn": 3.88,
+          "attn_nn": 3.807,
+          "lgbm": 3.969
+        },
+        "WR": {
+          "ridge": 4.116,
+          "nn": 3.922,
+          "attn_nn": 3.937,
+          "lgbm": 4.013
+        },
+        "TE": {
+          "ridge": 2.852,
+          "nn": 2.826,
+          "attn_nn": 2.848,
+          "lgbm": 2.938
+        },
+        "K": {
+          "ridge": 4.04,
+          "nn": 4.124,
+          "attn_nn": 4.168,
+          "lgbm": 4.069
+        },
+        "DST": {
+          "ridge": 5.458,
+          "nn": 5.391,
+          "attn_nn": 5.332,
+          "lgbm": 5.41
+        }
+      }
+    },
+    {
+      "source": "8e333f04",
+      "note": "PR 1680 after 1681. Fresh Fargate Spot capture 96a8ac15, including verified 2012 snap history. CPU, eager, one-shot.",
+      "run_id": "2026-12-26T06:26:13_8e333f04",
+      "sha256": "b786f9ee96eadf54758c7c8f8b4d5dd19f66ec0ec111554178206d520e7caa38",
+      "code_fingerprints": {
+        "QB": "8199b93cd4d9d0917821a4f2110cf9415af2c39197ff35d9ed4a24999cef8728",
+        "RB": "4e82e9bbb72b4e415bc7bdc24f7b2cf27cf519b790343f4d81b7e71a90e09061",
+        "WR": "be4772197e4d1b25b847a54f8d7796ce1fe868c5a4cfd8ca4c3012ba18dfe2fb",
+        "TE": "31197f90f7cf79817d4b7d78ae1a6172a20828a859bb66e71a94ee7c14f197a5",
+        "K": "9d47431f319b929f6dc5c8c61f75c1ddf6f1d604001435e94dc8a20bd613aac5",
+        "DST": "1ac6b187710dc328fb862b2f67ecdb8ae09b64765bc3bed197b408c6041423cd"
+      },
+      "total_wall_sec": 115.3,
+      "mae": {
+        "QB": {
+          "ridge": 5.728,
+          "nn": 5.669,
+          "attn_nn": 5.683,
+          "lgbm": 5.691
+        },
+        "RB": {
+          "ridge": 3.975,
+          "nn": 3.929,
+          "attn_nn": 3.808,
+          "lgbm": 3.973
+        },
+        "WR": {
+          "ridge": 4.137,
+          "nn": 3.925,
+          "attn_nn": 3.921,
+          "lgbm": 4.015
+        },
+        "TE": {
+          "ridge": 2.867,
+          "nn": 2.822,
+          "attn_nn": 2.828,
+          "lgbm": 2.943
+        },
+        "K": {
+          "ridge": 4.04,
+          "nn": 4.124,
+          "attn_nn": 4.168,
+          "lgbm": 4.069
+        },
+        "DST": {
+          "ridge": 5.458,
+          "nn": 5.391,
+          "attn_nn": 5.332,
+          "lgbm": 5.41
+        }
+      }
+    },
+    {
+      "source": "6e79abf2",
+      "note": "PR 1680 after #1687, Python 3.15. Fresh Fargate Spot capture 46c6a2b1, including verified 2012 snap history. CPU, eager, one-shot.",
+      "run_id": "2026-12-26T06:47:32_6e79abf2",
+      "sha256": "0e7bd55f69608bc70627f24bc585d64b248cfc99b71b9fb96153d7f5ba2a509c",
+      "code_fingerprints": {
+        "QB": "12ece53877db32464cd225f8d8253a0a8dda91000cbcea489026bf4287f50e68",
+        "RB": "ed5febd618a7fe2b07e47e3f4e9705d7226f8e829326b2876dbc75c94d84f8bc",
+        "WR": "9a7a9a4f42c2c49739d91de651da557b848fa6d097de834b4b4e664b2e592070",
+        "TE": "3993f8877ed37f3e8c3a569939505a0187c5c49c36b2c0ca0ac32bd4df88687e",
+        "K": "bd9802becb543583afe782649c2f407568bb740d3cebba235c911326f271177c",
+        "DST": "14ebe99e3503098fda54a78561bd1faf6981b8672f4e79ca5c604b8a3a7c3b0b"
+      },
+      "total_wall_sec": 55.8,
+      "mae": {
+        "QB": {
+          "ridge": 5.728,
+          "nn": 5.762,
+          "attn_nn": 5.667,
+          "lgbm": 5.691
+        },
+        "RB": {
+          "ridge": 3.975,
+          "nn": 3.906,
+          "attn_nn": 3.808,
+          "lgbm": 3.973
+        },
+        "WR": {
+          "ridge": 4.137,
+          "nn": 3.925,
+          "attn_nn": 3.927,
+          "lgbm": 4.015
+        },
+        "TE": {
+          "ridge": 2.867,
+          "nn": 2.823,
+          "attn_nn": 2.838,
+          "lgbm": 2.943
+        },
+        "K": {
+          "ridge": 4.04,
+          "nn": 4.124,
+          "attn_nn": 4.198,
+          "lgbm": 4.069
+        },
+        "DST": {
+          "ridge": 5.458,
+          "nn": 5.508,
+          "attn_nn": 5.424,
+          "lgbm": 5.41
+        }
+      }
+    }
+  ]
 }
