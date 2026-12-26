@@ -354,6 +354,7 @@ def submit(aws, state, path, owned, position, binding):
 
     prefix = f"experiments/warm-ami/{state['id']}/{owned['name']}/models"
     values = {
+        "FF_S3_BUCKET": state["bucket"],
         "FF_LEGACY_RUN_ID": owned["name"],
         "FF_TRAIN_GIT_SHA": state["bake"]["source_sha"],
         "FF_MODEL_S3_PREFIX": prefix,
@@ -375,13 +376,8 @@ def submit(aws, state, path, owned, position, binding):
     owned["jobs"][position] = {"job_name": f"{owned['name']}-{position}", "model_prefix": prefix}
     save(path, state)
     with environment(values):
-        previous_bucket = launch.S3_BUCKET
-        try:
-            launch.S3_BUCKET = state["bucket"]
-            launch.register_submission_source(aws["s3"])
-            _, job_id = launch.submit_job(position, seed=42, batch_client=Queue(), binding=binding)
-        finally:
-            launch.S3_BUCKET = previous_bucket
+        launch.register_submission_source(aws["s3"])
+        _, job_id = launch.submit_job(position, seed=42, batch_client=Queue(), binding=binding)
     owned["jobs"][position]["job_id"] = job_id
     save(path, state)
 

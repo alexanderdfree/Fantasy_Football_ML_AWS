@@ -46,20 +46,24 @@ def _check_mps(width, timeout=60):
             input="ps\n",
             text=True,
             capture_output=True,
-            check=True,
+            check=False,
             timeout=5,
-        ).stdout
+        )
+        # The daemon can reject simultaneous 'ps' commands from clients
+        # that attached successfully. Retry inside the membership deadline
+        # and never trust output from a command that failed.
         # The same PID namespace hosts the daemon and the spawned clients.
         clients = {
             int(line.split()[0])
-            for line in snapshot.splitlines()
+            for line in snapshot.stdout.splitlines()
             if line.strip() and line.split()[0].isdigit()
         }
-        if os.getpid() in clients and len(clients) == width:
+        if snapshot.returncode == 0 and os.getpid() in clients and len(clients) == width:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Could not verify {width} concurrent MPS clients")
-        time.sleep(0.2)
+            detail = snapshot.stderr.strip() or f"observed {len(clients)}"
+            raise RuntimeError(f"Could not verify {width} concurrent MPS clients ({detail})")
+        time.sleep(0.1 + (os.getpid() % 7) * 0.02)
 
 
 def _fit(position, branch, context):

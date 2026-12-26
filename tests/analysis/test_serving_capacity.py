@@ -69,6 +69,8 @@ def test_load_switches_generations_and_checks_served_bytes(tmp_path, monkeypatch
     assert serving_snapshot.active_directory(first) == a
     assert serving_snapshot.active_directory(scratch).name == b.name
     assert set(report["latency"]) == set(load.PATHS)
+    assert "/api/predictions?position=ALL" in report["latency"]
+    assert "/api/comparison" in report["latency"]
     assert all(rec["requests"] == 4 for rec in report["latency"].values())
     assert load._latency(list(range(1, 101))) == {"requests": 100, "p95_ms": 95, "p99_ms": 99}
     monkeypatch.setattr(

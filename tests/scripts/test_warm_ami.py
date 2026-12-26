@@ -305,6 +305,33 @@ def test_cleanup_checks_job_ownership_before_terminating(tmp_path, queue, name):
     batch.update_job_queue.assert_not_called()
 
 
+def test_canary_pins_its_bucket_for_registration_and_submission(tmp_path, monkeypatch):
+    from infra.batch import warm_ami
+    from src.batch import launch
+
+    monkeypatch.setenv("FF_S3_BUCKET", "unrelated-launcher-bucket")
+    monkeypatch.setenv("S3_BUCKET", "unrelated-worker-bucket")
+    source = Mock()
+    monkeypatch.setattr("src.artifacts.source.register_source", source)
+    aws = {"batch": Mock(), "s3": Mock()}
+    aws["batch"].submit_job.return_value = {"jobId": "example"}
+    state = {**paired_evidence(), "id": "run", "bucket": "canary-bucket"}
+    owned = {"name": "private-queue", "jobs": {}}
+    binding = {
+        "image_sha": state["bake"]["source_sha"],
+        "gpu_definition": "ff-canary:1",
+        "gpu_image": state["bake"]["image_uri"],
+        "cpu_definition": "",
+    }
+    warm_ami.submit(aws, state, tmp_path / "state.json", owned, "RB", binding)
+    assert source.call_args.args[1] == "canary-bucket"
+    request = aws["batch"].submit_job.call_args.kwargs
+    assert request["jobQueue"] == owned["name"]
+    env = {v["name"]: v["value"] for v in request["containerOverrides"]["environment"]}
+    assert env["S3_BUCKET"] == "canary-bucket"
+    assert launch.launch_bucket() == "unrelated-launcher-bucket"
+
+
 def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
     import yaml
 

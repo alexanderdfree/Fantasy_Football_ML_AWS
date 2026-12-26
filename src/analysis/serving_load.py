@@ -11,7 +11,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-PATHS = ("/api/snapshot", "/api/metrics", "/ready", "/health")
+# Include the full player list. It exercises per-request sorting and JSON
+# serialization that the precomputed snapshot and readiness routes skip.
+PATHS = (
+    "/api/snapshot",
+    "/api/metrics",
+    "/ready",
+    "/api/weeks",
+    "/health",
+    "/api/comparison",
+    "/api/teams",
+    "/api/predictions?position=ALL",
+)
 
 
 def _get(path):

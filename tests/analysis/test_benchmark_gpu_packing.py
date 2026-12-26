@@ -33,12 +33,28 @@ def test_invalid_grid(flags):
 
 
 def test_mps_requires_own_pid_and_concurrent_clients(monkeypatch):
-    snapshot = SimpleNamespace(stdout=f"PID ID SERVER DEVICE\n{os.getpid()} 0 3 GPU\n")
+    snapshot = SimpleNamespace(
+        stdout=f"PID ID SERVER DEVICE\n{os.getpid()} 0 3 GPU\n", returncode=0, stderr=""
+    )
     monkeypatch.setattr(bench.subprocess, "run", lambda *a, **kw: snapshot)
     with pytest.raises(RuntimeError, match="concurrent"):
         bench._check_mps(2, timeout=0)
     snapshot.stdout += f"{os.getpid() + 1} 1 3 GPU\n"
     bench._check_mps(2, timeout=0)
+
+
+def test_mps_retries_a_busy_daemon_without_trusting_failed_output(monkeypatch):
+    stdout = f"{os.getpid()} 0 3 GPU\n{os.getpid() + 1} 1 3 GPU\n"
+    busy = SimpleNamespace(
+        stdout=stdout, returncode=1, stderr="Cannot send command to MPS control daemon process"
+    )
+    ready = SimpleNamespace(stdout=stdout, returncode=0, stderr="")
+    snapshots = iter([busy, ready, busy])
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **kw: next(snapshots))
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+    bench._check_mps(2)
+    with pytest.raises(RuntimeError, match="Cannot send command"):
+        bench._check_mps(2, timeout=0)
 
 
 @pytest.mark.parametrize("position", Position.values())

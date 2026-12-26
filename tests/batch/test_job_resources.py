@@ -16,6 +16,7 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def job(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "fixture-bucket")
     monkeypatch.setenv("AWS_BATCH_JOB_ID", "job-a")
     monkeypatch.setenv("AWS_BATCH_JOB_ATTEMPT", "2")
     monkeypatch.delenv("FF_FEATURE_CACHE_DISABLE", raising=False)
@@ -25,7 +26,8 @@ def job(monkeypatch):
 
 @pytest.mark.parametrize("branch", ["nn", "cpu", "full", "merge"])
 def test_one_record_after_upload(job, branch, monkeypatch, capsys):
-    def execute(args, parser, seeds, record):
+    def execute(args, parser, seeds, record, bucket):
+        assert bucket == "fixture-bucket"
         assert args.branch == branch
         assert feature_cache._disabled() == (branch != "merge")
         assert (os.getenv("FF_FEATHER_CACHE_DISABLE") == "1") == (branch != "merge")
