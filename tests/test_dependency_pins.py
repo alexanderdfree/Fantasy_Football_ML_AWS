@@ -36,10 +36,8 @@ that check.
 
 from __future__ import annotations
 
-import os
+import json
 import re
-import shutil
-import subprocess
 import tomllib
 from pathlib import Path
 
@@ -142,30 +140,69 @@ def test_development_and_gpu_ruff_pins_match():
     assert dev["ruff"] == gpu["ruff"]
 
 
-@pytest.mark.parametrize("future_pin", [False, True])
-@pytest.mark.skipif(shutil.which("bash") is None, reason="Workflow shell contract requires Bash")
-def test_lint_workflow_uses_development_ruff_pin(tmp_path: Path, future_pin: bool):
-    """Run the actual install step with a stub uv; a version bump must flow through."""
-    workflow = yaml.safe_load(TEST_WORKFLOW.read_text())
-    step = next(s for s in workflow["jobs"]["lint"]["steps"] if s.get("name") == "Install Ruff")
-    dev_requirement = "ruff" + _parse_requirements(DEV_REQUIREMENTS_TXT)["ruff"]
-    requirement = "ruff==99.0.0" if future_pin else dev_requirement
-    (tmp_path / "requirements-dev.txt").write_text(f"{requirement}  # formatter pin\n")
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_uv = fake_bin / "uv"
-    fake_uv.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
-    fake_uv.chmod(0o755)
-
-    result = subprocess.run(
-        ["bash", "-c", step["run"]],
-        cwd=tmp_path,
-        env={**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"},
-        check=True,
-        capture_output=True,
-        text=True,
+def test_lint_workflow_uses_development_ruff_pin():
+    """CI lint installs the locked ``lint`` dependency group matching requirements-dev.txt."""
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    lint_group = project["dependency-groups"]["lint"]
+    ruff_entries = [item for item in lint_group if item.startswith("ruff")]
+    assert len(ruff_entries) == 1, (
+        f"Expected one ruff pin in dependency-groups.lint, got {ruff_entries!r}"
     )
-    assert result.stdout.splitlines() == ["pip", "install", "--system", requirement]
+    dev_requirement = "ruff" + _parse_requirements(DEV_REQUIREMENTS_TXT)["ruff"]
+    assert ruff_entries[0] == dev_requirement
+
+    workflow = yaml.safe_load(TEST_WORKFLOW.read_text())
+    steps = workflow["jobs"]["lint"]["steps"]
+    assert any("uv lock --check" in (s.get("run") or "") for s in steps)
+    assert any(
+        "uv sync --locked" in (s.get("run") or "") and "--only-group lint" in (s.get("run") or "")
+        for s in steps
+    )
+
+
+def test_all_dockerfiles_pin_base_digests_and_omit_floating_syntax():
+    """Every Dockerfile base image must pin an explicit @sha256 digest and drop # syntax=."""
+    dockerfiles = (
+        REPO_ROOT / "Dockerfile",
+        REPO_ROOT / "infra" / "maintenance" / "Dockerfile",
+        REPO_ROOT / "src" / "batch" / "Dockerfile.train",
+        REPO_ROOT / "src" / "batch" / "Dockerfile.runtime",
+    )
+    from_re = re.compile(r"^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?$", re.IGNORECASE)
+    for dockerfile in dockerfiles:
+        text = dockerfile.read_text(encoding="utf-8")
+        assert not any(line.strip().startswith("# syntax=") for line in text.splitlines()), (
+            f"{dockerfile.relative_to(REPO_ROOT)} must not use a floating `# syntax=` directive"
+        )
+        stages: set[str] = set()
+        found_from = False
+        for raw_line in text.splitlines():
+            match = from_re.match(raw_line.strip())
+            if not match:
+                continue
+            found_from = True
+            ref, alias = match.group(1), match.group(2)
+            is_stage_selector = ref == "${TRAIN_DEVICE}" and {"gpu", "cpu"} <= stages
+            if ref not in stages and not is_stage_selector:
+                assert "@sha256:" in ref, (
+                    f"{dockerfile.relative_to(REPO_ROOT)}: base image {ref!r} must pin @sha256:<digest>"
+                )
+            if alias:
+                stages.add(alias)
+        assert found_from, f"No FROM instructions found in {dockerfile}"
+
+
+def test_uv_lock_and_images_lock_exist():
+    """Cross-platform uv.lock and decoupled runtime images.lock.json must be committed."""
+    uv_lock = REPO_ROOT / "uv.lock"
+    assert uv_lock.is_file() and uv_lock.stat().st_size > 0
+    images_lock = REPO_ROOT / "infra" / "images.lock.json"
+    assert images_lock.is_file()
+    payload = json.loads(images_lock.read_text(encoding="utf-8"))
+    runtime = payload["dependency_runtime"]
+    inputs = runtime["inputs"]
+    assert inputs["cuda_base"].startswith("sha256:")
+    assert inputs["uv"].startswith("sha256:")
 
 
 def test_dockerfile_base_image_is_pinned():

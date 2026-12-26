@@ -14,7 +14,10 @@ def render_manifests(project: dict) -> dict[str, str]:
     tools = project["dependency-groups"]["tools"]
     pins = {}
     for requirement in [*runtime, *tools]:
-        name = re.match(r"[A-Za-z0-9_.-]+", requirement).group()
+        match = re.match(r"[A-Za-z0-9_.-]+", requirement)
+        if match is None:
+            raise ValueError(f"Invalid requirement syntax: {requirement!r}")
+        name = match.group()
         if name in pins and pins[name] != requirement:
             raise ValueError(f"Conflicting requirements for {name}")
         pins[name] = requirement

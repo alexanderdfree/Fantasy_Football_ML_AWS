@@ -128,9 +128,11 @@ jobs:
     timeout-minutes: 240
     permissions:
       contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           # Check the selected worker revision even if main has advanced.
           fetch-depth: 0
           filter: blob:none
@@ -138,16 +140,24 @@ jobs:
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-retune-nn-batch-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
           cache: "pip"
@@ -183,22 +193,33 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-retune-nn-batch-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
           cache: "pip"
@@ -225,7 +246,7 @@ jobs:
             --summary-output "$GITHUB_STEP_SUMMARY"
 
       - name: Upload merged results JSON
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tune_nn_results
           path: tune_nn_results.json

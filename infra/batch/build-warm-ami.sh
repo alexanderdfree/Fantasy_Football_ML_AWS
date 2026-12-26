@@ -32,11 +32,23 @@ set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 IMAGE_URI="${1:-}"
+shift || true
 DRY_RUN=0
-[ "${2:-}" = "--dry-run" ] && DRY_RUN=1
+MAX_USD="${FF_WARM_AMI_MAX_USD:-}"
+EXPIRES_UTC="${FF_WARM_AMI_EXPIRES_UTC:-}"
+DEADLINE_ROLE_ARN="${FF_WARM_AMI_DEADLINE_ROLE_ARN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --max-usd) MAX_USD="${2:-}"; shift 2 ;;
+    --expires-utc) EXPIRES_UTC="${2:-}"; shift 2 ;;
+    --deadline-role-arn) DEADLINE_ROLE_ARN="${2:-}"; shift 2 ;;
+    *) echo "usage: $0 <ecr-image-uri[:tag]> [--dry-run] [--max-usd USD --expires-utc ISO8601] [--deadline-role-arn ARN]" >&2; exit 2 ;;
+  esac
+done
 
-if [ -z "$IMAGE_URI" ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$DRY_RUN" = 0 ]; }; then
-  echo "usage: $0 <ecr-image-uri[:tag]> [--dry-run]" >&2
+if [ -z "$IMAGE_URI" ]; then
+  echo "usage: $0 <ecr-image-uri[:tag]> [--dry-run] [--max-usd USD --expires-utc ISO8601] [--deadline-role-arn ARN]" >&2
   exit 2
 fi
 
@@ -54,7 +66,25 @@ MANIFEST_OUT="${FF_WARM_AMI_MANIFEST:-${TMPDIR:-/tmp}/${AMI_NAME}.json}"
 # AMI_NAME is unique even for concurrent builds and doubles as the per-run instance
 # tag + run-instances client token, so the cleanup trap can recover a leaked
 # builder by tag without ever terminating a concurrent build's host.
-TAG_SPEC="ResourceType=instance,Tags=[{Key=Name,Value=ff-warm-ami-builder},{Key=ff-purpose,Value=warm-ami-build},{Key=ff-warm-ami-run,Value=$AMI_NAME}]"
+TAG_SPEC="ResourceType=instance,Tags=[{Key=Name,Value=ff-warm-ami-builder},{Key=Project,Value=fantasy-football},{Key=ff-purpose,Value=warm-ami-build},{Key=ff-warm-ami-run,Value=$AMI_NAME}]"
+SCHEDULE_NAME=""
+
+if [ -n "$MAX_USD" ] || [ -n "$EXPIRES_UTC" ]; then
+  if [ -z "$MAX_USD" ] || [ -z "$EXPIRES_UTC" ]; then
+    echo "ERROR: --max-usd and --expires-utc must be provided together" >&2
+    exit 2
+  fi
+  if [ "$DRY_RUN" != "1" ] && [ -z "$DEADLINE_ROLE_ARN" ]; then
+    echo "ERROR: bounded builder leases (--max-usd/--expires-utc) require --deadline-role-arn or FF_WARM_AMI_DEADLINE_ROLE_ARN" >&2
+    exit 2
+  fi
+  python3 -m infra.warm_ami.plan \
+    --image-uri "$IMAGE_URI" \
+    --region "$REGION" \
+    --instance-type "$BUILDER_TYPE" \
+    --max-usd "$MAX_USD" \
+    --expires-utc "$EXPIRES_UTC" >/dev/null
+fi
 
 log() { echo "[warm-ami] $*"; }
 
@@ -174,6 +204,11 @@ cleanup() {
       echo "ERROR: verify termination of warm AMI builder $INSTANCE_ID" >&2
       exit 1
     }
+    if [ -n "$SCHEDULE_NAME" ]; then
+      aws ec2 wait instance-terminated --instance-ids "$INSTANCE_ID" --region "$REGION" >/dev/null 2>&1 || true
+      python3 -m infra.warm_ami.deadline --region "$REGION" disarm \
+        --schedule-name "$SCHEDULE_NAME" --instance-id "$INSTANCE_ID" >/dev/null 2>&1 || true
+    fi
     return
   fi
   # INSTANCE_ID never captured — run-instances may have created the host but the
@@ -211,6 +246,15 @@ INSTANCE_ID="$(aws ec2 run-instances \
   --query 'Instances[0].InstanceId' \
   --output text)"
 log "builder: $INSTANCE_ID — waiting for running + SSM-online..."
+if [ -n "$EXPIRES_UTC" ] && [ -n "$DEADLINE_ROLE_ARN" ]; then
+  SCHEDULE_NAME="ff-warm-deadline-${AMI_NAME#ff-warm-}"
+  python3 -m infra.warm_ami.deadline --region "$REGION" arm \
+    --schedule-name "$SCHEDULE_NAME" \
+    --instance-id "$INSTANCE_ID" \
+    --expires-utc "$EXPIRES_UTC" \
+    --role-arn "$DEADLINE_ROLE_ARN" >/dev/null
+  log "armed EventBridge termination deadline $SCHEDULE_NAME at $EXPIRES_UTC"
+fi
 aws ec2 wait instance-running --instance-ids "$INSTANCE_ID" --region "$REGION"
 
 # Poll until the SSM agent registers the instance (the ECS-optimized AMI ships

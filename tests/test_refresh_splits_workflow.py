@@ -318,8 +318,9 @@ def test_failure_alert_step_exists_and_fires_late():
         f"verified data release' (idx {upload_idx}) so an upload failure is alerted too."
     )
     doc = _load_workflow()
-    assert doc.get("permissions", {}).get("issues") == "write", (
-        "workflow must grant `issues: write` for the failure-alert step's "
+    refresh_perms = doc["jobs"]["refresh"].get("permissions") or doc.get("permissions", {})
+    assert refresh_perms.get("issues") == "write", (
+        "refresh job must grant `issues: write` for the failure-alert step's "
         "gh issue create/comment calls."
     )
 

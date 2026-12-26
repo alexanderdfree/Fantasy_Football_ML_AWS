@@ -23,8 +23,9 @@ ECS_SG_NAME="fantasy-ecs-sg"
 log() { echo "[teardown] $*"; }
 
 # Step 1: Scale service to 0, then delete it.
-if aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --region "$REGION" \
-     --query 'services[0].status' --output text 2>/dev/null | grep -q ACTIVE; then
+SERVICE_STATUS="$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --region "$REGION" \
+  --query 'services[0].status' --output text 2>/dev/null || true)"
+if grep -q ACTIVE <<< "$SERVICE_STATUS"; then
   log "Scaling $SERVICE to 0..."
   aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
     --desired-count 0 --region "$REGION" >/dev/null

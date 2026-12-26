@@ -23,7 +23,7 @@ on:
   schedule:
     - cron: "17 * * * *"
     - cron: "47 * * * 0,1,4,5,6"
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- only triggers on successful Train on Batch (Spot) completion and runs main code
     workflows: ["Train on Batch (Spot)"]
     types: [completed]
   workflow_dispatch:
@@ -52,25 +52,38 @@ jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 90  # up to 60 min for compatible data plus the existing build budget
+    permissions:
+      contents: read
+      id-token: write
     # Don't rebuild on a FAILED train run (models didn't change); cron/manual
     # always run.
     if: ${{ vars.AWS_MAINTENANCE_ACTIVE != 'true' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-refresh-upcoming-week-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
 
@@ -143,8 +156,21 @@ jobs:
     # After cutover, cron/manual/post-training requests share the AWS publisher.
     if: ${{ vars.AWS_MAINTENANCE_ACTIVE == 'true' && github.event_name != 'schedule' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-refresh-upcoming-week-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}

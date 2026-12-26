@@ -100,6 +100,7 @@ agent_hooks_current_pr() {
   branch="$(git -C "$root" symbolic-ref --quiet --short HEAD)" || return 1
   head="$(git -C "$root" rev-parse HEAD)" || return 1
   metadata="$(cd "$root" && gh pr view "$branch" --json state,baseRefName,headRefOid,mergeCommit 2>/dev/null)" || return 1
+  # shellcheck disable=SC2016
   printf '%s' "$metadata" | "$jq_bin" -e --arg head "$head" 'select(.headRefOid == $head)'
 }
 
@@ -243,6 +244,7 @@ agent_hooks_pre_pr() {
 }
 
 agent_hooks_json_context() {
+  # shellcheck disable=SC2016
   "$3" -n --arg event "$1" --arg ctx "$2" '{
     hookSpecificOutput: {hookEventName: $event, additionalContext: $ctx}
   }'

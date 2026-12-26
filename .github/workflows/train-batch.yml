@@ -12,7 +12,7 @@ name: Train on Batch (Spot)
 # always bypasses the gate as a smoke-test break-glass.
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- gated to successful main Build & Push Batch Training Image runs
     workflows: ["Build & Push Batch Training Image"]
     types: [completed]
     branches: [main]
@@ -120,12 +120,21 @@ jobs:
       skip: ${{ steps.check.outputs.skip }}
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        if: github.event_name == 'workflow_run'
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ github.event_name == 'workflow_run' && (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-train-batch-dedup-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ github.event_name == 'workflow_run' && (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
         with:
@@ -189,6 +198,7 @@ jobs:
     timeout-minutes: 350
     permissions:
       contents: write
+      id-token: write
       # For the loud-failure path: the recovery step files a tracking issue
       # when training never reaches SUCCEEDED, so a missing benchmark row is
       # impossible to miss (the failed run itself proved easy to overlook —
@@ -198,9 +208,17 @@ jobs:
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-train-batch-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -208,7 +226,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Checkout repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 # zizmor: ignore[artipacked] -- pushes benchmark_history via PROTECTED_PUSH_TOKEN
         with:
           ref: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           fetch-depth: 0
@@ -220,7 +238,7 @@ jobs:
           token: ${{ secrets.PROTECTED_PUSH_TOKEN }}
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
 
@@ -610,6 +628,9 @@ jobs:
     needs: train
     if: needs.train.outputs.superseded_by == ''
     uses: ./.github/workflows/_rollout.yml
+    permissions:
+      contents: read
+      id-token: write
     with:
       release_id: ${{ needs.train.outputs.data_release }}
     secrets:

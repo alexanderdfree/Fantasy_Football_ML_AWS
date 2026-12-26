@@ -68,12 +68,23 @@ jobs:
     # launch.py blocks up to WAIT_TIMEOUT_SECONDS (180 min) on the Spot fan-out;
     # give headroom for cold start + metric download + artifact upload.
     timeout-minutes: 210
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-benchmark-batch-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
@@ -82,8 +93,9 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Checkout repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.ref_name }}
           # Full history: the Resolve step expands an abbreviated image_sha with git rev-parse.
           fetch-depth: 0
@@ -91,7 +103,7 @@ jobs:
           # other commits (`git show <sha>:<path>`); keep the run independent of lazy fetches.
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
 
@@ -275,6 +287,8 @@ jobs:
           # pinned S3 release). --append-history false: no training_runs/
           # descriptor or History row is created; the download step below
           # collects the run through its immutable output receipts instead.
+          # POSITIONS was validated in the Resolve step and splits into nargs="+".
+          # shellcheck disable=SC2086
           python -m src.batch.launch \
             --positions $POSITIONS \
             --seed "$SEED" \
@@ -298,6 +312,8 @@ jobs:
           # History tab; the artifact below is the only output.
         run: |
           set -euo pipefail
+          # POSITIONS was validated in the Resolve step and splits into nargs="+".
+          # shellcheck disable=SC2086
           python -m src.batch.benchmark \
             --download-only \
             --positions $POSITIONS \
@@ -310,7 +326,7 @@ jobs:
         # downloading — but not when the Resolve step rejected the input
         # (there is nothing to collect and the artifact name would be empty).
         if: always() && steps.ctx.outputs.sha != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: benchmark-${{ steps.ctx.outputs.sha }}
           path: |

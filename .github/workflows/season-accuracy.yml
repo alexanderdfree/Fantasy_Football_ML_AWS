@@ -25,6 +25,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: End scheduled scoring after the January correction window
         id: window
@@ -32,9 +35,11 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != schedule || "$(date -u +%Y%m)" -le 202701 ]]; then
             echo 'active=true' >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
         if: steps.window.outputs.active == 'true'
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: steps.window.outputs.active == 'true'
         with:
           python-version: "3.15"
@@ -43,8 +48,17 @@ jobs:
       - name: Install the data loaders and scoring dependencies
         if: steps.window.outputs.active == 'true'
         run: uv pip install --system -r requirements.txt
-      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
-        if: steps.window.outputs.active == 'true'
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ steps.window.outputs.active == 'true' && (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-season-accuracy-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ steps.window.outputs.active == 'true' && (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}

@@ -51,7 +51,9 @@ jobs:
           - language: actions
             build-mode: none
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Pinned to a commit SHA per CodeQL actions/unpinned-tag; the trailing
       # `# vX.Y.Z` comment on each `uses:` line records the release. init and

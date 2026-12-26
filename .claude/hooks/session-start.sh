@@ -86,6 +86,7 @@ uv pip install --python "$py" -r requirements-dev.txt
 if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
   {
     printf 'export VIRTUAL_ENV=%q\n' "$venv"
+    # shellcheck disable=SC2016
     printf 'export PATH=%q:$PATH\n' "$venv/bin:$HOME/.local/bin"
     printf 'export PYTHONPATH=%q\n' "$repo_root"
   } >> "$CLAUDE_ENV_FILE"

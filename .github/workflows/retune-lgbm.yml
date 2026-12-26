@@ -42,13 +42,22 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-retune-lgbm-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -66,12 +75,12 @@ jobs:
           fi
           echo "EC2_TRAINER_INSTANCE_ID=$ID" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # The currently published image may predate the workflow checkout.
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
       - name: Install image resolver dependency
@@ -113,15 +122,22 @@ jobs:
         run: bash infra/ec2/ssm.sh submit "retune-lgbm $GITHUB_SHA" /tmp/ssm-params.json
 
       - name: Wait for SSM command
-        run: bash infra/ec2/ssm.sh wait "${{ steps.tune.outputs.command_id }}" "${{ steps.tune.outputs.timeout }}" 60
+        env:
+          COMMAND_ID: ${{ steps.tune.outputs.command_id }}
+          TIMEOUT: ${{ steps.tune.outputs.timeout }}
+        run: bash infra/ec2/ssm.sh wait "$COMMAND_ID" "$TIMEOUT" 60
 
       - name: Cancel SSM command on cancel/failure
         if: (cancelled() || failure()) && steps.tune.outputs.command_id != ''
-        run: bash infra/ec2/ssm.sh cancel "${{ steps.tune.outputs.command_id }}"
+        env:
+          COMMAND_ID: ${{ steps.tune.outputs.command_id }}
+        run: bash infra/ec2/ssm.sh cancel "$COMMAND_ID"
 
       - name: Stream output to Actions log
         if: always() && steps.tune.outputs.command_id != ''
-        run: bash infra/ec2/ssm.sh logs "${{ steps.tune.outputs.command_id }}" "LGBM retune" 80
+        env:
+          COMMAND_ID: ${{ steps.tune.outputs.command_id }}
+        run: bash infra/ec2/ssm.sh logs "$COMMAND_ID" "LGBM retune" 80
 
       - name: Download results from S3
         if: success()
@@ -145,7 +161,7 @@ jobs:
 
       - name: Upload results as workflow artifact
         if: success()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tune_lgbm_results
           path: tune_lgbm_results.json

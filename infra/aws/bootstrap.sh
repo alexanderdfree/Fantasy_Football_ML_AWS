@@ -35,6 +35,7 @@ DNS_ZONE="${DNS_ZONE:-example.com}"
 IMAGE_TAG="${IMAGE_TAG:-bootstrap}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=infra/artifact-bucket.sh
 source "$SCRIPT_DIR/../artifact-bucket.sh"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PYTHON="${PYTHON:-python}"
@@ -117,8 +118,9 @@ out TASK_ROLE_ARN "$TASK_ROLE_ARN"
 # ---------------------------------------------------------------------------
 # Step 3: CloudWatch log group
 # ---------------------------------------------------------------------------
-if ! aws logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" --region "$REGION" \
-     --query 'logGroups[?logGroupName==`'"$LOG_GROUP"'`]' --output text | grep -q "$LOG_GROUP"; then
+EXISTING_LOG_GROUPS="$(aws logs describe-log-groups --log-group-name-prefix "$LOG_GROUP" --region "$REGION" \
+  --query 'logGroups[?logGroupName==`'"$LOG_GROUP"'`]' --output text)"
+if ! grep -q "$LOG_GROUP" <<< "$EXISTING_LOG_GROUPS"; then
   log "Creating log group $LOG_GROUP..."
   aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION"
   aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days 14 --region "$REGION"
@@ -192,10 +194,11 @@ ALB_ARN=$(aws elbv2 describe-load-balancers --region "$REGION" \
   --names "$ALB_NAME" --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || echo None)
 if [ "$ALB_ARN" = "None" ] || [ -z "$ALB_ARN" ]; then
   log "Creating ALB $ALB_NAME..."
+  IFS=',' read -r -a ALB_SUBNET_ARRAY <<< "$SUBNET_IDS"
   ALB_ARN=$(aws elbv2 create-load-balancer --region "$REGION" \
     --name "$ALB_NAME" --type application --scheme internet-facing \
     --security-groups "$ALB_SG_ID" \
-    --subnets $(echo "$SUBNET_IDS" | tr ',' ' ') \
+    --subnets "${ALB_SUBNET_ARRAY[@]}" \
     --query 'LoadBalancers[0].LoadBalancerArn' --output text)
 fi
 ALB_DNS=$(aws elbv2 describe-load-balancers --region "$REGION" \
@@ -350,7 +353,7 @@ echo "----------------------------------------------------------------------"
 echo "ALB DNS:   $ALB_DNS"
 echo ""
 echo "Next: add this record in Namecheap Advanced DNS for $DNS_ZONE:"
-echo "  CNAME  ${DOMAIN%.$DNS_ZONE}  -> $ALB_DNS"
+echo "  CNAME  ${DOMAIN%."$DNS_ZONE"}  -> $ALB_DNS"
 echo ""
 echo "Smoke test (works now without DNS, will warn on cert):"
 echo "  curl -I http://$ALB_DNS/health"

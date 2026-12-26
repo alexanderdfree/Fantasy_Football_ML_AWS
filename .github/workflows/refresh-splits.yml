@@ -90,11 +90,6 @@ env:
 
 permissions:
   contents: read
-  # ``actions: write`` is needed only for the optional ``kick_off_train``
-  # step's ``gh workflow run batch-image.yml`` call. Scoped to this workflow.
-  actions: write
-  # File or update the stale-splits alert and close it on main's recovery.
-  issues: write
 
 jobs:
   refresh:
@@ -104,8 +99,18 @@ jobs:
     # 30 -> 45: the post-upload "Build + upload serving prediction cache" step runs
     # the full 6-position inference (~10 min) on top of the ~10 min splits regen.
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      # ``actions: write`` is needed only for the optional ``kick_off_train``
+      # step's ``gh workflow run batch-image.yml`` call.
+      actions: write
+      # File or update the stale-splits alert and close it on main's recovery.
+      issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
@@ -117,8 +122,17 @@ jobs:
       # build (~9 min) could let Batch jobs download stale splits before the
       # marker existed (#857).
       # Keep the commit SHA and release comment in sync for CodeQL actions/unpinned-tag.
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-refresh-splits-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_DATA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -146,7 +160,7 @@ jobs:
       # Python toolchain comes after the race-gate marker (above) so the marker
       # isn't blocked behind the ~2-3 min install; the regenerate step below is
       # the first consumer of the deps.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
 
@@ -315,7 +329,7 @@ jobs:
         # cancellation, which is the right behaviour: cancellation usually
         # means the operator killed the run on purpose.
         if: success() || failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: data-splits
           path: data/splits/*.parquet
@@ -603,6 +617,9 @@ jobs:
   rollout:
     needs: refresh
     uses: ./.github/workflows/_rollout.yml
+    permissions:
+      contents: read
+      id-token: write
     with:
       release_id: ${{ needs.refresh.outputs.release_id }}
       timeout_minutes: 360  # Preserve the refresh job's default runner budget.

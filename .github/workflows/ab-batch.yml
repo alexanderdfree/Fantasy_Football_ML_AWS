@@ -57,25 +57,38 @@ env:
 jobs:
   ab:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     # A 10-cell-per-position grid is ~30-80 min of Batch wall-clock; Spot
     # retries can stretch that. 4h matches retune-nn-batch's ceiling.
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-ab-batch-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_BATCH_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
           cache: "pip"
@@ -100,17 +113,17 @@ jobs:
           set -f  # Input lists are words, not filename patterns.
           # Validate every dispatch input before it is forwarded to the launcher
           # (same hardening as retune-lgbm.yml / ablate-scheduler.yml).
-          if ! printf '%s' "$SPEC" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$'; then
+          if ! grep -Eq '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$' <<< "$SPEC"; then
             echo "Invalid spec: $SPEC (expected a dotted module path, e.g. src.tuning.ab_example)"; exit 1
           fi
-          if [ -n "$IMAGE_SHA" ] && ! printf '%s' "$IMAGE_SHA" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+          if [ -n "$IMAGE_SHA" ] && ! grep -Eq '^[0-9a-fA-F]{7,40}$' <<< "$IMAGE_SHA"; then
             echo "Invalid image_sha: $IMAGE_SHA (expected a 7-40 char hex git SHA)"; exit 1
           fi
           case "$CUDA_GRAPH" in
             auto|true|false) ;;
             *) echo "Invalid cuda_graph: $CUDA_GRAPH (expected auto/true/false)"; exit 1 ;;
           esac
-          if ! printf '%s' "$ATTEMPT_TIMEOUT_SECONDS" | grep -Eq '^[0-9]+$'; then
+          if ! grep -Eq '^[0-9]+$' <<< "$ATTEMPT_TIMEOUT_SECONDS"; then
             echo "Invalid attempt_timeout_seconds: $ATTEMPT_TIMEOUT_SECONDS (expected a non-negative integer)"; exit 1
           fi
           for p in $POSITIONS; do
@@ -119,11 +132,11 @@ jobs:
               *) echo "Invalid position: $p (expected QB RB WR TE K DST)"; exit 1 ;;
             esac
           done
-          if [ -n "$SEEDS" ] && ! printf '%s' "$SEEDS" | grep -Eq '^[0-9]+( +[0-9]+)*$'; then
+          if [ -n "$SEEDS" ] && ! grep -Eq '^[0-9]+( +[0-9]+)*$' <<< "$SEEDS"; then
             echo "Invalid seeds: $SEEDS (expected space-separated non-negative integers)"; exit 1
           fi
           for v in $ONLY; do
-            if ! printf '%s' "$v" | grep -Eq '^[A-Za-z0-9_+]+$'; then
+            if ! grep -Eq '^[A-Za-z0-9_+]+$' <<< "$v"; then
               echo "Invalid variant name: $v (expected [A-Za-z0-9_+]+)"; exit 1
             fi
           done
@@ -137,13 +150,10 @@ jobs:
           # Build argv as an array: every validated input reaches the launcher as
           # data (one argv entry each), never re-parsed through a string splice.
           ARGS=(--spec "$SPEC" --image-sha "$IMAGE_SHA" --cuda-graph "$CUDA_GRAPH" --attempt-timeout "$ATTEMPT_TIMEOUT_SECONDS")
-          # Inputs are space-separated lists; intentionally unquoted below so
-          # argparse nargs="+" sees separate argv entries (same convention as
-          # retune-nn-batch.yml's $POSITIONS). `set -f` above keeps word
-          # splitting from also expanding filename patterns.
-          if [ -n "$POSITIONS" ]; then ARGS+=(--positions $POSITIONS); fi
-          if [ -n "$SEEDS" ]; then ARGS+=(--seeds $SEEDS); fi
-          if [ -n "$ONLY" ]; then ARGS+=(--only $ONLY); fi
+          # Split space-separated lists into separate argv entries for argparse nargs="+".
+          if [ -n "$POSITIONS" ]; then read -ra _pos <<< "$POSITIONS"; ARGS+=(--positions "${_pos[@]}"); fi
+          if [ -n "$SEEDS" ]; then read -ra _seeds <<< "$SEEDS"; ARGS+=(--seeds "${_seeds[@]}"); fi
+          if [ -n "$ONLY" ]; then read -ra _only <<< "$ONLY"; ARGS+=(--only "${_only[@]}"); fi
           printf 'launch_ab args: %s\n' "${ARGS[*]}"
           python -m src.tuning.launch_ab "${ARGS[@]}" 2>&1 | tee /tmp/ab_run.log
 
