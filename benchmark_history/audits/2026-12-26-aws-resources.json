@@ -1,0 +1,372 @@
+{
+  "date_utc": "2026-12-26",
+  "pipeline_run": "2026-12-26T04-52-17_b473b23c.json",
+  "local_inputs": "September 2026 raw data and season splits. CPU, one seed. No upload. Not an AWS latency or accuracy comparison.",
+  "dependencies": {
+    "pandas": "3.1.2",
+    "numpy": "2.5.5",
+    "pyarrow": "26.0.1",
+    "torch": "2.14.0"
+  },
+  "uncached_preparation": {
+    "reference": "649ae2f5",
+    "candidate_before_history_rebase": "fd5714a4",
+    "measurement": "One process CPU time trial per arm including the production position loader and uncached preparation, under heavy host contention. Each preparation identity verified against its own source. Exact frame, index, dtype, preprocessing, array, target and feature-order comparison.",
+    "positions": {
+      "RB": {
+        "train": 18380,
+        "validation": 1722,
+        "test": 1759,
+        "columns": 112,
+        "before_cpu_s": 24.05,
+        "after_cpu_s": 2.818,
+        "matched": true
+      },
+      "WR": {
+        "train": 28017,
+        "validation": 2753,
+        "test": 2768,
+        "columns": 110,
+        "before_cpu_s": 26.212,
+        "after_cpu_s": 2.229,
+        "matched": true
+      },
+      "TE": {
+        "train": 16447,
+        "validation": 1685,
+        "test": 1660,
+        "columns": 108,
+        "before_cpu_s": 11.695,
+        "after_cpu_s": 1.624,
+        "matched": true
+      },
+      "QB": {
+        "train": 5954,
+        "validation": 682,
+        "test": 687,
+        "columns": 105,
+        "before_cpu_s": 6.678,
+        "after_cpu_s": 1.583,
+        "matched": true
+      },
+      "K": {
+        "train": 4640,
+        "validation": 545,
+        "test": 543,
+        "columns": 19,
+        "before_cpu_s": 1.53,
+        "after_cpu_s": 1.044,
+        "matched": true
+      },
+      "DST": {
+        "train": 5726,
+        "validation": 544,
+        "test": 544,
+        "columns": 38,
+        "before_cpu_s": 8.419,
+        "after_cpu_s": 3.596,
+        "matched": true
+      }
+    }
+  },
+  "serving": {
+    "method": "Local ARM64 Docker, production image with two Gunicorn workers, two verified snapshots from the same release. Four clients, 100 requests per path in each phase. Transition wave measured separately. One pass per size on a busy host. Validate on Fargate before rollout.",
+    "command": "python -m src.analysis.serving_capacity --image IMAGE --cache FIRST --refresh-cache SECOND --clients 4 --requests-per-path 100",
+    "runs": [
+      {
+        "image": "sha256:ca4221f12d88650243dd55c903117498a85402d9c3bc7d544768101ecccc30dc",
+        "generations": [
+          "abc19d0b321bfa29c7a33999cd83fdb8b95b9e64d7edf0fe8a3025861426b004",
+          "ed634fda406c826024435bf201644983b0fca80a9bed55ffe5ff39fcf55c656b"
+        ],
+        "size": "2vCPU-8GiB",
+        "docker_start_to_workers_seconds": 2.411,
+        "cold_and_refresh": {
+          "client_warm_probe_seconds": 0.56,
+          "transition_ms": {
+            "/warm": 504.32,
+            "/api/snapshot": 62.45,
+            "/api/metrics": 11.8,
+            "/ready": 70.27,
+            "/health": 75.64
+          },
+          "verified_refresh_snapshots": 50,
+          "requests_per_second": 59.41,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 89.48,
+              "p99_ms": 245.14
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 35.92,
+              "p99_ms": 94.78
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 36.83,
+              "p99_ms": 61.27
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 33.16,
+              "p99_ms": 62.57
+            }
+          }
+        },
+        "after_worker_reload": {
+          "client_warm_probe_seconds": 0.168,
+          "transition_ms": {},
+          "verified_refresh_snapshots": 0,
+          "requests_per_second": 43.19,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 264.81,
+              "p99_ms": 407.54
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 57.49,
+              "p99_ms": 187.13
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 40.47,
+              "p99_ms": 188.01
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 49.48,
+              "p99_ms": 213.13
+            }
+          }
+        },
+        "memory_peak_mib": 810.2
+      },
+      {
+        "image": "sha256:ca4221f12d88650243dd55c903117498a85402d9c3bc7d544768101ecccc30dc",
+        "generations": [
+          "abc19d0b321bfa29c7a33999cd83fdb8b95b9e64d7edf0fe8a3025861426b004",
+          "ed634fda406c826024435bf201644983b0fca80a9bed55ffe5ff39fcf55c656b"
+        ],
+        "size": "1vCPU-4GiB",
+        "docker_start_to_workers_seconds": 6.417,
+        "cold_and_refresh": {
+          "client_warm_probe_seconds": 0.258,
+          "transition_ms": {
+            "/warm": 627.3,
+            "/api/snapshot": 112.45,
+            "/api/metrics": 122.53,
+            "/ready": 115.87,
+            "/health": 10.1
+          },
+          "verified_refresh_snapshots": 50,
+          "requests_per_second": 46.35,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 186.83,
+              "p99_ms": 371.71
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 32.7,
+              "p99_ms": 42.46
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 33.43,
+              "p99_ms": 40.31
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 33.51,
+              "p99_ms": 42.39
+            }
+          }
+        },
+        "after_worker_reload": {
+          "client_warm_probe_seconds": 0.554,
+          "transition_ms": {},
+          "verified_refresh_snapshots": 0,
+          "requests_per_second": 39.53,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 403.25,
+              "p99_ms": 670.46
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 127.82,
+              "p99_ms": 198.24
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 160.45,
+              "p99_ms": 207.82
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 131.76,
+              "p99_ms": 204.88
+            }
+          }
+        },
+        "memory_peak_mib": 796.1
+      },
+      {
+        "image": "sha256:ca4221f12d88650243dd55c903117498a85402d9c3bc7d544768101ecccc30dc",
+        "generations": [
+          "abc19d0b321bfa29c7a33999cd83fdb8b95b9e64d7edf0fe8a3025861426b004",
+          "ed634fda406c826024435bf201644983b0fca80a9bed55ffe5ff39fcf55c656b"
+        ],
+        "size": "1vCPU-2GiB",
+        "docker_start_to_workers_seconds": 2.241,
+        "cold_and_refresh": {
+          "client_warm_probe_seconds": 0.115,
+          "transition_ms": {
+            "/warm": 247.87,
+            "/api/snapshot": 75.38,
+            "/api/metrics": 76.54,
+            "/ready": 73.94,
+            "/health": 6.42
+          },
+          "verified_refresh_snapshots": 50,
+          "requests_per_second": 65.85,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 82.44,
+              "p99_ms": 322.16
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 38.16,
+              "p99_ms": 54.92
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 27.42,
+              "p99_ms": 49.55
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 26.26,
+              "p99_ms": 54.92
+            }
+          }
+        },
+        "after_worker_reload": {
+          "client_warm_probe_seconds": 0.203,
+          "transition_ms": {},
+          "verified_refresh_snapshots": 0,
+          "requests_per_second": 68.42,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 83.02,
+              "p99_ms": 91.8
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 21.9,
+              "p99_ms": 45.93
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 21.4,
+              "p99_ms": 39.1
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 21.51,
+              "p99_ms": 45.18
+            }
+          }
+        },
+        "memory_peak_mib": 781.0
+      },
+      {
+        "image": "sha256:ca4221f12d88650243dd55c903117498a85402d9c3bc7d544768101ecccc30dc",
+        "generations": [
+          "abc19d0b321bfa29c7a33999cd83fdb8b95b9e64d7edf0fe8a3025861426b004",
+          "ed634fda406c826024435bf201644983b0fca80a9bed55ffe5ff39fcf55c656b"
+        ],
+        "size": "0.5vCPU-2GiB",
+        "docker_start_to_workers_seconds": 5.152,
+        "cold_and_refresh": {
+          "client_warm_probe_seconds": 0.156,
+          "transition_ms": {
+            "/warm": 631.88,
+            "/api/snapshot": 78.14,
+            "/api/metrics": 10.51,
+            "/ready": 102.67,
+            "/health": 98.46
+          },
+          "verified_refresh_snapshots": 50,
+          "requests_per_second": 37.69,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 207.43,
+              "p99_ms": 575.28
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 112.04,
+              "p99_ms": 287.8
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 165.51,
+              "p99_ms": 208.89
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 110.57,
+              "p99_ms": 283.11
+            }
+          }
+        },
+        "after_worker_reload": {
+          "client_warm_probe_seconds": 0.171,
+          "transition_ms": {},
+          "verified_refresh_snapshots": 0,
+          "requests_per_second": 56.1,
+          "latency": {
+            "/api/snapshot": {
+              "requests": 100,
+              "p95_ms": 156.17,
+              "p99_ms": 199.0
+            },
+            "/api/metrics": {
+              "requests": 100,
+              "p95_ms": 77.4,
+              "p99_ms": 84.74
+            },
+            "/ready": {
+              "requests": 100,
+              "p95_ms": 75.59,
+              "p99_ms": 83.2
+            },
+            "/health": {
+              "requests": 100,
+              "p95_ms": 72.55,
+              "p99_ms": 80.86
+            }
+          }
+        },
+        "memory_peak_mib": 767.2
+      }
+    ]
+  },
+  "open_gates": [
+    "Multi-seed production and subgroup comparison",
+    "Matched AWS Batch measurements including transfer and provisioning",
+    "Real L4/A10G MPS and warm-image canaries",
+    "Fargate capacity validation"
+  ]
+}
