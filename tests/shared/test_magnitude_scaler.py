@@ -26,6 +26,26 @@ def _sparse_training():
     return x
 
 
+def test_array_column_names_do_not_need_a_truth_value():
+    cols = np.array(["ordinary", "inherited_opportunity"])
+    assert type(make_nn_scaler(cols)) is StandardScaler
+    assert make_nn_scaler(cols, ("inherited_opportunity",)).magnitude_indices == (1,)
+
+
+def test_rejects_overlapping_scaler_policies_before_fit(monkeypatch):
+    def unexpected_fit(*args, **kwargs):
+        pytest.fail("overlapping scaler policies must be rejected before fitting")
+
+    monkeypatch.setattr(StandardScaler, "fit", unexpected_fit)
+    with pytest.raises(ValueError, match="game_status"):
+        _scale_xs(
+            np.ones((3, 2)),
+            cfg={"nn_bounded_flag_range": 1.0},
+            feature_cols=["practice_status", "game_status"],
+            magnitude_features=("game_status",),
+        )
+
+
 def test_positive_magnitudes_survive_clipping_and_zero_stays_zero():
     train = _sparse_training()
     future = np.array([[1, 0], [1, 5.833333], [1, 20.297619], [1, 10000]])

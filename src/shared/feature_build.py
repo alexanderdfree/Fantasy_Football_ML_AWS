@@ -178,7 +178,9 @@ class MagnitudePreservingScaler(StandardScaler):
 def make_nn_scaler(feature_cols=None, magnitude_features=()) -> StandardScaler:
     """Build a scaler for the exact ordered NN inputs, before fitting on train."""
     selected = set(magnitude_features)
-    indices = tuple(i for i, name in enumerate(feature_cols or ()) if name in selected)
+    if not selected or feature_cols is None:
+        return StandardScaler()
+    indices = tuple(i for i, name in enumerate(feature_cols) if name in selected)
     return MagnitudePreservingScaler(indices) if indices else StandardScaler()
 
 

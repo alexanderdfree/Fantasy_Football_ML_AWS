@@ -272,6 +272,11 @@ def _scale_xs(
             "nn_bounded_flag_range is set but no column list reached _scale_xs; "
             "the override cannot be positioned without one."
         )
+    # Magnitude scaling replaces the transformed value, so a simultaneous
+    # flag override would be reported as applied but never reach the model.
+    overlap = set(magnitude_features).intersection(BOUNDED_FLAG_DOMAINS, feature_cols)
+    if overlap:
+        raise ValueError(f"Conflicting magnitude and bounded-flag scaling for {sorted(overlap)}")
     scaler.fit(X_arrays[0])
     touched = apply_bounded_flag_scaling(scaler, feature_cols, target_range=flag_range)
     if not touched:

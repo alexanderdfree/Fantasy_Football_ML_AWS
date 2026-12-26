@@ -16,7 +16,7 @@ from src.prediction.bundle import canonical_json, digest, write_bundle
 from src.prediction.predictor import PredictionInputs, Predictor
 from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.artifact_integrity import wrap_state_dict, write_scaler_meta
-from src.shared.feature_build import scale_and_clip
+from src.shared.feature_build import MagnitudePreservingScaler, scale_and_clip
 from src.shared.models import LightGBMMultiTarget, RidgeMultiTarget
 from src.shared.neural_net import (
     MultiHeadNet,
@@ -29,7 +29,7 @@ pytestmark = pytest.mark.unit
 FEATURES = ["feature_a", "feature_b"]
 
 
-def _neural_artifact(directory, position, family, *, seed=33, data_id="training-data"):
+def _neural_artifact(directory, position, family, *, seed=33, data_id="training-data", scaler=None):
     directory.mkdir(parents=True, exist_ok=True)
     cfg = get_inference_spec(position)
     cfg["get_feature_columns_fn"] = lambda: FEATURES
@@ -48,7 +48,8 @@ def _neural_artifact(directory, position, family, *, seed=33, data_id="training-
             opp_game_dim=len(cfg.get("opp_attn_history_stats", [])) or None,
             **cfg["attn_nn_kwargs_static"],
         )
-    scaler = StandardScaler().fit(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
+    if scaler is None:
+        scaler = StandardScaler().fit(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
     stem = "attention_nn" if family == "attn_nn" else "nn"
     weight_stem = "attention_nn" if family == "attn_nn" else "multihead_nn"
     joblib.dump(scaler, directory / f"{stem}_scaler.pkl")
@@ -108,6 +109,30 @@ def _native(model, scaler, family, inputs):
         else {}
     )
     return model.predict_numpy(x, inputs.history, inputs.history_mask, device, **kwargs)
+
+
+@pytest.mark.parametrize("family", ["nn", "attn_nn"])
+@pytest.mark.parametrize("magnitude", [False, True])
+def test_wr_prediction_uses_the_saved_scaler(tmp_path, family, magnitude):
+    # Two synthetic checkpoint generations with identical feature names and
+    # weights. Only the saved scaler tells the loader which transform to apply.
+    scaler = MagnitudePreservingScaler((1,)) if magnitude else StandardScaler()
+    scaler.n_features_in_ = 2
+    scaler.mean_ = np.zeros(2)
+    scaler.scale_ = np.ones(2)
+    if magnitude:
+        scaler.magnitude_scales_ = np.array([8.0])
+        scaler.magnitude_bound_ = 4.0
+    model, _, cfg, _ = _neural_artifact(tmp_path, "WR", family, scaler=scaler)
+    loaded = Predictor.from_bundle(tmp_path, family, position="WR")
+    inputs = _nonzero_inputs(loaded)
+    scaled = scale_and_clip(loaded.scaler, inputs.values)
+    # The last two raw values, 8 and 60, saturate only under the legacy policy.
+    np.testing.assert_allclose(scaled[-2:, 1], [2, 4 * 60 / 68] if magnitude else [4, 4])
+    expected = _native(model, scaler, family, inputs)
+    actual = loaded.predict_raw(inputs)
+    for target in cfg["targets"]:
+        np.testing.assert_array_equal(actual[target], expected[target])
 
 
 @pytest.mark.parametrize("position", ALL_POSITIONS)
