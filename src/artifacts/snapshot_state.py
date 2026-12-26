@@ -107,6 +107,16 @@ def current_snapshot() -> ServingSnapshot | None:
     return _request_snapshot.get()
 
 
+def capture_published_snapshot() -> ServingSnapshot | None:
+    """Pin a publication that arrived after a request started cold."""
+    snapshot = current_snapshot()
+    if snapshot is None:
+        snapshot = current_state().snapshots.current()
+        if snapshot is not None and _has_request_context():
+            _request_snapshot.set(snapshot)
+    return snapshot
+
+
 @contextmanager
 def use_state(state: ServingState):
     token = _scoped_state.set(state)

@@ -58,7 +58,8 @@ def _forbid_compute(monkeypatch):
         "_apply_position_models",
         "_compute_metrics_locked",
     ):
-        monkeypatch.setattr(core, name, forbidden)
+        # The production reader omits the local builder entry points entirely.
+        monkeypatch.setattr(core, name, forbidden, raising=core is not snapshot_runtime)
 
 
 def _write_generation(directory, cache, *, snapshot=None):
@@ -215,6 +216,66 @@ def test_cold_readiness_is_warming_and_health_is_alive(tmp_path, monkeypatch):
     assert app.test_client().get("/health").get_json() == {"status": "ok"}
 
 
+@pytest.mark.parametrize("path", ["/ready", "/health?readiness=1"])
+@pytest.mark.parametrize("initially_warm", [True, False])
+def test_readiness_pins_one_generation_during_background_publication(
+    monkeypatch, path, initially_warm
+):
+    owner = state.ServingState(cache=_cache(1))
+    original = owner.publish() if initially_warm else None
+    app = create_app(serving_state=owner, config={"ALLOW_RUNTIME_INFERENCE": False})
+
+    @app.before_request
+    def advance_after_request_capture():
+        # Simulate the worker's publication outside the current request.
+        owner.snapshots.publish(_cache(2))
+
+    def unexpected_hydration():
+        pytest.fail("A published snapshot should not require another disk read")
+
+    monkeypatch.setattr(core, "_try_hydrate_from_disk", unexpected_hydration)
+    response = app.test_client().get(path)
+    expected = original or owner.snapshots.current()
+    assert response.status_code == 200
+    assert response.get_json()["generation"] == expected.generation
+    assert response.headers["X-FFP-Snapshot-Generation"] == expected.generation
+    assert state.current_snapshot() is None
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_cold_metrics_request_pins_generation_published_during_request(
+    tmp_path, monkeypatch, revoke
+):
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    generation = _write_generation(tmp_path, _cache(2))
+    owner = state.ServingState()
+    app = create_app(serving_state=owner, config={"ALLOW_RUNTIME_INFERENCE": False})
+
+    @app.before_request
+    def publish_after_capture():
+        # Simulate a worker hydrating the same disk generation outside this request.
+        assert state.current_snapshot() is None
+        owner.cache.update(_cache(2), snapshot_generation=generation)
+        owner.snapshots.publish(owner.cache)
+
+    @app.after_request
+    def revoke_before_header(response):
+        if revoke:
+            serving_snapshot.invalidate_generation(tmp_path, generation)
+        return response
+
+    response = app.test_client().get("/api/metrics")
+    if revoke:
+        assert response.status_code == 503
+        assert response.get_json() == {"error": "Serving snapshot was revoked"}
+        assert "X-FFP-Snapshot-Generation" not in response.headers
+    else:
+        assert response.status_code == 200
+        assert response.get_json() == {"value": 2}
+        assert response.headers["X-FFP-Snapshot-Generation"] == generation
+    assert state.current_snapshot() is None
+
+
 @pytest.mark.parametrize("artifact", ["absent", "valid", "corrupt", "revoked"])
 def test_legacy_health_query_uses_strict_artifact_readiness(tmp_path, monkeypatch, artifact):
     if artifact != "absent":
@@ -302,8 +363,11 @@ def test_architecture_uses_served_bundle_and_labels_configuration_fallback():
     cache = _cache()
     cache["model_metadata"] = _served_metadata()
     owner = state.ServingState(cache=cache)
+    client = create_app(serving_state=owner).test_client()
+    partial = client.get("/api/model_architecture").get_json()
+    assert partial["positions"]["QB"]["metadata_source"] == "config_fallback"
     owner.publish()
-    response = create_app(serving_state=owner).test_client().get("/api/model_architecture")
+    response = client.get("/api/model_architecture")
     assert response.status_code == 200
     body = response.get_json()
     qb = body["positions"]["QB"]
@@ -313,6 +377,64 @@ def test_architecture_uses_served_bundle_and_labels_configuration_fallback():
     assert qb["lr"] == 0.002 and qb["epochs"] == 4
     assert body["positions"]["TE"]["metadata_source"] == "config_fallback"
     assert "recorded-test-version" in body["overview"]["framework"]
+
+
+def test_architecture_stops_advertising_revoked_bundle(tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    cache = _cache()
+    cache["model_metadata"] = _served_metadata()
+    generation = _write_generation(tmp_path, cache)
+    app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+    client = app.test_client()
+    assert client.get("/ready").status_code == 200
+    initial = client.get("/api/model_architecture").get_json()
+    assert initial["positions"]["QB"]["metadata_source"] == "bundle"
+
+    serving_snapshot.invalidate_generation(tmp_path, generation)
+    response = client.get("/api/model_architecture")
+    assert response.status_code == 200
+    assert "X-FFP-Snapshot-Generation" not in response.headers
+    body = response.get_json()
+    assert body["positions"]["QB"]["metadata_source"] == "config_fallback"
+    assert body["positions"]["QB"]["models"] == {}
+    assert "recorded-test-version" not in body["overview"]["framework"]
+    working = app.extensions["ffp_state"].cache
+    assert working["model_metadata"] == working["model_bundle_ids"] == {}
+
+
+@pytest.mark.parametrize("persist", [True, False])
+def test_recomputed_metrics_never_republish_previous_comparison_or_generation(
+    tmp_path, monkeypatch, persist
+):
+    from src.prediction import historical as builder
+
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(builder, "_compute_models_fingerprint", lambda: ("f" * 64, []))
+    monkeypatch.setattr(builder, "refresh_sentinel_mtime", lambda pos: 1)
+    cache = _cache()
+    cache["prediction_inputs_fingerprint"] = "f" * 64
+    cache["positions_mtime"] = dict.fromkeys(builder._ALL_POSITIONS, 1)
+    cache["comparison_snapshot"] = {"old": True}
+    owner = state.ServingState(cache=cache)
+    with state.use_state(owner):
+        old = builder._persist_cache_to_disk(required=True)
+        owner.publish()
+        snapshot_runtime._invalidate_metrics_cache(reason="sentinel-advance")
+        assert serving_snapshot.is_invalidated(tmp_path, old.name)
+        if not persist:
+            monkeypatch.setattr(builder, "_persist_cache_to_disk", lambda: None)
+        cache["results"]["ridge_pred_ppr"] = 13.0
+        builder._compute_metrics_locked()
+    current = owner.snapshots.current()
+    assert current.generation != old.name
+    assert current.cache["metrics"]["Ridge Regression"]["overall"]["mae"] == 3.0
+    assert current.cache.get("comparison_snapshot") is None
+    if persist:
+        directory, files = serving_snapshot.read_generation(tmp_path)
+        assert directory.name == current.generation
+        assert json.loads(files["metrics.json"])["comparison_snapshot"] is None
+    else:
+        assert current.cache.get("snapshot_generation") is None
 
 
 def test_model_metadata_survives_persist_and_hydration_without_model_files(tmp_path, monkeypatch):

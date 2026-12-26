@@ -44,6 +44,7 @@ from src.evaluation.metrics import (
 from src.shared.error_analysis import compute_stratum_metrics  # noqa: E402
 from src.shared.feature_build import rolling_agg, safe_divide  # noqa: E402
 from src.shared.position_data import compute_team_rb_totals  # noqa: E402
+from src.tuning._execution import _worker_environment
 
 LGBM = "LightGBM"
 PEERS = ["Ridge", "NN", "Attention NN"]
@@ -1509,19 +1510,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-plots", action="store_true", help="skip sparse-history PNG output")
     args = parser.parse_args(argv)
-    if args.fresh:
-        os.environ["FF_FRESH"] = "1"
-
     positions = _validate_positions(parser, args.positions)
     specs = _selected_cohorts(parser, args.cohorts)
 
-    if args.ablation:
-        if any(s.name != "late_week" for s in specs):
-            parser.error("--ablation is only defined for the late_week cohort")
-        run_ablation(positions, args.splits_dir, args.top_k, args.eval_max_week, seed=args.seed)
-        return
-
-    _report(args, specs, positions)
+    with _worker_environment({"FF_FRESH": "1"} if args.fresh else {}):
+        if args.ablation:
+            if any(s.name != "late_week" for s in specs):
+                parser.error("--ablation is only defined for the late_week cohort")
+            run_ablation(positions, args.splits_dir, args.top_k, args.eval_max_week, seed=args.seed)
+        else:
+            _report(args, specs, positions)
 
 
 if __name__ == "__main__":

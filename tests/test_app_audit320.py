@@ -27,7 +27,7 @@ import pytest
 import src.serving.wiki as wiki
 from src.artifacts import snapshot_runtime
 from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
-from src.serving.state import core
+from src.prediction import historical as core
 from src.shared.registry import ALL_POSITIONS
 
 pytestmark = pytest.mark.unit
@@ -86,7 +86,10 @@ def test_kdst_scoring_and_missing_forecast_columns(monkeypatch, tmp_path):
     monkeypatch.setattr(core, "_load_base_splits", lambda: (skill, skill, skill))
     monkeypatch.setattr(core, "_load_k_splits", lambda: (k, k, k, pd.DataFrame()))
     monkeypatch.setattr(core, "_load_dst_splits", lambda: (dst, dst, dst))
-    monkeypatch.setattr(core, "_apply_expert_predictions", lambda results: None)
+    # Exercise the real boot path without downloading historical forecasts.
+    monkeypatch.setattr(core, "load_nflcom_with_gsis_id", lambda seasons: pd.DataFrame())
+    monkeypatch.setattr(core, "load_sleeper_with_gsis_id", lambda seasons: pd.DataFrame())
+    monkeypatch.setattr(core, "load_espn_with_gsis_id", lambda seasons: pd.DataFrame())
     core._load_base_data_locked()
     results = current_cache()["results"].set_index("position")
     for fmt, qb_actual in (("ppr", 10.0), ("half_ppr", 9.0), ("standard", 8.0)):

@@ -744,12 +744,6 @@ def _write_artifact(payload: dict) -> None:
     os.replace(tmp, path)
 
 
-def _write_unavailable(reason: str) -> None:
-    _write_artifact(
-        {"generated_at": datetime.now(UTC).isoformat(), "available": False, "reason": reason}
-    )
-
-
 def refresh_upcoming_week_cache() -> dict | None:
     """Detect the next week, build + infer, and write + publish the artifact.
 
@@ -777,9 +771,9 @@ def refresh_upcoming_week_cache() -> dict | None:
     season, week = detected
 
     slate, sched_rows = espn_live.fetch_slate(season, week)
-    if slate.empty:
-        _write_unavailable("no_slate")
-        return artifact.read_cached_artifact()
+    if slate.empty or sched_rows.empty:
+        # Transient source failures must not replace the last good local file.
+        return {"generated_at": now.isoformat(), "available": False, "reason": "no_slate"}
     with live_source_cache(CACHE_DIR):
         schedule_context, weather_metadata = live_schedule.fetch_schedule_context(
             season, sched_rows
@@ -807,8 +801,7 @@ def refresh_upcoming_week_cache() -> dict | None:
         player_ids = {**espn_live.espn_to_gsis_map(), **roster.attrs.get("recovered_ids", {})}
     roster_source["weekly_reference_available"] = bool(roster_source.get("identity_reference_rows"))
     if roster.empty:
-        _write_unavailable("no_roster")
-        return artifact.read_cached_artifact()
+        return {"generated_at": now.isoformat(), "available": False, "reason": "no_roster"}
     missing_roster_teams = set(slate["recent_team"]) - set(roster["recent_team"])
     if missing_roster_teams:
         raise RuntimeError(

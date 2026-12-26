@@ -210,16 +210,21 @@ def bridge_snap_counts(
 
     Name matching is an exact normalized match scoped to team and season,
     never a fuzzy/global-name guess. Ambiguous fallback keys stay unresolved.
-    Existing authoritative crosswalk matches always win.
+    Only unambiguous crosswalk matches take precedence over roster evidence.
     """
     out = snaps.reset_index(drop=True).copy()
     out["gsis_id"] = pd.Series(pd.NA, index=out.index, dtype="string")
+    ambiguous_pfr = pd.Index([])
     if {"pfr_id", "gsis_id"}.issubset(ids):
         primary = ids.loc[
             valid_player_ids(ids["pfr_id"]) & valid_player_ids(ids["gsis_id"]),
             ["pfr_id", "gsis_id"],
-        ].sort_values(["pfr_id", "gsis_id"])
-        primary = primary.drop_duplicates("pfr_id").set_index("pfr_id")["gsis_id"]
+        ].drop_duplicates()
+        # Repeated pairs agree. Conflicting pairs (e.g. Carter/Morgan in 2017)
+        # must fall through to roster evidence or two teammates can share an ID.
+        conflicts = primary.duplicated("pfr_id", keep=False)
+        ambiguous_pfr = primary.loc[conflicts, "pfr_id"].unique()
+        primary = primary.loc[~conflicts].set_index("pfr_id")["gsis_id"]
         out["gsis_id"] = out["pfr_player_id"].map(primary).astype("string")
 
     def fill_unique(reference: pd.DataFrame, keys: list[str]) -> None:
@@ -244,7 +249,9 @@ def bridge_snap_counts(
         fill_unique(ref, ["pfr_player_id", "season"])
 
     if {"pfr_id", "espn_id"}.issubset(ids) and {"espn_id", "season", "player_id"}.issubset(rosters):
-        crosswalk = ids[["pfr_id", "espn_id"]].copy()
+        # The same conflicted crosswalk can also attribute both teammates to
+        # just one ESPN ID (Harris/Ripkowski in 2015). It is not independent evidence.
+        crosswalk = ids.loc[~ids["pfr_id"].isin(ambiguous_pfr), ["pfr_id", "espn_id"]].copy()
         roster_ids = rosters[["espn_id", "season", "player_id"]].copy()
         for source in (crosswalk, roster_ids):
             source["espn_id"] = pd.to_numeric(source["espn_id"], errors="coerce")

@@ -50,8 +50,29 @@ _EVENT_TOTALS = (
 )
 
 
+def _resolve_appearance_teams(candidates, weekly_rosters, norm):
+    """A player without a stat line needs independent evidence to break a team tie."""
+    multiple = candidates.groupby(_KEYS)["recent_team"].transform("nunique").gt(1)
+    if not multiple.any():
+        return candidates
+    if weekly_rosters is None or not {*_KEYS, "team"}.issubset(weekly_rosters):
+        return candidates.loc[~multiple]
+    clubs = weekly_rosters[[*_KEYS, "team"]].dropna().copy()
+    clubs["team"] = clubs["team"].replace(norm)
+    clubs = clubs.drop_duplicates().drop_duplicates(_KEYS, keep=False)
+    roster_team = clubs.set_index(_KEYS)["team"].reindex(
+        pd.MultiIndex.from_frame(candidates[_KEYS])
+    )
+    matches = candidates["recent_team"].eq(roster_team.array).fillna(False)
+    return candidates.loc[~multiple | matches]
+
+
 def restore_offensive_appearances(
-    weekly: pd.DataFrame, snaps: pd.DataFrame, roster_positions: pd.DataFrame
+    weekly: pd.DataFrame,
+    snaps: pd.DataFrame,
+    roster_positions: pd.DataFrame,
+    *,
+    weekly_rosters: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Append missing REG player-weeks with a known identity and offensive snaps.
 
@@ -63,9 +84,11 @@ def restore_offensive_appearances(
     required = {"gsis_id", "season", "week", "team", "opponent", "game_type", "offense_snaps"}
     if not required.issubset(snaps) or "season_type" not in weekly:
         return weekly
-    played = snaps.loc[
-        snaps["game_type"].eq("REG") & snaps["offense_snaps"].gt(0) & snaps["gsis_id"].notna()
-    ].rename(columns={"gsis_id": "player_id", "team": "recent_team", "opponent": "opponent_team"})
+    played = snaps.loc[snaps["game_type"].eq("REG") & snaps["gsis_id"].notna()].rename(
+        columns={"gsis_id": "player_id", "team": "recent_team", "opponent": "opponent_team"}
+    )
+    existing = pd.MultiIndex.from_frame(weekly[_KEYS])
+    played = played.loc[~pd.MultiIndex.from_frame(played[_KEYS]).isin(existing)]
     if played.empty:
         return weekly
     played = played.drop(columns=["position"], errors="ignore").merge(
@@ -75,17 +98,18 @@ def restore_offensive_appearances(
     norm = schedule_team_code_normalization()
     for col in ("recent_team", "opponent_team"):
         played[col] = played[col].replace(norm)
+    # Resolve the club before filtering by counts or game coverage. Either
+    # filter can otherwise make one side of a crosswalk collision disappear.
+    played = _resolve_appearance_teams(played, weekly_rosters, norm)
+    played = played.loc[played["offense_snaps"].gt(0)]
     games = weekly.loc[weekly["season_type"].eq("REG"), ["season", "week", "recent_team"]].copy()
     games["recent_team"] = games["recent_team"].replace(norm)
     played = played.merge(
         games.drop_duplicates(), on=["season", "week", "recent_team"], how="inner"
     )
-    existing = pd.MultiIndex.from_frame(weekly[_KEYS])
-    played = played.loc[~pd.MultiIndex.from_frame(played[_KEYS]).isin(existing)]
-    # Duplicate source records must not multiply the player-week population.
-    played = played.sort_values(
-        [*_KEYS, "offense_snaps", "recent_team"], ascending=[True, True, True, False, True]
-    ).drop_duplicates(_KEYS)
+    # Never choose a matchup based on which record has more snaps.
+    played = played.drop_duplicates([*_KEYS, "recent_team", "opponent_team"])
+    played = played.drop_duplicates(_KEYS, keep=False).sort_values(_KEYS)
     if played.empty:
         return weekly
 

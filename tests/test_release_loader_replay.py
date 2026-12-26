@@ -67,7 +67,7 @@ def cached_inputs(tmp_path, monkeypatch):
     pd.DataFrame({"season": SEASONS, "week": [1, 1], "home_team": ["KC"] * 2}).to_parquet(
         raw / f"schedules_{SIGNATURE}.parquet"
     )
-    # 2012 is explicitly absent from this available source, as in production.
+    # Older releases can lack 2012 even when a newer producer can recover it.
     pd.DataFrame(
         {
             "pfr_player_id": ["pfr"],
@@ -154,6 +154,137 @@ def test_complete_cached_empty_sources_seal_and_replay_without_changing_bytes(
     after = loader.load_raw_data(SEASONS, cache_dir=str(raw))
     pd.testing.assert_frame_equal(before, after)
     assert hashes == {path.name: release._hash(path) for path in raw.iterdir()}
+    assert calls == []
+
+
+def test_ambiguous_snap_id_does_not_duplicate_teammate_or_lose_played_game(cached_inputs):
+    """Replay the 2017 Minnesota TE collision in the fixture's 2013 game."""
+    raw, _, calls = cached_inputs
+    morgan, carter = "00-0032430", "00-0032606"
+    weekly = pd.read_parquet(raw / f"weekly_{SIGNATURE}.parquet").iloc[[1]].copy()
+    weekly = weekly.assign(player_id=morgan, position="TE", recent_team="MIN")
+    weekly.to_parquet(raw / f"weekly_{SIGNATURE}.parquet")
+    roster = pd.DataFrame(
+        {
+            "player_id": [morgan, carter],
+            "full_name": ["David Morgan", "Kyle Carter"],
+            "pfr_id": ["MorgDa01", None],
+            "espn_id": [2582138, 2582138],
+            "season": [2013, 2013],
+            "team": ["MIN", "MIN"],
+            "position": ["TE", "TE"],
+        }
+    )
+    for name in ("rosters", "rosters_weekly"):
+        roster.to_parquet(raw / f"{name}_{SIGNATURE}.parquet")
+    pd.DataFrame(
+        {
+            "pfr_id": ["CartKy01", "CartKy01"],
+            "gsis_id": [carter, morgan],
+            "espn_id": [2582138, 2582138],
+        }
+    ).to_parquet(raw / "player_id_bridge_v2.parquet")
+    pd.DataFrame(
+        {
+            "pfr_player_id": ["MorgDa01", "CartKy01"],
+            "player": ["David Morgan", "Kyle Carter"],
+            "season": [2013, 2013],
+            "week": [1, 1],
+            "position": ["TE", "TE"],
+            "team": ["MIN", "MIN"],
+            "opponent": ["CIN", "CIN"],
+            "game_type": ["REG", "REG"],
+            "offense_snaps": [48, 18],
+            "offense_pct": [0.74, 0.28],
+        }
+    ).to_parquet(raw / f"snap_counts_{SIGNATURE}.parquet")
+    with release.require_cached_sources(raw):
+        result = loader.load_raw_data(SEASONS, cache_dir=str(raw))
+    assert not result.duplicated(["player_id", "season", "week"]).any()
+    assert result.set_index("player_id")["snap_pct"].to_dict() == {morgan: 0.74, carter: 0.28}
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "teams, rates, expected",
+    [
+        (["KC", "DEN"], [0.0, 0.8], 0.0),
+        ([None, None], [0.2, 0.2], 0.2),
+        (["", "KC"], [0.2, float("nan")], 0.2),
+        ([None, "DEN"], [0.6, 0.7], None),
+        (["KC", "KC"], [0.6, 0.6], 0.6),
+        (["KC", "KC"], [0.6, float("nan")], 0.6),
+        (["KC", "KC"], [float("nan"), 0.0], 0.0),
+        (["KC", "KC"], [0.6, 0.8], None),
+        (None, [0.6, 0.8], None),
+    ],
+)
+def test_snap_join_never_multiplies_a_weekly_row(cached_inputs, teams, rates, expected):
+    raw, _, calls = cached_inputs
+    path = raw / f"snap_counts_{SIGNATURE}.parquet"
+    source = pd.read_parquet(path)
+    rows = pd.concat([source, source], ignore_index=True).assign(offense_pct=rates)
+    if teams is not None:
+        rows["team"] = teams
+    rows.to_parquet(path)
+    with release.require_cached_sources(raw):
+        result = loader.load_raw_data(SEASONS, cache_dir=str(raw))
+    assert len(result) == 2
+    observed = result.set_index("season").loc[2013, "snap_pct"]
+    if expected is None:
+        assert pd.isna(observed)
+    else:
+        assert observed == expected
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "teams, expected",
+    [(["OAK", "LV"], 0.4), (["NE", "KC"], None), ([None, None], 0.4)],
+)
+def test_missing_weekly_team_uses_only_unambiguous_snap_evidence(teams, expected):
+    weekly = pd.DataFrame(
+        {"player_id": ["p"], "season": [2015], "week": [5], "recent_team": [None]}
+    )
+    snaps = pd.DataFrame(
+        {"gsis_id": "p", "season": 2015, "week": 5, "team": [*teams, None], "offense_pct": 0.4}
+    )
+    result = loader._attach_snap_pct(weekly, snaps)
+    assert len(result) == 1
+    assert result["recent_team"].isna().all()
+    if expected is None:
+        assert result["snap_pct"].isna().all()
+    else:
+        assert result["snap_pct"].item() == expected
+
+
+@pytest.mark.parametrize(
+    "counts, rates, keep",
+    [
+        ([5, 5], [0.4, 0.7], True),
+        ([0, 0], [0.4, 0.7], False),
+        ([5, 0], [0.4, 0.7], False),
+        ([5, 5], [float("nan")] * 2, True),
+    ],
+)
+def test_unknown_rates_preserve_only_confirmed_zero_stat_appearances(
+    cached_inputs, counts, rates, keep
+):
+    from src.data.preprocessing import preprocess
+
+    raw, _, calls = cached_inputs
+    path = raw / f"snap_counts_{SIGNATURE}.parquet"
+    source = pd.read_parquet(path)
+    rows = pd.concat([source, source], ignore_index=True).assign(
+        offense_pct=rates, offense_snaps=counts
+    )
+    rows.to_parquet(path)
+    with release.require_cached_sources(raw):
+        weekly = loader.load_raw_data(SEASONS, cache_dir=str(raw))
+    assert weekly.snap_pct.isna().all()
+    cleaned = preprocess(weekly)
+    assert cleaned.season.tolist() == ([2013] if keep else [])
+    assert "_played_offense" not in cleaned
     assert calls == []
 
 

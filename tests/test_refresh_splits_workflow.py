@@ -285,7 +285,7 @@ def test_verify_step_carve_outs_cover_features_py_assignments():
 
 
 def test_failure_alert_step_exists_and_fires_late():
-    """A ``File issue on failure`` step MUST exist with ``if: failure()``,
+    """A main-branch ``File issue on failure`` step MUST exist,
     positioned after 'Publish verified data release' so it catches failures in
     any operative step (regen, verify gate, upload, ECS kick), and the
     workflow MUST grant ``issues: write`` for its gh calls. Origin:
@@ -308,9 +308,9 @@ def test_failure_alert_step_exists_and_fires_late():
         "refresh-splits run silently leaves S3 splits stale (2026-06-08→10 "
         "went unnoticed for two days)."
     )
-    assert str(alert_step.get("if", "")).strip() == "failure()", (
-        f"the issue-alert step must run on `if: failure()`; got {alert_step.get('if')!r}."
-    )
+    assert alert_step["if"] == "failure() && github.ref == 'refs/heads/main'"
+    assert alert_step["env"]["RELEASE_ID"] == "${{ steps.publish.outputs.release_id }}"
+    assert 'if [ -n "$RELEASE_ID" ]' in alert_step["run"]
     assert alert_idx > upload_idx, (
         f"the issue-alert step (idx {alert_idx}) must come AFTER 'Publish "
         f"verified data release' (idx {upload_idx}) so an upload failure is alerted too."
@@ -335,7 +335,10 @@ def test_recovery_step_closes_stale_splits_issue_on_success():
             close_step = step
             break
     assert close_idx is not None, "refresh job must auto-close stale-splits alert on green recovery"
-    assert str(close_step.get("if", "")).strip() == "success() && github.ref == 'refs/heads/main'"
+    assert close_step["if"] == (
+        "success() && github.ref == 'refs/heads/main' && steps.publish.outputs.release_id != ''"
+    )
+    assert close_step["env"]["RELEASE_ID"] == "${{ steps.publish.outputs.release_id }}"
     assert close_idx > upload_idx
     assert "gh issue create" not in (close_step.get("run", "") or "")
 

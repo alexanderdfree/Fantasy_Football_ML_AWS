@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import functools
@@ -14,9 +15,12 @@ import math
 import os
 import pickle
 import platform
+import sys
 import types
 from collections.abc import Mapping
+from contextvars import copy_context
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -153,6 +157,17 @@ def stable(value):
     raise Uncacheable(f"Unsupported runtime value: {type(value).__name__}")
 
 
+@functools.lru_cache(maxsize=64)
+def _declared_imports(path: Path, _fingerprint: str):
+    """Resolve direct imports from the consuming source, keyed by its content."""
+    return {
+        alias.asname or alias.name: (node.module, alias.name)
+        for node in ast.parse(path.read_bytes()).body
+        if isinstance(node, ast.ImportFrom) and not node.level
+        for alias in node.names
+    }
+
+
 def source_manifest(position):
     files = {
         path
@@ -184,12 +199,37 @@ def source_manifest(position):
         f"src.{position.lower()}.features",
     ):
         module = importlib.import_module(name)
+        source = Path(module.__file__)
+        imports = _declared_imports(source, fingerprint_file(source))
         for label, value in vars(module).items():
-            members = (
-                vars(value).items()
-                if inspect.isclass(value) and value.__module__ == name
-                else (("", value),)
-            )
+            if inspect.isclass(value):
+                if value.__module__ != name:
+                    # A factory can export a new class under the original name
+                    # for every experiment. Check the actual import binding
+                    # rather than trusting the replacement's own module.
+                    origin, symbol = imports.get(label, (None, None))
+                    owner = sys.modules.get(origin)
+                    # A re-export (e.g. sklearn.linear_model.Ridge) must still
+                    # resolve to a top-level class in the defining module.
+                    # Replacing both sides of an import with a generated class
+                    # otherwise hides parameters captured by its methods.
+                    definition = sys.modules.get(value.__module__)
+                    if (
+                        owner is None
+                        or vars(owner).get(symbol) is not value
+                        or definition is None
+                        or value.__qualname__ != symbol
+                        or vars(definition).get(symbol) is not value
+                        or not (
+                            value.__module__ == origin or value.__module__.startswith(origin + ".")
+                        )
+                    ):
+                        raise Uncacheable(f"Rebound class must execute: {name}.{label}")
+                    runtime[f"{name}.{label}."] = stable(value)
+                    continue
+                members = vars(value).items()
+            else:
+                members = (("", value),)
             for member, function in members:
                 if isinstance(function, (classmethod, staticmethod)):
                     function = function.__func__
@@ -218,6 +258,33 @@ def source_manifest(position):
                                 f"Active wrapper must execute: {name}.{label}.{member}"
                             )
                     runtime[f"{name}.{label}.{member}"] = stable(function)
+                elif callable(function) and not inspect.isclass(function):
+                    # These imports support the run context and type annotations.
+                    if (
+                        name == "src.shared.pipeline"
+                        and not member
+                        and (
+                            (label == "copy_context" and function is copy_context)
+                            or (label == "Literal" and function is Literal)
+                        )
+                    ):
+                        continue
+                    # WR and TE bind the shared receiver feature builder with a
+                    # position argument. Include the actual binding in the key.
+                    if (
+                        name in {"src.wr.features", "src.te.features"}
+                        and label == "_compute_features"
+                        and not member
+                        and type(function) is functools.partial
+                        and function.func is module.compute_receiver_features
+                    ):
+                        runtime[f"{name}.{label}."] = stable(function)
+                        continue
+                    # Runtime partials and callable objects can carry experiment
+                    # state or instrumentation. Silently skipping them gives
+                    # distinct replacements the same identity. Recipe-bound
+                    # partials are handled separately by stable().
+                    raise Uncacheable(f"Active callable must execute: {name}.{label}.{member}")
     return {
         "files": {str(path.relative_to(ROOT)): fingerprint_file(path) for path in sorted(files)},
         "runtime": runtime,

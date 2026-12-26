@@ -549,14 +549,19 @@ jobs:
           echo "title=$TITLE" >> "$GITHUB_OUTPUT"
 
       - name: File issue on failure (stale-splits alert)
-        if: failure()
+        if: failure() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EXISTING: ${{ steps.alert.outputs.number }}
           TITLE: ${{ steps.alert.outputs.title }}
+          RELEASE_ID: ${{ steps.publish.outputs.release_id }}
         run: |
-          BODY=$(printf 'Refresh-splits run failed: %s\n\nS3 data/splits/ now lags main until a refresh-splits run succeeds.\nIf the "Verify engineered columns present" step failed: a whitelisted training-time-computed column is likely missing from the runtime_added_per_pos carve-out map (see the workflow comment and tests/test_refresh_splits_workflow.py).' "$RUN_URL")
+          if [ -n "$RELEASE_ID" ]; then
+            BODY=$(printf 'The main refresh failed after publishing release %s. Check the failed step before advancing the deployed data pin.\n\n%s' "$RELEASE_ID" "$RUN_URL")
+          else
+            BODY=$(printf 'The main refresh failed without a confirmed release. S3 data may be stale.\n\n%s' "$RUN_URL")
+          fi
           if [ -n "$EXISTING" ]; then
             gh issue comment "$EXISTING" --body "$BODY" || true
           else
@@ -565,7 +570,7 @@ jobs:
 
       - name: Close stale-splits issue on recovery
         # A manual dispatch against another ref cannot certify main's inputs.
-        if: success() && github.ref == 'refs/heads/main'
+        if: success() && github.ref == 'refs/heads/main' && steps.publish.outputs.release_id != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -573,7 +578,7 @@ jobs:
           EXISTING: ${{ steps.alert.outputs.number }}
         run: |
           if [ -n "$EXISTING" ]; then
-            BODY=$(printf 'Main refreshed the S3 splits in %s and published data release %s.' "$RUN_URL" "$RELEASE_ID")
+            BODY=$(printf 'The main refresh published release %s for commit %s. The deployment rollout runs separately.\n\n%s' "$RELEASE_ID" "$GITHUB_SHA" "$RUN_URL")
             gh issue close "$EXISTING" --comment "$BODY" || true
           fi
 

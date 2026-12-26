@@ -9,12 +9,18 @@ the loader's weekly path (see tests/test_data_loader.py).
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
+import requests
 
 import src.data.nfl_source as nfl_source
+from src.data.providers import snapshot
+from src.data.release import DataReleaseError
 
 
 @pytest.mark.unit
@@ -132,6 +138,100 @@ def test_teams_passthrough_has_logo_columns(monkeypatch):
     assert isinstance(out, pd.DataFrame)
     assert {"team_abbr", "team_logo_espn"} <= set(out.columns)
     assert out.iloc[0]["team_logo_espn"].endswith("kc.png")
+
+
+@pytest.fixture
+def legacy_snaps(monkeypatch):
+    legacy = pl.DataFrame({"season": [2013, 2014], "week": [1, 2], "offense_snaps": [0.0, 25.0]})
+    monkeypatch.setattr(nfl_source._nflreadpy, "load_snap_counts", lambda seasons: legacy)
+    return legacy.to_pandas()
+
+
+@pytest.mark.unit
+def test_snap_counts_captures_verified_2012_without_changing_later_rows(
+    tmp_path, monkeypatch, legacy_snaps
+):
+    source = pd.DataFrame(
+        {"season": [2012], "week": [1], "offense_snaps": [13], "gsis_id": ["00-0000001"]}
+    )
+    response = requests.Response()
+    response.status_code = 200
+    response._content = source.to_parquet(index=False)
+    digest = hashlib.sha256(response.content).hexdigest()
+    monkeypatch.setattr(nfl_source, "_SNAPS_2012_SHA256", digest)
+
+    def get(url, timeout):
+        assert url.endswith("/snap_counts_new_2012.parquet") and timeout > 0
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    with snapshot.capture_provider_sources(tmp_path):
+        result = nfl_source.snap_counts([np.int64(2012), 2013, 2014])
+    assert result.iloc[0].to_dict() == {"season": 2012, "week": 1, "offense_snaps": 13.0}
+    pd.testing.assert_frame_equal(result.iloc[1:].reset_index(drop=True), legacy_snaps)
+    snapshot.verify_provider_snapshot_files(tmp_path)
+    records = {json.loads(p.read_text())["loader"]: p for p in tmp_path.glob("*.json")}
+    assert set(records) == {"snap_counts", "_snap_counts_2012"}
+    supplement = records["_snap_counts_2012"]
+    assert json.loads(supplement.read_text())["request"] == {"expected_sha256": digest}
+    pd.testing.assert_frame_equal(pd.read_parquet(supplement.with_suffix(".parquet")), source)
+
+
+@pytest.mark.unit
+def test_2012_supplement_skipped_if_unrequested_already_present_or_replaying(
+    tmp_path, monkeypatch, legacy_snaps
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected provider fetch")
+
+    monkeypatch.setattr(nfl_source, "_snap_counts_2012", unexpected)
+    pd.testing.assert_frame_equal(nfl_source.snap_counts([2013, 2014]), legacy_snaps)
+    present = legacy_snaps.assign(season=[2012, 2013])
+    monkeypatch.setattr(
+        nfl_source._nflreadpy, "load_snap_counts", lambda seasons: pl.from_pandas(present)
+    )
+    pd.testing.assert_frame_equal(nfl_source.snap_counts([2012, 2013]), present)
+
+    # Recreate the old provider key with 2012 requested but no 2012 rows.
+    @snapshot.snapshot_source
+    def snap_counts(seasons):
+        return legacy_snaps
+
+    with snapshot.capture_provider_sources(tmp_path / "provider_sources"):
+        snap_counts([2012, 2013, 2014])
+    monkeypatch.setattr(nfl_source._nflreadpy, "load_snap_counts", unexpected)
+    monkeypatch.setattr(snapshot, "_raw_root", lambda: tmp_path)
+    monkeypatch.setenv("FF_DATA_RELEASE", "a" * 64)
+    pd.testing.assert_frame_equal(nfl_source.snap_counts([2012, 2013, 2014]), legacy_snaps)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["changed", "unavailable"])
+def test_2012_supplement_fails_closed_without_fabricating_participation(
+    monkeypatch, legacy_snaps, capsys, failure
+):
+    def get(url, timeout):
+        if failure == "unavailable":
+            raise requests.Timeout()
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"unverified bytes"
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    pd.testing.assert_frame_equal(nfl_source.snap_counts([2012, 2013, 2014]), legacy_snaps)
+    assert "2012 snap coverage remains unknown" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [snapshot.SourceUnavailable, DataReleaseError])
+def test_2012_supplement_never_masks_integrity_failures(monkeypatch, legacy_snaps, error):
+    def fail(digest):
+        raise error("invalid snapshot")
+
+    monkeypatch.setattr(nfl_source, "_snap_counts_2012", fail)
+    with pytest.raises(error, match="invalid snapshot"):
+        nfl_source.snap_counts([2012, 2013, 2014])
 
 
 def _hung(seasons):

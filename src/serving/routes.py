@@ -12,7 +12,12 @@ from flask import Blueprint, abort, current_app, jsonify, render_template, reque
 
 from src.artifacts import snapshot_runtime, upcoming
 from src.artifacts.position_metadata import POSITION_INFO
-from src.artifacts.snapshot_state import current_cache, current_state
+from src.artifacts.snapshot_state import (
+    capture_published_snapshot,
+    current_cache,
+    current_snapshot,
+    current_state,
+)
 from src.config import TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
 from src.contracts import upcoming_status
 from src.contracts.feature_names import WEATHER_FEATURES_ALL
@@ -452,7 +457,9 @@ def _position_arch_payload(pc):
 
 @app.route("/api/model_architecture")
 def api_model_architecture():
-    cache = current_cache()
+    # Only a published generation can describe the served model.
+    snapshot = current_snapshot()
+    cache = snapshot.cache if snapshot is not None else {}
     model_metadata = cache.get("model_metadata", {})
     model_ids = cache.get("model_bundle_ids", {})
     torch_versions = set()
@@ -657,11 +664,13 @@ def warm():
 @app.route("/ready")
 def ready():
     """Readiness is a completed artifact generation, never a model computation."""
-    owner = current_state()
-    if owner.snapshots.current() is None:
-        with owner.cache_lock, suppress(OSError, ValueError):
-            core._try_hydrate_from_disk()
-    snapshot = owner.snapshots.current()
+    snapshot = current_snapshot()
+    if snapshot is None:
+        with current_state().cache_lock, suppress(OSError, ValueError):
+            snapshot = capture_published_snapshot()
+            if snapshot is None:
+                core._try_hydrate_from_disk()
+                snapshot = current_snapshot()
     if snapshot is None:
         return jsonify({"status": "warming"}), 503
     return jsonify({"status": "ready", "generation": snapshot.generation})

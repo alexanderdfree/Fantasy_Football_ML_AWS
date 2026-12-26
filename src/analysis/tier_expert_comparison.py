@@ -24,7 +24,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 
 import numpy as np
 import pandas as pd
@@ -53,6 +52,7 @@ from src.analysis.comparison_frames import (
 from src.config import TEST_SEASONS
 from src.data.split import read_splits
 from src.shared.comparison_scoring import EXCLUDED_SOURCES
+from src.tuning._execution import _worker_environment
 
 DEFAULT_POSITIONS = ["QB", "RB", "WR", "TE"]
 EVAL_SEASONS_DEFAULT = tuple(TEST_SEASONS) if TEST_SEASONS else (2025,)
@@ -144,9 +144,11 @@ def main(argv: list[str] | None = None) -> None:
         help="With --from-artifacts: pull the latest artifacts from S3 before evaluating.",
     )
     args = parser.parse_args(argv)
-    if args.fresh:
-        os.environ["FF_FRESH"] = "1"
+    with _worker_environment({"FF_FRESH": "1"} if args.fresh else {}):
+        _run(args)
 
+
+def _run(args: argparse.Namespace) -> None:
     positions = [p.upper() for p in args.positions]
     eval_set = {int(s) for s in args.seasons}
 

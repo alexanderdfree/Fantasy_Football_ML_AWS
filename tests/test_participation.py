@@ -98,6 +98,48 @@ def test_restoration_needs_positive_participation_and_covered_game(case):
     pd.testing.assert_frame_equal(restore_offensive_appearances(weekly, snaps, rosters), weekly)
 
 
+@pytest.mark.parametrize(
+    ("roster_teams", "expected"),
+    [(["OAK"], ["LV"]), (["KC"], ["KC"]), (["KC", "LV"], []), (["DEN"], []), ([], [])],
+)
+def test_missing_stat_line_cannot_choose_a_club_by_snap_count(
+    tmp_path, monkeypatch, roster_teams, expected
+):
+    import src.data.loader as loader
+    from src.data.preprocessing import preprocess
+    from tests.test_data_loader import _mock_all_nfl_helpers
+
+    _mock_all_nfl_helpers(monkeypatch)
+    weekly, snaps, rosters = _inputs()
+    other = weekly.iloc[[1]].assign(player_id="other", recent_team="KC", opponent_team="LV")
+    weekly = pd.concat([weekly, other], ignore_index=True)
+    snaps = snaps.assign(pfr_player_id="first")
+    competing = snaps.iloc[[1]].assign(
+        pfr_player_id="second", team="KC", opponent="LV", offense_snaps=70, offense_pct=0.4
+    )
+    both = pd.concat([competing, snaps], ignore_index=True).drop(columns="gsis_id")
+    roster = pd.DataFrame({"team": roster_teams}).assign(
+        player_id="TE", position="TE", season=2023, week=2
+    )
+    monkeypatch.setattr(loader.nfl_source, "weekly_data", lambda seasons: weekly.copy())
+    # A season-level team cannot establish a player's club in a particular week.
+    monkeypatch.setattr(
+        loader.nfl_source, "rosters", lambda seasons: rosters.assign(team="KC", week=2)
+    )
+    monkeypatch.setattr(loader.nfl_source, "rosters_weekly", lambda seasons: roster.copy())
+    monkeypatch.setattr(loader.nfl_source, "snap_counts", lambda seasons: both.copy())
+    monkeypatch.setattr(
+        loader.nfl_source,
+        "player_ids",
+        lambda: pd.DataFrame({"pfr_id": ["first", "second"], "gsis_id": ["TE", "TE"]}),
+    )
+    raw = loader.load_raw_data([2023], cache_dir=str(tmp_path))
+    for result in (raw, preprocess(raw)):
+        restored = result[result.player_id.eq("TE") & result.week.eq(2)]
+        assert restored.recent_team.tolist() == expected
+        assert restored.snap_pct.tolist() == [{"KC": 0.4, "LV": 1.0}[team] for team in expected]
+
+
 def test_loader_restores_game_before_preprocessing_and_history(tmp_path, monkeypatch):
     import src.data.loader as loader
     from src.data.preprocessing import preprocess

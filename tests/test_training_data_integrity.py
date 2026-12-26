@@ -71,6 +71,47 @@ def test_bridge_never_overrides_primary_or_matches_a_name_across_team_or_season(
     assert result.gsis_id.iloc[1:].isna().all()
 
 
+def test_bridge_only_trusts_unambiguous_crosswalk_pairs():
+    snaps = pd.DataFrame({"pfr_player_id": ["conflict", "repeated", "missing"]})
+    ids = pd.DataFrame(
+        {
+            "pfr_id": ["conflict", "conflict", "conflict", "repeated", "repeated", "missing"],
+            "gsis_id": ["b", "a", "a", "c", "c", None],
+        }
+    )
+    result = bridge_snap_counts(snaps, ids, pd.DataFrame(), pd.DataFrame())
+    assert result.gsis_id.isna().tolist() == [True, False, True]
+    assert result.gsis_id.iloc[1] == "c"
+
+
+def test_conflicting_pfr_crosswalk_cannot_reintroduce_wrong_id_via_espn():
+    snaps = pd.DataFrame(
+        {
+            "pfr_player_id": ["HarrAl00"],
+            "player": ["Alonzo Harris"],
+            "season": [2015],
+            "team": ["GB"],
+        }
+    )
+    ids = pd.DataFrame(
+        {
+            "pfr_id": ["HarrAl00", "HarrAl00"],
+            "gsis_id": ["00-0031612", "00-0031830"],
+            "espn_id": [2574010, 2574010],
+        }
+    )
+    roster = pd.DataFrame(
+        {
+            "player_id": ["00-0031612", "00-0031830"],
+            "full_name": ["Aaron Ripkowski", "Alonzo Harris"],
+            "espn_id": [2574010, None],
+            "team": ["GB", "GB"],
+            "season": [2015, 2015],
+        }
+    )
+    assert bridge_snap_counts(snaps, ids, roster, pd.DataFrame()).gsis_id.iloc[0] == "00-0031830"
+
+
 def test_partial_metadata_cannot_resolve_an_ambiguous_roster_name():
     snaps = pd.DataFrame(
         {
