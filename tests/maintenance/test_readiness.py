@@ -1,12 +1,16 @@
 """Missing games, changed schemas, late reports, and expert availability are visible."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 import pandas as pd
 import pytest
 
+from src.data import release
 from src.maintenance import readiness, sources
+from tests.test_data_release import FakeS3
+from tests.test_release_loader_replay import cached_inputs  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -63,6 +67,78 @@ def test_invalid_archive_columns_do_not_pass_on_row_count(tmp_path):
     assert result["coverage"]["rows"] == 1
     assert result["schema"]["missing_columns"] == ["player_id"]
     assert result["readiness"] == "blocked"
+
+
+def _hydrate(cached_inputs):
+    raw, splits, calls = cached_inputs
+    local = {"raw_dir": raw, "splits_dir": splits}
+    release.seal_inputs(**local)
+    s3 = FakeS3()
+    selected = release.publish_release(s3, "bucket", **local)
+    release.download_release(s3, "bucket", release_id=selected, **local)
+    assert not calls
+    return raw
+
+
+def test_unused_player_names_require_a_verified_release_and_matching_crosswalk(cached_inputs):
+    raw, splits, _ = cached_inputs
+    assert readiness.archive_checks(raw)["players"]["readiness"] == "blocked"
+    _hydrate(cached_inputs)
+    checked = readiness.archive_checks(raw)
+    assert checked["players"]["readiness"] == "not_needed"
+    assert checked["player_ids"]["readiness"] == "ready"
+    # Other required inputs still block publication in this minimal replay fixture.
+    assert readiness.complete_report({}, raw)["readiness"] == "blocked"
+
+    seal = splits / release.SEAL_NAME
+    original = seal.read_bytes()
+    seal.write_text("{")
+    assert readiness.archive_checks(raw)["players"]["readiness"] == "blocked"
+    seal.write_text(json.dumps({**json.loads(original), "git_sha": "changed"}))
+    assert readiness.archive_checks(raw)["players"]["readiness"] == "blocked"
+    seal.write_bytes(original)
+    (raw / "player_id_bridge_v2.parquet").unlink()
+    checked = readiness.archive_checks(raw)
+    assert checked["player_ids"]["readiness"] == checked["players"]["readiness"] == "blocked"
+    pd.DataFrame({"pfr_id": ["another"], "gsis_id": ["player"]}).to_parquet(
+        raw / "player_id_bridge_v2.parquet"
+    )
+    assert readiness.archive_checks(raw)["players"]["readiness"] == "blocked"
+
+
+def test_declared_player_names_must_remain_available(cached_inputs):
+    raw, _, _ = cached_inputs
+    path = raw / "player_metadata_v1.parquet"
+    pd.DataFrame({"gsis_id": ["player"], "display_name": ["A Player"]}).to_parquet(path)
+    _hydrate(cached_inputs)
+    assert readiness.archive_checks(raw)["players"]["readiness"] == "ready"
+    path.unlink()
+    assert readiness.archive_checks(raw)["players"]["readiness"] == "blocked"
+
+
+@pytest.mark.parametrize("source", ["players", "player_ids"])
+@pytest.mark.parametrize(
+    "problem", ["empty", "missing_column", "unusable", "wrong_type", "ambiguous"]
+)
+def test_identity_source_failures_still_block(cached_inputs, source, problem):
+    raw = _hydrate(cached_inputs)
+    _, pattern, columns = readiness.POLICIES[source]
+    path = raw / pattern.replace("*", "v2")
+    frame = pd.DataFrame({name: ["player"] for name in columns})
+    if problem == "empty":
+        frame = frame.iloc[:0]
+    elif problem == "missing_column":
+        frame = frame.drop(columns=["gsis_id"])
+    elif problem == "unusable":
+        frame["gsis_id"] = "  "
+    elif problem == "wrong_type":
+        frame["gsis_id"] = 42
+    else:
+        frame.to_parquet(raw / pattern.replace("*", "v3"))
+    frame.to_parquet(path)
+    checked = readiness.archive_checks(raw)
+    assert checked[source]["readiness"] == "blocked"
+    assert checked["players"]["readiness"] == "blocked"
 
 
 def live_payload(now):

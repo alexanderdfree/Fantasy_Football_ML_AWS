@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import UTC, datetime
 from pathlib import Path
@@ -89,12 +90,50 @@ def _team_keys(frame, column):
     return set(values.itertuples(index=False, name=None))
 
 
+def _unused_player_metadata(raw: Path, bridge: str) -> bool:
+    """Trust an omitted name fallback only in a verified, matching release.
+
+    seal_inputs replays the loader with fetches forbidden. If it needed the
+    name variants, the metadata parquet had to be in that release. Hydration
+    commits the release ID only after verifying every declared file.
+    """
+    from src.artifacts.storage import content_id, file_digest
+    from src.data import release
+
+    try:
+        marker = json.loads((raw / ".release.json").read_bytes())
+        seal = json.loads((raw.parent / "splits" / release.SEAL_NAME).read_bytes())
+        files = seal["files"]
+        root = Path(__file__).resolve().parents[2]
+        if (
+            marker["release_id"] != content_id(seal)
+            or seal["schema_version"] != release.SCHEMA_VERSION
+            or not isinstance(files, dict)
+            or not all(f"splits/{name}" in files for name in release.SPLIT_NAMES)
+            or seal["data_producer_sha256"]
+            != release.producer_fingerprint(release.data_producer_hashes(root))
+        ):
+            return False
+        identities = {
+            name: info
+            for name, info in files.items()
+            if name.startswith(("raw/player_id_bridge_", "raw/player_metadata_"))
+        }
+        path = raw / bridge
+        return identities == {
+            f"raw/{bridge}": {"sha256": file_digest(path), "bytes": path.stat().st_size}
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def archive_checks(raw_dir, seasons=None):
     """Inspect the pinned files actually consumed, never infer coverage from mtimes."""
     import pandas as pd
     import pyarrow.parquet as pq
 
     from src.config import SEASONS
+    from src.data.identity import valid_player_ids
 
     expected_seasons = set(SEASONS if seasons is None else seasons)
     checks, frames = {}, {}
@@ -117,6 +156,17 @@ def archive_checks(raw_dir, seasons=None):
             item["coverage"] = {"rows": file.metadata.num_rows}
             if missing or not file.metadata.num_rows:
                 continue
+            if name in {"players", "player_ids"}:
+                identities = file.read(columns=list(required)).to_pandas()
+                if not all(pd.api.types.is_string_dtype(identities[c]) for c in required):
+                    item["schema"]["status"] = "incompatible"
+                    continue
+                usable = valid_player_ids(identities["gsis_id"]) & valid_player_ids(
+                    identities[required[1]]
+                )
+                item["coverage"]["usable_pairs"] = int(usable.sum())
+                if not usable.any():
+                    continue
             selected = sorted(
                 columns
                 & {
@@ -151,6 +201,16 @@ def archive_checks(raw_dir, seasons=None):
             item["readiness"] = "blocked" if absent else "ready"
         except Exception as error:
             item["schema"] = {"status": "unreadable", "error": str(error)[:200]}
+    players = checks["players"]
+    bridge = checks["player_ids"]
+    if (
+        players["schema"].get("matching_files") == 0
+        and bridge["readiness"] == "ready"
+        and _unused_player_metadata(Path(raw_dir), bridge["file"])
+    ):
+        players["schema"] = {"status": "not_needed", "matching_files": 0}
+        players["readiness"] = "not_needed"
+        players["reason"] = "Pinned release replay did not require fallback player names"
     schedule = frames.get("schedules")
     if schedule is not None:
         played = schedule[
