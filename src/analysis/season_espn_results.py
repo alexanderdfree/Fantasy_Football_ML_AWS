@@ -14,9 +14,10 @@ from collections.abc import Iterable
 import pandas as pd
 
 from src.data import espn_live, nfl_source
-from src.data.espn_projections import _TEAM_MAP
+from src.data.espn_projections import _POS_MAP, _TEAM_MAP
 from src.data.identity import valid_player_ids
 from src.data.providers.snapshot import live_provider_sources
+from src.shared.aggregate_targets import POSITION_TARGET_MAP
 
 _COLUMNS = [
     "week",
@@ -77,7 +78,10 @@ def load_espn_results(
     for entry in players:
         player = entry.get("player") or {}
         player_id = ids.get(espn_live._norm_espn_id(player.get("id")))
-        if not player_id or player.get("defaultPositionId") not in espn_live._FANTASY_POS_MAP:
+        if (
+            not player_id
+            or _POS_MAP.get(player.get("defaultPositionId")) not in POSITION_TARGET_MAP
+        ):
             continue
         for split in player.get("stats") or []:
             week = split.get("scoringPeriodId")

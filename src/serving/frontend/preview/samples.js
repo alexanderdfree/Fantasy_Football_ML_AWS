@@ -170,7 +170,7 @@
         let body = reports[pathname];
         if (pathname === "/api/metrics") body = modelMetrics(past[searchParams.get("scoring") || "ppr"]);
         if (pathname === "/api/season_accuracy") body = seasonTracker(searchParams.get("scoring") || "ppr");
-        if (pathname === "/api/timeline") body = timeline(searchParams.get("group"), searchParams.get("metric") || "rmse");
+        if (pathname === "/api/timeline") body = timeline(searchParams.get("group"), searchParams.get("metric") || "mae");
         if (pathname.startsWith("/api/player/")) {
             const rows = past[searchParams.get("scoring") || "ppr"];
             const weekly = rows.filter((row) => row.player_id === pathname.split("/").pop());

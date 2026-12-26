@@ -822,6 +822,15 @@ def _search_runner(pos, base_cfg, origin):
     return run
 
 
+def _require_eager_early_stopping(stacked_n: int) -> None:
+    """Eager studies share an early-stopping policy. Stacks key their epoch budget separately."""
+    fixed = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()
+    if stacked_n < 2 and fixed.isdigit() and int(fixed) > 0:
+        raise ValueError(
+            "Unset the test-only FF_NN_FIXED_EPOCHS override before tuning an eager NN study"
+        )
+
+
 def _make_objective(
     pos: str,
     base_cfg: dict,
@@ -838,6 +847,7 @@ def _make_objective(
     the mean across members at each epoch under a fixed epoch budget. Keep the
     two regimes in separate studies, with the same validation and pruning rules.
     """
+    _require_eager_early_stopping(stacked_n)
     if stacked_n >= 2:
         [(_, train, val)], base_cfg = search_protocol.search_folds(pos, base_cfg, origin, count=1)
     else:
@@ -881,15 +891,18 @@ def _make_objective(
                 history = result.get("attn_history") or {}
                 selection = history.get("checkpoint_selection")
                 if selection is not None:
-                    # Fixed-epoch runs retain the last checkpoint, which can
-                    # have a higher validation RMSE than an earlier epoch.
-                    score = selection.get("score")
                     if (
                         selection.get("metric") != OBJECTIVE_METRIC
-                        or score is None
-                        or not math.isfinite(score)
+                        or selection.get("scoring_format", "ppr") != "ppr"
+                        or selection.get("fixed_epochs")
+                        or "score" not in selection
                     ):
                         raise RuntimeError(f"{pos}: invalid {OBJECTIVE_METRIC} checkpoint score")
+                    # A divergent trial has no valid retained score. Prune only
+                    # this trial, including under thread and MPS optimization.
+                    score = selection["score"]
+                    if score is None or not math.isfinite(score):
+                        raise optuna.TrialPruned(f"{pos}: no finite checkpoint RMSE")
                     return float(score)
                 if not captured:
                     captured.extend(history.get("val_fantasy_rmse_ppr") or [])
@@ -897,7 +910,10 @@ def _make_objective(
             raise RuntimeError(
                 f"{pos}: no validation RMSE trajectory captured for trial {trial.number}"
             )
-        return float(min(captured))
+        finite = [score for score in captured if score is not None and math.isfinite(score)]
+        if not finite:
+            raise optuna.TrialPruned(f"{pos}: no finite validation RMSE")
+        return float(min(finite))
 
     return objective
 
@@ -1179,6 +1195,7 @@ def _mps_worker_entry(
     origin: int = search_protocol.DEFAULT_ORIGIN,
 ) -> None:
     os.environ.update(env_overrides)
+    _require_eager_early_stopping(stacked_n)
     os.environ[_CORE_POOL_POS_ENV] = f"{pos}-tune-{worker_idx}"
     for key in (
         "OMP_NUM_THREADS",
@@ -1566,6 +1583,12 @@ def main(argv=None):
                 flush=True,
             )
             stacked_n = 0
+    if not args.print_best:
+        # Validate after K/DST fallback, before data, SQLite or S3 study access.
+        try:
+            _require_eager_early_stopping(stacked_n)
+        except ValueError as exc:
+            parser.error(str(exc))
     if stacked_n and not args.print_best:
         from src.tuning.ab_ensemble_seeds import apply_ensemble_env
 

@@ -37,7 +37,7 @@ from src.features.engineer import (
     get_attn_static_columns,
 )
 from src.shared import feature_cache, shared_prepared
-from src.shared.aggregate_targets import infer_position, predictions_to_fantasy_points
+from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.backtest import run_weekly_simulation
 from src.shared.comparison_scoring import comparison_model_totals, scoring_components
 from src.shared.comparison_truth import ACTUAL_BASIS, ACTUAL_METADATA, SOURCE_AVAILABLE
@@ -68,7 +68,7 @@ from src.shared.neural_net import (
     build_multihead_net_with_nested_history,
     load_warm_start_state,
 )
-from src.shared.position_config import DEFAULT_SELECTION_METRIC
+from src.shared.position_config import selection_metric_for
 from src.shared.training import MultiHeadTrainer, MultiTargetLoss, make_dataloaders
 from src.shared.utils import (
     cuda_enabled,
@@ -362,7 +362,7 @@ def _run_nn_training(
         epoch_callback=cfg.get("epoch_callback") if attention else None,
         # Nested kick attention remains eager even on graph-capable hosts.
         allow_cuda_graph=attention != "nested",
-        selection_metric=cfg.get("nn_selection_metric", DEFAULT_SELECTION_METRIC),
+        selection_metric=selection_metric_for("nn", targets, cfg.get("nn_selection_metric")),
         use_amp=cfg.get("nn_use_amp", False),
         **({"refit": True} if budget is not None else {}),
     )
@@ -442,9 +442,7 @@ def _tune_ridge_alphas_cv(
         else _build_expanding_cv_folds(split_values, n_cv_folds)
     )
     cfg = {"targets": targets, **(cfg or {})}
-    metric = cfg.get("ridge_selection_metric")
-    if metric is None and infer_position(cfg["targets"]) is not None:
-        metric = DEFAULT_SELECTION_METRIC
+    metric = selection_metric_for("ridge", cfg["targets"], cfg.get("ridge_selection_metric"))
     if metric == "fantasy_rmse_ppr":
         from src.shared.model_selection import tune_ridge_ppr
 
@@ -460,7 +458,7 @@ def _tune_ridge_alphas_cv(
             n_jobs=n_jobs,
             selection_info=selection_info,
         )
-    if metric not in (None, "raw_mae"):
+    if metric not in ("raw_rmse", "raw_mae"):
         raise ValueError("Unknown Ridge selection metric")
     if fold_source is None:
         folds = [
@@ -933,7 +931,7 @@ def _build_lgbm(targets, cfg, seed, n_jobs):
         min_child_samples=cfg.get("lgbm_min_child_samples", 20),
         min_split_gain=cfg.get("lgbm_min_split_gain", 0.0),
         objective=cfg.get("lgbm_objective", "huber"),
-        selection_metric=cfg.get("lgbm_selection_metric", DEFAULT_SELECTION_METRIC),
+        selection_metric=selection_metric_for("lgbm", targets, cfg.get("lgbm_selection_metric")),
         seed=seed,
         n_jobs=n_jobs,
         # Carry the per-head clamp set so the saved model persists it (predict()

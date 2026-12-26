@@ -44,6 +44,32 @@ DEFAULT_OPP_ATTN_MAX_SEQ_LEN: int = 17
 # remain raw NFL stats for every model family.
 DEFAULT_SELECTION_METRIC = "fantasy_rmse_ppr"
 
+
+def selection_metric_for(family: str, targets, requested: str | None, *, position=None) -> str:
+    """Resolve implicit selectors after target overrides, preserving explicit choices."""
+    from src.shared.aggregate_targets import (
+        DST_TARGETS,
+        K_TARGETS,
+        POSITION_TARGET_MAP,
+        infer_position,
+    )
+
+    if position is None:
+        complete = infer_position(targets) is not None
+    else:
+        # WR and TE share a formula. A reduced RB recipe can also contain
+        # exactly those four receiving heads without being a complete RB.
+        expected = {"K": K_TARGETS, "DST": DST_TARGETS, **POSITION_TARGET_MAP}[position]
+        complete = set(targets) == set(expected)
+    if requested == DEFAULT_SELECTION_METRIC and not complete:
+        raise ValueError(f"{family}_selection_metric requires a complete position target set")
+    if requested is not None:
+        return requested
+    if complete:
+        return DEFAULT_SELECTION_METRIC
+    return {"ridge": "raw_rmse", "nn": "weighted_rmse", "lgbm": "per_target"}[family]
+
+
 # Default INCLUDE_FEATURES category whitelist for the attention NN's static
 # branch on QB / RB / WR / TE. Rolling / ewma / trend / share / specific
 # categories are intentionally excluded — the attention branch learns its own
@@ -129,7 +155,7 @@ class PositionConfig:
     ridge_cv_folds: int | None = None
     ridge_refine_points: int | None = None
     # Joint out-of-fold PPR RMSE. Use ``raw_mae`` for independent legacy CV.
-    ridge_selection_metric: str = DEFAULT_SELECTION_METRIC
+    ridge_selection_metric: str | None = None
     cv_split_column: str | None = None
 
     # === Neural Net (core architecture) ===
@@ -144,7 +170,7 @@ class PositionConfig:
     nn_patience: int = 30
     # Early stopping and checkpoint selection use validation PPR RMSE.
     # ``weighted_mae`` and ``weighted_rmse`` use loss-weighted raw-stat errors.
-    nn_selection_metric: str = DEFAULT_SELECTION_METRIC
+    nn_selection_metric: str | None = None
     nn_head_hidden_overrides: dict[str, int] = field(default_factory=dict)
     # Replace StandardScaler's fitted stats for the bounded ordinal
     # injury-report flags (game_status / practice_status) so their semantic
@@ -265,7 +291,7 @@ class PositionConfig:
     lgbm_objective: str = "huber"
     # Pick tree prefixes jointly on validation PPR RMSE. Use ``per_target``
     # for legacy per-head early stopping on each raw-stat objective.
-    lgbm_selection_metric: str = DEFAULT_SELECTION_METRIC
+    lgbm_selection_metric: str | None = None
 
     # === TabPFN (pretrained tabular transformer; 5th model variant) ===
     # Off by default — only positions that opt in run it (and the env must have

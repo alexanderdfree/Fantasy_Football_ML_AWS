@@ -106,6 +106,11 @@ predictions and labels with Full PPR rules on validation rows only.
 | `nn_selection_metric` | Early stopping and checkpoint selection for both NNs | `weighted_mae` |
 | `lgbm_selection_metric` | Joint choice of tree counts across heads | `per_target` |
 
+Resolve defaults after applying target overrides. Reduced raw-stat recipes
+use per-head RMSE for Ridge and LightGBM, and weighted raw RMSE for neural
+checkpoints. Explicit PPR selection requires a complete target set for the
+requested position. Reject nonfinite raw heads before scoring D/ST tiers.
+
 The [NN](../src/tuning/tune_nn.py) and [LightGBM](../src/tuning/tune_lgbm.py)
 tuners also use PPR RMSE. The NN plateau scheduler still follows validation
 loss. Recheck both RMSE and MAE on matched seeds and protected cohorts

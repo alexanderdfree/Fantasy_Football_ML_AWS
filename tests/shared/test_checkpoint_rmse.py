@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 
+from src.dst.config import POSITION_CONFIG as DST_CONFIG
 from src.rb.config import POSITION_CONFIG as RB_CONFIG
 from src.shared.training import MultiHeadTrainer, MultiTargetLoss, _GPUResidentBatcher
 
@@ -140,6 +141,42 @@ def test_invalid_validation_never_saves_a_checkpoint(empty_val):
     assert not np.isfinite(history["val_rmse_weighted"][0])
     assert trainer.best_model_state is None
     assert trainer.best_val_metric == float("inf")
+
+
+@pytest.mark.parametrize("head", ["points_allowed", "yards_allowed"])
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
+def test_invalid_dst_head_cannot_win_checkpoint_selection(head, invalid, monkeypatch):
+    monkeypatch.delenv("FF_NN_FIXED_EPOCHS", raising=False)
+    predictions = {t: [[0.0] * 3 for _ in range(3)] for t in DST_CONFIG.targets}
+    # Even the worst digitized tier would beat the finite first epoch.
+    # The invalid value appears only in the validation loader's ragged tail.
+    predictions["def_sacks"][0] = [20.0] * 3
+    predictions[head][1][-1] = invalid
+    reports = []
+    trainer, history = run_trajectory(
+        predictions, patience=1, epoch_callback=lambda epoch, score: reports.append(score)
+    )
+    assert reports == [20.0, np.inf]
+    assert trainer.model.epoch.item() == 0
+    selected = history["checkpoint_selection"]
+    assert selected["epoch"] == 1
+    assert selected["score"] == 20.0
+    assert selected["validation_curve"] == [20.0, None]
+    for fmt in ("ppr", "half_ppr", "standard"):
+        for metric in ("rmse", "mae"):
+            assert history[f"val_fantasy_{metric}_{fmt}"] == [20.0, np.inf]
+
+
+def test_invalid_dst_head_without_a_finite_epoch_has_no_checkpoint():
+    predictions = {t: [[0.0] * 3] for t in DST_CONFIG.targets}
+    predictions["points_allowed"][0][0] = np.nan
+    trainer, history = run_trajectory(predictions)
+    assert trainer.best_model_state is None
+    selected = history["checkpoint_selection"]
+    assert selected["epoch"] is None
+    assert selected["score"] is None
+    assert selected["validation_metrics"] == {}
+    assert selected["validation_curve"] == [None]
 
 
 def test_perfect_validation_has_zero_rmse():

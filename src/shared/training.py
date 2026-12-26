@@ -1495,23 +1495,33 @@ class MultiHeadTrainer:
             # the early-stop reset and the best-checkpoint save.
             val_preds = {}
             val_targets = {}
+            valid_heads = n_val_samples > 0
             for k in self.target_names:
                 if n_val_samples > 0:
                     y_pred_all = torch.cat(all_preds[k]).cpu().numpy()
                     y_true_all = torch.cat(all_targets[k]).cpu().numpy()
-                    y_true_all, y_pred_all = metric_arrays(y_true_all, y_pred_all)
-                    val_preds[k] = y_pred_all
-                    val_targets[k] = y_true_all
-                    errors = y_pred_all - y_true_all
-                    history[f"val_mae_{k}"].append(np.mean(np.abs(errors)))
-                    # Pool every validation row before taking the root; averaging
-                    # batch RMSEs would overweight a short final batch.
-                    history[f"val_rmse_{k}"].append(np.sqrt(np.mean(np.square(errors))))
-                else:
+                # D/ST tier conversion can map NaN and infinity to finite bonuses.
+                # Reject the entire epoch before scoring any fantasy format.
+                if not n_val_samples or not (
+                    np.isfinite(y_pred_all).all() and np.isfinite(y_true_all).all()
+                ):
+                    valid_heads = False
                     history[f"val_mae_{k}"].append(float("inf"))
                     history[f"val_rmse_{k}"].append(float("inf"))
+                    continue
+                y_true_all, y_pred_all = metric_arrays(y_true_all, y_pred_all)
+                val_preds[k] = y_pred_all
+                val_targets[k] = y_true_all
+                errors = y_pred_all - y_true_all
+                history[f"val_mae_{k}"].append(np.mean(np.abs(errors)))
+                # Pool every validation row before taking the root; averaging
+                # batch RMSEs would overweight a short final batch.
+                history[f"val_rmse_{k}"].append(np.sqrt(np.mean(np.square(errors))))
 
             for metric in ("rmse", "mae"):
+                if not valid_heads:
+                    history[f"val_{metric}_weighted"].append(float("inf"))
+                    continue
                 weighted = (
                     sum(
                         loss_weights.get(t, 1.0) * history[f"val_{metric}_{t}"][-1]
@@ -1522,7 +1532,7 @@ class MultiHeadTrainer:
                 history[f"val_{metric}_weighted"].append(float(weighted))
             if self.selection_position is not None:
                 for fmt in ("ppr", "half_ppr", "standard"):
-                    if n_val_samples > 0:
+                    if valid_heads:
                         pred_points = predictions_to_fantasy_points(
                             self.selection_position, val_preds, fmt
                         )

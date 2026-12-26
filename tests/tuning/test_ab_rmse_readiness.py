@@ -3,6 +3,7 @@
 import copy
 import json
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import numpy as np
 import pandas as pd
@@ -37,6 +38,75 @@ def test_rejects_modes_that_bypass_checkpoint_selection(monkeypatch, key, value)
     monkeypatch.setenv(key, value)
     with pytest.raises(ValueError):
         spec.baseline({})
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("FF_FORCE_DROPOUT_ZERO", "1"),
+        ("FF_FORCE_DROPOUT_ZERO", " Yes "),
+        ("FF_NN_NORM", "layer"),
+        ("FF_NN_NORM", " LN "),
+        ("FF_NN_NORM", "LayerNorm"),
+    ],
+)
+def test_production_readiness_rejects_model_overrides(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    for variant in spec.VARIANTS:
+        with pytest.raises(ValueError, match=key):
+            variant.cfg_mutator(dict(spec.EXPECTED))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "position,names",
+    [
+        ("QB", ["static", "games", "game_mask"]),
+        ("DST", ["static", "games", "game_mask", "opponent", "opponent_mask"]),
+        ("K", ["static", "kicks", "outer_mask", "inner_mask", "games"]),
+    ],
+)
+def test_observe_all_attention_inputs_without_fitting(monkeypatch, device, position, names):
+    from src.shared import pipeline
+    from src.shared.neural_net import MultiHeadNetWithHistory, MultiHeadNetWithNestedHistory
+
+    cls = MultiHeadNetWithNestedHistory if position == "K" else MultiHeadNetWithHistory
+    predictor = create_autospec(cls.predict_numpy)
+    loaders = create_autospec(pipeline.make_dataloaders)
+    monkeypatch.setattr(cls, "predict_numpy", predictor)
+    monkeypatch.setattr(pipeline, "make_dataloaders", loaders)
+    monkeypatch.setattr(spec, "_ATTENTION_INPUTS", {})
+    config = get_config(position)
+    arrays = {
+        split: tuple(
+            np.array([False, True]) if "mask" in name else np.array([i, j], dtype=np.float32)
+            for j, name in enumerate(names)
+        )
+        for i, split in enumerate(("train", "val", "test"))
+    }
+
+    def capture():
+        spec._validate(config)
+        with spec._observe_capture():
+            pipeline.make_dataloaders(arrays["train"], {}, arrays["val"], {}, device=device)
+            test = arrays["test"]
+            offset = 4 if position == "K" else 3
+            cls.predict_numpy(None, *test[:offset], device, *test[offset:])
+        assert pipeline.make_dataloaders is loaders and cls.predict_numpy is predictor
+        return spec._attention_hashes(config)
+
+    hashes = capture()
+    assert hashes == {
+        split: dict(zip(names, map(spec._array_hash, values), strict=True))
+        for split, values in arrays.items()
+    }
+    for split, values in arrays.items():
+        for name, array in zip(names, values, strict=True):
+            array[0] = not array[0]
+            assert capture()[split][name] != hashes[split][name]
+    spec._ATTENTION_INPUTS["test"].pop()
+    with pytest.raises(ValueError, match="Incomplete attention inputs"):
+        spec._attention_hashes(config)
 
 
 def test_cli_always_uses_fresh_unstacked_cells(monkeypatch, tmp_path):
@@ -213,6 +283,11 @@ def test_paired_readiness_writes_current_shape_without_opening_confirmation(tmp_
     (data / "splits" / "train.parquet").write_bytes(b"development")
     out = tmp_path / "evidence"
     monkeypatch.setenv("FF_RMSE_READINESS_OUTPUT", str(out))
+    monkeypatch.setattr(spec, "_ATTENTION_INPUTS", {})
+    for split in ("train", "val", "test"):
+        spec._record_inputs(
+            split, (np.ones((2, 1)), np.ones((2, 1, 1)), np.ones((2, 1), dtype=bool))
+        )
     monkeypatch.setattr(
         spec,
         "_CAPTURE_EVENTS",
@@ -241,7 +316,13 @@ def test_paired_readiness_writes_current_shape_without_opening_confirmation(tmp_
     report = json.loads((out / "summary.json").read_text())["positions"]["RB"]
     assert report["production_minus_legacy"]["all/NN/rmse"] == {"mean": 0, "std": None}
     assert report["coverage"]["42"]["weekly_reference_top24"]["status"] == "unavailable"
-    for key in ("truth_sha256", "prepared_inputs_sha256", "seed", "capture"):
+    for key in (
+        "truth_sha256",
+        "prepared_inputs_sha256",
+        "attention_inputs_sha256",
+        "seed",
+        "capture",
+    ):
         with pytest.raises(ValueError, match="Unmatched"):
             spec._compare(manifests[0], {**manifests[1], key: "drift"})
     manifests[1]["evaluation_record"]["cohorts"]["elite_top24"]["cohort_hash"] = "changed"

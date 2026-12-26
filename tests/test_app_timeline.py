@@ -98,7 +98,7 @@ def evaluate(monkeypatch, data, scoring="ppr", group="offense", season=None):
 
 class TestTimelineEndpoint:
     def test_payload_shape(self, client_with_data):
-        data = client_with_data.get("/api/timeline").get_json()
+        data = client_with_data.get("/api/timeline?metric=rmse").get_json()
         assert data["edge_basis"] == "common_rows_per_model"
         assert data["actual_basis"] == ACTUAL_BASIS
         assert data["schema_version"] == 2
@@ -154,8 +154,19 @@ class TestTimelineEndpoint:
         assert payload["sources"] == [*_MODELS, "espn"]
         assert payload["summary"]["mae"]["ridge"] == 1
 
-    @pytest.mark.parametrize("query", ["", "?metric=rmse", "?metric=mae"])
-    def test_metric_controls_edges_counts_and_intervals(self, client_with_data, monkeypatch, query):
+    @pytest.mark.parametrize(
+        "query,metric",
+        [
+            ("", "mae"),
+            # Previous dashboards never sent a metric and hard-coded MAE labels.
+            ("?scoring=ppr&group=offense&season=2025", "mae"),
+            ("?metric=rmse", "rmse"),
+            ("?metric=mae", "mae"),
+        ],
+    )
+    def test_metric_controls_edges_counts_and_intervals(
+        self, client_with_data, monkeypatch, query, metric
+    ):
         # Every player and every week has errors [0, 0, 9] in some order. The
         # best expert misses by 4, so MAE and RMSE favor opposite directions.
         data = records(weeks=(1, 2, 3))
@@ -164,7 +175,7 @@ class TestTimelineEndpoint:
         data[comparison_column("espn")] = 20.0
         monkeypatch.setattr(timeline.core, "_get_data", lambda _scoring: (data, {}))
         payload = client_with_data.get(f"/api/timeline{query}").get_json()
-        metric = "mae" if query == "?metric=mae" else "rmse"
+        assert payload["schema_version"] == 2
         assert payload["metric"] == metric
         assert payload["edge_uncertainty"]["metrics"] == [metric]
         report = payload["summary"]["models"]["ridge"]

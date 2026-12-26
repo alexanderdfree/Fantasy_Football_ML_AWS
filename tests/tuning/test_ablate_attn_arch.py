@@ -278,6 +278,31 @@ def test_print_summary_errors_are_skipped(capsys):
     assert ok is True
 
 
+def test_per_target_deltas_pair_successful_seeds_for_each_metric(capsys):
+    baseline = _make_result("baseline", 42, 4.5, 4.0, 4.72, {"rushing_yards": 8.0})
+    variant = _make_result("alibi", 42, 4.5, 4.0, 4.72, {"rushing_yards": 9.0})
+    baseline.metrics["attn_targets_rmse"] = {"rushing_yards": 10.0, "rushing_tds": 1.2}
+    variant.metrics["attn_targets_rmse"] = {"rushing_yards": 11.0, "rushing_tds": None}
+    second = _make_result("baseline", 43, 4.5, 4.0, 4.72, {"rushing_yards": 12.0})
+    partial = _make_result("alibi", 43, 4.5, 4.0, 4.72, {"rushing_yards": 7.0})
+    second.metrics["attn_targets_rmse"] = {"rushing_yards": 20.0}
+    partial.metrics["attn_targets_rmse"] = {"rushing_tds": 1.3, "rushing_yards": float("nan")}
+    results = [
+        baseline,
+        variant,
+        second,
+        partial,
+        _make_result("baseline", 44, 4.5, 4.0, 4.72, {"rushing_yards": 22.0}),
+        AblationResult("RB", 44, "alibi", {}, {}, {}, error="failed"),
+    ]
+    aaa.print_summary(results, ["rushing_yards", "rushing_tds"], ["baseline", "alibi"])
+    output = capsys.readouterr().out
+    rmse, mae = output.split("Per-target attention-NN MAE")
+    assert "rushing_yards=+1.0000" in rmse  # Only seed 42 has both RMSE values.
+    assert "rushing_yards=-2.0000" in mae  # Seeds 42 and 43 have both MAE values.
+    assert "rushing_tds=" not in output  # No shared seed.
+
+
 def test_print_summary_shows_rmse_row(capsys):
     """The RMSE headline row appears when results carry ``attn_fp_rmse`` — a flag
     can be MAE-flat but RMSE-better (the condq case), which only RMSE surfaces."""

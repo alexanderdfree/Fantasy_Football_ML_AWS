@@ -9,12 +9,14 @@ The CLI defaults to 36 fresh, unstacked cells. For a one-cell smoke run pass
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import statistics
 import sys
 import tempfile
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 import numpy as np
@@ -61,16 +63,83 @@ REQUIRED_COHORTS = (
     "weekly_actual_top24",
 )
 _CAPTURE_EVENTS = []
+_ATTENTION_INPUTS = {}
+
+
+def _array_hash(value):
+    array = np.ascontiguousarray(value)
+    digest = hashlib.sha256(str((array.shape, str(array.dtype))).encode())
+    digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
+
+
+def _record_inputs(split, arrays):
+    if split in _ATTENTION_INPUTS:
+        raise ValueError(f"Duplicate attention inputs for {split}")
+    _ATTENTION_INPUTS[split] = [_array_hash(array) for array in arrays]
+
+
+def _attention_hashes(recipe):
+    # The loader and predict_numpy use the same positional array order.
+    if recipe.get("attn_history_structure") == "nested":
+        names = ["static", "kicks", "outer_mask", "inner_mask"]
+        if recipe.get("attn_history_stats"):
+            names.append("games")
+    else:
+        names = ["static", "games", "game_mask"]
+        if recipe.get("opp_attn_history_stats"):
+            names.extend(("opponent", "opponent_mask"))
+    result = {}
+    for split in ("train", "val", "test"):
+        values = _ATTENTION_INPUTS.get(split, [])
+        if len(values) != len(names):
+            raise ValueError(f"Incomplete attention inputs for {split}: expected {names}")
+        result[split] = dict(zip(names, values, strict=True))
+    return result
 
 
 @contextmanager
 def _observe_capture():
-    """Observe the two training calls without changing either numerical path."""
-    from src.shared.neural_net import MultiHeadNet
+    """Observe graph capture and the exact input arrays before CPU/CUDA transfer."""
+    from src.shared import pipeline
+    from src.shared.neural_net import (
+        MultiHeadNet,
+        MultiHeadNetWithHistory,
+        MultiHeadNetWithNestedHistory,
+    )
     from src.shared.training import MultiHeadTrainer
     from src.shared.utils import cuda_graph_full_enabled
 
     original = MultiHeadTrainer._maybe_graph_full_step
+    loaders = pipeline.make_dataloaders
+    predictors = {
+        cls: cls.predict_numpy for cls in (MultiHeadNetWithHistory, MultiHeadNetWithNestedHistory)
+    }
+
+    @wraps(loaders)
+    def observe_loaders(X_train, y_train_dict, X_val, y_val_dict, *args, **kwargs):
+        # The dense NN receives one matrix. Attention receives an ordered tuple.
+        if isinstance(X_train, tuple):
+            _record_inputs("train", X_train)
+            _record_inputs("val", X_val)
+        return loaders(X_train, y_train_dict, X_val, y_val_dict, *args, **kwargs)
+
+    def observe_predict(predict):
+        @wraps(predict)
+        def wrapped(*args, **kwargs):
+            # Flat and nested heads place device before their optional inputs.
+            bound = inspect.signature(predict).bind(*args, **kwargs)
+            _record_inputs(
+                "test",
+                [
+                    v
+                    for k, v in bound.arguments.items()
+                    if k not in {"self", "device"} and v is not None
+                ],
+            )
+            return predict(*args, **kwargs)
+
+        return wrapped
 
     def observed(trainer, loader):
         engaged = original(trainer, loader)
@@ -89,14 +158,25 @@ def _observe_capture():
 
     MultiHeadTrainer._maybe_graph_full_step = observed
     try:
+        pipeline.make_dataloaders = observe_loaders
+        for cls, predict in predictors.items():
+            cls.predict_numpy = observe_predict(predict)
         yield
     finally:
         MultiHeadTrainer._maybe_graph_full_step = original
+        pipeline.make_dataloaders = loaders
+        for cls, predict in predictors.items():
+            cls.predict_numpy = predict
 
 
 def _validate(config):
     _CAPTURE_EVENTS.clear()
-    if os.environ.get("FF_AB_STACKED", "").lower() in {"1", "true", "yes", "on"}:
+    _ATTENTION_INPUTS.clear()
+    if os.environ.get("FF_FORCE_DROPOUT_ZERO", "").strip().lower() in {"1", "true", "yes", "on"}:
+        raise ValueError("FF_FORCE_DROPOUT_ZERO changes production dropout")
+    if os.environ.get("FF_NN_NORM", "").strip().lower() in {"layer", "ln", "layernorm"}:
+        raise ValueError("FF_NN_NORM changes production normalization")
+    if os.environ.get("FF_AB_STACKED", "").strip().lower() in {"1", "true", "yes", "on"}:
         raise ValueError("RMSE evidence requires nonstacked production fits")
     if int(os.environ.get("FF_NN_FIXED_EPOCHS", "0") or "0") > 0 or config.get("epoch_callback"):
         raise ValueError(
@@ -134,13 +214,9 @@ def _prepared_hashes(prepared):
         payload = pd.util.hash_pandas_object(frame, index=True).to_numpy().tobytes()
         schema = repr([(str(c), str(t)) for c, t in zip(frame.columns, frame.dtypes, strict=True)])
         hashes[f"{split}_frame"] = _sha256(schema.encode() + payload)
-        x = np.ascontiguousarray(getattr(prepared, f"X_{split}"))
-        hashes[f"X_{split}"] = _sha256(str((x.shape, str(x.dtype))).encode() + x.tobytes())
+        hashes[f"X_{split}"] = _array_hash(getattr(prepared, f"X_{split}"))
         for target, values in (getattr(prepared, f"y_{split}") or {}).items():
-            y = np.ascontiguousarray(values)
-            hashes[f"y_{split}/{target}"] = _sha256(
-                str((y.shape, str(y.dtype))).encode() + y.tobytes()
-            )
+            hashes[f"y_{split}/{target}"] = _array_hash(values)
     return hashes
 
 
@@ -395,6 +471,7 @@ def metric_fn(result, position):
         "data_release": os.environ.get("FF_DATA_RELEASE"),
         "prepared_data_id": result.prepared.data_id,
         "prepared_inputs_sha256": _prepared_hashes(result.prepared),
+        "attention_inputs_sha256": _attention_hashes(recipe),
         "feature_columns": result.prepared.feature_columns,
         "input_sha256": {
             "development": file_digest(context.splits_dir / "train.parquet"),
@@ -431,6 +508,7 @@ def _compare(base, current):
         "input_sha256",
         "feature_columns",
         "prepared_inputs_sha256",
+        "attention_inputs_sha256",
         "truth_sha256",
         "capture",
     ):

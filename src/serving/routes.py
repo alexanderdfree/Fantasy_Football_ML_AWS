@@ -392,7 +392,9 @@ def api_season_accuracy():
 def api_timeline():
     """Matched weekly per-model records plus the committed release changelog."""
     scoring = _scoring()
-    metric = request.args.get("metric", timeline.DEFAULT_METRIC)
+    # Older schema-v2 dashboards omit metric and label edges, intervals and
+    # week counts as MAE. The current dashboard explicitly requests RMSE.
+    metric = request.args.get("metric", "mae")
     if metric not in timeline.METRICS:
         return jsonify({"error": f"Invalid metric: {metric}"}), 400
     group = request.args.get("group", "offense")

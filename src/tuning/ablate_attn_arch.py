@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import copy
+import math
 import statistics
 from typing import Any
 
@@ -138,14 +139,18 @@ def _vals(by: dict, variant: str, seeds: list[int], key: str) -> list[float]:
 def _paired_deltas(by: dict, variant: str, seeds: list[int], key: str) -> list[float]:
     """Per-seed (variant - baseline) for seeds where both ran — a paired delta
     (same seed, same data) has far less variance than comparing the two means."""
-    return [
-        by[(variant, s)][key] - by[(BASELINE, s)][key]
-        for s in seeds
-        if (variant, s) in by
-        and (BASELINE, s) in by
-        and key in by[(variant, s)]
-        and key in by[(BASELINE, s)]
-    ]
+    deltas = []
+    for seed in seeds:
+        before = by.get((BASELINE, seed), {}).get(key)
+        after = by.get((variant, seed), {}).get(key)
+        if (
+            before is not None
+            and after is not None
+            and math.isfinite(before)
+            and math.isfinite(after)
+        ):
+            deltas.append(after - before)
+    return deltas
 
 
 def print_summary(
@@ -196,22 +201,14 @@ def print_summary(
     for metric, target_key in (("RMSE", "attn_targets_rmse"), ("MAE", "attn_targets")):
         if not flags or not any(target_key in metrics for metrics in by.values()):
             continue
-        print(f"\nPer-target attention-NN {metric} Δ vs baseline (mean across seeds; - = better):")
+        by_target = {run: row.get(target_key) or {} for run, row in by.items()}
+        print(f"\nPer-target attention-NN {metric} Δ vs baseline (paired seed mean, - = better):")
         for v in flags:
             parts = []
             for t in targets:
-                vv = [
-                    by[(v, s)][target_key][t]
-                    for s in seeds
-                    if (v, s) in by and t in by[(v, s)].get(target_key, {})
-                ]
-                bb = [
-                    by[(BASELINE, s)][target_key][t]
-                    for s in seeds
-                    if (BASELINE, s) in by and t in by[(BASELINE, s)].get(target_key, {})
-                ]
-                if vv and bb:
-                    parts.append(f"{t}={statistics.mean(vv) - statistics.mean(bb):+.4f}")
+                deltas = _paired_deltas(by_target, v, seeds, t)
+                if deltas:
+                    parts.append(f"{t}={statistics.mean(deltas):+.4f}")
             if parts:
                 print(f"  {v:<12} " + "  ".join(parts))
 

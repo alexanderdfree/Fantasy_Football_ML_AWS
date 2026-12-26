@@ -15,6 +15,11 @@ def selection_position(targets):
 
 
 def ppr_rmse(position, truth, predictions):
+    # A D/ST tier lookup can turn a non-finite raw value into a finite bonus.
+    # Check both sides before scoring Ridge candidates or LightGBM prefixes.
+    for name, values in predictions.items():
+        if not np.isfinite(values).all() or not np.isfinite(truth[name]).all():
+            raise ValueError(f"Non-finite PPR validation head: {name}")
     actual = predictions_to_fantasy_points(position, truth, "ppr")
     predicted = predictions_to_fantasy_points(position, predictions, "ppr")
     score = float(np.sqrt(np.mean(np.square(predicted - actual))))

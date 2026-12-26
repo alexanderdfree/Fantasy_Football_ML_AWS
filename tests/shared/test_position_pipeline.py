@@ -91,6 +91,9 @@ def test_minimal_recipe_and_optional_attention_scheduler():
     )
     defaults = build_pipeline_config("QB", pc)
     assert defaults.keys() >= REQUIRED_PIPELINE_CFG_KEYS
+    assert defaults["ridge_selection_metric"] == "raw_rmse"
+    assert defaults["nn_selection_metric"] == "weighted_rmse"
+    assert defaults["lgbm_selection_metric"] == "per_target"
     options = {
         "attn_scheduler_type": "onecycle",
         "attn_cosine_t0": 30,
@@ -101,3 +104,39 @@ def test_minimal_recipe_and_optional_attention_scheduler():
     assert defaults.keys().isdisjoint(options)
     configured = build_pipeline_config("QB", replace(pc, **options))
     assert {key: configured[key] for key in options} == options
+
+
+@pytest.mark.parametrize("position", ALL_POSITIONS)
+def test_reduced_targets_resolve_after_overrides_and_reject_explicit_ppr(position):
+    from src.shared.pipeline import _build_lgbm
+
+    pc = position_config(position)
+    targets = pc.targets[:1]
+    for reduced in (
+        build_pipeline_config(position, replace(pc, targets=targets)),
+        build_pipeline_config(position, pc, targets=targets),
+    ):
+        assert reduced["ridge_selection_metric"] == "raw_rmse"
+        assert reduced["nn_selection_metric"] == "weighted_rmse"
+        assert reduced["lgbm_selection_metric"] == "per_target"
+        model = _build_lgbm(targets, reduced, seed=42, n_jobs=1)
+        assert model.selection_metric == "per_target"
+        assert model._params["metric"] == "rmse"
+    for family in ("ridge", "nn", "lgbm"):
+        key = f"{family}_selection_metric"
+        with pytest.raises(PipelineConfigError, match=key):
+            build_pipeline_config(position, pc, targets=targets, **{key: "fantasy_rmse_ppr"})
+    assert (
+        build_pipeline_config(position, pc, targets=targets, ridge_selection_metric="raw_mae")[
+            "ridge_selection_metric"
+        ]
+        == "raw_mae"
+    )
+
+
+def test_rb_receiving_subset_is_not_a_complete_rb_even_though_it_matches_wr():
+    targets = position_config("WR").targets
+    reduced = build_pipeline_config("RB", position_config("RB"), targets=targets)
+    assert reduced["ridge_selection_metric"] == "raw_rmse"
+    assert reduced["nn_selection_metric"] == "weighted_rmse"
+    assert reduced["lgbm_selection_metric"] == "per_target"

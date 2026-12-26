@@ -45,8 +45,10 @@ for the backend and CUDA graph checks.
 
 **Validation objective.** [Training](0002-multi-target-decomposition-with-shared-nn-backbone.md)
 and tuning use Full PPR fantasy-point RMSE. Eager trials score the retained
-checkpoint, normally the epoch with the lowest validation RMSE. The test-only
-`FF_NN_FIXED_EPOCHS` override retains the last epoch. Stacked trials minimize
+checkpoint with the lowest validation RMSE. Eager studies reject the test-only
+`FF_NN_FIXED_EPOCHS` override before loading data or a study. An individual
+trial with no finite validation score is pruned. Inconsistent selection
+metadata remains an error. Stacked trials minimize
 the epoch mean of member RMSEs, each computed over all validation rows.
 Hyperband receives the validation score each epoch. LightGBM tuning averages
 RMSE across seeds and folds. Keep [search and final selection seasons](0001-temporal-split.md)
@@ -102,6 +104,9 @@ PR #272 added Batch fan-out, checkpointing and the workflow. Extending
 `run(config=...)` to K/DST completed full-scope support.
 
 ## Changelog
+
+- 2026-12-26 · Keep test-only fixed epochs out of persistent eager studies
+  and isolate divergent trials without discarding other results (#1695).
 
 - **2026-12-26** — Start separate full and history studies for the corrected
   reception expectation in RB, WR and TE (#1608). The selection objective

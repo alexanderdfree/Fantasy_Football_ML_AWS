@@ -10,7 +10,7 @@ from typing import Any
 from src.config import MIN_GAMES_PER_SEASON
 from src.shared.aggregate_targets import aggregate_fn_for
 from src.shared.position import Position
-from src.shared.position_config import PositionConfig
+from src.shared.position_config import PositionConfig, selection_metric_for
 
 # Required cfg keys that ``run_pipeline`` accesses unconditionally via
 # ``cfg["..."]`` — missing these crashes deep inside the pipeline.
@@ -229,5 +229,13 @@ def build_pipeline_config(
         }.get(pc.td_model_type, {})
 
     cfg.update(overrides)
+    # Resolve only after overrides so replacing the target list cannot
+    # silently force an incomplete raw-stat recipe through a PPR formula.
+    for family in ("ridge", "nn", "lgbm"):
+        key = f"{family}_selection_metric"
+        try:
+            cfg[key] = selection_metric_for(family, cfg["targets"], cfg[key], position=pos)
+        except ValueError as exc:
+            raise PipelineConfigError(str(exc)) from exc
     validate_pipeline_config(cfg, context=pos)
     return cfg

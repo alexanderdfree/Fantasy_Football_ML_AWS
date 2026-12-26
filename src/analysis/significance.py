@@ -532,6 +532,8 @@ def compact_significance(result: dict, *, metric: str = "rmse") -> dict | None:
         "metric": metric,
         "best_model": best,
     }
+    if "actual_basis" in result:
+        out.update(actual_basis=result["actual_basis"], n_rows=result["n_rows"])
     vs_ref = _gap(result["reference"])
     if vs_ref is not None:
         out["best_vs_reference"] = vs_ref
@@ -539,6 +541,64 @@ def compact_significance(result: dict, *, metric: str = "rmse") -> dict | None:
         vs_base = _gap(result["baselines"][0])
         if vs_base is not None:
             out["best_vs_baseline"] = vs_base
+    return out
+
+
+def bootstrap_pipeline_result(
+    position: str,
+    result,
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+    unit: str = "week",
+    reference: str = "Ridge",
+) -> dict | None:
+    """Bootstrap the same player-weeks and components as the pipeline backtest.
+
+    Archived full-fantasy totals alone cannot establish the baseline's scoring
+    basis or the pre-fill actual mask. Skip a comparison without that evidence.
+    """
+    from src.shared.comparison_scoring import ACTUAL_BASIS, scoring_components
+    from src.shared.comparison_truth import ACTUAL_BASIS as REPORT_BASIS
+    from src.shared.comparison_truth import ACTUAL_METADATA, SOURCE_AVAILABLE
+    from src.shared.evaluation_cohorts import regular_season_rows
+    from src.shared.pipeline import _reporting_scored
+
+    frame = result.get("test_df")
+    truth = "actual_projected_total"
+    if frame is None or truth not in frame:
+        return None
+    metadata = frame.attrs.get(ACTUAL_METADATA) or {}
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("basis") != REPORT_BASIS
+        or set(metadata.get("targets") or ()) != set(scoring_components(position))
+    ):
+        return None
+
+    # This drops missing pre-imputation actuals and rebuilds D/ST totals from
+    # raw heads without points allowed. pred_baseline already uses this basis.
+    scored = _reporting_scored(regular_season_rows(frame), position)
+    pred_columns = pred_columns_from_test_df(scored)
+    if reference not in pred_columns:
+        return None
+    values = scored[[truth, *pred_columns.values()]].to_numpy(dtype=float, na_value=np.nan)
+    paired = np.isfinite(values).all(axis=1)
+    if SOURCE_AVAILABLE in scored:
+        paired &= scored[SOURCE_AVAILABLE].eq(True).fillna(False).to_numpy(dtype=bool)
+    scored = scored.loc[paired]
+    if scored.empty:
+        return None
+    out = paired_bootstrap(
+        scored,
+        pred_columns,
+        true_col=truth,
+        reference=reference,
+        n_boot=n_boot,
+        seed=seed,
+        unit=unit,
+    )
+    out.update(position=position, actual_basis=ACTUAL_BASIS)
     return out
 
 
@@ -561,7 +621,7 @@ def run_for_position(
 
     seed_everything(seed)
     result = get_runner(position)(seed=seed)
-    if "test_df" not in result:
+    if result.get("test_df") is None:
         raise KeyError(
             f"{position} pipeline result has no 'test_df'; cannot bootstrap predictions."
         )
@@ -573,10 +633,11 @@ def run_for_position(
         if not non_base:
             raise ValueError(f"{position}: no non-baseline model predictions found.")
         reference = non_base[0]
-    out = paired_bootstrap(
-        test_df, pred_columns, reference=reference, n_boot=n_boot, seed=seed, unit=unit
+    out = bootstrap_pipeline_result(
+        position, result, reference=reference, n_boot=n_boot, seed=seed, unit=unit
     )
-    out["position"] = position
+    if out is None:
+        raise ValueError(f"{position}: no matched predictions with certified reporting actuals.")
     return out
 
 

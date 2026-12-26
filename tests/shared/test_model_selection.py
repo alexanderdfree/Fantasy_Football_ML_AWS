@@ -8,12 +8,39 @@ import pandas as pd
 import pytest
 
 from src.shared import model_selection as selection
-from src.shared.models import LightGBMMultiTarget, RidgeMultiTarget
+from src.shared.models import LightGBMMultiTarget, RidgeMultiTarget, clamp_nonnegative_prediction
 from src.shared.pipeline import _build_lgbm, _tune_ridge_alphas_cv
 from src.shared.registry import get_config
 from src.shared.run_pipeline_factory import build_tiny_config
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("head", ["points_allowed", "yards_allowed", "def_sacks"])
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("side", ["truth", "prediction"])
+def test_joint_selection_rejects_nonfinite_heads_before_aggregation(
+    monkeypatch, head, invalid, side
+):
+    targets = get_config("DST")["targets"]
+    truth = {t: np.zeros(2) for t in targets}
+    predictions = {t: np.zeros(2) for t in targets}
+    (truth if side == "truth" else predictions)[head][-1] = invalid
+    monkeypatch.setattr(
+        selection,
+        "predictions_to_fantasy_points",
+        lambda *args: pytest.fail("A non-finite raw head reached the scoring formula"),
+    )
+    with pytest.raises(ValueError, match=f"Non-finite PPR validation head: {head}"):
+        selection.ppr_rmse("DST", truth, predictions)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_prediction_clamp_preserves_invalid_values_for_selection(dtype):
+    raw = np.array([-np.inf, -2.5, 0.0, 3.25, np.inf, np.nan], dtype=dtype)
+    clamped = clamp_nonnegative_prediction(raw)
+    assert clamped.dtype == dtype
+    np.testing.assert_array_equal(clamped, [-np.inf, 0.0, 0.0, 3.25, np.inf, np.nan])
 
 
 @pytest.mark.parametrize("use_recipe", [True, False])

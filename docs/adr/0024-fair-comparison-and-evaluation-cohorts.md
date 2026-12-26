@@ -113,9 +113,12 @@ The selected season is explicit. Missing position-weeks remain unavailable entri
 when that week exists elsewhere in the season's cached slate.
 
 Every model retains its own weekly errors, edges and season record.
-[`/api/timeline`](../../src/serving/timeline.py) returns both errors and uses
-`metric=rmse` by default. Selecting `metric=mae` switches edges, week counts
-and intervals together. Edge equals the lowest expert error minus the model's
+The [dashboard](../../src/serving/frontend/src/views/Timeline.jsx) explicitly
+requests `/api/timeline?metric=rmse` by default. The [API](../../src/serving/routes.py)
+returns both errors and applies the requested metric to edges, week counts
+and intervals together. Requests with `metric=mae` or no `metric` use MAE
+so older dashboards that always label these records MAE remain accurate.
+Edge equals the lowest expert error minus the model's
 error on the common rows. Count a win only for a strictly positive unrounded
 edge. Exclude unevaluable weeks from the denominator. Compute season errors
 over all matched player-weeks, taking the square root after pooling squared

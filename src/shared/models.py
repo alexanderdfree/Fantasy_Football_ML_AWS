@@ -37,6 +37,11 @@ def _lgbm_n_jobs() -> int:
     return int(os.environ.get("LGBM_N_JOBS", "1"))
 
 
+def clamp_nonnegative_prediction(values):
+    """Clamp finite head values only, so selection can still reject negative infinity."""
+    return np.where(np.isfinite(values), np.maximum(values, 0), values)
+
+
 class RidgeModel:
     def __init__(self, alpha: float = 1.0, pca_n_components: int | None = None):
         self.scaler = StandardScaler()
@@ -510,7 +515,7 @@ class RidgeMultiTarget:
         for name, model in self._models.items():
             pred = model.predict(X)
             if name in self.non_negative_targets:
-                pred = np.maximum(pred, 0)
+                pred = clamp_nonnegative_prediction(pred)
             preds[name] = pred
         return preds
 
@@ -641,6 +646,10 @@ class LightGBMMultiTarget:
             n_jobs=_lgbm_n_jobs() if n_jobs is None else int(n_jobs),
             verbosity=-1,
         )
+        # A partial raw-stat recipe has no joint PPR score. Monitor each
+        # head's RMSE without changing the underlying regression objective.
+        if selection_metric == "per_target" and infer_position(target_names) is None:
+            self._params["metric"] = "rmse"
         self._models = {name: lgb.LGBMRegressor(**self._params) for name in target_names}
         self._feature_names = None
 
@@ -761,7 +770,9 @@ class LightGBMMultiTarget:
                 num_threads=booster.params.get("num_threads", 1),
             )
             predicted = (
-                np.maximum(cumulative, 0) if name in self.non_negative_targets else cumulative
+                clamp_nonnegative_prediction(cumulative)
+                if name in self.non_negative_targets
+                else cumulative
             )
             yield index + 1, predicted
 
@@ -844,7 +855,7 @@ class LightGBMMultiTarget:
             )
             pred = model.predict(X_in, **kwargs)
             if name in clamp_set:
-                pred = np.maximum(pred, 0)
+                pred = clamp_nonnegative_prediction(pred)
             preds[name] = pred
         return preds
 

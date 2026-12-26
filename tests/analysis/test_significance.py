@@ -1,7 +1,7 @@
 """Unit tests for src/analysis/significance.py (paired block bootstrap).
 
-Pure-function coverage on synthetic test frames — no data splits, no model training, no
-torch. ``run_for_position`` (which re-runs the pipeline) is out of scope for unit tests.
+Synthetic test frames and stubbed position runners keep the checks independent
+of training and data splits.
 """
 
 from __future__ import annotations
@@ -13,24 +13,63 @@ import pandas as pd
 import pytest
 
 from src.analysis import significance as sig
+from src.benchmarking import benchmark
+from src.shared.comparison_scoring import ACTUAL_BASIS, scoring_components
+from src.shared.comparison_truth import attach_comparison_actuals
 
 pytestmark = pytest.mark.unit
 
 
+def _report_frame(position):
+    # Only the first two observations can be paired. The other three have
+    # missing pre-fill truth, a missing forecast, and a playoff week.
+    actual = np.array([4.0, 8.0, 12.0, 16.0, 20.0])
+    frame = pd.DataFrame(
+        {
+            "player_id": "a",
+            "position": position,
+            "season": 2025,
+            "week": [1, 2, 3, 4, 19],
+            "fantasy_points": actual + 2,
+            "pred_baseline": [0.0, 4.0, 6.0, 6.0, 28 / 3],
+            "pred_ridge_total": actual,
+            "pred_nn_total": actual + 2,
+        }
+    )
+    for target in scoring_components(position):
+        frame[target] = 0.0
+    if position == "DST":
+        # Points allowed boost the full truth and NN by 10 and penalize
+        # Ridge by 4. The shared comparison must omit both adjustments.
+        frame["def_sacks"] = actual
+        frame["yards_allowed"] = 320.0
+        frame["points_allowed"] = 0.0
+        frame["fantasy_points"] = actual + 10
+        for model, bonus, allowed in [("ridge", -4, 35), ("nn", 10, 0)]:
+            for target in scoring_components(position):
+                frame[f"pred_{model}_{target}"] = frame[target]
+            frame[f"pred_{model}_points_allowed"] = allowed
+            if model == "nn":
+                frame["pred_nn_def_sacks"] += 2
+            frame[f"pred_{model}_total"] += bonus
+        frame.loc[3, "pred_nn_def_sacks"] = np.nan
+    elif position == "QB":
+        frame["passing_yards"] = actual * 25
+    elif position == "K":
+        frame["pat_points"] = actual
+    else:
+        frame["receptions"] = actual
+    frame.loc[3, "pred_nn_total"] = np.nan
+    return attach_comparison_actuals(frame, position, pd.Series([True, True, False, True, True]))
+
+
 @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
-def test_pipeline_and_bootstrap_use_the_requested_seed(monkeypatch, position):
+def test_pipeline_and_benchmark_bootstrap_same_reporting_rows(monkeypatch, position):
     from src.shared import registry
 
     seen = []
-    frame = pd.DataFrame(
-        {
-            "player_id": ["a", "b"],
-            "week": [1, 2],
-            "fantasy_points": [10.0, 20.0],
-            "pred_ridge_total": [9.0, 18.0],
-            "pred_nn_total": [8.0, 19.0],
-        }
-    )
+    frame = _report_frame(position)
+    original = frame.copy(deep=True)
 
     def run(seed=42):
         seen.append(seed)
@@ -40,6 +79,41 @@ def test_pipeline_and_bootstrap_use_the_requested_seed(monkeypatch, position):
     result = sig.run_for_position(position, seed=7, n_boot=10)
     assert seen == [7]
     assert result["seed"] == 7
+    assert result["n_rows"] == result["n_blocks"] == 2
+    assert result["point_metrics"]["Ridge"]["rmse"] == pytest.approx(0.0)
+    assert result["point_metrics"]["Neural Net"]["rmse"] == pytest.approx(2.0)
+    assert result["point_metrics"]["Season Avg"]["rmse"] == pytest.approx(4.0)
+
+    compact = benchmark._significance_block(position, {"test_df": frame})
+    assert compact["actual_basis"] == result["actual_basis"] == ACTUAL_BASIS
+    assert compact["n_rows"] == 2
+    assert compact["best_model"] == "Ridge"
+    gap = compact["best_vs_baseline"]
+    assert gap["rmse_delta"] == gap["ci_lo"] == gap["ci_hi"] == pytest.approx(4.0)
+    pd.testing.assert_frame_equal(frame, original)
+
+
+@pytest.mark.parametrize("unavailable", ["truth", "metadata", "head", "rows", "mask"])
+def test_missing_reporting_evidence_never_uses_full_fantasy_points(monkeypatch, unavailable):
+    from src.shared import registry
+
+    frame = _report_frame("DST")
+    if unavailable == "truth":
+        del frame["actual_projected_total"]
+    elif unavailable == "metadata":
+        frame.attrs.clear()
+    elif unavailable == "head":
+        del frame["pred_ridge_def_sacks"]
+    elif unavailable == "mask":
+        frame["actual_projected_source_available"] = False
+    else:
+        frame["actual_projected_total"] = np.nan
+
+    raw = {"test_df": frame}
+    monkeypatch.setattr(registry, "get_runner", lambda pos: lambda seed: raw)
+    assert benchmark._significance_block("DST", raw) is None
+    with pytest.raises(ValueError, match="certified reporting actuals"):
+        sig.run_for_position("DST")
 
 
 def _synth_test_df(
