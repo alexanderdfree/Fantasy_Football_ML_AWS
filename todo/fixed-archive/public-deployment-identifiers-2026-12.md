@@ -1,0 +1,6 @@
+### [FIXED] Public examples and research records exposed private deployment details
+
+- **File(s)** — [Archived evidence](../wr-pr1564-regression/README.md) and historical references (`39993fa7`), [memory sync](../../scripts/agent-memory-sync.sh) and [WSL setup](../../scripts/wsl-env.sh) (`e033f297`), [Actions](../../.github/workflows/train-batch.yml), [launchers](../../src/batch/launch.py) and [provisioning](../../infra/artifact-bucket.sh) (`df25d08b`).
+- **What** — After #1666, historical links, benchmark paths and job receipts still contained personal or deployment identifiers. An embedded bucket name also selected a destination for local uploads, including private agent memory.
+- **Fix** — Replace personal links with Git object references, label redacted evidence and preserve original object digests separately. Require [operator configuration](../../agent-guides/operations.md#private-deployment-configuration) and keep memory and benchmark transfers independently opt-in.
+- **Lesson** — Check generated files and historical reports alongside source and templates. Verify that missing configuration prevents remote writes, even when credentials are present. A change to the current tree leaves earlier commits accessible.
