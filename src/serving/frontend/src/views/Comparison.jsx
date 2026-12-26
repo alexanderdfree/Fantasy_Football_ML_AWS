@@ -290,7 +290,7 @@ export function ComparisonView({ activateView }) {
                     ? "Predictions and actuals use only the shared projected components below. Stats outside those sets are excluded from actuals too."
                     : `Actual basis: ${data.actual_basis || "not supplied by this response"}.`}</p>
                 {Object.entries(data.scoring_components || {}).map(([position, components]) => (
-                    <p key={position}><strong>{position}.</strong> {components.map((name) => name.replaceAll("_", " ")).join(", ")}</p>
+                    <p key={position}><strong>{position}.</strong> {components.map((name) => name.replace(/_/g, " ")).join(", ")}</p>
                 ))}
                 {data.coverage?.all && <p><strong>Graded sources.</strong> {COMPARISON_POSITIONS.map((pos) => {
                     const cell = data.coverage.all[pos] || {};
@@ -302,7 +302,7 @@ export function ComparisonView({ activateView }) {
                     <p key={`${source}-${reason}`}>{positions.join(", ")} · {SOURCE_LABELS[source] || source}: {reason}</p>
                 ))}
                 {Object.entries(data.excluded_components || {}).flatMap(([position, components]) =>
-                    Object.entries(components).map(([component, reason]) => <p key={`${position}-${component}`}>{position} · {component.replaceAll("_", " ")}: {reason}</p>))}
+                    Object.entries(components).map(([component, reason]) => <p key={`${position}-${component}`}>{position} · {component.replace(/_/g, " ")}: {reason}</p>))}
             </details>}
 
             <div className="comparison-controls">

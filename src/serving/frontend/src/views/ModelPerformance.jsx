@@ -134,10 +134,13 @@ function PositionBarChart({ id, labels, datasets, title, theme }) {
 
 function WeeklyChart({ weekly, theme }) {
     const canvasRef = useChart((palette) => {
-        if (!weekly) return null;
+        if (!Array.isArray(weekly?.weeks)) return null;
         const colors = modelColors();
         const datasets = contract.model_sources
-            .filter(key => weekly[`${key}_mae`]?.some(v => v != null))
+            .filter(key => {
+                const series = weekly[`${key}_mae`];
+                return Array.isArray(series) && series.some(v => v != null);
+            })
             .map(key => ({
                 label: `${SOURCE_LABELS[key]} MAE`,
                 data: weekly[`${key}_mae`],
@@ -184,7 +187,7 @@ export function ModelPerformanceView({ scoring, theme }) {
                 {error
                     ? <p className="error-message">Failed to load model metrics.</p>
                     : contract.model_sources.map(key => (
-                        <MetricCard key={key} title={METRIC_NAMES[key]} prefix={key.replaceAll("_", "-")} overall={metrics?.[METRIC_NAMES[key]]?.overall} />
+                        <MetricCard key={key} title={METRIC_NAMES[key]} prefix={key.replace(/_/g, "-")} overall={metrics?.[METRIC_NAMES[key]]?.overall} />
                     ))}
             </div>
 

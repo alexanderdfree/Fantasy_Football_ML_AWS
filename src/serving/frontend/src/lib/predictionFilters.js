@@ -6,7 +6,7 @@ export const SOURCE_LABELS = {
     nflcom: "NFL.com", rotowire: "RotoWire", espn: "ESPN",
 };
 export const MODEL_COLUMNS = contract.model_sources.map(key => ({
-    key, label: SHORT_LABELS[key], cls: `${key.replaceAll("_", "-")}-col`,
+    key, label: SHORT_LABELS[key], cls: `${key.replace(/_/g, "-")}-col`,
 }));
 
 export const DEFAULT_FILTERS = {

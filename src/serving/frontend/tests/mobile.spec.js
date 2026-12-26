@@ -484,3 +484,29 @@ test("wiki navigation ignores a stale response and retries a failed page", async
     await expect(heading).toHaveText("Guide 2");
     await expect(page).toHaveURL("/#wiki:guide-2");
 });
+
+test("weekly accuracy skips malformed series on browsers without replaceAll", async ({ page }) => {
+    await localAPI(page);
+    await page.addInitScript(() => { delete String.prototype.replaceAll; });
+    await page.route("**/api/weekly_accuracy?*", route => route.fulfill({
+        json: { weeks: [1], ridge_mae: "n/a", nn_mae: [2], attn_nn_mae: [null] },
+    }));
+    await page.goto("/#model-performance");
+    await expect(page.locator("#attn-nn-mae")).toHaveText("2.000");
+    await expect.poll(() => page.evaluate(() =>
+        window.Chart.getChart("weekly-mae-chart")?.data.datasets.map(d => d.label)
+    )).toEqual(["Neural Net MAE"]);
+});
+
+test("an empty report shows an error and can be retried", async ({ page }) => {
+    await localAPI(page);
+    await page.route("**/api/model_architecture", route => route.fulfill({
+        contentType: "application/json", body: "null",
+    }), { times: 1 });
+    await page.goto("/#model-architecture");
+    await expect(page.locator("#view-model-architecture .arch-error")).toContainText("Failed to load");
+    await page.goto("/#predictions");
+    await expect(page.locator("#predictions-body tr").first()).toBeVisible();
+    await page.goto("/#model-architecture");
+    await expect(page.locator("#arch-config-table tbody tr").first()).toBeVisible();
+});

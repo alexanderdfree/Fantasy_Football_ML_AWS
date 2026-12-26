@@ -169,7 +169,7 @@ export function TimelineView({ scoring, theme }) {
                         <p>Common rows / eligible rows: {summary.n} / {summary.cohort_n}. Matching observed stats: {summary.actual_n}.</p>
                         <p>Forecast coverage with matching actuals: {sources.map((source) => `${labels[source] || source} ${summary.source_n[source]}`).join(" · ")}. As on Models vs experts, all sources are graded on the same player-weeks and projected stats.</p>
                         {Object.entries(payload.scoring_components).map(([position, components]) => (
-                            <p key={position}>{position}: {components.map((name) => name.replaceAll("_", " ")).join(", ")}.</p>
+                            <p key={position}>{position}: {components.map((name) => name.replace(/_/g, " ")).join(", ")}.</p>
                         ))}
                         {Object.entries(payload.excluded_sources).map(([source, reason]) => <p key={source}>{reason}</p>)}
                         <p>Missing stats or forecasts reduce every source’s sample equally. An unavailable required source leaves a gap in the charts.</p>

@@ -94,7 +94,7 @@ export function ModelGuideView({ activateView }) {
                 {contract.model_sources.map((id) => {
                     const model = MODELS[id];
                     return (
-                        <article key={id} className="model-card" style={{ "--series": `var(--model-${id.replaceAll("_", "-")})` }}>
+                        <article key={id} className="model-card" style={{ "--series": `var(--model-${id.replace(/_/g, "-")})` }}>
                             <svg width="88" height="48" viewBox="0 0 88 48" fill="none" stroke="currentColor"
                                 strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 {model.diagram}
