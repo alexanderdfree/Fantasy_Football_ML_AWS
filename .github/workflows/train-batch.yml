@@ -380,10 +380,8 @@ jobs:
           BATCH_SPLIT_ACTIVE: ${{ vars.BATCH_SPLIT_ACTIVE }}
           SEED: ${{ github.event.inputs.seed || '42' }}
         run: |
-          STARTED_AT=$(date +%s)
-          echo "started_at=$STARTED_AT" >> "$GITHUB_OUTPUT"
           # Preserve recovery and publication time after a long data wait.
-          remaining=$((325 * 60 - (STARTED_AT - SELECTION_START)))
+          remaining=$((325 * 60 - ($(date +%s) - SELECTION_START)))
           if (( remaining < FF_WAIT_TIMEOUT )); then
             export FF_WAIT_TIMEOUT=$remaining
           fi

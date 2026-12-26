@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 from src.artifacts import model_sync, serving_snapshot, snapshot_runtime, snapshot_state
+from src.artifacts.storage import canonical_bytes
 from src.data import release
 from src.data.providers import snapshot as providers
 from src.maintenance import control, storage, worker
@@ -94,7 +95,7 @@ def test_weekly_worker_fetches_each_pinned_archive_once_in_builder(builder, monk
         key = pin["manifest_key"]
         manifest = json.loads(s3.objects[key])
         manifest["stable"].update(bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
-        s3.objects[key] = storage.json_bytes(manifest)
+        s3.objects[key] = canonical_bytes(manifest)
         s3.objects[pin["artifact"]["key"]] = body
     request = {
         "source_sha": "f" * 40,
@@ -102,13 +103,6 @@ def test_weekly_worker_fetches_each_pinned_archive_once_in_builder(builder, monk
         "models": storage.model_pins(s3, "bucket"),
         "cache_pointer": {"etag": None},
     }
-    fetched = []
-    get = s3.get_object
-
-    def track_download(*, Bucket, Key):
-        if Key.endswith("/model.tar.gz"):
-            fetched.append(Key)
-        return get(Bucket=Bucket, Key=Key)
 
     def run(cmd, *, env, check):
         assert check
@@ -122,15 +116,15 @@ def test_weekly_worker_fetches_each_pinned_archive_once_in_builder(builder, monk
         assert json.loads(pins.read_bytes()) == request["models"]
         assert build_snapshot.main(cmd[3:]) == 0
 
-    monkeypatch.setattr(s3, "get_object", track_download)
     monkeypatch.setattr(release, "publish_release", lambda *a, **kw: dataset)
     monkeypatch.setattr(
         model_sync, "sync_models_from_s3", lambda: pytest.fail("second model download")
     )
     result = worker.prepare_release(s3, "bucket", request, root=root, run=run)
     assert calls == ["production", "data", "sources"]
+    fetched = [key for key in s3.reads if key.endswith("/model.tar.gz")]
     assert sorted(fetched) == sorted(pin["artifact"]["key"] for pin in request["models"].values())
-    for pos in storage.POSITIONS:
+    for pos in model_sync.POSITIONS:
         model = root / "src" / pos.lower() / "outputs" / "models" / "model.bin"
         assert model.read_bytes() == b"abc"
     control.staged_cache(s3, "bucket", {**result, "request": request, "run_id": request["run_id"]})
@@ -145,7 +139,7 @@ def test_pins_must_match_the_canonical_generation_before_download(builder, chang
     else:
         pins["RB"]["artifact"][change] = "different"
     pin_file = root / "pins.json"
-    pin_file.write_bytes(storage.json_bytes(pins))
+    pin_file.write_bytes(canonical_bytes(pins))
     monkeypatch.setattr(worker, "hydrate_models", lambda *a: pytest.fail("used stale pins"))
     with pytest.raises((ValueError, RuntimeError), match="pinned maintenance|changed during"):
         build_snapshot.main(

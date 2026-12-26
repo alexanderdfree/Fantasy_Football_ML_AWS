@@ -234,7 +234,7 @@ class TestSubmitJob:
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_split_resource_controls(self, monkeypatch, enabled):
-        from src.batch import launch
+        from src.batch.job_definition import cpu_branch_environment
 
         monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu")
         monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", "cpu-def")
@@ -257,7 +257,7 @@ class TestSubmitJob:
         env = {i["name"]: i["value"] for i in merge["environment"]}
         assert "FF_FEATURE_CACHE_DISABLE" not in env
         if enabled:
-            assert env["LOKY_MAX_CPU_COUNT"] == env["FF_CPU_BRANCH_CORES"] == "2"
+            assert cpu_branch_environment(2).items() <= env.items()
             assert merge["resourceRequirements"] == [
                 {"type": "VCPU", "value": "2"},
                 {"type": "MEMORY", "value": "3584"},
@@ -265,22 +265,21 @@ class TestSubmitJob:
         else:
             assert "resourceRequirements" not in merge
 
-    @pytest.mark.parametrize("switch", ["", "0", "1"])
-    def test_pinned_split_offers_prepared_handoff_to_trainers_only(self, monkeypatch, switch):
-        from src.batch import launch
-        from src.orchestration import build_plan
+    @pytest.mark.parametrize("schema,switch", [(2, ""), (2, "0"), (2, "1"), (1, "1")])
+    def test_pinned_split_offers_prepared_handoff_to_trainers_only(
+        self, monkeypatch, schema, switch
+    ):
+        from src.artifacts.storage import content_id
+        from src.orchestration.datasets import DATA_RELEASE_FORMAT
 
         monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu")
         monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", "cpu-def")
         monkeypatch.delenv("FF_LEGACY_RUN_ID")
         monkeypatch.setenv("FF_TRAIN_GIT_SHA", "a" * 40)
-        monkeypatch.setenv("FF_BUILD_PLAN_ID", "b" * 64)
-        monkeypatch.setenv("FF_DATA_RELEASE", "c" * 64)
         monkeypatch.setenv("FF_DATASET_ID", "c" * 64)
         monkeypatch.setenv("FF_BATCH_SHARED_PREPARED", switch)
         plan = {
-            "schema_version": 2,
-            "data_format": "data-release-v1",
+            "schema_version": schema,
             "git_sha": "a" * 40,
             "dataset_id": "c" * 64,
             "seed": 42,
@@ -290,16 +289,27 @@ class TestSubmitJob:
                 for role in ("gpu", "cpu")
             },
         }
-        monkeypatch.setattr(launch.boto3, "client", mock.Mock())
-        monkeypatch.setattr(build_plan, "load_plan", mock.Mock(return_value=plan))
+        if schema == 2:
+            plan["data_format"] = DATA_RELEASE_FORMAT
+            monkeypatch.setenv("FF_DATA_RELEASE", plan["dataset_id"])
+        else:
+            # A stale shell value must not enable handoff for a retained legacy plan.
+            monkeypatch.delenv("FF_DATA_RELEASE")
+            monkeypatch.setenv("FF_DATA_FORMAT", DATA_RELEASE_FORMAT)
+        monkeypatch.setenv("FF_BUILD_PLAN_ID", content_id(plan))
+        client = mock.Mock(side_effect=AssertionError("Unexpected plan reload"))
+        monkeypatch.setattr(launch.boto3, "client", client)
         batch = mock.Mock()
         batch.submit_job.side_effect = [{"jobId": b} for b in ("nn", "cpu", "merge")]
-        launch._submit_split_for_position("RB", 42, "split-test", batch)
+        launch._submit_split_for_position("RB", 42, "split-test", batch, binding=plan)
+        client.assert_not_called()
         for call, role in zip(batch.submit_job.call_args_list, ["gpu", "cpu", "cpu"], strict=True):
             overrides = call.kwargs["containerOverrides"]
             env = {i["name"]: i["value"] for i in overrides["environment"]}
+            assert env["S3_BUCKET"] == "test-bucket"
+            assert env["FF_BUILD_PLAN_ID"] == content_id(plan)
             assert env["FF_TRAIN_IMAGE_ID"] == plan["job_definitions"][role]["image"]
-            if "merge" in overrides["command"]:
+            if schema == 1 or "merge" in overrides["command"]:
                 assert "FF_BATCH_SHARED_PREPARED" not in env
             else:
                 assert env["FF_BATCH_SHARED_PREPARED"] == (switch or "0")

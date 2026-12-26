@@ -256,126 +256,6 @@ def test_branch_canary_uses_explicit_template_but_only_the_verified_gpu_executab
         job_definition({}, bake, state, tmp_path / "state.json", template_revision=0)
 
 
-def _initialized_canary():
-    from infra.batch import warm_ami
-
-    state = paired_evidence()
-    ec2 = Mock()
-    ec2.describe_images.return_value = {
-        "Images": [
-            {
-                "ImageId": "ami-" + name,
-                "RootDeviceName": "/dev/xvda",
-                "BlockDeviceMappings": [
-                    {
-                        "DeviceName": "/dev/xvda",
-                        "Ebs": {"SnapshotId": "snap-" + name, "DeleteOnTermination": True},
-                    }
-                ],
-            }
-            for name in ("stock", "warm")
-        ]
-    }
-    plan = warm_ami.initialization_plan(ec2, state["bake"], {}, 300)
-    state.update(
-        volume_initialization=plan,
-        template_identity=warm_ami.template_identity({}),
-        warm_template_identity=warm_ami.template_identity(
-            warm_ami.warm_changes(state["bake"], {}, plan)
-        ),
-    )
-    for r in state["resources"]:
-        r["root"] = plan[r["arm"]]
-        r["template_identity"] = state[
-            "warm_template_identity" if r["arm"] == "warm" else "template_identity"
-        ]
-        for j in r["jobs"].values():
-            timing = j["lifecycle"]
-            timing["root"] = {
-                **r["root"],
-                "instance_id": timing["instance_id"],
-                "volume_id": "vol-" + timing["instance_id"],
-            }
-    return ec2, state
-
-
-def test_rate_only_changes_the_warm_root_and_rejects_overrides():
-    from infra.batch import warm_ami
-
-    ec2, state = _initialized_canary()
-    bake = state["bake"]
-    assert warm_ami.initialization_plan(ec2, bake, {}, None) is None
-    assert warm_ami.warm_changes(bake, {}, None) == {"ImageId": bake["candidate_ami"]}
-    current = {"BlockDeviceMappings": [{"DeviceName": "/dev/other", "Ebs": {"VolumeSize": 40}}]}
-    changes = warm_ami.warm_changes(bake, current, state["volume_initialization"])
-    assert changes["BlockDeviceMappings"] == [
-        current["BlockDeviceMappings"][0],
-        {
-            "DeviceName": "/dev/xvda",
-            "Ebs": {"VolumeInitializationRate": 300, "DeleteOnTermination": True},
-        },
-    ]
-    assert len(current["BlockDeviceMappings"]) == 1
-    current["BlockDeviceMappings"][0]["DeviceName"] = "/dev/xvda"
-    with pytest.raises(ValueError, match="root mapping"):
-        warm_ami.initialization_plan(ec2, bake, current, 300)
-
-
-def test_verified_rate_requires_real_attached_ebs_and_ownership():
-    from infra.batch import warm_ami
-
-    ec2, state = _initialized_canary()
-    instance = {
-        "InstanceId": "i-one",
-        "RootDeviceName": "/dev/xvda",
-        "BlockDeviceMappings": [{"DeviceName": "/dev/xvda", "Ebs": {"VolumeId": "vol-one"}}],
-    }
-    attachment = {
-        "Device": "/dev/xvda",
-        "InstanceId": "i-one",
-        "DeleteOnTermination": True,
-        "State": "attached",
-    }
-    ec2.describe_volumes.return_value = {
-        "Volumes": [
-            {
-                "VolumeId": "vol-one",
-                "Attachments": [attachment],
-                "SnapshotId": "snap-warm",
-                "VolumeInitializationRate": 300,
-            }
-        ]
-    }
-    assert warm_ami.observed_root(ec2, instance) == {
-        **state["volume_initialization"]["warm"],
-        "volume_id": "vol-one",
-        "instance_id": "i-one",
-    }
-    attachment["InstanceId"] = "i-someone-else"
-    with pytest.raises(ValueError, match="ownership"):
-        warm_ami.observed_root(ec2, instance)
-
-
-@pytest.mark.parametrize(
-    "arm,field,value",
-    [
-        (0, "rate", 300),
-        (1, "rate", None),
-        (1, "rate", 100),
-        (1, "snapshot_id", "other"),
-        (1, "instance_id", "other"),
-        (1, "volume_id", ""),
-    ],
-)
-def test_rate_requires_evidence_on_every_host(arm, field, value):
-    from infra.batch import warm_ami
-
-    _, state = _initialized_canary()
-    assert warm_ami.assess(state)["passed"]
-    state["resources"][arm]["jobs"]["K"]["lifecycle"]["root"][field] = value
-    assert not warm_ami.assess(state)["passed"]
-
-
 def test_numeric_template_version_preserves_existing_userdata():
     from infra.batch.warm_ami import template
 
@@ -396,16 +276,13 @@ def test_numeric_template_version_preserves_existing_userdata():
     assert data == {"UserData": "existing"}
 
 
-@pytest.mark.parametrize("rate", [None, 300])
 @pytest.mark.parametrize("lost_snapshot", [True, False])
 def test_activation_preserves_measured_snapshots_before_changing_the_fleet(
-    monkeypatch, tmp_path, rate, lost_snapshot
+    monkeypatch, tmp_path, lost_snapshot
 ):
     from infra.batch import warm_ami
 
-    ec2, evidence = _initialized_canary()
-    if not rate:
-        evidence = paired_evidence()
+    ec2, evidence = Mock(), paired_evidence()
     batch, ecs = Mock(), Mock()
     aws = {"batch": batch, "ec2": ec2, "ecs": ecs, "ecr": Mock(), "ssm": Mock()}
     ecs.list_tasks.return_value = {"taskArns": []}
@@ -434,19 +311,7 @@ def test_activation_preserves_measured_snapshots_before_changing_the_fleet(
         "ImageId": evidence["bake"]["candidate_ami"],
         "BlockDeviceMappings": [existing],
     }
-    if rate:
-        expected["BlockDeviceMappings"].append(
-            {
-                "DeviceName": "/dev/xvda",
-                "Ebs": {"VolumeInitializationRate": rate, "DeleteOnTermination": True},
-            }
-        )
     evidence["template_identity"] = warm_ami.template_identity(previous_data)
-    evidence["warm_template_identity"] = warm_ami.template_identity(expected)
-    for resource in evidence["resources"]:
-        resource["template_identity"] = evidence[
-            "warm_template_identity" if resource["arm"] == "warm" else "template_identity"
-        ]
     created = copy.deepcopy(expected)
     if lost_snapshot:
         del created["BlockDeviceMappings"][0]["Ebs"]["SnapshotId"]
@@ -623,15 +488,13 @@ def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
     assert "--checkpoint-prefix" in (ROOT / ".github/workflows/warm-ami.yml").read_text()
 
 
-@pytest.mark.parametrize("rate", ["default", "300"])
-def test_manual_canary_forwards_branch_pins_to_the_controller(tmp_path, rate):
+def test_manual_canary_forwards_branch_pins_to_the_controller(tmp_path):
     import yaml
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/warm-ami.yml").read_text())
     job = workflow["jobs"]["warm-ami"]
     assert job["env"]["TEMPLATE_REVISION"] == "${{ inputs.template_revision }}"
     assert job["env"]["IMAGE_SHA"] == "${{ inputs.image_sha }}"
-    assert job["env"]["VOLUME_INITIALIZATION_RATE"] == "${{ inputs.volume_initialization_rate }}"
     command = next(
         step["run"] for step in job["steps"] if step.get("name") == "Execute selected operation"
     )
@@ -644,7 +507,6 @@ def test_manual_canary_forwards_branch_pins_to_the_controller(tmp_path, rate):
             "ACTION": "canary",
             "IMAGE_SHA": sha,
             "TEMPLATE_REVISION": "123",
-            "VOLUME_INITIALIZATION_RATE": rate,
             "RUNNER_TEMP": str(tmp_path),
             "SMOKE": "false",
             "DATA_RELEASE": "b" * 64,
@@ -660,10 +522,6 @@ def test_manual_canary_forwards_branch_pins_to_the_controller(tmp_path, rate):
     args = (tmp_path / "warm-ami/operator.log").read_text().splitlines()
     assert args[args.index("--image-sha") + 1] == sha
     assert args[args.index("--template-revision") + 1] == "123"
-    if rate == "default":
-        assert "--volume-initialization-rate" not in args
-    else:
-        assert args[args.index("--volume-initialization-rate") + 1] == "300"
 
 
 def test_canary_requires_a_bucket_before_contacting_aws(tmp_path, monkeypatch):

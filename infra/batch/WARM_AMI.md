@@ -91,28 +91,13 @@ investigate, compare each cold/warm pair's `jobs.RB.lifecycle` with
 in the Batch log group to compare the `batch_resources` CPU, memory and disk
 counters on images with that instrumentation. Execution includes process
 startup and upload. The pipeline is a subset. Do not add those timings.
-An incomplete or slower run cannot justify a switch.
-
-By default the controller leaves the volume configuration unchanged. To test
-paid [EBS provisioned initialization](https://docs.aws.amazon.com/ebs/latest/userguide/initalize-volume.html)
-in a **separate** run, add `--volume-initialization-rate 300` to `canary`.
-This requests 300 MiB/s on the warm root only. Each initialized volume adds
-a charge based on snapshot data size. The driver refuses conflicting root
-mappings, keeps the stock arm unchanged and verifies each instance's attached
-volume, snapshot, actual rate and delete-on-termination setting. An unsupported
-or ignored override fails the evidence check. Use a new output path and keep
-the entire original trial. Never combine pairs from different settings.
-
-All original timing and parity thresholds apply to this trial. Activation
-using passing rate evidence would apply the exact measured rate to new GPU
-hosts and would incur that additional cost per root volume. Rollback restores
-the previous template or stock launch configuration.
+An incomplete or slower run cannot justify a switch. The default workflow
+does not change volume settings or enable paid snapshot acceleration.
 
 Remove the retired `FF_BATCH_AMI_ID` override from setup invocations. Use the
 controller for activation and retain the original activation receipt for rollback.
-Activation requires an idle valid fleet and pins a numeric launch-template
-version. Its only changes are the AMI selection and any explicitly measured
-warm root initialization override.
+Activation requires an idle valid fleet, creates a numeric launch-template
+version that preserves existing settings, and changes only its AMI selection.
 The controller checks the non-image template settings against the measured
 canary and rejects competing `computeResources.imageId` or
 `ec2Configuration[].imageIdOverride` values before and after activation.

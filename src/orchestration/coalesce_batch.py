@@ -21,13 +21,9 @@ from src.artifacts import serving_snapshot
 from src.artifacts.model_sync import load_manifest_snapshot
 from src.artifacts.receipts import load_receipt
 from src.artifacts.source import read_source
+from src.artifacts.storage import content_id, optional_object
 from src.orchestration.build_plan import load_plan
-from src.orchestration.datasets import (
-    DATA_RELEASE_FORMAT,
-    _missing,
-    content_id,
-    read_json,
-)
+from src.orchestration.datasets import DATA_RELEASE_FORMAT, read_json
 
 _MAX_AGE = timedelta(minutes=30)
 _WAIT_SECONDS = 600
@@ -104,14 +100,10 @@ def _successor(s3, bucket, plan_id, plan):
 def _marked(s3, bucket, plan_id, plan):
     # The success marker is written only after verifying receipts, building the
     # snapshot and pushing history. Its metadata distinguishes workflow retries.
-    try:
-        marker = s3.get_object(Bucket=bucket, Key=f"train-success-markers/{plan['git_sha']}.txt")
-    except ClientError as error:
-        if _missing(error):
-            return False
-        raise
+    marker = optional_object(s3, bucket, f"train-success-markers/{plan['git_sha']}.txt")
     return (
-        marker.get("Metadata", {}).get("build-plan-id") == plan_id
+        marker is not None
+        and marker.get("Metadata", {}).get("build-plan-id") == plan_id
         and marker["Body"].read().decode().strip() == plan["run_id"].split("-")[0]
     )
 

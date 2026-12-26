@@ -394,7 +394,7 @@ def _worker_options(branch, *, pinned_split):
             {"type": "VCPU", "value": "2"},
             {"type": "MEMORY", "value": "3584"},
         ]
-        flags.update(FF_CPU_BRANCH_CORES="2", LOKY_MAX_CPU_COUNT="2")
+        flags.update(cpu_branch_environment(2))
     return flags, resources
 
 
@@ -425,6 +425,7 @@ def submit_job(
         "FF_MODEL_S3_PREFIX": os.environ.get("FF_MODEL_S3_PREFIX", "").strip(),
     }
     role = "cpu" if _use_cpu(position, branch) else "gpu"
+    pinned_release = False
     if plan_id:
         from src.artifacts.storage import content_id
         from src.orchestration.build_plan import (
@@ -452,7 +453,8 @@ def submit_job(
             FF_TRAIN_IMAGE_ID=definition["image"],
             FF_REQUIRE_BUILD_PLAN="1",
         )
-        if plan_data_format(plan) == DATA_RELEASE_FORMAT:
+        pinned_release = plan_data_format(plan) == DATA_RELEASE_FORMAT
+        if pinned_release:
             environment.update(_release_variables())
     else:
         binding = binding or resolve_launch_binding(
@@ -480,9 +482,7 @@ def submit_job(
         key = (position, branch)
     if branch == "cpu":
         environment.update(cpu_branch_environment(4))
-    flags, resources = _worker_options(
-        branch, pinned_split=bool(plan_id and os.environ.get("FF_DATA_FORMAT") == "data-release-v1")
-    )
+    flags, resources = _worker_options(branch, pinned_split=pinned_release)
     environment.update(flags)
 
     label = _job_label(key)

@@ -1,6 +1,7 @@
 """A newer push must already have published real outputs before an older one skips."""
 
 import json
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,8 +10,9 @@ import yaml
 
 from src.artifacts import intent, model_sync, publication, receipts, serving_snapshot
 from src.artifacts.source import read_source, source_key
+from src.artifacts.storage import canonical_bytes, content_id
 from src.orchestration import coalesce_batch, datasets
-from tests.orchestration.test_datasets import MemoryS3
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 OLD, NEW = "1" * 40, "2" * 40
@@ -23,11 +25,6 @@ class Index(MemoryS3):
     def __init__(self):
         super().__init__()
         self.age = timedelta(seconds=5)
-        self.metadata = {}
-
-    def get_paginator(self, name):
-        assert name == "list_objects_v2"
-        return self
 
     def paginate(self, *, Bucket, Prefix):
         yield {}
@@ -41,7 +38,7 @@ class Index(MemoryS3):
 
 def make_plan(s3, sha, *, positions=("QB",), lineage=None, epoch=None, **overrides):
     lineage = lineage or [sha]
-    s3.objects[source_key("models", sha)] = datasets.canonical_bytes(
+    s3.objects[source_key("models", sha)] = canonical_bytes(
         {"source_sha": sha, "source_order": len(lineage), "lineage": lineage}
     )
     run = "200-1" if sha == NEW else "100-1"
@@ -67,7 +64,7 @@ def make_plan(s3, sha, *, positions=("QB",), lineage=None, epoch=None, **overrid
         )
         for pos in positions
     }
-    pid = datasets.content_id(plan)
+    pid = content_id(plan)
     datasets.put_immutable_json(s3, BUCKET, f"build-plans/{pid}.json", plan)
     return pid, plan
 
@@ -108,15 +105,17 @@ def publish(s3, pid, plan, tmp_path):
         assert manifest["stable"] == receipt
         _, etag = model_sync.load_manifest_snapshot(s3, BUCKET, "models", pos)
         models.append((pos, etag, key))
-    for name in serving_snapshot.FILES:
-        (tmp_path / name).write_text(
-            json.dumps({"schema_version": serving_snapshot.CACHE_SCHEMA_VERSION})
-        )
+    serving_snapshot.publish_local(
+        tmp_path,
+        dict.fromkeys(
+            serving_snapshot.FILES,
+            canonical_bytes({"schema_version": serving_snapshot.CACHE_SCHEMA_VERSION}),
+        ),
+    )
     serving_snapshot.publish(
         s3, BUCKET, tmp_path, serving_snapshot.SnapshotBuild(None, tuple(models), pid, DATA)
     )
-    s3.objects[MARKER] = b"200\n"
-    s3.metadata[MARKER] = {"build-plan-id": pid}
+    s3.put_object(Bucket=BUCKET, Key=MARKER, Body=b"200\n", Metadata={"build-plan-id": pid})
 
 
 def test_newer_automatic_fleet_finishes_while_older_gate_waits(tmp_path, monkeypatch):
@@ -227,13 +226,40 @@ def test_success_marker_alone_is_insufficient(tmp_path, failure):
         manifest["stable"]["smoke_passed"] = False
     else:
         s3.objects[next(k for k in s3.objects if k.endswith("/snapshot.json"))] = b"corrupt"
-    s3.objects[key] = datasets.canonical_bytes(manifest)
+    s3.objects[key] = canonical_bytes(manifest)
     assert coalesce_batch.coalesce(s3, BUCKET, old, sleep=lambda _: pytest.fail("waited")) is None
 
 
-def test_workflow_skips_submit_and_rollout_only_after_successful_check():
+@pytest.fixture
+def workflow_jobs():
     root = Path(__file__).resolve().parents[2]
-    jobs = yaml.safe_load((root / ".github/workflows/train-batch.yml").read_text())["jobs"]
+    return yaml.safe_load((root / ".github/workflows/train-batch.yml").read_text())["jobs"]
+
+
+@pytest.mark.parametrize(("elapsed", "timeout"), [(5, 18000), (1500, 18000), (4200, 15300)])
+def test_long_selection_and_coalescing_leave_time_for_recovery(workflow_jobs, elapsed, timeout):
+    steps = {step.get("id"): step for step in workflow_jobs["train"]["steps"]}
+    assert "selection_start=$(date +%s)" in steps["build_plan"]["run"]
+    launch = steps["train"]
+    assert launch["env"]["SELECTION_START"] == "${{ steps.build_plan.outputs.selection_start }}"
+    # Run the budget calculation without entering the submission/gh branch.
+    budget, boundary, _ = launch["run"].partition('case "$SEED"')
+    assert boundary
+    result = subprocess.run(
+        ["bash", "-eu", "-c", "date() { echo 10000; }\n" + budget + 'printf %s "$FF_WAIT_TIMEOUT"'],
+        env={
+            "FF_WAIT_TIMEOUT": launch["env"]["FF_WAIT_TIMEOUT"],
+            "SELECTION_START": str(10000 - elapsed),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert int(result.stdout) == timeout
+
+
+def test_workflow_skips_submit_and_rollout_only_after_successful_check(workflow_jobs):
+    jobs = workflow_jobs
     steps = jobs["train"]["steps"]
     by_id = {step.get("id"): step for step in steps}
     gate = by_id["coalesce"]
@@ -249,6 +275,10 @@ def test_workflow_skips_submit_and_rollout_only_after_successful_check():
     assert "steps.coalesce.outcome == 'success'" in jobs["train"]["outputs"]["superseded_by"]
     assert jobs["ecs_rollout"]["if"] == "needs.train.outputs.superseded_by == ''"
     marker = next(s for s in steps if s.get("name") == "Write train-success marker for dedup")
+    record = next(s for s in steps if s.get("run") == "bash scripts/record-benchmark.sh batch")
+    assert steps.index(record) < steps.index(marker)
+    assert marker["env"]["PLAN_ID"] == record["env"]["FF_BUILD_PLAN_ID"] == gate["env"]["PLAN_ID"]
+    assert marker["env"]["HEAD_SHA"] == "${{ github.event.workflow_run.head_sha }}"
     assert "build-plan-id=$PLAN_ID" in marker["run"]
     assert "steps.train.outcome == 'success'" in marker["if"]
     assert "steps.recover.outputs.recovered == 'true'" in marker["if"]

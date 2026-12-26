@@ -42,8 +42,8 @@ from src.artifacts.model_sync import (
 )
 from src.artifacts.storage import file_digest, list_keys
 from src.batch.job_definition import cpu_branch_environment
-from src.data.release import SPLIT_NAMES
 from src.batch.job_resources import batch_execution, record_gpu_samples
+from src.data.release import SPLIT_NAMES
 from src.orchestration.build_plan import provenance, verify_training_plan
 from src.shared.core_pool import ENV_ADDR, ENV_POS, lease_cores, start_coordinator
 from src.shared.platform_detect import detect_platform

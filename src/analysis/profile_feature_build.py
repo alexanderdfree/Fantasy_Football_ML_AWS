@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import argparse
 import cProfile
-import importlib
 import io
 import pstats
 from pathlib import Path
 
+from src.shared.position_data import provide_native_dataset
 from src.shared.registry import ALL_POSITIONS, accepts_dataframes, get_config
 from src.tuning._execution import run_tasks
 from src.tuning.ab_harness import _load_general_splits, resolve_jobs
@@ -27,10 +27,7 @@ def _prepare(position, cfg):
     if accepts_dataframes(position):
         frames = _load_general_splits()
     else:
-        runner = importlib.import_module(f"src.{position.lower()}.run_pipeline")
-        dataset = runner.provide_dataset(cfg)
-        cfg.update(dataset.bindings)
-        frames = dataset.frames
+        frames, cfg = provide_native_dataset(position, cfg)
     return _prepare_position_data_uncached(position, cfg, *frames)
 
 

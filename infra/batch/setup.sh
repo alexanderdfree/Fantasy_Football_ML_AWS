@@ -3,7 +3,8 @@
 # Idempotent — reruns skip anything that already exists.
 #
 # Prereqs:
-#   - AWS CLI v2 with credentials for the target account with Python 3 and jq for CPU ECR.
+#   - AWS CLI v2 with credentials for the target account and Python 3.
+#   - jq for the optional CPU image repository check.
 #   - "All G and VT Spot Instance Requests" vCPU quota >= 64 (sixteen 4-vCPU
 #     GPU Spot hosts: two concurrent six-position fan-outs plus tune-fleet
 #     headroom). Script refuses to proceed otherwise.

@@ -190,13 +190,13 @@ def prepare_release(s3, bucket, request, *, root=Path("."), run=subprocess.run):
     run([sys.executable, "-m", "src.data.build"], env=env, check=True)
     # No current/index pointer moves until cache validation and compatible activation.
     selected = publish_release(s3, bucket, promote=False)
-    # build_snapshot materializes the sealed release before calling any loader.
-    hydrate_models(s3, bucket, request["models"], root)
+    # The builder materializes the sealed release and hydrates the six approved
+    # model pins once, before running historical inference.
     staging = root / "maintenance-cache"
     env.update(FF_MODEL_S3_BUCKET=bucket, FF_DATA_RELEASE=selected, FF_DEVICE="cpu")
     with tempfile.TemporaryDirectory(prefix="weekly-pins-") as directory:
         pins = Path(directory) / "models.json"
-        pins.write_bytes(json_bytes(request["models"]))
+        pins.write_bytes(canonical_bytes(request["models"]))
         run(
             [
                 sys.executable,

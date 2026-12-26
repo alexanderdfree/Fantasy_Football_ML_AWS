@@ -14,13 +14,15 @@ def test_uncached_profile_uses_runner_inputs(position, monkeypatch):
     frames = (object(), object(), object())
     cfg = {}
     if position in {"K", "DST"}:
-        native = SimpleNamespace(frames=frames, bindings={"runtime": True})
-        runner = profile.importlib.import_module(f"src.{position.lower()}.run_pipeline")
-        monkeypatch.setattr(runner, "provide_dataset", lambda config: native)
+        monkeypatch.setattr(
+            profile,
+            "provide_native_dataset",
+            lambda pos, config: (frames, {**config, "native": pos}),
+        )
     else:
         monkeypatch.setattr(profile, "_load_general_splits", lambda: frames)
     monkeypatch.setattr(pipeline, "_prepare_position_data_uncached", lambda *args: args)
-    expected = {"runtime": True} if position in {"K", "DST"} else {}
+    expected = {"native": position} if position in {"K", "DST"} else {}
     assert profile._prepare(position, cfg) == (position, expected, *frames)
 
 

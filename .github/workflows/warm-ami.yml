@@ -23,11 +23,6 @@ on:
       template_revision:
         description: Optional active GPU definition revision for branch canaries without a production mapping
         default: ""
-      volume_initialization_rate:
-        description: Warm canary root initialization in MiB/s. The 300 option incurs a per-GiB EBS charge.
-        type: choice
-        options: [default, "300"]
-        default: default
       smoke:
         description: One RB cold/warm pair on the selected GPU family, ineligible for activation
         type: boolean
@@ -57,7 +52,6 @@ jobs:
       IMAGE_URI: ${{ inputs.image_uri }}
       IMAGE_SHA: ${{ inputs.image_sha }}
       TEMPLATE_REVISION: ${{ inputs.template_revision }}
-      VOLUME_INITIALIZATION_RATE: ${{ inputs.volume_initialization_rate }}
       DATA_RELEASE: ${{ inputs.data_release }}
       SMOKE: ${{ inputs.smoke }}
       SMOKE_INSTANCE: ${{ inputs.smoke_instance }}
@@ -92,9 +86,6 @@ jobs:
           if [[ -n "$TEMPLATE_REVISION" ]]; then
             [[ "$ACTION" = canary && "$TEMPLATE_REVISION" =~ ^[1-9][0-9]*$ ]]
           fi
-          if [[ "$VOLUME_INITIALIZATION_RATE" != default ]]; then
-            [[ "$ACTION" = canary && "$VOLUME_INITIALIZATION_RATE" == 300 ]]
-          fi
           mkdir -p "$RUNNER_TEMP/warm-ami"
           if [ "$ACTION" != build ]; then
             python - <<'PY'
@@ -125,7 +116,6 @@ jobs:
             if [ "$ACTION" = canary ]; then
               flags+=(--output "$RUNNER_TEMP/warm-ami/canary.json")
               if [[ -n "$TEMPLATE_REVISION" ]]; then flags+=(--template-revision "$TEMPLATE_REVISION"); fi
-              if [[ "$VOLUME_INITIALIZATION_RATE" == 300 ]]; then flags+=(--volume-initialization-rate 300); fi
               if [ "$SMOKE" = true ]; then flags+=(--smoke --smoke-instance "$SMOKE_INSTANCE"); fi
               if [ -n "$DATA_RELEASE" ]; then flags+=(--data-release "$DATA_RELEASE"); fi
             elif [ "$ACTION" = activate ] || [ "$ACTION" = rollback ]; then
