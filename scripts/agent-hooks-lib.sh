@@ -1,20 +1,9 @@
 #!/usr/bin/env bash
 # Shared, provider-neutral helpers for the agent hook libs.
 #
-# Single home for the functions that were verbatim-identical across
-# .claude/hooks/lib.sh, .codex/hooks/lib.sh, and .gemini/hooks/lib.sh (audit P4). Each provider lib.sh sources this file and
-# re-exports the canonical functions under its own prefix (claude_* / codex_* /
-# gemini_*), so existing hooks and tests keep calling the prefixed names while the
-# IMPLEMENTATION lives here once.
-#
-# Consolidated here (provably byte-identical before this change, pinned by
-# tests/hooks/test_pr_tokenizer.py + tests/scripts/test_{claude,codex,gemini}_hooks.py):
-#   - the gh-pr subcommand tokenizer (the safety-critical destructive-action gate),
-#   - find_jq, main_worktree, abs_path, tool_command.
-# Deliberately NOT consolidated (kept per-provider): refresh_parent_main /
-# promote_worktree_splits (git-mutating, provider-divergent call sites + signatures,
-# pinned by per-provider merge tests — a lower-value, higher-risk follow-up), and
-# the genuinely provider-specific project_root / tool_paths / json_context.
+# Each provider extracts its event data before calling the shared helpers.
+# Keep path containment, formatting, PR command detection and merge housekeeping
+# here so the same safety checks apply independently of the invoking agent.
 
 # Resolve jq: prefer PATH, fall back to common absolute install locations so the
 # hooks work whether or not jq lives at /usr/bin (WSL/dev boxes differ from CI).
@@ -70,6 +59,39 @@ path = os.path.normcase(os.path.realpath(os.path.join(sys.argv[1], sys.argv[2]))
 print(path.replace(os.sep, "/"))' "$1" "$2"
 }
 
+# Read one edited path per line. Resolve relative paths from the provider's
+# event directory, but format only physical files within the active checkout.
+agent_hooks_format_python() {
+  local root cwd="$2" py parent checkout ruff="" file abs seen=""
+  py="$(agent_hooks_find_python)" || return 0
+  root="$(agent_hooks_abs_path "$1" . "$py")" || return 0
+
+  # Worktrees often share the main checkout's environment. Match pre-pr.sh
+  # on both Unix and Windows, falling back to PATH if neither has Ruff.
+  parent="$(agent_hooks_main_worktree "$root")"
+  for checkout in "$root" "$parent"; do
+    [ -n "$checkout" ] || continue
+    for file in "$checkout/.venv/bin/ruff" "$checkout/.venv/Scripts/ruff.exe"; do
+      if [ -x "$file" ]; then
+        ruff="$file"
+        break 2
+      fi
+    done
+  done
+  [ -n "$ruff" ] || ruff="$(command -v ruff)" || return 0
+
+  while IFS= read -r file; do
+    [[ "$file" == *.py ]] || continue
+    abs="$(agent_hooks_abs_path "$cwd" "$file" "$py")" || continue
+    [[ "$abs" == "$root"/* && -f "$abs" ]] || continue
+    [[ "$seen" == *$'\n'"$abs"$'\n'* ]] && continue
+    seen+=$'\n'"$abs"$'\n'
+    # Same-size rewrites can share a timestamp, invalidating cache hits.
+    "$ruff" format --no-cache "$abs" </dev/null >/dev/null 2>&1 || true
+  done
+  return 0
+}
+
 # Sealed raw inputs and splits are one release; copying only the parquets would
 # leave their provenance marker/checksums describing different bytes.
 agent_hooks_data_is_sealed() {
@@ -96,6 +118,117 @@ agent_hooks_merged_pr_commit() {
   printf '%s' "$metadata" | "$jq_bin" -er '
     select(.state == "MERGED" and .baseRefName == "main")
     | .mergeCommit.oid | strings | select(test("^[0-9a-f]{40}$"))'
+}
+
+# Best-effort fast-forward of the main/parent checkout's `main` branch to
+# origin/main. GUARDED so it never clobbers another agent's work: the parent can
+# hold a `codex/*` branch with uncommitted WIP (AGENTS.md "Worktree workflow").
+# Skips unless the parent is on `main` with a clean tree; uses `pull --ff-only`
+# so it can never create a merge commit. Echoes ONE status line; always succeeds.
+agent_hooks_refresh_parent_main() {
+  local root="$1"
+  local main_wt branch worktree_status short
+  main_wt="$(agent_hooks_main_worktree "$root")"
+  if [ -z "$main_wt" ] || [ ! -d "$main_wt" ]; then
+    echo "parent refresh skipped: main checkout not found"
+    return 0
+  fi
+  branch="$(git -C "$main_wt" branch --show-current 2>/dev/null || true)"
+  if [ "$branch" != "main" ]; then
+    echo "parent refresh skipped: $main_wt on '$branch' (not main)"
+    return 0
+  fi
+  worktree_status="$(git -C "$main_wt" status --porcelain 2>/dev/null)" || {
+    echo "parent refresh skipped: could not verify clean checkout"
+    return 0
+  }
+  if [ -n "$worktree_status" ]; then
+    echo "parent refresh skipped: $main_wt has uncommitted changes"
+    return 0
+  fi
+  if git -C "$main_wt" pull --ff-only --quiet origin main >/dev/null 2>&1; then
+    short="$(git -C "$main_wt" rev-parse --short HEAD 2>/dev/null || true)"
+    echo "parent refresh: $main_wt fast-forwarded to origin/main ($short)"
+  else
+    echo "parent refresh skipped: ff-only pull failed (diverged or offline)"
+  fi
+  return 0
+}
+
+# A verified PR merge can promote loose splits only while origin/main is
+# still at that merge. These ignored files are independent of the parent's
+# branch. Leave sealed snapshots and symlinked splits alone.
+agent_hooks_promote_worktree_splits() {
+  local wt="$1"
+  local merged_commit="$2"
+  local parent wt_splits parent_splits f py changed positions copied=0
+  [ -n "$merged_commit" ] || return 0
+  [ -n "$wt" ] || {
+    echo "splits promote: no worktree root" >&2
+    return 0
+  }
+  parent="$(agent_hooks_main_worktree "$wt")"
+  { [ -n "$parent" ] && [ -d "$parent" ]; } || {
+    echo "splits promote: main checkout not found" >&2
+    return 0
+  }
+  [ "$wt" != "$parent" ] || {
+    echo "splits promote: running in the main checkout, nothing to promote" >&2
+    return 0
+  }
+  wt_splits="$wt/data/splits"
+  parent_splits="$parent/data/splits"
+  if agent_hooks_data_is_sealed "$wt" "$parent"; then
+    echo "splits promote: sealed data snapshot detected; refresh raw and splits together using a coherent release download or rebuild" >&2
+    return 0
+  fi
+  if [ -L "$wt_splits" ] || [ ! -d "$wt_splits" ]; then
+    echo "splits promote: worktree has no local data/splits (shares the parent's)" >&2
+    return 0
+  fi
+  for f in train val test; do
+    [ -f "$wt_splits/$f.parquet" ] || {
+      echo "splits promote: worktree data/splits missing $f.parquet" >&2
+      return 0
+    }
+  done
+  py="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+  [ -n "$py" ] || {
+    echo "splits promote: python3 not found; cannot check scope_positions" >&2
+    return 0
+  }
+  if ! git -C "$wt" fetch origin main --quiet 2>/dev/null; then
+    echo "splits promote: could not refresh main; skipping worktree splits" >&2
+    return 0
+  fi
+  if [ "$(git -C "$wt" rev-parse origin/main 2>/dev/null)" != "$merged_commit" ]; then
+    echo "splits promote: main is not at this PR's verified merge; skipping worktree splits" >&2
+    return 0
+  fi
+  changed="$(git -C "$wt" diff --name-only "$merged_commit^1" "$merged_commit" 2>/dev/null || true)"
+  [ -n "$changed" ] || {
+    echo "splits promote: could not resolve the merged commit's changed files" >&2
+    return 0
+  }
+  positions="$(printf '%s\n' "$changed" | (cd "$wt" && "$py" -m src.scripts.scope_positions) 2>/dev/null || true)"
+  if [ -z "$positions" ]; then
+    echo "splits promote: merge did not touch splits-affecting code" >&2
+    return 0
+  fi
+  for f in train val test; do
+    if ! cmp -s "$wt_splits/$f.parquet" "$parent_splits/$f.parquet" 2>/dev/null; then
+      mkdir -p "$parent_splits"
+      if cp -f "$wt_splits/$f.parquet" "$parent_splits/$f.parquet"; then
+        copied=$((copied + 1))
+      fi
+    fi
+  done
+  if [ "$copied" -gt 0 ]; then
+    echo "splits promote: copied $copied parquet(s) from $wt_splits to $parent_splits (merge touched: $positions)"
+  else
+    echo "splits promote: parent splits already in sync with the worktree" >&2
+  fi
+  return 0
 }
 
 # Extract the shell command from a run_shell_command tool call's hook JSON

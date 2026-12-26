@@ -4,7 +4,7 @@
 # The parent never self-updates — worktrees branch from origin/main and
 # `gh pr merge` lands on the remote, so the parent's local `main` drifts stale.
 #
-# GUARDED in claude_refresh_parent_main: skips when the parent holds a non-main
+# GUARDED in agent_hooks_refresh_parent_main: skips when the parent holds a non-main
 # branch or has uncommitted WIP (it can be another agent's `codex/*` checkout),
 # and uses `pull --ff-only` so it can never create a merge commit or clobber
 # work. Best-effort: a failed/skipped refresh never blocks anything.
@@ -43,12 +43,12 @@ printf '%s' "$input" | "$jq_bin" -e '
   if ($r | type) == "object" then
     (($r.exit_code // $r.exitCode // 0) == 0 and $r.interrupted != true and $r.is_error != true)
   else true end' >/dev/null || exit 0
-merged_commit="$(agent_hooks_merged_pr_commit "$PWD" "$jq_bin")" || exit 0
-# (1) fast-forward the parent's main; (2) promote the worktree's locally-built
-# data/splits to the parent if this merge changed splits-affecting code.
-main_status=$(claude_refresh_parent_main || true)
-splits_status=$(claude_promote_worktree_splits "$merged_commit" || true)
-status=$(printf '%s\n%s\n' "$main_status" "$splits_status" | sed '/^[[:space:]]*$/d')
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+merged_commit="$(agent_hooks_merged_pr_commit "$root" "$jq_bin")" || exit 0
+status="$(
+  agent_hooks_refresh_parent_main "$root"
+  agent_hooks_promote_worktree_splits "$root" "$merged_commit"
+)"
 [ -n "$status" ] || exit 0
 
 # Surface the outcome to the turn that ran the merge.
