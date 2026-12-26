@@ -192,9 +192,9 @@ position's scoring rules after predicting the raw heads.
 
 #### `class LightGBMMultiTarget`
 
-The six production configurations use regression. Validation data enables
-per-target early stopping by default. The optional joint selector fits the
-tree budget and evaluates tree prefixes against validation PPR RMSE.
+The six production configurations use regression. They fit the configured
+tree budget and jointly select per-target tree prefixes by validation PPR
+RMSE. The `per_target` comparison setting enables independent early stopping.
 
 ### 3.3 `src/shared/neural_net.py`
 
@@ -246,13 +246,14 @@ the training loss, the checkpoint selection metric and the tuning objective.
 
 | Production selector | Default criterion |
 |---|---|
-| `ridge_selection_metric` | `raw_mae` per target across validation folds |
-| `nn_selection_metric` | `weighted_mae` on validation heads |
-| `lgbm_selection_metric` | `per_target` early stopping |
+| `ridge_selection_metric` | `fantasy_rmse_ppr` averaged across validation folds |
+| `nn_selection_metric` | `fantasy_rmse_ppr` for checkpoint selection and early stopping |
+| `lgbm_selection_metric` | `fantasy_rmse_ppr` for joint tree-prefix selection |
 
 The [NN tuner](../src/tuning/tune_nn.py) and
-[LightGBM tuner](../src/tuning/tune_lgbm.py) optimize PPR RMSE. A tuning study
-does not switch the production selectors or turn fantasy totals into targets.
+[LightGBM tuner](../src/tuning/tune_lgbm.py) also optimize PPR RMSE. Raw
+statistics remain the training targets. Direct `MultiHeadTrainer` callers
+with arbitrary target sets keep the `weighted_mae` library default.
 
 <a id="make_dataloadersx_train-y_train_dict-x_val-y_val_dict-batch_size"></a>
 

@@ -684,6 +684,20 @@ def test_mps_context_noop_when_disabled(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _attention_result(curve, selected_epoch):
+    return {
+        "attn_history": {
+            "val_fantasy_rmse_ppr": curve,
+            "checkpoint_selection": {
+                "metric": "fantasy_rmse_ppr",
+                "epoch": selected_epoch,
+                "score": curve[selected_epoch - 1],
+                "scoring_format": "ppr",
+            },
+        }
+    }
+
+
 @pytest.mark.parametrize("pos", ["QB", "RB", "WR", "TE", "K", "DST"])
 def test_objective_returns_min_of_captured_val_losses(monkeypatch, pos):
     """Stub get_runner so it invokes the epoch_callback with a known
@@ -696,12 +710,10 @@ def test_objective_returns_min_of_captured_val_losses(monkeypatch, pos):
         cb = config.get("epoch_callback")
         assert cb is not None, "tune_nn must install epoch_callback into cfg"
         assert config["nn_selection_metric"] == "fantasy_rmse_ppr"
-        # Decreasing trajectory: min is the last value.
-        for ep, loss in enumerate([1.5, 1.2, 0.9, 0.7, 0.6]):
+        curve = [1.5, 1.2, 0.9, 0.6, 0.6, 0.7]
+        for ep, loss in enumerate(curve):
             cb(ep, loss)
-        # Return a minimal result dict — objective should prefer the
-        # captured trajectory over result["attn_history"].
-        return {"attn_history": {"val_fantasy_rmse_ppr": [5.0]}}
+        return _attention_result(curve, 4)
 
     base_cfg = {"train_attention_nn": True}
     monkeypatch.setattr(tune_nn, "get_runner", lambda _pos: fake_runner)
@@ -711,6 +723,27 @@ def test_objective_returns_min_of_captured_val_losses(monkeypatch, pos):
     study.optimize(objective, n_trials=1)
 
     assert study.best_value == pytest.approx(0.6)
+    assert study.best_trial.user_attrs["checkpoint_selection"]["epoch"] == 4
+
+
+@pytest.mark.parametrize("bad_epoch", [1, 3])
+def test_objective_rejects_mismatched_checkpoint(monkeypatch, bad_epoch):
+    def fake_runner(seed, config):
+        curve = [2.0, 1.0, 1.000000001]
+        for epoch, score in enumerate(curve):
+            config["epoch_callback"](epoch, score)
+        return _attention_result(curve, bad_epoch)
+
+    monkeypatch.setattr(tune_nn, "get_runner", lambda pos: fake_runner)
+    objective = tune_nn._make_objective("QB", {}, seed=42)
+    with pytest.raises(RuntimeError, match="checkpoint"):
+        objective(optuna.create_study(direction="minimize").ask())
+
+
+def test_no_finite_rmse_cannot_rank_a_trial():
+    trial = optuna.create_study(direction="minimize").ask()
+    with pytest.raises(RuntimeError, match="No finite validation"):
+        tune_nn._record_checkpoint(trial, [float("nan"), float("inf")])
 
 
 def test_objective_validates_overrides_before_training(monkeypatch):
@@ -753,7 +786,7 @@ def test_objective_maps_sampled_scheduler_lr_to_attention_override(
         assert config[attn_key] == pytest.approx(sampled_value)
         assert config[attn_key] != pytest.approx(base_value)
         config["epoch_callback"](0, 0.5)
-        return {"attn_history": {"val_fantasy_rmse_ppr": [0.5]}}
+        return _attention_result([0.5], 1)
 
     base_cfg = {"train_attention_nn": True, "scheduler_type": scheduler_type, attn_key: base_value}
     monkeypatch.setattr(tune_nn, "_sample_overrides", lambda trial, *a, **k: dict(overrides))
@@ -804,7 +837,7 @@ def test_objective_falls_back_to_attn_history_when_callback_unused(monkeypatch):
     def fake_runner(seed, config):
         # Deliberately ignore the callback — simulates a pipeline where
         # attention training was disabled at runtime.
-        return {"attn_history": {"val_fantasy_rmse_ppr": [2.0, 1.5, 1.1]}}
+        return _attention_result([2.0, 1.5, 1.1], 3)
 
     base_cfg = {"train_attention_nn": True}
     monkeypatch.setattr(tune_nn, "get_runner", lambda pos: fake_runner)
@@ -1152,6 +1185,12 @@ def test_stacked_objective_reports_mean_trajectory_and_returns_min(monkeypatch):
     study.optimize(objective, n_trials=1)
 
     assert study.best_value == pytest.approx(0.2)
+    assert study.best_trial.user_attrs["checkpoint_selection"] == {
+        "metric": "fantasy_rmse_ppr",
+        "scoring_format": "ppr",
+        "epoch": 2,
+        "score": 0.2,
+    }
     assert seen["seeds"] == [42, 43, 44, 45]
     assert seen["n_epochs"] == 3
     assert seen["memo_is_trial_memo"] is True

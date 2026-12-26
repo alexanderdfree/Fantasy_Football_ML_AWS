@@ -101,13 +101,14 @@ The production defaults are [tested across all six positions](../tests/shared/te
 
 | Production setting | Default | Selects |
 |---|---|---|
-| `ridge_selection_metric` | `raw_mae` | Per-target alpha by cross-validation |
-| `nn_selection_metric` | `weighted_mae` | Checkpoint by weighted validation MAE |
-| `lgbm_selection_metric` | `per_target` | Early stopping per head |
+| `ridge_selection_metric` | `fantasy_rmse_ppr` | Per-target alphas by joint out-of-fold PPR RMSE |
+| `nn_selection_metric` | `fantasy_rmse_ppr` | Checkpoint and early stopping by validation PPR RMSE |
+| `lgbm_selection_metric` | `fantasy_rmse_ppr` | Per-target tree counts by joint validation PPR RMSE |
 
 The [NN](../src/tuning/tune_nn.py) and [LightGBM](../src/tuning/tune_lgbm.py)
-tuners use PPR fantasy-point RMSE for trials. This does not change production
-selectors. Recheck both MAE and RMSE on matched seeds and protected cohorts
+tuners also use PPR fantasy-point RMSE for trials. Compare the legacy selectors
+explicitly with `raw_mae` for Ridge, `weighted_mae` for NNs and `per_target`
+for LightGBM. Recheck both MAE and RMSE on matched seeds and protected cohorts
 before changing a selector. See [ADR-0002](../docs/adr/0002-multi-target-decomposition-with-shared-nn-backbone.md)
 and [ADR-0015](../docs/adr/0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md).
 

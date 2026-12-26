@@ -83,6 +83,7 @@ import contextlib
 import copy
 import itertools
 import json
+import math
 import multiprocessing as mp
 import os
 import shutil
@@ -848,6 +849,30 @@ def _sample_overrides(
 # ---------------------------------------------------------------------------
 
 
+def _record_checkpoint(trial, scores, *, history=None):
+    """Record the first finite validation minimum for the returned checkpoint."""
+    finite = [(v, epoch) for epoch, v in enumerate(scores, 1) if math.isfinite(v)]
+    if not finite:
+        raise RuntimeError("No finite validation RMSE checkpoint")
+    value, epoch = min(finite)
+    checkpoint = {
+        "metric": OBJECTIVE_METRIC,
+        "scoring_format": "ppr",
+        "epoch": epoch,
+        "score": float(value),
+    }
+    # Eager training restores its own winner. In particular, fixed-epoch
+    # diagnostics deliberately keep the last state and cannot rank a trial
+    # by a different epoch. Stacked training checks the restored state in
+    # train_stacked against the same member-averaged scores it reports here.
+    if history is not None:
+        selected = history.get("checkpoint_selection") or {}
+        if any(selected.get(k) != v for k, v in checkpoint.items()):
+            raise RuntimeError("Returned checkpoint disagrees with the validation RMSE minimum")
+    trial.set_user_attr("checkpoint_selection", checkpoint)
+    return checkpoint["score"]
+
+
 def _make_objective(
     pos: str,
     base_cfg: dict,
@@ -869,7 +894,7 @@ def _make_objective(
          see ``src/shared/pipeline.py::_run_nn_training`` (gated on attention
          trainer kinds so the regular NN's phase doesn't bleed into our
          trajectory).
-      4. Returns ``min(captured_validation_rmses)``.
+      4. Checks the selected checkpoint and returns its validation RMSE.
 
     ``optuna.TrialPruned`` raised inside the callback propagates up through
     ``trainer.train()`` and out of ``run()``; Optuna's ``study.optimize``
@@ -931,21 +956,14 @@ def _make_objective(
         with _lease_cores("tune_nn_trial", default=None):
             result = runner(seed=seed, config=cfg)
 
-        # Belt + suspenders: prefer the captured trajectory (always present
-        # for attention trainers), fall back to the result dict's
-        # attn_history (also val-only) if the callback never fired — would
-        # only happen if cfg["train_attention_nn"] is False, which we don't
-        # support.
-        if captured:
-            return float(min(captured))
         attn_history = result.get("attn_history") or {}
-        val_losses = attn_history.get("val_fantasy_rmse_ppr") or []
+        val_losses = captured or attn_history.get("val_fantasy_rmse_ppr") or []
         if not val_losses:
             raise RuntimeError(
                 f"{pos}: no validation RMSE trajectory captured for trial {trial.number}. "
                 f"Is train_attention_nn enabled in the position's CONFIG?"
             )
-        return float(min(val_losses))
+        return _record_checkpoint(trial, val_losses, history=attn_history)
 
     return objective
 
@@ -997,7 +1015,7 @@ def _make_stacked_objective(
                 f"{pos}: stacked trial {trial.number} captured no val trajectory "
                 f"(stacked_epochs={stacked_epochs})"
             )
-        return float(min(captured))
+        return _record_checkpoint(trial, captured)
 
     return objective
 

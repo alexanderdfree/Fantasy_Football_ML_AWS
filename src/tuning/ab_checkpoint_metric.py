@@ -3,7 +3,7 @@
 Use the eager harness: each arm changes only the selection criterion. This
 preserves the same seeded optimization trajectory until its stopping point.
 Default production cosine schedules do not consume the selection score.
-Plateau configurations intentionally couple that score to LR scheduling too.
+Plateau configurations schedule LR from the mixed validation loss.
 """
 
 import os

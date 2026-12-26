@@ -165,6 +165,10 @@ def _fake_training(monkeypatch, tmp_path, position, *, certified=True, missing_r
             {},
         )
 
+    def attention(*args, **kwargs):
+        seen["attn_history"] = {"checkpoint_selection": {"epoch": 3, "score": 1.2345678901}}
+        return (*nn()[:4], seen["attn_history"], ["a", "b"])
+
     def cohorts(position, result_frame, **kwargs):
         seen["report"] = result_frame.copy()
         return {}
@@ -175,7 +179,7 @@ def _fake_training(monkeypatch, tmp_path, position, *, certified=True, missing_r
         "RidgeMultiTarget": Exact,
         "_build_lgbm": lambda *a, **kw: Exact(),
         "_train_nn": nn,
-        "_train_attention_holdout": lambda *a, **kw: (*nn(), ["a", "b"]),
+        "_train_attention_holdout": attention,
         "_train_lightgbm": lambda *a, **kw: (Exact(), copy.deepcopy(truth), nn()[3]),
         "_train_tabpfn": lambda *a, **kw: (Exact(), copy.deepcopy(truth), nn()[3]),
         "expanding_window_folds": lambda *a, **kw: [(0, train, val)],
@@ -381,6 +385,7 @@ def test_optional_model_rankings_use_projected_truth(monkeypatch, tmp_path, mode
         train_tabpfn=True,
     )
     result = _run(case, "RB", mode)
+    assert result["attn_history"] == case.seen["attn_history"]
     keys = ["lgbm_ranking", "attn_nn_ranking"]
     if mode != "cv":
         keys.append("tabpfn_ranking")

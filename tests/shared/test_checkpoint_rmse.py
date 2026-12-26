@@ -1,4 +1,4 @@
-"""Behavioral checks for NN checkpoint selection (default weighted MAE; opt-in RMSE/PPR)."""
+"""Behavioral checks for NN checkpoint selection (production PPR RMSE; legacy MAE/RMSE arms)."""
 
 import numpy as np
 import pytest
@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from src.rb.config import POSITION_CONFIG as RB_CONFIG
+from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.training import MultiHeadTrainer, MultiTargetLoss, _GPUResidentBatcher
 
 pytestmark = pytest.mark.unit
@@ -75,7 +76,8 @@ def run_trajectory(
         patience=patience,
         log_every=1,
         epoch_callback=epoch_callback,
-        # ``None`` exercises the production default (loss-weighted MAE).
+        # ``None`` exercises the trainer's library default (loss-weighted MAE);
+        # production passes ``PositionConfig.nn_selection_metric``.
         **({} if selection_metric is None else {"selection_metric": selection_metric}),
     )
     # Exercise the production resident batcher's full batches plus ragged tail.
@@ -149,7 +151,7 @@ def test_perfect_validation_has_zero_rmse():
 
 
 @pytest.mark.parametrize("patience", [1, 20], ids=["early-stop", "epoch-limit"])
-def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patience):
+def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patience, tmp_path):
     # The per-stat score favors one TD error over two reception errors;
     # PPR correctly prefers the two-point miss over the six-point miss.
     predictions = {t: [[0.0] * 3 for _ in range(3)] for t in RB_CONFIG.targets}
@@ -173,6 +175,17 @@ def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patien
     assert selection["scoring_format"] == "ppr"
     assert selection["epoch"] == 2
     assert selection["score"] == 2.0
+    assert selection["stop_reason"] == ("patience" if patience == 1 else "epoch_limit")
+    # Rescore after serializing and loading a fresh instance, independently
+    # of the trainer's in-memory history and cached validation predictions.
+    path = tmp_path / "checkpoint.pt"
+    torch.save(trainer.model.state_dict(), path)
+    restored = ScriptedPredictions(predictions)
+    restored.load_state_dict(torch.load(path, weights_only=True))
+    restored.eval()
+    values = restored(torch.arange(3).reshape(-1, 1))
+    totals = predictions_to_fantasy_points("RB", values, "ppr")
+    assert totals.square().mean().sqrt().item() == selection["score"]
     assert selection["validation_metrics"]["val_fantasy_rmse_standard"] == 0.0
     assert selection["validation_metrics"]["val_fantasy_rmse_half_ppr"] == 1.0
     # The pruning callback receives the selection score (a tuner prunes on
@@ -181,6 +194,12 @@ def test_fantasy_selector_restores_ppr_winner_but_keeps_loss_driven_hooks(patien
     assert reports == list(enumerate(history["val_selection_metric"]))
     assert trainer.scheduler.seen == history["val_loss"]
     assert history["val_loss"] != history["val_selection_metric"]
+
+
+def test_no_finite_ppr_checkpoint_cannot_silently_return_last_weights():
+    predictions = {t: [[0.0] * 3] for t in RB_CONFIG.targets}
+    with pytest.raises(RuntimeError, match="No finite PPR validation RMSE checkpoint"):
+        run_trajectory(predictions, selection_metric="fantasy_rmse_ppr", empty_val=True)
 
 
 def test_fantasy_rmse_aggregates_errors_before_reduction():
@@ -205,7 +224,10 @@ def test_legacy_mae_selector_is_available_for_comparison():
     assert history["checkpoint_selection"]["metric"] == "weighted_mae"
 
 
-def test_default_selector_is_loss_weighted_mae():
+def test_trainer_library_default_selector_is_loss_weighted_mae():
+    """Direct callers with arbitrary target sets keep the legacy MAE default;
+    production supplies ``fantasy_rmse_ppr`` through ``PositionConfig`` (see
+    ``tests/test_pipeline_e2e.py``), which needs a complete position target set."""
     trainer, history = run_trajectory({"yards": [[1.0] * 3]})
     assert trainer.selection_metric == "weighted_mae"
     assert history["checkpoint_selection"]["metric"] == "weighted_mae"
@@ -215,7 +237,7 @@ def test_default_selector_is_loss_weighted_mae():
 
 @pytest.mark.parametrize("patience", [1, 20], ids=["early-stop", "epoch-limit"])
 def test_weighted_mae_restores_legacy_winner_when_rmse_prefers_another(patience, monkeypatch):
-    """The default reproduces main's rule on a trajectory where MAE and RMSE disagree."""
+    """The legacy arm reproduces the pre-flip rule on a trajectory where MAE and RMSE disagree."""
     monkeypatch.delenv("FF_NN_FIXED_EPOCHS", raising=False)
     trainer, history = run_trajectory(
         {"yards": [[0.0, 0.0, 6.0], [2.5, 2.5, 2.5], [4.0, 4.0, 4.0]]},

@@ -54,12 +54,20 @@ RB/WR/TE, plus rushing TDs for RB. The reception gate followed the Variant C
 ablation (PR #96) because many WR/TE games have no receptions. QB, K and DST
 use no such gates.
 
-**Model selection.** [Production defaults](../../src/shared/position_config.py)
-use per-target CV MAE for Ridge (`raw_mae`), loss-weighted validation MAE
-for NN checkpoints (`weighted_mae`) and per-target early stopping for LightGBM
-(`per_target`). The [NN and LightGBM tuners](0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md)
-use validation PPR fantasy-point RMSE to compare trials. Selecting a model on
-that metric still leaves the raw-stat losses and scoring formats intact.
+**Checkpoint selection.** The [production defaults](../../src/shared/position_config.py)
+use validation PPR fantasy-point RMSE (`fantasy_rmse_ppr`) for NN checkpoints,
+[Ridge alphas and LightGBM tree prefixes](0003-three-way-model-comparison-no-ensemble.md).
+For each NN, score detached predictions and actual raw statistics with the
+same aggregator, including K signs and DST tiers. Use the first minimizing
+epoch for the restored checkpoint. Early stopping and the [tuning callback](0015-attention-nn-hyperparameter-tuning-via-optuna-batch-spot-fan-out.md)
+use the selection score. Plateau scheduling continues to use the mixed
+validation loss. Test results never choose a checkpoint.
+
+Histories retain per-stat MAE and RMSE, both weighted scores and total errors
+for PPR, Half-PPR and Standard. Local and Batch benchmark records preserve
+the selection metric, scoring format, selected epoch, score and validation
+curve in `checkpoint_selection`. The [checkpoint comparison](../../src/tuning/ab_checkpoint_metric.py)
+can still select by `weighted_mae` or `weighted_rmse`.
 
 **Backbone normalization.** The [shared backbone](../../src/shared/neural_net.py)
 uses `BatchNorm1d` on tabular features. The sequence encoder and per-target
@@ -86,7 +94,8 @@ Individual event heads make that distinction explicit.
 including interceptions and lost fumbles. This replaces the old
 `compute_qb_adjustment` and `compute_fumble_adjustment` corrections. The
 dashboard can switch among PPR, Half-PPR and Standard without retraining
-(PR #153, `a533990`). For cross-source evaluation use the
+(PR #153, `a533990`). Selection prioritizes PPR, so measure performance in
+the other formats separately. For cross-source evaluation use the
 [shared projected components](0024-fair-comparison-and-evaluation-cohorts.md).
 For example, DST comparisons exclude points allowed on both sides while
 ordinary projections retain the points-allowed tier.
@@ -99,6 +108,10 @@ was consolidated in `99d7086`. The backbone normalization ablation (`e7be5987e09
 wrote results to `benchmark_history/ablations/*_backbone_norm.json`.
 
 ## Changelog
+
+- **2026-12-26** — PR #1568 adopts the owner's September 24 decision to prioritize PPR RMSE across all six positions. A tradeoff in overall MAE alone no longer rules out a selector. Continue reporting both errors and require the matched multi-seed comparisons, data coverage and protected-cohort checks before release. The September 18 study predates the current pipeline and remains adverse evidence for QB/WR. Preserve the selected epoch, full-precision score, validation curve and stop reason through holdout and CV reporting. Production training fails if no finite PPR checkpoint exists.
+
+  **Historical evidence from 2026-09-18.** The original proposal set all three selectors to `fantasy_rmse_ppr` on all six positions. The former dual-metric gate held the proposal. Across 36 L4/A10G cells on the 2025 season (seeds 42, 123 and 7), only K and DST attention improved every metric and both protected cohorts across all three seeds. The same selector also governs the base NN, whose DST elite MAE worsened across all three seeds. QB and WR attention worsened on both metrics and in both cohorts for every seed. Each classical gain failed a protected-cohort check. The partial NFL.com Week 18 reference also blocked 2024 confirmation for QB, RB, WR and TE. The original head is preserved at `rmse-checkpoint-selection-pre-split`.
 
 - 2026-12-26 · Share the position callable loader, tiny configuration and model checks across the six positions. Remove unweighted raw-stat totals.
 

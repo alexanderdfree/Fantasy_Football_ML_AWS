@@ -1095,6 +1095,9 @@ class MultiHeadTrainer:
         log_every=10,
         epoch_callback=None,
         use_amp=False,
+        # Library default for direct callers with arbitrary target sets;
+        # ``fantasy_rmse_ppr`` needs a complete known position target set, so
+        # the pipeline passes ``PositionConfig.nn_selection_metric`` explicitly.
         selection_metric="weighted_mae",
     ):
         self.model = model
@@ -1510,6 +1513,7 @@ class MultiHeadTrainer:
         _fixed_raw = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()
         _fixed_n = int(_fixed_raw) if _fixed_raw.isdigit() and int(_fixed_raw) > 0 else 0
         _fixed_epochs = _fixed_n > 0
+        stop_reason = "fixed_epochs" if _fixed_epochs else "epoch_limit"
         if _fixed_epochs:
             n_epochs = _fixed_n
         history = {
@@ -1531,11 +1535,12 @@ class MultiHeadTrainer:
             for fmt in ("ppr", "half_ppr", "standard"):
                 history[f"val_fantasy_rmse_{fmt}"] = []
                 history[f"val_fantasy_mae_{fmt}"] = []
-        # Loss-weighted MAE (the default selector) mirrors the training loss's
-        # per-target weighting so high-scale targets (yards) don't dominate the
-        # selection criterion. The weighted-RMSE and fantasy-point selectors
-        # are opt-in alternatives (``selection_metric``); every score is
-        # recorded so histories stay comparable across selectors.
+        # Loss-weighted MAE (the trainer's library default) mirrors the training
+        # loss's per-target weighting so high-scale targets (yards) don't
+        # dominate the selection criterion. Production passes
+        # ``PositionConfig.nn_selection_metric="fantasy_rmse_ppr"``; the
+        # weighted-RMSE selector is a comparison arm (``selection_metric``).
+        # Every score is recorded so histories stay comparable across selectors.
         loss_weights = getattr(self.criterion, "loss_weights", None) or {}
         weight_sum = sum(loss_weights.get(t, 1.0) for t in self.target_names) or 1.0
         _cuda = torch.cuda.is_available() and self.device.type == "cuda"
@@ -1835,7 +1840,7 @@ class MultiHeadTrainer:
                     self._graphed_opt.refresh_lr_from_scheduler()
 
             # --- Early stopping and checkpoint selection (``selection_metric``;
-            # default loss-weighted MAE, strict ``<`` improvement) ---
+            # production PPR fantasy-point RMSE, strict ``<`` improvement) ---
             if np.isfinite(selection_score) and selection_score < self.best_val_metric:
                 self.best_val_metric = selection_score
                 self.best_epoch = epoch + 1
@@ -1844,6 +1849,7 @@ class MultiHeadTrainer:
             else:
                 self.epochs_without_improvement += 1
                 if not _fixed_epochs and self.epochs_without_improvement >= self.patience:
+                    stop_reason = "patience"
                     print(f"Early stopping at epoch {epoch + 1}")
                     if self.best_model_state is not None:
                         self.model.load_state_dict(self.best_model_state)
@@ -1872,6 +1878,8 @@ class MultiHeadTrainer:
                 self.model.load_state_dict(self.best_model_state)
 
         selected_epoch = len(history["val_selection_metric"]) if _fixed_epochs else self.best_epoch
+        if self.selection_metric == "fantasy_rmse_ppr" and selected_epoch is None:
+            raise RuntimeError("No finite PPR validation RMSE checkpoint to restore")
         history["checkpoint_selection"] = {
             "metric": self.selection_metric,
             "scoring_format": "ppr" if self.selection_metric == "fantasy_rmse_ppr" else None,
@@ -1882,6 +1890,7 @@ class MultiHeadTrainer:
                 else None
             ),
             "fixed_epochs": _fixed_epochs,
+            "stop_reason": stop_reason,
             "validation_metrics": {
                 key: values[selected_epoch - 1]
                 for key, values in history.items()
