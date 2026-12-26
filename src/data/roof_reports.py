@@ -17,12 +17,14 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import pandas as pd
+import requests
 
 from src.data import nfl_source
 from src.data.identity import normalize_team_code, schedule_team_code_normalization
 
 _SOURCES = {
     "ATL": ("https://www.mercedesbenzstadium.com/", "/falcons-gameday/", "Mercedes-Benz Stadium"),
+    "DAL": ("https://attstadium.com/events/", "/events/", "AT&T Stadium"),
     "IND": (
         "https://www.colts.com/game-day/",
         "/game-day/regular-season-game-",
@@ -216,11 +218,45 @@ def _indianapolis_roof(page, game):
     return _only_roof(values)
 
 
+def _dallas_roof(page, game, team_names):
+    """Match the stadium's single dated event article, including local kickoff."""
+    articles = [n for n in page.root.walk() if n.tag == "article"]
+    if len(articles) != 1:
+        return None
+    nodes = list(articles[0].walk())
+    away = team_names.get(normalize_team_code(game["away_team"]))
+    start = _kickoff(game["kickoff"]).tz_convert("America/Chicago")
+    day = f"{start:%B} {start.day}"
+    time = start.strftime("%I:%M %p").lstrip("0")
+    if (
+        not away
+        or [n.text() for n in nodes if n.tag == "h1"] != [f"{away} vs. Dallas Cowboys"]
+        or [n.text() for n in nodes if n.has_class("dateline")] != [f"{day}, {start.year}"]
+        or not any(
+            n.tag == "p"
+            and n.text()
+            == f"The Dallas Cowboys will take on the {away} on "
+            f"{start:%A}, {day} at {time} at AT&T Stadium."
+            for n in nodes
+        )
+    ):
+        return None
+    values = []
+    for node in nodes:
+        if node.tag in {"li", "p", "tr"}:
+            field = re.fullmatch(
+                r"(?:Retractable )?Roof(?: Status)?(?:\s*[:–—-]\s*|\s+)(.*)", node.text(), re.I
+            )
+            if field:
+                values.append(field[1].removesuffix("."))
+    return _only_roof(values)
+
+
 def parse_roof_report(html: str, game: dict, *, team_names: dict | None = None) -> str | None:
     """Parse a verified decision; stale, incomplete or conflicting pages give None.
 
     ``team_names`` maps canonical team abbreviations to NFL directory names
-    for Atlanta's JSON-LD, which identifies its opponents by name.
+    for Atlanta and Dallas, which identify their opponents by name.
     """
     if _source(game) is None:
         return None
@@ -228,12 +264,21 @@ def parse_roof_report(html: str, game: dict, *, team_names: dict | None = None) 
         page = _Page(html)
         if game["home_team"] == "ATL":
             return _atlanta_roof(page, game, team_names or {})
+        if game["home_team"] == "DAL":
+            return _dallas_roof(page, game, team_names or {})
         return _indianapolis_roof(page, game)
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
 
 
 def _read_html(url):
+    # The stadium publishes these event pages at stable HTTPS URLs. A
+    # redirect to a generic venue page cannot establish a game decision.
+    if url.startswith(_SOURCES["DAL"][0]):
+        response = requests.get(url, timeout=20, allow_redirects=False)
+        if response.status_code != 200:
+            raise ValueError(f"Stadium event unavailable (HTTP {response.status_code})")
+        return response.content.decode("utf-8")
     with urllib.request.urlopen(url, timeout=20) as response:
         final = urlsplit(response.geturl())
         if final.scheme != "https" or final.netloc != urlsplit(url).netloc:
@@ -271,7 +316,7 @@ def fetch_verified_roof(game: dict) -> dict | None:
     index_url, path_prefix, venue = source
     try:
         team_names = {}
-        if game["home_team"] == "ATL":
+        if game["home_team"] in {"ATL", "DAL"}:
             teams = nfl_source.teams()
             # Historical relocation rows follow modern rows in the directory.
             # Exclude those names before aliases collapse onto current codes.
@@ -280,9 +325,11 @@ def fetch_verified_roof(game: dict) -> dict | None:
                 zip(teams["team_abbr"].map(normalize_team_code), teams["team_name"], strict=True)
             )
         urls = _detail_urls(_read_html(index_url), index_url, path_prefix)
-        if game["home_team"] == "ATL":
+        if game["home_team"] in {"ATL", "DAL"}:
             away_name = team_names.get(normalize_team_code(game["away_team"]), "")
             slug = re.sub(r"[^a-z0-9]+", "-", away_name.lower()).strip("-")
+            if slug and game["home_team"] == "DAL":
+                slug += "-vs-dallas-cowboys"
             urls = (
                 [url for url in urls if urlsplit(url).path.rstrip("/").endswith("/" + slug)]
                 if slug
@@ -294,9 +341,7 @@ def fetch_verified_roof(game: dict) -> dict | None:
             if roof is not None:
                 return {
                     "roof": roof,
-                    "provider": "Mercedes-Benz Stadium"
-                    if game["home_team"] == "ATL"
-                    else "Indianapolis Colts",
+                    "provider": "Indianapolis Colts" if game["home_team"] == "IND" else venue,
                     "url": url,
                     "source_html_sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
                     "retrieved_at": datetime.now(UTC).isoformat(),

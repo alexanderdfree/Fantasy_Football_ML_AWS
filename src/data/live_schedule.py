@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from urllib.parse import urlencode
 
 import numpy as np
@@ -210,7 +211,10 @@ def enrich_schedule_rows(live: pd.DataFrame, schedules: pd.DataFrame) -> tuple[p
         return row
 
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(joined)))) as pool:
-        enriched = pd.DataFrame(pool.map(enrich, joined.to_dict("records")))
+        # The official roof lookup may need current NFL team names. Carry the
+        # live provider context into each worker independently.
+        jobs = [pool.submit(copy_context().run, enrich, row) for row in joined.to_dict("records")]
+        enriched = pd.DataFrame(job.result() for job in jobs)
     status = {
         "provider": "Open-Meteo",
         "url": WEATHER_SOURCE,

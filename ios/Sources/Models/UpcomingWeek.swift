@@ -13,12 +13,119 @@ struct UpcomingWeek: Codable, Sendable {
     let weekLabel: String?
     let generatedAt: String?
     let degradedPositions: [String]?
+    let freshness: Freshness?
+    let dataQuality: Quality?
+    let sourceStatus: SourceStatus?
+    let gameday: Gameday?
+    let games: [Game]?
     let scoring: [String: [UpcomingPlayer]]?
 
-    func players(_ format: ScoringFormat) -> [UpcomingPlayer] { scoring?[format.rawValue] ?? [] }
+    struct Freshness: Codable, Sendable {
+        let status: String?
+        let reason: String?
+        let age: Double?
+        let maximum: Double?
+        enum CodingKeys: String, CodingKey {
+            case status, reason
+            case age = "age_seconds"
+            case maximum = "max_age_seconds"
+        }
+    }
+
+    struct Quality: Codable, Sendable {
+        struct Issue: Codable, Sendable { let message: String? }
+        let status: String?
+        let issues: [Issue]?
+    }
+
+    struct SourceStatus: Codable, Sendable {
+        let missingKickerTeams: [String]?
+        enum CodingKeys: String, CodingKey {
+            case missingKickerTeams = "missing_kicker_teams"
+        }
+    }
+
+    struct Gameday: Codable, Sendable {
+        let startedTeams: [String]?
+        let allStarted: Bool?
+        enum CodingKeys: String, CodingKey {
+            case startedTeams = "started_teams"
+            case allStarted = "all_started"
+        }
+    }
+
+    struct Game: Codable, Sendable {
+        let homeTeam: String?
+        let awayTeam: String?
+        let kickoff: String?
+        enum CodingKeys: String, CodingKey {
+            case homeTeam = "home_team"
+            case awayTeam = "away_team"
+            case kickoff
+        }
+    }
+
+    struct Slate {
+        let players: [UpcomingPlayer]
+        let startedTeams: Set<String>
+        let allStarted: Bool
+
+        var disabledPositions: Set<Position> {
+            let available = players.compactMap { Position(rawValue: $0.position) }
+            return Set(Position.allCases).subtracting(available)
+        }
+    }
+
+    /// A cached response can cross kickoff during a slow or failed refresh.
+    /// Keep the server's decisions and leave unknown start times visible.
+    func slate(_ format: ScoringFormat, now: Date) -> Slate {
+        var scheduled = Set<String>()
+        var elapsed = Set<String>()
+        for game in games ?? [] {
+            guard let home = game.homeTeam, let away = game.awayTeam,
+                  !home.isEmpty, !away.isEmpty, home != away,
+                  let kickoff = Fmt.kickoffDate(game.kickoff) else { continue }
+            for team in [home, away] {
+                // A team listed in two games has no unambiguous local kickoff.
+                if !scheduled.insert(team).inserted { elapsed.remove(team) }
+                else if kickoff <= now { elapsed.insert(team) }
+            }
+        }
+        let started = elapsed.union(gameday?.startedTeams ?? [])
+        let rows = scoring?[format.rawValue] ?? []
+        let remaining = gameday?.allStarted == true ? [] : rows.filter { !started.contains($0.team) }
+        return Slate(players: remaining, startedTeams: started,
+                     allStarted: gameday?.allStarted == true || (!rows.isEmpty && remaining.isEmpty))
+    }
+
+    func warnings(receivedAt: Date?, now: Date = Date(), startedTeams: Set<String> = []) -> [String] {
+        var messages = [String]()
+        let elapsed = receivedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        let age = freshness?.age.map { $0 + elapsed } ?? Fmt.isoDate(generatedAt).map { now.timeIntervalSince($0) }
+        let maximum = freshness?.maximum ?? 14_400
+        if freshness?.status == "stale" || (age ?? 0) > maximum {
+            messages.append("These projections are out of date. Injuries, lineups and matchups may have changed.")
+        } else if age == nil || (age ?? 0) < 0 || (freshness?.status == "unavailable" && freshness?.reason != "offseason") {
+            messages.append("Projection freshness could not be verified.")
+        }
+        guard available == true else { return messages }
+        if dataQuality?.status == "degraded" {
+            let issues = dataQuality?.issues?.compactMap(\.message) ?? []
+            messages += issues.isEmpty ? ["Some source data is missing or incomplete."] : issues
+        } else if dataQuality?.status != "complete" {
+            messages.append("Source coverage has not been verified for this update.")
+        }
+        let teams = (sourceStatus?.missingKickerTeams ?? []).filter { !startedTeams.contains($0) }
+        if !teams.isEmpty {
+            messages.append("No active kicker available for \(teams.joined(separator: ", ")).")
+        }
+        return messages
+    }
 
     enum CodingKeys: String, CodingKey {
-        case available, reason, status, season, week, scoring
+        case available, reason, status, season, week, scoring, freshness, gameday, games
+        case dataQuality = "data_quality"
+        case sourceStatus = "source_status"
         case weekLabel = "week_label"
         case generatedAt = "generated_at"
         case degradedPositions = "degraded_positions"

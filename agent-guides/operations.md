@@ -127,6 +127,15 @@ Local runtime inference persists revocations across workers.
 
 ### Scheduled maintenance
 
+With `SERVICE_URL` set to the public HTTPS origin, the GitHub refresh checks
+that the public endpoint has installed the exact publication. The separate
+[freshness check](../.github/workflows/check-upcoming-week.yml) checks input
+age, model availability, overdue inactive lists and started rows. It runs
+quarter-hourly on game days and hourly on Tuesday and Wednesday during
+September through January while GitHub owns refreshes. A failed check turns
+the workflow red. To reproduce without publishing, run
+`python -m src.maintenance.check_public` with the same environment variable.
+
 [ADR-0028](../docs/adr/0028-scheduled-data-maintenance.md) and the
 [runbook](../infra/maintenance/README.md) cover two Step Functions Standard
 workflows for daily/intraday inference and Thursday corrections. Schedules

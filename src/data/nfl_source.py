@@ -120,9 +120,35 @@ def rosters_weekly(seasons: list[int]) -> pd.DataFrame:
     return _roster_frame(_nflreadpy.load_rosters_weekly(_native_int_seasons(seasons)))
 
 
+def _load_shared_file(label: str, loader, *args) -> pd.DataFrame:
+    """Retry temporary failures of shared nflverse files, including brief 404s.
+
+    All years use one schedule and one ID bridge. A 404 during replacement
+    differs from a missing season-specific PBP release. Snapshot replay
+    bypasses this downloader entirely.
+    """
+    for delay in (2, 5):
+        try:
+            return _to_pandas(loader(*args))
+        except (ConnectionError, TimeoutError) as exc:
+            response = getattr(exc.__cause__, "response", None)
+            status = getattr(response, "status_code", None)
+            if status is not None and status < 500 and status not in {404, 408, 429}:
+                raise
+            retry_after = getattr(response, "headers", {}).get("Retry-After")
+            if retry_after:
+                # Respect a provider delay without stalling a game-day refresh.
+                if not retry_after.isdecimal() or int(retry_after) > 30:
+                    raise
+                delay = max(delay, int(retry_after))
+            print(f"[{label}] download failed (HTTP {status}), retrying in {delay}s")
+            _sleep(delay)
+    return _to_pandas(loader(*args))
+
+
 @snapshot_source
 def schedules(seasons: list[int]) -> pd.DataFrame:
-    return _to_pandas(_nflreadpy.load_schedules(_native_int_seasons(seasons)))
+    return _load_shared_file("schedules", _nflreadpy.load_schedules, _native_int_seasons(seasons))
 
 
 # nflreadpy 0.1.5's snap_counts_2012 release is empty. The alternate feed
@@ -182,7 +208,7 @@ def depth_charts(seasons: list[int]) -> pd.DataFrame:
 
 @snapshot_source
 def player_ids() -> pd.DataFrame:
-    return _to_pandas(_nflreadpy.load_ff_playerids())
+    return _load_shared_file("player_ids", _nflreadpy.load_ff_playerids)
 
 
 @snapshot_source

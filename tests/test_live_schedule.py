@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from src.data import live_schedule as live
+from src.data.providers import snapshot
 from src.shared import weather_features
 
 pytestmark = pytest.mark.unit
@@ -234,12 +235,15 @@ def test_verified_game_roof_reaches_weather_and_feature_calendar(
     seen = []
 
     def verified(game):
+        assert snapshot.provider_replay_mode() is None
         seen.append((game["season"], game["week"], game["home_team"], game["away_team"]))
         return evidence
 
     monkeypatch.setattr(live.roof_reports, "fetch_verified_roof", verified)
     monkeypatch.setattr(live, "_venue_forecast", lambda *args: {"temp": 57.0, "wind": 8.0})
-    enriched, meta = live.enrich_schedule_rows(slate, schedules)
+    monkeypatch.setenv("FF_DATASET_ID", "pinned-history")
+    with snapshot.live_provider_sources():
+        enriched, meta = live.enrich_schedule_rows(slate, schedules)
     assert seen == [(2026, 1, home, away)]
     assert enriched.roof.tolist() == [roof]
     assert enriched.temp.tolist() == ([65.0] if roof == "closed" else [57.0])

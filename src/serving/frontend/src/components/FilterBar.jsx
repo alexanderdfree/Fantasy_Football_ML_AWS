@@ -58,6 +58,12 @@ export function FilterBar({
             title: disabled ? "Unavailable in this projection update" : undefined,
         };
     });
+    // The last available kicker or defense can disappear at kickoff.
+    const selectionDisabled = positionOptions.some(option => option.disabled && option.value === filters.position);
+    useEffect(() => {
+        if (selectionDisabled) reset("position");
+    }, [selectionDisabled]);
+
     const columnItems = columns.filter((c) => c.key !== "rank").map((c) => ({
         value: c.key, label: c.label, disabled: c.always,
     }));

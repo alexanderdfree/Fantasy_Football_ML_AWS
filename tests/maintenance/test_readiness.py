@@ -146,6 +146,14 @@ def live_payload(now):
         "available": True,
         "season": 2026,
         "week": 1,
+        "games": [
+            {
+                "game_id": "2026_01_NYJ_BUF",
+                "away_team": "NYJ",
+                "home_team": "BUF",
+                "kickoff": (now + timedelta(minutes=100)).isoformat(),
+            }
+        ],
         "scoring": {
             "ppr": [
                 {"player_id": p, "position": p, "team": "NYJ", "espn_pred": 10.0}
@@ -153,14 +161,34 @@ def live_payload(now):
             ]
         },
         "sources": {
-            "roster": {"covered_teams": ["NYJ", "BUF"], "fetched_at": now.isoformat()},
+            "roster": {
+                "covered_teams": ["NYJ", "BUF"],
+                "fetched_at": now.isoformat(),
+                "weekly_reference_available": True,
+                "unresolved_players": [],
+            },
             "injuries": {
                 "covered_teams": ["NYJ", "BUF"],
                 "source_updated_at": now.isoformat(),
+                "unmapped_players": 0,
                 "season": 2026,
                 "week": 1,
             },
             "practice": {"known_players": 12, "unknown_players": 2},
+            "depth": {
+                "status": "available",
+                "season": 2026,
+                "covered_teams": ["NYJ", "BUF"],
+                "mapped_players": 4,
+                "missing_players": 0,
+                "missing_teams": [],
+            },
+            "contracts": {
+                "status": "available",
+                "effective_period": {"season": 2026},
+                "coverage": {"projected_players": 4, "missing_players": 0},
+            },
+            "inactives": {"status": "not_posted", "covered_teams": [], "missing_teams": []},
             "weather": {"games": 1, "coverage": {"forecast": 1}},
             "history": {
                 "completed_games": 1,
@@ -168,6 +196,7 @@ def live_payload(now):
                     "qbr": {"expected": 3, "observed": 3},
                     "snap_counts": {"expected": 20, "observed": 20},
                     "ff_opportunity": {"expected": 15, "observed": 0},
+                    "redzone": {"expected": 1, "observed": 1},
                 },
             },
             "experts": {
@@ -221,6 +250,129 @@ def test_offseason_does_not_require_active_week_source_reports():
     result = readiness.live_checks({"available": False, "reason": "offseason"})
     assert set(result) >= {"espn", "rotowire", "nflcom", "injuries", "practice"}
     assert all(x["readiness"] == "not_needed" for x in result.values())
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("roster", {"weekly_reference_available": False}),
+        ("roster", {"unresolved_players": [{"reason": "missing_weekly_identity"}]}),
+        ("injuries", {"unmapped_players": 1}),
+        ("practice", {"invalid_teams": ["BUF"]}),
+        ("depth", {"mapped_players": 3, "missing_players": 1}),
+        ("depth", {"covered_teams": ["NYJ"]}),
+        ("contracts", {"coverage": {"projected_players": 4, "missing_players": 1}}),
+    ],
+)
+def test_unverified_inputs_are_partial_even_when_all_feeds_respond(name, change):
+    now = datetime.now(UTC)
+    payload = live_payload(now)
+    payload["sources"]["practice"]["unknown_players"] = 0
+    assert readiness.live_checks(payload, now=now)[name]["readiness"] == "ready"
+    payload["sources"][name].update(change)
+    check = readiness.live_checks(payload, now=now)[name]
+    assert check["readiness"] == "partial"
+    if "unresolved_players" in change:
+        assert check["coverage"]["unresolved_players"] == 1
+    if name == "practice":
+        assert check["coverage"]["invalid_teams"] == ["BUF"]
+
+
+def test_required_feed_failures_still_block_when_some_players_are_unmatched():
+    now = datetime.now(UTC)
+    payload = live_payload(now)
+    payload["sources"]["roster"].update(covered_teams=["NYJ"], weekly_reference_available=False)
+    payload["sources"]["injuries"].update(unmapped_players=1, week=2)
+    checks = readiness.live_checks(payload, now=now)
+    assert checks["roster"]["readiness"] == "blocked"
+    assert checks["roster"]["coverage"]["missing_teams"] == ["BUF"]
+    assert checks["injuries"]["readiness"] == "blocked"
+
+
+def test_inactive_deadline_is_evaluated_when_checked_and_respects_partial_coverage():
+    now = datetime.now(UTC)
+    payload = live_payload(now)
+
+    def check(minutes):
+        return readiness.live_checks(payload, now=now + timedelta(minutes=minutes))["inactives"]
+
+    assert check(0)["readiness"] == "not_needed"
+    assert check(10)["readiness"] == "partial"
+    assert check(10)["coverage"]["missing_teams"] == ["BUF", "NYJ"]
+    source = payload["sources"]["inactives"]
+    source.update(status="available", covered_teams=["BUF"])
+    assert check(20)["coverage"]["missing_teams"] == ["NYJ"]
+    source["covered_teams"].append("NYJ")
+    assert check(20)["readiness"] == "ready"
+    source["missing_teams"] = ["BUF"]
+    assert check(20)["readiness"] == "partial"
+    source["missing_teams"] = []
+    assert check(100)["readiness"] == "not_needed"
+    payload["games"][0]["kickoff"] = "invalid"
+    assert check(10)["coverage"]["unknown_kickoff_teams"] == ["BUF", "NYJ"]
+    assert check(10)["readiness"] == "partial"
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("depth", {"season": 2025}),
+        ("contracts", {"effective_period": {"season": 2025}}),
+        ("depth", {"missing_players": True}),
+        ("contracts", {"coverage": None}),
+        ("contracts", {"status": "empty"}),
+        ("inactives", {"status": "unavailable"}),
+        ("practice", {"invalid_teams": "BUF"}),
+    ],
+)
+def test_malformed_stale_or_missing_optional_sources_are_unavailable(name, change):
+    now = datetime.now(UTC)
+    payload = live_payload(now)
+    payload["sources"][name].update(change)
+    check = readiness.live_checks(payload, now=now)[name]
+    assert check["readiness"] == "unavailable"
+    assert not check["required"]
+
+
+def test_redzone_counts_games_and_preserves_history_lag_policy():
+    now = datetime.now(UTC)
+    payload = live_payload(now)
+    history = payload["sources"]["history"]
+    assert readiness.live_checks(payload, now=now)["redzone"]["readiness"] == "ready"
+    history["coverage"]["redzone"]["observed"] = 0
+    assert readiness.live_checks(payload, now=now)["redzone"]["readiness"] == "upstream_pending"
+    history["coverage"]["redzone"]["expected"] = 0
+    assert readiness.live_checks(payload, now=now)["redzone"]["readiness"] == "unavailable"
+    del history["coverage"]["redzone"]
+    assert readiness.live_checks(payload, now=now)["redzone"]["readiness"] == "unavailable"
+    history["completed_games"] = 0
+    assert readiness.live_checks(payload, now=now)["redzone"]["readiness"] == "not_needed"
+
+
+@pytest.mark.parametrize("name", ["espn", "rotowire"])
+def test_experts_require_position_and_team_coverage_without_bench_forecasts(name):
+    now = datetime.now(UTC)
+    payload = live_payload(now)
+    payload["sources"]["experts"][name]["status"] = "partial"
+    rows = payload["scoring"]["ppr"]
+    rows.extend({"team": team, "position": pos} for team in ("NYJ", "BUF") for pos in ("K", "DST"))
+    for row in rows:
+        row[name + "_pred"] = 10.0
+    rows.extend([{"position": "K", "team": "NYJ"}, {"position": "QB", "team": "NYJ"}])
+    checks = readiness.live_checks(payload, now=now)
+    assert checks[name]["readiness"] == "ready"
+    assert checks[name]["coverage"]["projected_rows"] == 8
+    assert checks[name]["coverage"]["eligible_roster_rows"] == 10
+    assert checks["nflcom"]["coverage"]["eligible_roster_rows"] == 0
+    rows[4][name + "_pred"] = None
+    check = readiness.live_checks(payload, now=now)[name]
+    assert check["readiness"] == "partial"
+    assert check["coverage"]["missing_teams"] == {"K": ["NYJ"]}
+    rows[5][name + "_pred"] = rows[7][name + "_pred"] = None
+    check = readiness.live_checks(payload, now=now)[name]
+    assert check["coverage"]["missing_positions"] == ["DST"]
+    rows[7][name + "_pred"] = "unscored"
+    assert readiness.live_checks(payload, now=now)[name]["readiness"] == "unavailable"
 
 
 def test_changed_csv_schema_is_reported_before_consumption():

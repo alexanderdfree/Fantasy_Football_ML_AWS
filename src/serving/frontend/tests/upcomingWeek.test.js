@@ -10,7 +10,7 @@ const good = (extra = {}) => ({
 const response = (data, status = 200) => ({ status, ok: status < 400, json: async () => data });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function setup(responses) {
+function setup(responses, now = () => NOW) {
     const calls = [];
     const timers = new Map();
     const windowTarget = new EventTarget();
@@ -24,7 +24,7 @@ function setup(responses) {
             if (next instanceof Error) throw next;
             return typeof next === "function" ? next(options) : next;
         },
-        windowTarget, documentTarget, now: () => NOW,
+        windowTarget, documentTarget, now,
         setTimer: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; },
         clearTimer: (id) => timers.delete(id),
     });
@@ -135,6 +135,71 @@ test("transient errors and warming preserve last-good rows with a warning", asyn
     assert.equal(h.store.getSnapshot().data.week, 2);
     assert.equal(h.store.getSnapshot().problem, null);
     h.unsubscribe();
+});
+
+test("a failed refresh keeps only unstarted games in every format, through the last kickoff", async () => {
+    let time = NOW;
+    const rows = [{ team: "CIN", position: "K" }, { team: "IND", position: "QB" }, { team: "DAL", position: "QB" }];
+    const data = good({
+        positions: ["K", "QB"],
+        scoring: { ppr: rows, half_ppr: rows, standard: rows },
+        gameday: { started_teams: ["SEA"], missing_inactive_teams: ["DAL"], all_started: false },
+        games: [
+            { home_team: "CIN", away_team: "IND", kickoff: "2026-09-10T12:01Z" },
+            { home_team: "DAL", away_team: "NYG", kickoff: "2026-09-10T08:01:15-04:00" },
+        ],
+    });
+    const h = setup([response(data), new Error("offline")], () => time);
+    await flush();
+    time += 50000;
+    await h.store.refresh();
+    assert.equal(h.store.getSnapshot().data, data);
+    time += 10000;
+    await h.tick(10000);
+    const current = h.store.getSnapshot();
+    assert.equal(current.receivedAt, NOW);
+    assert.match(current.problem, /Could not check/);
+    for (const items of Object.values(current.data.scoring)) assert.deepEqual(items, [rows[2]]);
+    assert.deepEqual(current.data.positions, ["QB"]);
+    assert.deepEqual(current.data.gameday, { ...data.gameday, started_teams: ["CIN", "IND", "SEA"] });
+    assert.equal(data.scoring.ppr.length, 3);
+    time += 15000;
+    await h.tick(15000);
+    assert.equal(h.store.getSnapshot().data.gameday.all_started, true);
+    assert.deepEqual(h.store.getSnapshot().data.scoring.ppr, []);
+    assert.equal(h.calls.length, 2);
+    h.unsubscribe();
+    assert.equal(h.timers.size, 0);
+});
+
+test("resuming during a pending refresh hides started games but keeps unknown or ambiguous times", async () => {
+    let time = NOW;
+    const data = good({
+        scoring: { ppr: ["DAL", "IND", "NYG", "CIN", "SEA"].map(team => ({ team })) },
+        games: [
+            { home_team: "DAL", away_team: "PHI", kickoff: "2026-09-10T12:01Z" },
+            { home_team: "IND", away_team: "KC", kickoff: "2026-09-10T12:01" },
+            { home_team: "NYG", away_team: "GB", kickoff: "TBD" },
+            { home_team: "CIN", away_team: "NO", kickoff: "2026-09-10T12:01Z" },
+            { home_team: "CIN", away_team: "LAC", kickoff: "2026-09-10T18:01Z" },
+        ],
+    });
+    const h = setup([response(data), new Promise(() => {})], () => time);
+    await flush();
+    h.store.refresh();
+    await flush();
+    h.documentTarget.visibilityState = "hidden";
+    h.documentTarget.dispatchEvent(new Event("visibilitychange"));
+    time += 120000;
+    h.documentTarget.visibilityState = "visible";
+    h.documentTarget.dispatchEvent(new Event("visibilitychange"));
+    const current = h.store.getSnapshot();
+    assert.equal(h.calls.length, 2);
+    assert.equal(current.refreshing, true);
+    assert.equal(current.data.gameday.all_started, false);
+    assert.deepEqual(current.data.scoring.ppr, data.scoring.ppr.slice(1));
+    h.unsubscribe();
+    assert.equal(h.timers.size, 0);
 });
 
 test("verified offseason is rechecked, and unavailable data is never labeled offseason", async () => {

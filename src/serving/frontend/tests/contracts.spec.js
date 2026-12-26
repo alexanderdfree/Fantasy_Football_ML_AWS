@@ -191,6 +191,106 @@ test("player detail follows the selected scoring and renders the actual chart", 
     await expect(page.locator("#player-chart")).toBeVisible();
 });
 
+test("live player cards preserve the current team and identify backtest stats", async ({ page }) => {
+    await localAPI(page);
+    const live = { ...fixtures.snapshot.scoring.ppr.find(p => p.position === "QB"), team: "ARI" };
+    await page.route("**/api/upcoming_week", route => route.fulfill({ json: {
+        available: true, week_label: "Week 16 · 2026", scoring: { ppr: [live] },
+        generated_at: new Date().toISOString(),
+        gameday: { started_teams: ["IND", "CIN"], all_started: false },
+        data_quality: { status: "degraded", issues: [{ message: "Inactive lists are due for ARI." }] },
+        sources: { experts: { espn: { coverage: { ppr: { QB: { observed: 1, expected: 2 } } } } } },
+    } }));
+    await page.goto("/");
+    await expect(page.locator("#homepage-banner")).toContainText("kickoff");
+    await expect(page.locator(".degraded-banner")).toContainText("Inactive lists are due for ARI.");
+    await page.getByText("Expert coverage at publication").click();
+    await expect(page.locator("details.homepage-banner")).toContainText("ESPN · QB 1/2");
+    await page.locator("#homepage-body .col-player").click();
+    await expect(page.locator("#modal-pos-team")).toHaveText("QB - ARI");
+    await expect(page.locator(".modal-stats")).toContainText("2025 Avg");
+    await expect(page.locator(".modal-stats")).toContainText("2025 Total");
+});
+
+test("a slate past kickoff is explained while awaiting the next refresh", async ({ page }) => {
+    await localAPI(page);
+    await page.route("**/api/upcoming_week", route => route.fulfill({ json: {
+        available: true, week_label: "Week 16 · 2026", scoring: { ppr: [] },
+        generated_at: new Date().toISOString(), gameday: { all_started: true },
+    } }));
+    await page.goto("/");
+    await expect(page.locator("#homepage-body")).toContainText("reached kickoff");
+    await expect(page.getByRole("button", { name: "Refresh" })).toBeEnabled();
+});
+
+test("kickoff removes a selected team without hiding the remaining slate", async ({ page }) => {
+    await page.setViewportSize({ width: 1800, height: 960 });
+    await localAPI(page);
+    const qb = fixtures.snapshot.scoring.ppr.find(p => p.position === "QB");
+    let rows = [qb, { ...qb, player_id: "other", team: "CIN" }];
+    await page.route("**/api/upcoming_week", route => route.fulfill({ json: {
+        available: true, week_label: "Week 16 · 2026", scoring: { ppr: rows },
+        generated_at: new Date().toISOString(),
+    } }));
+    await page.goto("/");
+    await page.locator("#homepage-team-filter").selectOption("CIN");
+    await expect(page.locator("#homepage-body tr[data-player-id]")).toHaveCount(1);
+    rows = [qb];
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await expect(page.locator("#homepage-team-filter")).toHaveValue("ALL");
+    await expect(page.locator('#homepage-body [data-player-id="fixture-QB"]')).toBeVisible();
+});
+
+test("offline kickoff clears the last kicker filter and expires the slate without another fetch", async ({ page }) => {
+    await page.setViewportSize({ width: 1800, height: 960 });
+    await localAPI(page);
+    const generated = "2026-12-26T21:29:45Z";
+    await page.clock.install({ time: new Date(generated) });
+    const player = (position, team) => ({ ...fixtures.snapshot.scoring.ppr.find(p => p.position === position), team });
+    let offline = false;
+    await page.route("**/api/upcoming_week", route => offline ? route.abort() : route.fulfill({ json: {
+        available: true, week_label: "Week 16 · 2026", generated_at: generated,
+        positions: ["K", "QB"], scoring: { ppr: [player("K", "CIN"), player("QB", "DAL")] },
+        games: [
+            { home_team: "CIN", away_team: "IND", kickoff: "2026-12-26T21:30Z" },
+            { home_team: "DAL", away_team: "NYG", kickoff: "2026-12-26T21:30:10Z" },
+        ],
+    } }));
+    await page.goto("/");
+    const kicker = page.locator("#homepage-position-filter").getByRole("button", { name: "K", exact: true });
+    await kicker.click();
+    offline = true;
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await expect(page.locator(".degraded-banner")).toContainText("Showing the last available projections");
+    await expect(page.locator('#homepage-body [data-player-id="fixture-K"]')).toBeVisible();
+    await page.clock.fastForward(15000);
+    await expect(kicker).toBeDisabled();
+    await expect(page.locator('#homepage-body [data-player-id="fixture-K"]')).toHaveCount(0);
+    await expect(page.locator('#homepage-body [data-player-id="fixture-QB"]')).toBeVisible();
+    await page.clock.fastForward(10000);
+    await expect(page.locator("#homepage-body")).toContainText("reached kickoff");
+    await expect(page.locator("#homepage-count")).toHaveText("0 players");
+});
+
+test("live kicker projections show the matched RotoWire score and missing teams", async ({ page }) => {
+    await localAPI(page);
+    const kicker = fixtures.snapshot.scoring.ppr.find(p => p.position === "K");
+    await page.route("**/api/upcoming_week", route => route.fulfill({ json: {
+        available: true, week_label: "Week 16 · 2026", positions: ["K"],
+        scoring: { ppr: [{ ...kicker, rotowire_pred: 8.2 },
+            { ...kicker, player_id: "other", team: "CIN", rotowire_pred: null }] },
+        generated_at: new Date().toISOString(),
+        sources: { experts: { rotowire: { coverage: { ppr: {
+            K: { status: "partial", observed: 1, expected: 2, missing_teams: ["CIN"] },
+        } } } } },
+    } }));
+    await page.goto("/");
+    await page.locator("#homepage-position-filter").getByRole("button", { name: "K", exact: true }).click();
+    await expect(page.locator('#homepage-body [data-player-id="fixture-K"] .rotowire-col')).toHaveText("8.2");
+    await page.getByText("Expert coverage at publication").click();
+    await expect(page.locator("details.homepage-banner")).toContainText("RotoWire · K 1/2 (missing CIN)");
+});
+
 test("server failures in player detail remain errors", async ({ page }) => {
     await localAPI(page, { playerStatus: 500 });
     await page.goto("/#predictions");

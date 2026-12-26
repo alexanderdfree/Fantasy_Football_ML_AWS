@@ -187,8 +187,8 @@ def espn_to_gsis_map() -> dict[str, str]:
 
     Sourced from :func:`src.data.nfl_source.player_ids` (the ff_playerids
     crosswalk). Cached module-level — the crosswalk is stable, so a single
-    build serves every poll. On a fetch failure returns ``{}`` (callers then
-    drop all players, logging the count) rather than raising.
+    build serves every poll. A failed fetch returns an empty mapping and
+    leaves the next build free to retry.
     """
     global _espn_to_gsis, _espn_to_crosswalk_alias
     if _espn_to_gsis is not None:
@@ -200,7 +200,10 @@ def espn_to_gsis_map() -> dict[str, str]:
             mapping, aliases = player_id_maps(nfl_source.player_ids())
         except Exception as e:  # noqa: BLE001 - network/data boundary
             print(f"[espn_live] player-id crosswalk build failed: {e!r}")
-            mapping, aliases = {}, {}
+            return {}
+        if not mapping:
+            _espn_to_crosswalk_alias = aliases
+            return {}
         _espn_to_gsis = mapping
         _espn_to_crosswalk_alias = aliases
         return _espn_to_gsis
@@ -293,18 +296,20 @@ def _parse_scoreboard_games(payload: dict) -> list[dict]:
 
 
 def _parse_roster_players(
-    payload: dict, team_code: str, *, include_kickers: bool = False
+    payload: dict, team_code: str, *, include_kickers: bool = False, include_ir: bool = False
 ) -> list[dict]:
     """Normalize a team-roster payload into active skill-player dicts.
 
-    Skips inactive groups (IR / suspended / practice squad). ``id`` is the ESPN
+    IR candidates can be retained for explicit reinstatement checks only.
+    Always skips suspended players and practice squads. ``id`` is the ESPN
     athlete id (still a string); the gsis mapping is applied by the caller.
     Display-only metadata keeps a ``roster_`` prefix so it cannot overwrite
     training features, and retains the source season for safe rookie matching.
     """
     players: list[dict] = []
     for group in payload.get("athletes", []) or []:
-        if group.get("position") in _INACTIVE_ROSTER_GROUPS:
+        ir = group.get("position") == "injuredReserveOrOut"
+        if group.get("position") in _INACTIVE_ROSTER_GROUPS and not (include_ir and ir):
             continue
         for item in group.get("items", []) or []:
             pos = (item.get("position") or {}).get("abbreviation")
@@ -325,6 +330,7 @@ def _parse_roster_players(
                     "roster_debut_year": item.get("debutYear"),
                     "roster_experience_years": (item.get("experience") or {}).get("years"),
                     "roster_season": (payload.get("season") or {}).get("year"),
+                    "ir_candidate": ir,
                 }
             )
     return players
@@ -572,6 +578,79 @@ def _fetch_teams(team_id_to_code: dict[str, str], fetch):
         return list(pool.map(fetch, (team_id for team_id in team_id_to_code if team_id)))
 
 
+def _resolve_roster_candidate(player, primary, alias, reference, weekly_ids, verifier):
+    """Return the admitted ID, omission reason and any independent official evidence.
+
+    A wholly unavailable weekly feed preserves the primary crosswalk fallback.
+    A *missing player* in an otherwise published week is a different case.
+    """
+    ir = player["ir_candidate"]
+    eid, team, position = player["espn_id"], player["recent_team"], player["position"]
+    birthday = roster_identity._birth_date(player.get("roster_birth_date"))
+    if alias and birthday and alias[1] == birthday.isoformat():
+        player = {**player, "crosswalk_name": alias[0]}
+    scoped = reference
+    if ir and not primary and not weekly_ids.get(eid):
+        return None, None, None
+    if (primary or ir) and not reference.empty:
+        scoped = reference.loc[
+            reference["player_id"].isin({primary} if primary else weekly_ids[eid])
+        ]
+        if scoped.empty:
+            if ir:
+                return None, None, None  # no affirmative evidence for reinstatement
+            exclusion = None
+            if verifier and alias and not weekly_ids.get(eid):
+                evidence = verifier.verify_unlisted_cut(player, primary, alias, reference)
+                if (
+                    evidence
+                    and evidence.get("player_id") == primary
+                    and evidence.get("status") == "CUT"
+                ):
+                    exclusion = evidence
+            return None, "missing_weekly_identity", exclusion
+        if not (scoped["team"].eq(team) & scoped["position"].eq(position)).fillna(False).all():
+            return None, "conflicting_weekly_affiliation", None
+        if "espn_id" in scoped:
+            bound = set(scoped["espn_id"].map(_norm_espn_id)) - {None}
+            if bound - {eid} or (primary and weekly_ids.get(eid, set()) - {primary}):
+                return None, "conflicting_espn_identity", None
+        statuses = set(scoped["status"].astype(str)) if "status" in scoped else {"UNKNOWN"}
+        if ir and "ACT" not in statuses:
+            return None, None, None
+        if not ir and statuses == {"ACT"}:
+            return primary, None, None
+    elif primary and not ir:
+        return primary, None, None
+
+    pid, reason = roster_identity.resolve_player(player, scoped)
+    if ir:
+        # ESPN groups reserves together with players ruled out. Only an
+        # independently verified return can enter the normal injury and
+        # gameday filters. Never promote a suspended/practice-squad athlete.
+        if not pid:
+            return None, reason, None
+        evidence = verifier.verify_activation(player, reference)
+        if evidence and evidence["player_id"] == pid and evidence["status"] == "ACT":
+            return pid, None, evidence
+        return None, "activation_unconfirmed", None
+    if pid:
+        if weekly_ids.get(eid, set()) - {pid}:
+            return None, "conflicting_espn_identity", None
+        return pid, None, None
+    if verifier and reason.startswith("eligibility_unconfirmed:"):
+        exclusion = verifier.verify_inactive_identity(
+            team,
+            position,
+            player["espn_name"],
+            reference,
+            espn_player=player,
+        )
+        if exclusion and (primary is None or exclusion.get("player_id") == primary):
+            return None, reason, exclusion
+    return None, reason, None
+
+
 def fetch_active_rosters(
     team_id_to_code: dict[str, str],
     *,
@@ -597,9 +676,15 @@ def fetch_active_rosters(
         id_maps if id_maps is not None else (espn_to_gsis_map(), espn_crosswalk_aliases())
     )
     reference = roster_identity.current_rosters(rosters_df, season, week)
+    weekly_ids: dict[str, set[str]] = {}
+    if "espn_id" in reference:
+        for espn_id, pid in zip(reference["espn_id"], reference["player_id"], strict=True):
+            if eid := _norm_espn_id(espn_id):
+                weekly_ids.setdefault(eid, set()).add(pid)
     rows: list[dict] = []
     unresolved = []
     verified_exclusions = []
+    verified_activations = []
     recovered = {}
     parsed = 0
     failed_teams = []
@@ -618,7 +703,10 @@ def fetch_active_rosters(
         if season is not None and (payload.get("season") or {}).get("year") != season:
             raise ValueError(f"ESPN roster for {team_code} did not confirm season {season}")
         return team_code, _parse_roster_players(
-            payload, team_code=team_code, include_kickers=include_kickers
+            payload,
+            team_code=team_code,
+            include_kickers=include_kickers,
+            include_ir=official_roster_verifier is not None and not reference.empty,
         )
 
     # Only the HTTP requests and pure parsing run in parallel. Keep the shared
@@ -628,52 +716,31 @@ def fetch_active_rosters(
             failed_teams.append(team_code)
             continue
         for p in players:
+            primary = roster_identity.player_id(crosswalk.get(p["espn_id"]))
+            gsis, reason, evidence = _resolve_roster_candidate(
+                p,
+                primary,
+                crosswalk_aliases.get(p["espn_id"]),
+                reference,
+                weekly_ids,
+                official_roster_verifier,
+            )
+            if not gsis and not reason:
+                continue
             parsed += 1
-            gsis = roster_identity.player_id(crosswalk.get(p["espn_id"]))
-            primary_gsis = gsis
-            identity_reference = reference
-            needs_resolution = not gsis
-            if gsis and official_roster_verifier is not None and not reference.empty:
-                scoped = reference.loc[
-                    reference["player_id"].eq(gsis)
-                    & reference["team"].eq(team_code)
-                    & reference["position"].eq(p["position"])
-                ]
-                if "status" in scoped and scoped["status"].isin({"DEV", "CUT"}).any():
-                    # A later crosswalk update must not reintroduce a known
-                    # practice-squad/released player. Scope by the primary ID
-                    # before reusing the same name/DOB and eligibility checks.
-                    identity_reference = scoped
-                    needs_resolution = True
-            if needs_resolution:
-                alias = crosswalk_aliases.get(p["espn_id"])
-                birthday = roster_identity._birth_date(p.get("roster_birth_date"))
-                if alias is not None and birthday is not None and alias[1] == birthday.isoformat():
-                    p = {**p, "crosswalk_name": alias[0]}
-                gsis, reason = roster_identity.resolve_player(p, identity_reference)
-                if not gsis:
-                    if official_roster_verifier is not None and reason.startswith(
-                        "eligibility_unconfirmed:"
-                    ):
-                        exclusion = official_roster_verifier.verify_inactive_identity(
-                            team_code,
-                            p["position"],
-                            p["espn_name"],
-                            reference,  # Check reverse ESPN-ID uniqueness across all teams.
-                            espn_player=p,
-                        )
-                        if exclusion is not None and (
-                            primary_gsis is None or exclusion.get("player_id") == primary_gsis
-                        ):
-                            verified_exclusions.append(exclusion)
-                            continue
+            if not gsis:
+                if evidence:
+                    verified_exclusions.append(evidence)
+                else:
                     unresolved.append(
                         {k: p[k] for k in ("espn_id", "espn_name", "position", "recent_team")}
                         | {"reason": reason}
                     )
-                    continue
-                if primary_gsis is None:
-                    recovered[p["espn_id"]] = gsis
+                continue
+            if evidence:
+                verified_activations.append(evidence)
+            if primary is None:
+                recovered[p["espn_id"]] = gsis
             rows.append(
                 {
                     "player_id": gsis,
@@ -705,25 +772,23 @@ def fetch_active_rosters(
         "identity_reference_rows": len(reference),
         "unresolved_players": unresolved,
         "verified_exclusions": verified_exclusions,
+        "verified_activations": verified_activations,
         "failed_teams": sorted(failed_teams),
     }
     return result
 
 
 def fetch_depth_charts(season: int, team_id_to_code: dict[str, str]) -> dict:
-    """Retain the season and source document alongside each normalized chart."""
+    """Capture each current-season chart and its source document together."""
 
     def fetch_chart(team_id):
-        for yr in (season, season - 1):
-            try:
-                payload = _get_json(f"{_CORE_BASE}/seasons/{yr}/teams/{team_id}/depthcharts")
-            except Exception as e:  # noqa: BLE001 - network boundary
-                print(f"[espn_live] depthchart fetch failed for team {team_id} ({yr}): {e!r}")
-                continue
-            entries = _parse_depthchart(payload)
-            if entries:
-                return team_id, (yr, payload, entries)
-        return team_id, (None, None, [])
+        try:
+            payload = _get_json(f"{_CORE_BASE}/seasons/{season}/teams/{team_id}/depthcharts")
+            entries = [e for e in _parse_depthchart(payload) if e["order"] >= 1]
+            return team_id, (season, payload, entries)
+        except Exception as e:  # noqa: BLE001 - network/data boundary
+            print(f"[espn_live] depthchart fetch failed for team {team_id} ({season}): {e!r}")
+            return team_id, (None, None, [])
 
     return dict(_fetch_teams(team_id_to_code, fetch_chart))
 
@@ -734,41 +799,80 @@ def fetch_depth_chart_ranks(
     *,
     id_map: dict[str, str] | None = None,
     observed: dict[tuple[str, str, str], float] | None = None,
+    roster: pd.DataFrame | None = None,
+    metadata: dict | None = None,
 ) -> dict[str, float]:
     """``{player_id: depth_chart_rank}`` from ESPN's live depth charts.
 
     For each team, GET the core ``/depthcharts`` endpoint, rank each formation
     slot by depth (1 = starter), clamp to nflverse's [1, 3] scale, and map
-    espn_id -> gsis. Falls back to the prior season's chart per team when the
-    requested season isn't posted yet (offseason). ``{}`` on total failure —
-    callers then keep the carry-forward / default behavior. When requested,
-    separately record only current-season team/position/GSIS observations for
-    pregame cohort selection. A model fallback cannot make a player a starter.
+    espn_id -> gsis. A stale chart for a former team or season cannot establish
+    current roles. Record current ranks for the full chart before
+    eligibility filtering. Only projected skill players count toward coverage.
     """
     crosswalk = id_map if id_map is not None else espn_to_gsis_map()
-    ranks: dict[str, float] = {}
-
-    for team_id, (yr, _, entries) in fetch_depth_charts(season, team_id_to_code).items():
-        team_ranks: dict[str, float] = {}
-        for e in entries:
-            gsis = crosswalk.get(e["espn_id"])
+    chart: dict[tuple[str, str, str], float] = {}
+    for team_id, (year, _, entries) in fetch_depth_charts(season, team_id_to_code).items():
+        if year != season:
+            continue
+        for entry in entries:
+            gsis = crosswalk.get(entry["espn_id"])
             if not gsis:
                 continue
-            depth = float(min(e["order"], _MAX_DEPTH_RANK))
-            team_ranks[gsis] = min(team_ranks.get(gsis, depth), depth)
-            if observed is not None and yr == season:
-                key = (team_id_to_code[team_id], e["position"], gsis)
-                observed[key] = min(observed.get(key, depth), depth)
-        ranks.update(team_ranks)
-    return ranks
+            key = (team_id_to_code[team_id], entry["position"], gsis)
+            depth = float(min(entry["order"], _MAX_DEPTH_RANK))
+            chart[key] = min(chart.get(key, depth), depth)
+    if observed is not None:
+        observed.update(chart)
+    return depth_chart_ranks(season, team_id_to_code, chart, roster=roster, metadata=metadata)
+
+
+def depth_chart_ranks(
+    season: int,
+    team_id_to_code: dict[str, str],
+    observed: dict[tuple[str, str, str], float],
+    *,
+    roster: pd.DataFrame | None = None,
+    metadata: dict | None = None,
+) -> dict[str, float]:
+    """Match current-season observations to projected players for live and pinned builds."""
+    teams = set(team_id_to_code.values())
+    expected = None
+    if roster is not None:
+        keys = ["recent_team", "position", "player_id"]
+        projected = roster["recent_team"].isin(teams) & roster["position"].isin(SKILL_POSITIONS)
+        expected = set(roster.loc[projected, keys].itertuples(index=False, name=None))
+    current = {
+        key: depth
+        for key, depth in observed.items()
+        if key[0] in teams
+        and (expected is None or key in expected)
+        and 1 <= depth <= _MAX_DEPTH_RANK
+    }
+    if metadata is not None:
+        covered = {team for team, _, _ in current}
+        missing = sorted(teams - covered)
+        missing_players = len(expected - current.keys()) if expected is not None else 0
+        metadata.setdefault("fetched_at", datetime.now(UTC).isoformat())
+        metadata.update(
+            provider="ESPN",
+            season=season,
+            status="unavailable"
+            if not current
+            else "partial"
+            if missing or missing_players
+            else "available",
+            covered_teams=sorted(covered),
+            missing_teams=missing,
+            mapped_players=len(current),
+            missing_players=missing_players,
+        )
+    return {key[2]: value for key, value in current.items()}
 
 
 # --------------------------------------------------------------------------
 # Fantasy point projections (the "ESPN" expert column on the upcoming-week tab)
 # --------------------------------------------------------------------------
-# ESPN fantasy defaultPositionId -> skill position (5=K, 16=DST excluded —
-# the upcoming-week artifact is QB/RB/WR/TE only).
-_FANTASY_POS_MAP = {1: "QB", 2: "RB", 3: "WR", 4: "TE"}
 # kona_player_info stat-entry discriminators: statSourceId 1 = projection
 # (0 = actual); statSplitTypeId 1 = single-week split (0 = full season).
 _STAT_SOURCE_PROJECTION = 1
@@ -792,45 +896,67 @@ def _fantasy_projections_url(season: int, week: int) -> str:
 
 
 def _parse_fantasy_projections(payload: dict, season: int, week: int) -> list[dict]:
-    """Normalize a ``kona_player_info`` payload into per-player projection dicts.
+    """Select only weekly forecasts and score special teams from raw stats.
 
-    Emits ``{espn_id, position, ppr_total, receptions}`` for skill players
-    carrying a weekly projection entry for (season, week) with a nonzero
-    ``appliedTotal``. ESPN stamps 0.00 placeholders on deep-bench players —
-    those are "no genuine projection" (the roster-placeholder lesson), so they
-    are dropped and serialize as null, matching the other experts' semantics.
+    Skill positions retain ESPN's stock PPR total. The project scores K by
+    made yardage and misses, and D/ST by its own event weights and tiers.
+    Both are independent of reception weighting.
     """
+    # The archive adapter also uses our request helpers and ID normalization.
+    from src.data.espn_projections import _POS_MAP, _TEAM_MAP, live_special_teams_score
+
     out: list[dict] = []
     for entry in payload.get("players") or []:
         pl = entry.get("player") or {}
-        pos = _FANTASY_POS_MAP.get(pl.get("defaultPositionId"))
+        pos = _POS_MAP.get(pl.get("defaultPositionId"))
         espn_id = _norm_espn_id(pl.get("id"))
+        team_id = pl.get("proTeamId")
+        team = _TEAM_MAP.get(team_id)
         if not pos or not espn_id:
             continue
-        for s in pl.get("stats") or []:
+        # ESPN D/ST roster IDs encode the franchise: e.g. -16014 = Rams.
+        # Never attach a team score to an athlete through the crosswalk.
+        if pos == "DST" and (not team or espn_id != str(-16000 - team_id)):
+            continue
+        for split in pl.get("stats") or []:
             if (
-                s.get("seasonId") == season
-                and s.get("scoringPeriodId") == week
-                and s.get("statSourceId") == _STAT_SOURCE_PROJECTION
-                and s.get("statSplitTypeId") == _STAT_SPLIT_WEEKLY
+                split.get("seasonId") != season
+                or split.get("scoringPeriodId") != week
+                or split.get("statSourceId") != _STAT_SOURCE_PROJECTION
+                or split.get("statSplitTypeId") != _STAT_SPLIT_WEEKLY
             ):
-                total = s.get("appliedTotal")
-                if not total:  # None or the 0.00 deep-bench placeholder
-                    break
-                raw = s.get("stats") or {}
+                continue
+            raw = split.get("stats") or {}
+            if not isinstance(raw, dict):
+                continue
+            receptions = 0.0
+            if pos in ("K", "DST"):
+                total = live_special_teams_score(pos, raw)
+                if not team or total is None:
+                    continue
+            else:
+                try:
+                    total = float(split.get("appliedTotal") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not total:  # Zero stock totals on the deep bench are placeholders.
+                    continue
                 try:
                     receptions = float(raw.get(_STAT_ID_RECEPTIONS) or 0.0)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     receptions = 0.0
-                out.append(
-                    {
-                        "espn_id": espn_id,
-                        "position": pos,
-                        "ppr_total": float(total),
-                        "receptions": receptions,
-                    }
-                )
-                break
+            if not math.isfinite(total) or not math.isfinite(receptions):
+                continue
+            out.append(
+                {
+                    "espn_id": espn_id,
+                    "position": pos,
+                    "team_id": str(team_id),
+                    "team": team,
+                    "ppr_total": total,
+                    "receptions": receptions,
+                }
+            )
     return out
 
 
@@ -844,7 +970,7 @@ def _archive_projection_stats(
     """
     from src.data.espn_projections import _normalize_season
 
-    projections = _normalize_season(payload, season, week_filter=week)
+    projections = _normalize_season(payload, season, live_week=week)
     athlete_ids = projections["espn_id"].map(crosswalk)
     projections["player_id"] = athlete_ids.where(
         projections["position"].ne("DST"), projections["espn_id"]
@@ -856,21 +982,21 @@ def _archive_projection_stats(
 
 
 def fetch_fantasy_projections(
-    season: int, week: int, *, id_map: dict[str, str] | None = None
+    season: int,
+    week: int,
+    *,
+    id_map: dict[str, str] | None = None,
+    roster: pd.DataFrame | None = None,
+    team_id_to_code: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    """ESPN weekly fantasy point projections for the skill positions.
+    """Fetch all six positions once and bind them to the verified live slate.
 
-    One GET of the public stock-PPR league (``leaguedefaults/3``) with an
-    ``X-Fantasy-Filter`` limit covering every fantasy-relevant player; espn_id
-    -> gsis via the roster crosswalk (unmapped rows dropped, count logged).
-    Columns: ``player_id, position, season, week, espn_ppr_total,
-    espn_receptions``. PPR points are ESPN's own ``appliedTotal``;
-    standard/half-PPR derive exactly by removing the reception weight (see
-    ``_STAT_ID_RECEPTIONS``). The separate ``attrs["archive_stats"]`` carries
-    weekly projected components for prospective evaluation. Missing raw stats
-    do not invalidate a display total. Empty frame on fetch failure — expert data is
-    optional, so the builder degrades to a null column exactly like the
-    NFL.com/RotoWire boundaries.
+    D/ST keeps its franchise key. Individual players must agree with both
+    the current player-ID bridge and their active team/position. Missing or
+    ambiguous matches stay unavailable.
+    Preserve the full weekly raw components separately in
+    ``attrs["archive_stats"]`` for prospective evaluation, even when
+    the displayed totals require a narrower eligible roster.
     """
     try:
         flt = json.dumps(
@@ -889,26 +1015,33 @@ def fetch_fantasy_projections(
         print(f"[espn_live] fantasy projections fetch failed: {e!r}")
         return pd.DataFrame()
     crosswalk = id_map if id_map is not None else espn_to_gsis_map()
-    rows: list[dict] = []
-    unmapped = 0
+    active = None
+    if roster is not None:
+        active = {
+            (row.player_id, row.position, row.recent_team, _norm_espn_id(row.espn_id))
+            for row in roster.itertuples()
+        }
+    rows = {}
+    ambiguous = set()
     for r in records:
-        gsis = crosswalk.get(r["espn_id"])
-        if not gsis:
-            unmapped += 1
+        pos, team = r["position"], r["team"]
+        if team_id_to_code is not None and (not team or team_id_to_code.get(r["team_id"]) != team):
             continue
-        rows.append(
-            {
-                "player_id": gsis,
-                "position": r["position"],
-                "season": season,
-                "week": week,
-                "espn_ppr_total": r["ppr_total"],
-                "espn_receptions": r["receptions"],
-            }
-        )
-    if unmapped:
-        print(f"[espn_live] dropped {unmapped} fantasy-projection rows with no gsis mapping")
-    frame = pd.DataFrame(rows)
+        pid = team if pos == "DST" else crosswalk.get(r["espn_id"])
+        if not pid:
+            continue
+        if active is not None and pos != "DST" and (pid, pos, team, r["espn_id"]) not in active:
+            continue
+        if pid in rows:
+            ambiguous.add(pid)
+            continue
+        identity = {"player_id": pid, "position": pos, "season": season, "week": week}
+        rows[pid] = {
+            **identity,
+            "espn_ppr_total": r["ppr_total"],
+            "espn_receptions": r["receptions"],
+        }
+    frame = pd.DataFrame([row for pid, row in rows.items() if pid not in ambiguous])
     try:
         frame.attrs["archive_stats"] = _archive_projection_stats(payload, season, week, crosswalk)
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
@@ -985,6 +1118,13 @@ def fetch_injury_report(
         raise ValueError(f"ESPN injury report has unknown statuses: {unknown}")
     crosswalk = id_map if id_map is not None else espn_to_gsis_map()
     injuries, statuses = _injury_features(records, season, week, crosswalk)
+    scheduled = set(team_id_to_code.values())
+    relevant = {
+        r["espn_id"]
+        for r in records
+        if r["team"] in scheduled and r["position"] in (*SKILL_POSITIONS, "K", "PK")
+    }
+    mapped = sum(bool(crosswalk.get(eid)) for eid in relevant)
     return InjuryReport(
         injuries=injuries,
         statuses=statuses,
@@ -998,5 +1138,7 @@ def fetch_injury_report(
             "fetched_at": now.isoformat(),
             "covered_teams": sorted(team_id_to_code.values()),
             "reported_players": len(records),
+            "mapped_players": mapped,
+            "unmapped_players": len(relevant) - mapped,
         },
     )

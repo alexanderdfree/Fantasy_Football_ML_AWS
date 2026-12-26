@@ -163,6 +163,7 @@ def test_live_roster_includes_pk_but_not_punter_or_inactive():
             "roster_debut_year": None,
             "roster_experience_years": None,
             "roster_season": None,
+            "ir_candidate": False,
         }
     ]
 
@@ -250,3 +251,58 @@ def test_historical_replay_retains_sealed_prior_stats_kicks_and_scoring(monkeypa
     )
     assert result.kicks.week.tolist() == [1, 2]
     assert result.source_status["completed_team_weeks"] == len(teams[teams.week.lt(3)])
+    assert result.redzone is None
+
+
+@pytest.mark.parametrize("mode", ["live", "missing_optional_column", "injected"])
+def test_only_live_pregame_pbp_supplies_redzone_history(monkeypatch, tmp_path, mode):
+    season = special.SEASONS[-1] + 1
+    archived = _make_weekly().assign(season_type="REG")
+    suffix = f"{special.SEASONS[0]}_{special.SEASONS[-1]}"
+    archived.to_parquet(tmp_path / f"weekly_{suffix}.parquet")
+    schedule().to_parquet(tmp_path / f"schedules_{suffix}.parquet")
+    monkeypatch.setattr(special, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(special, "load_team_week_stats", lambda *a, **kw: _make_team_stats())
+    monkeypatch.setattr(special, "load_dst_scoring_events", lambda *a, **kw: _make_scoring_events())
+    monkeypatch.setattr(special.k_data, "load_data", lambda **kw: archived.iloc[:0])
+    monkeypatch.setattr(
+        special.k_data, "reconstruct_kicker_kicks_from_pbp", lambda *a, **kw: pd.DataFrame()
+    )
+    monkeypatch.setattr(special, "build_kicker_frame", lambda *a: pd.DataFrame())
+    monkeypatch.setattr(special, "build_defense_frame", lambda *a, **kw: pd.DataFrame())
+    games = schedule().assign(season=season)
+    weekly = archived.assign(season=season)
+    teams = _make_team_stats().assign(season=season, season_type="REG")
+    monkeypatch.setattr(special.nfl_source, "schedules", lambda _: games)
+    monkeypatch.setattr(special.nfl_source, "weekly_data", lambda _: weekly)
+    monkeypatch.setattr(special.nfl_source, "team_week_stats_release", lambda _: teams)
+    calls = []
+
+    def plays(years, columns):
+        calls.append(years)
+        assert set(special.nfl_source.PBP_REDZONE_COLS).issubset(columns)
+        pbp = teams.rename(columns={"team": "posteam"}).reindex(columns=columns)
+        pbp["play_id"] = pbp.index
+        pbp["rusher_player_id"] = pbp["posteam"] + "_RB"
+        pbp["play_type"] = "run"
+        pbp["two_point_attempt"] = 0
+        pbp["yardline_100"] = np.where(pbp.week.eq(1), 50, 2)
+        return pbp.drop(columns="yardline_100") if mode == "missing_optional_column" else pbp
+
+    monkeypatch.setattr(special.nfl_source, "pbp_data", plays)
+    injected = special.fetch_live_inputs(season, 3, weekly, teams) if mode == "injected" else None
+    result = special.prepare_special_teams(
+        season,
+        3,
+        pd.DataFrame({"player_id": ["K1"], "position": ["K"], "recent_team": ["BUF"]}),
+        games[games.week.eq(3)],
+        pd.DataFrame(columns=["season", "week"]),
+        schedule_context=games,
+        live_inputs=injected,
+    )
+    assert calls == [[season]]
+    if mode == "live":
+        assert set(result.redzone.week) == {1, 2}
+        assert result.redzone.groupby("week").redzone_carries.sum().to_dict() == {1: 0, 2: 4}
+    else:
+        assert result.redzone is None

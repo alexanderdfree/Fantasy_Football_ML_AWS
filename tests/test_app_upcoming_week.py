@@ -177,8 +177,8 @@ def test_fill_current_week_context_carries_forward_and_defaults():
     out = upcoming_week._fill_current_week_context(slice_df, history)
     vet = out[out["player_id"] == "vet"].iloc[0]
     rook = out[out["player_id"] == "rookie"].iloc[0]
-    # Veteran: carried forward from 2025.
-    assert vet["depth_chart_rank"] == 1.0
+    # An old starter assignment cannot establish this season's depth.
+    assert vet["depth_chart_rank"] == -1.0
     assert vet["contract_guaranteed"] == 110.0
     # Rookie (no history): default is the -1 training sentinel (build_position_features
     # remaps it to the train-mean of real ranks — the neutral no-data value), not 3
@@ -306,6 +306,12 @@ def test_input_signature_changes_with_lines():
     moved = slate.copy()
     moved.loc[0, "spread_line"] = 6.5
     assert upcoming_week._input_signature(2026, 1, moved, roster) != sig1
+    rescheduled = slate.assign(game_id="1", kickoff="2026-09-12T17:00:00Z")
+    assert upcoming_week._input_signature(2026, 1, rescheduled, roster) != (
+        upcoming_week._input_signature(
+            2026, 1, rescheduled.assign(kickoff="2026-09-12T20:00:00Z"), roster
+        )
+    )
 
 
 @pytest.mark.unit
@@ -479,6 +485,9 @@ def test_expert_digest_covers_espn():
     moved = _espn_raw_frame()
     moved.loc[0, "espn_ppr_total"] = 25.0
     assert upcoming_week._expert_digest(None, None, moved) != with_espn
+    reassigned = _espn_raw_frame()
+    reassigned.loc[0, "player_id"] = "00-different"
+    assert upcoming_week._expert_digest(None, None, reassigned) != with_espn
 
 
 @pytest.mark.unit
@@ -547,7 +556,9 @@ def test_slow_refresh_observes_inactives_published_during_roster_fetch(monkeypat
         upcoming_week.live_schedule, "fetch_schedule_context", lambda *a: (schedule, {})
     )
     monkeypatch.setattr(source.nfl_source, "rosters_weekly", lambda *a: pd.DataFrame())
-    monkeypatch.setattr(espn_live, "espn_to_gsis_map", lambda: {})
+    monkeypatch.setattr(
+        espn_live, "espn_to_gsis_map", lambda: {"10": "00-scratch", "11": "00-active"}
+    )
 
     def fetch_roster(*args, **kwargs):
         nonlocal observed
@@ -752,6 +763,47 @@ def test_run_upcoming_inference_passes_season_context_and_slices_week(monkeypatc
 
 
 @pytest.mark.unit
+def test_live_inference_retains_only_the_model_ids_used_for_this_pass(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.prediction import frames
+
+    tiny = pd.DataFrame({"season": [2025]})
+    frame = pd.DataFrame(
+        [
+            {
+                "player_id": "00-1",
+                "season": 2026,
+                "week": 1,
+                "position": "RB",
+                "recent_team": "SEA",
+                "opponent_team": "NE",
+                "is_home": 1,
+                "_is_upcoming": True,
+                "player_display_name": "Player",
+                "headshot_url": "",
+                "implied_team_total": 22.0,
+            }
+        ]
+    )
+    slate = pd.DataFrame({"recent_team": ["SEA"], "spread_line": [0.0], "total_line": [44.0]})
+    bundle = {"ridge": "a" * 64}
+    prediction = SimpleNamespace(
+        totals={"ridge": {fmt: np.array([4.0]) for fmt in upcoming_week._VALID_SCORING}},
+        errors={},
+        frame=frame,
+        bundle_ids=bundle,
+        bundles={},
+        raw={},
+    )
+    monkeypatch.setattr(frames, "predict_position", lambda *args, **kw: prediction)
+    results = upcoming_week.run_upcoming_inference(
+        frame, frame, slate, 2026, 1, splits={"RB": (tiny, tiny, tiny)}
+    )
+    assert results.attrs["model_bundle_ids"] == {"RB": bundle}
+
+
+@pytest.mark.unit
 def test_special_teams_inference_receives_both_live_history_sources(monkeypatch):
     from src.prediction.upcoming_special_teams import SpecialTeamsFrames
 
@@ -919,7 +971,7 @@ def test_build_upcoming_week_frame_keeps_season_to_date_reg_rows(monkeypatch):
     roster = pd.DataFrame({"player_id": ["00-1"], "position": ["RB"], "recent_team": ["SEA"]})
     slate = pd.DataFrame({"recent_team": ["SEA"], "opponent_team": ["NE"], "is_home": [1]})
 
-    monkeypatch.setattr(upcoming_week, "_load_history", lambda *args: history)
+    monkeypatch.setattr(upcoming_week, "_load_history", lambda *args, **kwargs: history)
     monkeypatch.setattr(
         upcoming_week,
         "build_features",

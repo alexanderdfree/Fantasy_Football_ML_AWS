@@ -181,8 +181,7 @@ def api_upcoming_week():
     # Freshness ages even when the file/ETag does not change. Re-downloading an
     # old S3 object must never make it fresh. Retain the last-good predictions
     # with explicit status so clients can inspect them during an outage.
-    payload["freshness"] = upcoming_status.freshness(payload)
-    payload.setdefault("data_quality", upcoming_status.data_quality(payload.get("sources", {})))
+    upcoming_status.apply_gameday_status(payload)
     resp = jsonify(payload)
     resp.headers["Cache-Control"] = "no-cache"
     return resp
@@ -239,9 +238,13 @@ def api_player(player_id):
     rows = _records_to_player_rows(df, scoring=scoring)
     fields = ("week", "actual", *(f"{prefix}_pred" for prefix in _ROW_PRED_PREFIXES))
     actuals = df[_actual_col(scoring)]
+    # Player details describe the last team in the historical sample.
+    # Current player cards get team and position from the upcoming projection.
+    seasons = df["season"].dropna().unique() if "season" in df else []
     return jsonify(
         {
-            **{k: rows[0][k] for k in ("player_id", "name", "position", "team", "headshot")},
+            "season": int(seasons[0]) if len(seasons) == 1 else None,
+            **{k: rows[-1][k] for k in ("player_id", "name", "position", "team", "headshot")},
             "weekly": [{k: row[k] for k in fields} for row in rows],
             "season_avg": _safe_num(round(actuals.mean(), 2)),
             "season_total": _safe_num(round(actuals.sum(), 2)),

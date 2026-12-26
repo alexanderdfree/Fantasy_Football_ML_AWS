@@ -350,4 +350,31 @@ final class ClientStoreTests: XCTestCase {
         await store.load(.upcomingWeek, refresh: true)
         guard case .offseason = store.upcomingState else { return XCTFail("Expected offseason") }
     }
+
+    func testUpcomingRefreshPreservesLastGoodRowsAndAgeUntilSuccess() async throws {
+        let initial = """
+        {"available":true,"week":16,
+         "games":[{"home_team":"NE","away_team":"BUF","kickoff":"2026-12-26T21:30Z"}],
+         "scoring":{"ppr":[{"player_id":"1","name":"Kicker","team":"NE","position":"K"}]}}
+        """
+        let api = ScriptedAPI([
+            .success(Data(initial.utf8)),
+            .failure(.http(503)),
+            .success(Data(#"{"available":true,"week":17,"scoring":{"ppr":[]}}"#.utf8)),
+        ])
+        let store = EndpointStore<UpcomingWeek>(api: api)
+        let kickoff = try XCTUnwrap(Fmt.isoDate("2026-12-26T21:30:00Z"))
+        await store.refreshProjections()
+        let first = store.receivedAt
+        await store.refreshProjections()
+        let cached = try XCTUnwrap(store.state.value)
+        XCTAssertEqual(cached.week, 16)
+        XCTAssertEqual(cached.slate(.ppr, now: kickoff.addingTimeInterval(-1)).players.count, 1)
+        XCTAssertTrue(cached.slate(.ppr, now: kickoff).allStarted)
+        XCTAssertTrue(store.refreshFailed)
+        XCTAssertEqual(store.receivedAt, first)
+        await store.refreshProjections()
+        XCTAssertEqual(store.state.value?.week, 17)
+        XCTAssertFalse(store.refreshFailed)
+    }
 }

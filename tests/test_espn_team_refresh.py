@@ -45,19 +45,18 @@ def test_wrong_season_is_still_fatal(monkeypatch):
         espn_live.fetch_active_rosters({"1": "ATL", "2": "BUF"}, season=2026)
 
 
-def test_charts_overlap_with_fallback_only_for_missing_team(monkeypatch):
-    fallback = Event()
+def test_charts_overlap_without_substituting_last_seasons_ranks(monkeypatch):
+    second = Event()
     calls = []
 
     def get(url):
         season, _, team, _ = url.rsplit("/", 4)[1:]
         calls.append((team, season))
         if team == "1":
-            assert fallback.wait(5)
-        elif season == "2026":
-            raise TimeoutError
+            assert second.wait(5)
         else:
-            fallback.set()
+            second.set()
+            raise TimeoutError
         entry = {"rank": int(team), "slot": 1, "athlete": {"$ref": "/athletes/10"}}
         return {"items": [{"positions": {"wr": {"athletes": [entry]}}}]}
 
@@ -66,6 +65,6 @@ def test_charts_overlap_with_fallback_only_for_missing_team(monkeypatch):
     ranks = espn_live.fetch_depth_chart_ranks(
         2026, {"1": "ATL", "2": "BUF"}, id_map={"10": "00-A"}, observed=observed
     )
-    assert sorted(calls) == [("1", "2026"), ("2", "2025"), ("2", "2026")]
-    assert ranks == {"00-A": 2.0}
+    assert sorted(calls) == [("1", "2026"), ("2", "2026")]
+    assert ranks == {"00-A": 1.0}
     assert observed == {("ATL", "WR", "00-A"): 1.0}

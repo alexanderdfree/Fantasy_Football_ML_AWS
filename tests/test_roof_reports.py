@@ -253,6 +253,81 @@ def test_no_request_for_unverified_venue(monkeypatch):
     assert reports.fetch_verified_roof(game("ATL", venue={"fullName": "Other Venue"})) is None
 
 
+@pytest.mark.parametrize(
+    "decision, expected",
+    [
+        ("<p>Retractable Roof – Closed</p>", "closed"),
+        ("<p>Roof Status: <strong>Open</strong></p>", "open"),
+        ("<p>Gates open at 4 pm.</p>", None),
+        ("<p>Roof: Open if weather permits</p>", None),
+        ("<p>Roof: Closed</p><p>Roof: TBD</p>", None),
+        ("<p>Roof: Open</p><p>Roof: Closed</p>", None),
+    ],
+)
+def test_dallas_announcement_is_specific_to_opponent_date_and_local_start(
+    monkeypatch, decision, expected
+):
+    matchup = game(
+        "DAL",
+        away_team="JAX",
+        week=16,
+        kickoff="2026-12-28T01:20:00Z",
+        venue={"fullName": "AT&T Stadium"},
+    )
+    names = {"JAX": "Jacksonville Jaguars", "CHI": "Chicago Bears"}
+    html = f"""<article><h1>Jacksonville Jaguars vs. Dallas Cowboys</h1>
+    <span class="dateline">December 27, 2026 </span>
+    <p>The Dallas Cowboys will take on the Jacksonville Jaguars on Sunday, December 27
+    at 7:20 PM at AT&amp;T Stadium.</p>{decision}</article>"""
+    assert reports.parse_roof_report(html, matchup, team_names=names) == expected
+    for change in ({"away_team": "CHI"}, {"kickoff": "2026-12-28T02:20:00Z"}):
+        assert reports.parse_roof_report(html, matchup | change, team_names=names) is None
+    assert (
+        reports.parse_roof_report(html.replace("2026", "2025"), matchup, team_names=names) is None
+    )
+
+    monkeypatch.setattr(
+        reports.nfl_source,
+        "teams",
+        lambda: pd.DataFrame({"team_abbr": list(names), "team_name": list(names.values())}),
+    )
+    base = "https://attstadium.com/events/"
+    path = "jacksonville-jaguars-vs-dallas-cowboys/"
+    visited = []
+
+    def read(url):
+        visited.append(url)
+        if url == base:
+            return f'<a href="/events/another-match/"></a><a href="{path}"></a>'
+        return html
+
+    monkeypatch.setattr(reports, "_read_html", read)
+    report = reports.fetch_verified_roof(matchup)
+    assert visited == [base, base + path]
+    if expected:
+        assert report["roof"] == expected
+        assert report["provider"] == "AT&T Stadium"
+        assert report["url"] == base + path
+    else:
+        assert report is None
+
+
+@pytest.mark.parametrize("status", [200, 302, 403])
+def test_dallas_event_loader_requires_direct_success(monkeypatch, status):
+    url = "https://attstadium.com/events/"
+
+    def get(target, *, timeout, allow_redirects):
+        assert (target, timeout, allow_redirects) == (url, 20, False)
+        return SimpleNamespace(status_code=status, content=b"article")
+
+    monkeypatch.setattr(reports.requests, "get", get)
+    if status == 200:
+        assert reports._read_html(url) == "article"
+    else:
+        with pytest.raises(ValueError, match=str(status)):
+            reports._read_html(url)
+
+
 def test_source_html_accepts_redirect_within_official_https_host(monkeypatch):
     response = SimpleNamespace(
         geturl=lambda: "https://www.colts.com/game-day/regular-season-game-4/",

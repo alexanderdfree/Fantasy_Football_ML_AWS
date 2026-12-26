@@ -7,6 +7,7 @@ import polars as pl
 import pytest
 
 from src.data.providers import snapshot
+from src.data.redzone_pbp import RZ_PBP_FEATURE_COLUMNS
 from src.prediction import upcoming as live
 
 pytestmark = pytest.mark.unit
@@ -129,6 +130,24 @@ def _stub_sleeper_response(monkeypatch, payload):
     monkeypatch.setattr(live.live_snap_counts, "_get_json", get_json)
 
 
+def test_live_history_records_verified_redzone_reuse_even_for_zero_touches(history_inputs):
+    _, schedule = history_inputs()
+    redzone = pd.DataFrame(
+        {
+            "player_id": ["rb1", "wr1"],
+            "recent_team": ["SEA", "NE"],
+            "season": [2026, 2026],
+            "week": [6, 6],
+            **dict.fromkeys(RZ_PBP_FEATURE_COLUMNS, 0.0),
+        }
+    )
+    history = live._load_history(2026, 6, schedule, live_redzone=redzone).attrs[
+        "live_history_sources"
+    ]
+    assert history["redzone_origin"] == "verified_special_teams_pbp"
+    assert history["coverage"]["redzone"] == live.upcoming_status.coverage(1, 1)
+
+
 def test_snap_recovery_precedes_qbr_and_counts_only_filled_completed_games(
     monkeypatch, history_inputs
 ):
@@ -207,6 +226,13 @@ def test_live_snap_identity_bridge_fetches_outside_pinned_historical_sources(
     monkeypatch.setattr(snapshot, "_raw_root", lambda: pinned)
     assert snapshot.provider_replay_mode() == replay_mode
     fetched_ids = []
+    qbr_sources = []
+
+    def recover_qbr(frame, *args):
+        qbr_sources.append(snapshot.provider_replay_mode())
+        return frame, {}
+
+    monkeypatch.setattr(live.live_qbr, "recover_qbr", recover_qbr)
 
     def fresh_player_ids():
         fetched_ids.append("current identity bridge")
@@ -232,6 +258,8 @@ def test_live_snap_identity_bridge_fetches_outside_pinned_historical_sources(
     ]
     assert result.set_index("player_id").loc["rb1", "snap_pct"] == 0.5
     assert fetched_ids == ["current identity bridge"]
+    assert qbr_sources == [None]
+    assert history["coverage"]["redzone"] == live.upcoming_status.coverage(0, 1)
     assert snapshot.provider_replay_mode() == replay_mode
     assert {
         path.relative_to(pinned): path.read_bytes() for path in pinned.rglob("*") if path.is_file()

@@ -71,6 +71,42 @@ def test_missing_tables_is_not_a_healthy_report():
         )
 
 
+@pytest.mark.parametrize("damage", ["empty", "truncated", "missing_cell", "mixed", "empty_name"])
+def test_incomplete_table_cannot_upgrade_verified_dnp_to_full(roster, monkeypatch, damage):
+    html = report_html()
+    header = html.split("<tr><td>")[0]
+    if damage == "empty":
+        html = header + "</table>"
+    elif damage == "truncated":
+        html = html.removesuffix("</table>")
+    elif damage == "missing_cell":
+        html = html.replace("<td></td>", "")
+    elif damage == "mixed":
+        html = html.replace("</table>", "<tr><td>Pending</td></tr></table>")
+    else:
+        html = html.replace("Zay Flowers", "")
+    monkeypatch.setattr(pr, "_fetch_official", lambda s, w: pr.parse_practice_report(html, s, w))
+    monkeypatch.setattr(
+        pr.nfl_source,
+        "injuries",
+        lambda seasons: pd.DataFrame(
+            [
+                {
+                    "season": 2026,
+                    "week": 1,
+                    "team": "BAL",
+                    "gsis_id": "a",
+                    "practice_status": "Did Not Participate In Practice",
+                }
+            ]
+        ),
+    )
+    result = pr.fetch_practice_report(2026, 1, roster)
+    assert result.values == {"a": 0.0}
+    assert result.metadata["invalid_teams"] == ["BAL"]
+    assert result.metadata["source_result"]["status"] == "partial"
+
+
 def test_unknown_participation_is_not_full(roster, monkeypatch):
     monkeypatch.setattr(
         pr, "_fetch_official", lambda s, w: pr.parse_practice_report(report_html("Unknown"), s, w)

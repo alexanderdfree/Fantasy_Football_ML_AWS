@@ -63,3 +63,22 @@ message cannot establish coverage.
 pre-week history gates must enforce `week < target_week`. Fixture tests for HTML
 parsers should be checked against live club DOM wrappers whenever a source
 silently returns `None`.
+
+#### Week 16 follow-up, December 26
+
+The published board included three reserve receivers, a cut tight end and
+an unverified running back. It also missed an activated player. The primary
+crosswalk identified players without establishing eligibility. A team could
+also reach its inactive deadline or kickoff between refreshes.
+
+The [builder](../../src/prediction/upcoming.py) now reconciles weekly and
+official status before the injury and inactive filters. The API evaluates
+deadlines on every response. The [independent check](../../src/maintenance/check_public.py)
+detects stale input times, started games and missing lists. The refresh job
+also checks that the public response has the uploaded publication identity.
+
+Replay coverage lives in [roster identity](../../tests/test_live_roster_identity.py),
+[read-time status](../../tests/test_app_upcoming_status.py),
+[public checks](../../tests/maintenance/test_public_forecast.py) and
+[expert scoring](../../tests/test_live_expert_coverage.py). The tests use
+recorded scenarios. Current roster decisions still require current evidence.

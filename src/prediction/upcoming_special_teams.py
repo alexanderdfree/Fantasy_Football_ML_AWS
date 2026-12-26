@@ -21,6 +21,7 @@ from src.data import nfl_source
 from src.data.dst_scoring import PBP_COLUMNS, aggregate_dst_scoring_events, load_dst_scoring_events
 from src.data.live_build import historical_cache_dir
 from src.data.loader import load_team_week_stats
+from src.data.redzone_pbp import aggregate_live_redzone
 from src.data.release import live_source_cache
 from src.dst import data as dst_data
 from src.dst import features as dst_features
@@ -33,7 +34,8 @@ from src.k.config import POSITION_CONFIG as K_CONFIG
 from src.shared.weather_features import TEAM_CODE_NORMALIZATION
 
 GAME_KEYS = ["season", "week", "home_team", "away_team"]
-_LIVE_PBP_COLUMNS = tuple(dict.fromkeys((*nfl_source.PBP_KICKER_COLS, *PBP_COLUMNS)))
+_REQUIRED_PBP_COLUMNS = tuple(dict.fromkeys((*nfl_source.PBP_KICKER_COLS, *PBP_COLUMNS)))
+_LIVE_PBP_COLUMNS = tuple(dict.fromkeys((*_REQUIRED_PBP_COLUMNS, *nfl_source.PBP_REDZONE_COLS)))
 
 
 @dataclass
@@ -53,6 +55,7 @@ class SpecialTeamsFrames:
     schedules: pd.DataFrame
     source_status: dict
     digest: str
+    redzone: pd.DataFrame | None = None
 
 
 def before_week(frame: pd.DataFrame, season: int, week: int) -> pd.DataFrame:
@@ -116,7 +119,7 @@ def fetch_live_inputs(season: int, week: int, historical_weekly, historical_team
         if missing:
             raise RuntimeError(f"{name} missing completed team-weeks: {missing}")
         values.append(frame)
-    missing_pbp = set(_LIVE_PBP_COLUMNS) - set(values[2].columns)
+    missing_pbp = set(_REQUIRED_PBP_COLUMNS) - set(values[2].columns)
     if missing_pbp:
         raise RuntimeError(f"K/DST PBP schema incomplete: {sorted(missing_pbp)}")
     required_team = [
@@ -281,6 +284,7 @@ def prepare_special_teams(
     scoring_events = load_dst_scoring_events(SEASONS, cache_dir=root, allow_fetch=False)
     old_schedule = normalize_schedules(pd.read_parquet(root / f"schedules_{suffix}.parquet"))
     historical_replay = season in SEASONS and live_inputs is None
+    redzone = None
     if historical_replay:
         # Historical replay retains sealed statistics, kick histories and compact
         # scoring events. Only an explicit fixture may replace in-season PBP.
@@ -297,6 +301,10 @@ def prepare_special_teams(
         else:
             with live_source_cache(CACHE_DIR):
                 live = fetch_live_inputs(season, week, weekly, team_stats)
+            # Only the real live pull has verified, pregame-only PBP. Missing
+            # optional columns leave the history loader free to retry.
+            if not live.pbp.empty:
+                redzone = aggregate_live_redzone(live.pbp, season)
         refreshed_seasons = live.schedules["season"].unique()
     # Select the ESPN slate from the verified skill-position schedule and forecast.
     upcoming = merge_live_schedule(schedule_context, espn_schedule[[*GAME_KEYS, "game_type"]])
@@ -388,5 +396,5 @@ def prepare_special_teams(
     for frame in (live.weekly, live.team_stats, live.pbp, scoring_events, upcoming):
         digest.update(pd.util.hash_pandas_object(frame, index=False).values.tobytes())
     return SpecialTeamsFrames(
-        kicker, defense, kicks, weekly, schedules, source_status, digest.hexdigest()
+        kicker, defense, kicks, weekly, schedules, source_status, digest.hexdigest(), redzone
     )

@@ -59,6 +59,7 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(fixture.architecture.positions["TE"]?.metadataSource, "config_fallback")
         for scoring in ScoringFormat.allCases {
             let players = fixture.snapshot.players(scoring)
+            XCTAssertEqual(fixture.player[scoring.rawValue]?.season, 2025)
             XCTAssertEqual(Set(players.map(\.position)), Set(Position.allCases.map(\.rawValue)))
             XCTAssertEqual(fixture.predictions[scoring.rawValue]?.players.count, 6)
             XCTAssertEqual(players.first(where: { $0.position == "K" })?.ridgePred, 0)
@@ -245,6 +246,78 @@ final class DecodingTests: XCTestCase {
         // Offseason / not-yet-built returns the warming sentinel.
         let upcoming = try decode(UpcomingWeek.self, "upcoming_week")
         XCTAssertEqual(upcoming.status, "warming")
+    }
+
+    func testLiveWarningsIncludeInputAgeAndInactiveCoverageAndFiltersFollowRows() throws {
+        let json = """
+        {"available":true, "generated_at":"2026-12-26T18:00:00Z",
+         "freshness":{"status":"fresh","age_seconds":14390,"max_age_seconds":14400},
+         "data_quality":{"status":"degraded","issues":[{"source":"inactives","message":"Missing lists for NE."}]},
+         "gameday":{"started_teams":["IND","CIN"],"all_started":false},
+         "scoring":{"ppr":[{"player_id":"1","name":"Kicker","team":"NE","position":"K","ridge_pred":0},
+                           {"player_id":"NE","name":"Defense","team":"NE","position":"DST"}]}}
+        """
+        let week = try JSONDecoder().decode(UpcomingWeek.self, from: Data(json.utf8))
+        let received = Date()
+        XCTAssertEqual(week.warnings(receivedAt: received, now: received), ["Missing lists for NE."])
+        XCTAssertTrue(week.warnings(receivedAt: received, now: received.addingTimeInterval(11))
+            .contains { $0.contains("out of date") })
+        XCTAssertEqual(week.slate(.ppr, now: received).disabledPositions, Set([.qb, .rb, .wr, .te]))
+        XCTAssertEqual(week.gameday?.startedTeams, ["IND", "CIN"])
+    }
+
+    func testUpcomingSlateAdvancesAtKickoffWithoutAnotherResponse() throws {
+        let json = """
+        {"available":true, "gameday":{"started_teams":["IND","CIN"],"all_started":false},
+         "source_status":{"missing_kicker_teams":["BUF","KC"]},
+         "freshness":{"status":"fresh","age_seconds":60},"data_quality":{"status":"complete"},
+         "games":[{"home_team":"NE","away_team":"BUF","kickoff":"2026-12-26T21:30Z"},
+                  {"home_team":"KC","away_team":"LV","kickoff":"2026-12-26T17:30:00-05:00"}],
+         "scoring":{"ppr":[{"player_id":"1","name":"Kicker","team":"NE","position":"K"},
+                           {"player_id":"BUF","name":"Defense","team":"BUF","position":"DST"},
+                           {"player_id":"2","name":"Receiver","team":"KC","position":"WR"}],
+                    "standard":[{"player_id":"1","name":"Kicker","team":"NE","position":"K"}]}}
+        """
+        let week = try JSONDecoder().decode(UpcomingWeek.self, from: Data(json.utf8))
+        let kickoff = try XCTUnwrap(Fmt.isoDate("2026-12-26T21:30:00Z"))
+        let before = week.slate(.ppr, now: kickoff.addingTimeInterval(-1))
+        XCTAssertEqual(before.players.count, 3)
+        XCTAssertFalse(before.disabledPositions.contains(.k))
+        let atKickoff = week.slate(.ppr, now: kickoff)
+        XCTAssertEqual(atKickoff.players.map(\.team), ["KC"])
+        XCTAssertEqual(atKickoff.startedTeams, Set(["IND", "CIN", "NE", "BUF"]))
+        XCTAssertEqual(week.warnings(receivedAt: kickoff, now: kickoff, startedTeams: atKickoff.startedTeams),
+                       ["No active kicker available for KC."])
+        XCTAssertTrue(atKickoff.disabledPositions.isSuperset(of: [.k, .dst]))
+        XCTAssertFalse(atKickoff.allStarted)
+        XCTAssertTrue(week.slate(.standard, now: kickoff).players.isEmpty)
+        let final = week.slate(.ppr, now: kickoff.addingTimeInterval(3600))
+        XCTAssertTrue(final.players.isEmpty)
+        XCTAssertTrue(final.allStarted)
+        XCTAssertEqual(final.disabledPositions, Set(Position.allCases))
+    }
+
+    func testUnknownKickoffsStayVisibleAndServerFlagsStillApply() throws {
+        let json = """
+        {"available":true, "gameday":{"started_teams":["IND"],"all_started":false},
+         "games":[{"home_team":"NE","away_team":"BUF","kickoff":"2026-12-26T21:30:00"},
+                  {"home_team":"KC","away_team":"LV","kickoff":"unknown"},
+                  {"home_team":"DAL","away_team":"PHI","kickoff":"2026-12-26T21:30Z"},
+                  {"home_team":"DAL","away_team":"NYG","kickoff":"2026-12-27T21:30Z"}],
+         "scoring":{"ppr":[{"player_id":"1","name":"Kicker","team":"NE","position":"K"},
+                           {"player_id":"2","name":"Receiver","team":"KC","position":"WR"},
+                           {"player_id":"DAL","name":"Defense","team":"DAL","position":"DST"},
+                           {"player_id":"IND","name":"Defense","team":"IND","position":"DST"}]}}
+        """
+        let week = try JSONDecoder().decode(UpcomingWeek.self, from: Data(json.utf8))
+        let now = try XCTUnwrap(Fmt.isoDate("2026-12-27T00:00:00Z"))
+        let slate = week.slate(.ppr, now: now)
+        XCTAssertEqual(slate.players.map(\.team), ["NE", "KC", "DAL"])
+        XCTAssertFalse(slate.allStarted)
+
+        let finished = #"{"available":true,"gameday":{"all_started":true},"scoring":{"ppr":[]}}"#
+        let empty = try JSONDecoder().decode(UpcomingWeek.self, from: Data(finished.utf8))
+        XCTAssertTrue(empty.slate(.ppr, now: now).allStarted)
     }
 
     func testRepeatedBenchmarkCommitKeepsDistinctRunIdentity() throws {

@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// The hero tab: next unplayed week's projected slate (skill positions only).
+/// Upcoming projections for the positions available in this update.
 struct UpcomingView: View {
     @Environment(AppState.self) private var app
+    @Environment(\.scenePhase) private var scenePhase
     @State private var store = EndpointStore<UpcomingWeek>()
     @State private var position: Position? = nil
     @State private var search = ""
@@ -23,10 +24,16 @@ struct UpcomingView: View {
                 }
             }
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search players")
-            .task {
-                if case .loading = store.state { await store.load(.upcomingWeek, refresh: true) }
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    await store.refreshProjections()
+                    let retry = store.refreshFailed || store.state.value?.available == nil
+                    do { try await Task.sleep(for: .seconds(retry ? 30 : 60)) }
+                    catch { return }
+                }
             }
-            .refreshable { await store.load(.upcomingWeek, refresh: true) }
+            .refreshable { await store.refreshProjections() }
     }
 
     @ViewBuilder
@@ -39,48 +46,70 @@ struct UpcomingView: View {
                 icon: "hourglass",
                 title: "Building this week's projections…",
                 message: "Check back in a minute.",
-                retry: { Task { await store.load(.upcomingWeek, refresh: true) } }
+                retry: { Task { await store.refreshProjections() } }
             )
         case let .offseason(message):
             EmptyStateView(
                 icon: "calendar",
                 title: "No upcoming games",
                 message: message,
-                retry: { Task { await store.load(.upcomingWeek, refresh: true) } }
+                retry: { Task { await store.refreshProjections() } }
             )
         case let .failed(message):
             EmptyStateView(
                 icon: "wifi.exclamationmark",
                 title: "Couldn't load projections",
                 message: message,
-                retry: { Task { await store.load(.upcomingWeek, refresh: true) } }
+                retry: { Task { await store.refreshProjections() } }
             )
         case let .ready(week):
-            readyList(week)
+            TimelineView(.everyMinute) { _ in
+                readyList(week, now: Date())
+            }
         }
     }
 
-    private func readyList(_ week: UpcomingWeek) -> some View {
-        let rows = filteredSorted(week.players(app.scoring))
+    private func readyList(_ week: UpcomingWeek, now: Date) -> some View {
+        let slate = week.slate(app.scoring, now: now)
+        let rows = filteredSorted(slate.players)
+        let unavailable = slate.disabledPositions
+        let warnings = week.warnings(receivedAt: store.receivedAt, now: now, startedTeams: slate.startedTeams)
         return List {
+            if store.refreshFailed {
+                Text("Refresh failed. Showing the last available projections. Kickoffs and inactive lists may have changed.")
+                    .font(.caption).foregroundStyle(FFColor.yellow)
+            }
+            if !warnings.isEmpty {
+                Text(warnings.joined(separator: "\n"))
+                    .font(.caption).foregroundStyle(FFColor.yellow)
+                    .listRowBackground(FFColor.yellowDim)
+            }
+            if slate.allStarted {
+                Text("All games in this update have reached kickoff. Checking for the next slate automatically…")
+                    .foregroundStyle(FFColor.textSecondary)
+            } else if !slate.startedTeams.isEmpty {
+                Text("Games that reached scheduled kickoff are hidden.")
+                    .font(.caption).foregroundStyle(FFColor.textSecondary)
+            }
             if let degraded = week.degradedPositions, !degraded.isEmpty {
                 DegradedBanner(positions: degraded)
                     .listRowInsets(EdgeInsets(top: 4, leading: FFSpacing.lg, bottom: 4, trailing: FFSpacing.lg))
                     .listRowBackground(Color.clear)
             }
-            if let updated = Fmt.relativeTime(fromISO: week.generatedAt) {
+            if let updated = Fmt.relativeTime(fromISO: week.generatedAt, now: now) {
                 Text("Updated \(updated) · \(rows.count) player\(rows.count == 1 ? "" : "s")")
                     .font(.caption)
                     .foregroundStyle(FFColor.textMuted)
                     .listRowBackground(Color.clear)
             }
             ForEach(rows) { player in
-                NavigationLink(value: PlayerRoute(playerID: player.playerID, name: player.name)) {
+                NavigationLink(value: PlayerRoute(playerID: player.playerID, name: player.name,
+                                                   liveTeam: player.team, livePosition: player.position)) {
                     UpcomingPlayerCard(player: player, selectedModel: app.selectedModel)
                 }
                 .listRowBackground(FFColor.bgSecondary)
             }
-            if rows.isEmpty {
+            if rows.isEmpty && !slate.allStarted {
                 Text("No players match your filters.")
                     .font(.subheadline)
                     .foregroundStyle(FFColor.textSecondary)
@@ -91,7 +120,10 @@ struct UpcomingView: View {
         .ffScreenBackground()
         .safeAreaInset(edge: .top) {
             VStack(spacing: 0) {
-                PositionPills(selection: $position, disabled: [.k, .dst])
+                PositionPills(selection: $position, disabled: unavailable)
+                    .onChange(of: unavailable, initial: true) {
+                        if let selected = position, unavailable.contains(selected) { position = nil }
+                    }
                 Divider().overlay(FFColor.border)
             }
             .background(FFColor.bgPrimary)
@@ -123,13 +155,21 @@ enum UpcomingScreenState {
 }
 
 extension EndpointStore where Response == UpcomingWeek {
+    func refreshProjections() async {
+        await load(.upcomingWeek, refresh: true, preserveLoaded: state.value?.available == true)
+    }
+
     var upcomingState: UpcomingScreenState {
         switch state {
         case .loading: return .loading
         case .failed(APIError.http(503)): return .warming
         case let .failed(error): return .failed(error.localizedDescription)
         case let .loaded(week):
-            if week.available == false { return .offseason(Self.reasonMessage(week.reason)) }
+            if week.available == false {
+                guard week.reason == "offseason" else { return .failed(Self.reasonMessage(week.reason)) }
+                let message = [Self.reasonMessage(week.reason)] + week.warnings(receivedAt: receivedAt)
+                return .offseason(message.joined(separator: "\n"))
+            }
             if week.status == "warming" || week.scoring == nil { return .warming }
             return .ready(week)
         }

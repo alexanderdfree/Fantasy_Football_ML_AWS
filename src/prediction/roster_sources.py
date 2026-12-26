@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from tempfile import TemporaryDirectory
 
@@ -177,10 +177,11 @@ def _enrich(directory, active, mapped, depth, injuries, inactives):
     if directory["player_id"].dropna().duplicated().any():
         raise ValueError("Conflicting GSIS assignments in league roster")
     directory["modeled_roster_member"] = directory["espn_id"].isin(active["espn_id"])
-    rank = depth.groupby(["team", "espn_id"])["depth_rank"].min()
-    directory["depth_rank"] = rank.reindex(
-        pd.MultiIndex.from_frame(directory[["team", "espn_id"]])
-    ).to_numpy(dtype=float)
+    role = ["team", "position", "espn_id"]
+    rank = depth.groupby(role)["depth_rank"].min()
+    directory["depth_rank"] = rank.reindex(pd.MultiIndex.from_frame(directory[role])).to_numpy(
+        dtype=float
+    )
     # Report the most restrictive designation, including suspensions (vacancy
     # without a medical score). A missing report is never called "healthy".
     worst = {}
@@ -219,6 +220,7 @@ def _scheduled_metadata(active, teams):
         "recovered_players": int(scheduled["espn_id"].isin(active.attrs["recovered_ids"]).sum()),
         "unresolved_players": unresolved,
         "verified_exclusions": excluded,
+        "verified_activations": [p for p in source["verified_activations"] if p["team"] in teams],
         "covered_teams": sorted(teams),
     }
 
@@ -260,6 +262,8 @@ def _collect(season, week):
     ):
         raise ValueError("Missing or incompatible nflverse roster inputs")
     mapped, aliases = _id_maps(crosswalk, weekly, season, week)
+    if not mapped:
+        raise ValueError("No usable ESPN player ID crosswalk for the roster release")
     active = espn_live.fetch_active_rosters(
         teams,
         include_kickers=True,
@@ -290,6 +294,7 @@ def _collect(season, week):
                 year,
             )
             for tid, (year, _, entries) in charts.items()
+            if year == season
             for entry in entries
         ],
         columns=_DEPTH_COLUMNS,
@@ -309,11 +314,7 @@ def _collect(season, week):
         rosters_df=weekly,
         schedule_rows=schedule,
     )
-    # A prior-season fallback is usable by the model only. It cannot establish
-    # a current directory rank or a prospective depth cohort observation.
-    _enrich(
-        directory, active, mapped, depth.loc[depth["source_season"].eq(season)], injuries, inactives
-    )
+    _enrich(directory, active, mapped, depth, injuries, inactives)
     missing = int(directory["player_id"].isna().sum())
     _directory_ids(directory, weekly, crosswalk, season, week)
     unresolved = int(directory["player_id"].isna().sum())
@@ -346,11 +347,9 @@ def _collect(season, week):
         "depth_charts": {
             "provider": "ESPN",
             "fetched_at": depth_fetched_at,
-            "status": "available" if depth["team"].nunique() == 32 else "partial",
+            "status": upcoming_status.coverage(depth["team"].nunique(), len(teams))["status"],
             "covered_teams": sorted(set(depth["team"])),
-            "prior_season_teams": sorted(
-                teams[tid] for tid, (yr, _, _) in charts.items() if yr == season - 1
-            ),
+            "missing_teams": sorted(set(teams.values()) - set(depth["team"])),
         },
     }
     for table in (
@@ -389,6 +388,31 @@ class ForecastRoster:
     release_id: str
     as_of: str
     tables: dict[str, pd.DataFrame]
+    depth_metadata: dict = field(default_factory=dict)
+
+
+def _check_weekly_eligibility(active, weekly, season, week):
+    """An older release may have accepted a primary ID despite a reserve designation."""
+    current = roster_identity.current_rosters(weekly, season, week)
+    if current.empty:
+        # The live adapter explicitly discloses a wholly unpublished week.
+        return
+    checked = active.merge(
+        current.reindex(columns=["player_id", "team", "position", "status", "espn_id"]),
+        on="player_id",
+        how="left",
+        suffixes=("", "_weekly"),
+        validate="one_to_many",
+    )
+    explicit = checked["espn_id_weekly"].map(espn_live._norm_espn_id)
+    eligible = (
+        checked["status"].eq("ACT")
+        & checked["team"].eq(checked["recent_team"])
+        & checked["position_weekly"].eq(checked["position"])
+        & (explicit.isna() | explicit.eq(checked["espn_id"]))
+    )
+    if not eligible.fillna(False).all():
+        raise ValueError("Roster release conflicts with current weekly eligibility")
 
 
 def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
@@ -451,29 +475,41 @@ def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
         active["player_id"]
     ):
         raise ValueError("Roster identities or scheduled team coverage disagree")
+    _check_weekly_eligibility(active, tables["weekly_rosters"], season, week)
     vacancies, statuses = espn_live._injury_features(
         tables["injuries"].to_dict("records"), season, week, ids
     )
     inactive_rows = tables["inactives"]
-    depth = tables["depth_charts"].merge(
-        active[["player_id", "recent_team"]],
-        left_on=["player_id", "team"],
-        right_on=["player_id", "recent_team"],
+    # Old releases can contain a prior-season chart. Never let it establish a
+    # current role, even if the player is still on the same team.
+    depth = tables["depth_charts"]
+    role = ["team", "position", "player_id", "espn_id"]
+    depth = depth.loc[depth["source_season"].eq(season)].merge(
+        active.rename(columns={"recent_team": "team"})[role], on=role, validate="many_to_one"
     )
-    # The model can carry forward a previous-season chart. Prospective
-    # starter membership requires an observation for the current season.
-    observed = depth.loc[depth["source_season"].eq(season)]
+    # Keep pre-exclusion ranks for the evidence archive. Only projected skill
+    # players should contribute to model inputs and coverage measurements.
+    observed = depth.groupby(["team", "position", "player_id"])["depth_rank"].min().to_dict()
+    out = set(vacancies.loc[vacancies["report_status"].eq("Out"), "gsis_id"])
+    inactive_ids = set(inactive_rows["player_id"])
+    eligible = active.loc[~active["player_id"].isin(out | inactive_ids)]
+    depth_metadata = {"fetched_at": sources["depth_charts"]["fetched_at"]}
+    ranks = espn_live.depth_chart_ranks(
+        season,
+        dict(zip(slate["team_id"], slate["recent_team"], strict=True)),
+        observed,
+        roster=eligible,
+        metadata=depth_metadata,
+    )
     return ForecastRoster(
         active,
         tables["weekly_rosters"],
         ids,
         dict(sources["scheduled_roster"]),
         espn_live.InjuryReport(vacancies, statuses, injuries),
-        official_inactives.InactivesReport(
-            set(inactive_rows["player_id"]), inactive_rows, inactive_meta
-        ),
-        depth.groupby("player_id")["depth_rank"].min().to_dict(),
-        observed.groupby(["team", "position", "player_id"])["depth_rank"].min().to_dict(),
+        official_inactives.InactivesReport(inactive_ids, inactive_rows, inactive_meta),
+        ranks,
+        observed,
         {
             "roster": sources["roster"]["fetched_at"],
             "injuries": injuries["fetched_at"],
@@ -483,4 +519,5 @@ def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
         meta["release_id"],
         meta["as_of"],
         tables,
+        depth_metadata,
     )

@@ -685,6 +685,31 @@ def verify(s3, ecs, settings, run_id, *, fetcher=fetch_public):
     return receipt
 
 
+def forecast_problems(payload, now, *, check_inactives=True):
+    """Check publication health independently of the historical /ready endpoint."""
+    problems = []
+    cutoff = payload.get("inputs_fetched_at", payload.get("generated_at", ""))
+    offseason = payload.get("available") is False and payload.get("reason") == "offseason"
+    age = (now - timestamp(cutoff)).total_seconds()
+    if not -300 <= age <= (26 * 3600 if offseason else 4 * 3600):
+        problems.append("Forecast inputs overdue")
+    if offseason:
+        return problems
+    if (
+        payload.get("available") is not True
+        or payload.get("degraded_positions")
+        or payload.get("freshness", {}).get("status") != "fresh"
+    ):
+        problems.append("Forecast unavailable, degraded, or stale")
+    gameday = payload.get("gameday", {})
+    if check_inactives and (missing := gameday.get("missing_inactive_teams")):
+        problems.append("Missing due inactive lists for " + ", ".join(sorted(missing)))
+    rows = payload.get("scoring", {}).get("ppr")
+    if not isinstance(rows, list) or (not rows and gameday.get("all_started") is not True):
+        problems.append("Active forecast has no player rows")
+    return problems
+
+
 def watchdog(s3, settings, *, fetcher=fetch_public, now=None):
     now = now or datetime.now(UTC)
     problems = []
@@ -711,17 +736,8 @@ def watchdog(s3, settings, *, fetcher=fetch_public, now=None):
     offseason = False
     try:
         payload = fetcher(settings["url"])
-        cutoff = payload.get("inputs_fetched_at", payload.get("generated_at", ""))
         offseason = payload.get("available") is False and payload.get("reason") == "offseason"
-        age = (now - timestamp(cutoff)).total_seconds()
-        if not -300 <= age <= (26 * 3600 if offseason else 4 * 3600):
-            problems.append("Forecast inputs overdue")
-        if not offseason and (
-            not payload.get("available")
-            or payload.get("degraded_positions")
-            or payload.get("freshness", {}).get("status") != "fresh"
-        ):
-            problems.append("Forecast unavailable, degraded, or stale")
+        problems.extend(forecast_problems(payload, now))
         if (
             not offseason
             and _roster_mode(settings) == "active"

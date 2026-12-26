@@ -85,27 +85,29 @@ Age/rookie metadata uses the fetched current-season weekly roster and actual gam
 
 ## Verified live-source reconciliation
 
-The offline builder may resolve a roster identity's inactive eligibility
-from the official NFL season roster and player-profile JSON-LD. The roster year,
-team, name and position, profile date of birth, and unique requested-week GSIS
-reference must agree; available ESPN identity fields must agree too, except that
-an explicit bidirectional `espn_id` match in `rosters_weekly` can corroborate an
-ESPN record whose `roster_birth_date` disagrees while both official NFL sources
-still agree on date of birth. This exception is limited to verified exclusions.
-An active fallback always requires matching dates of birth. Weekly records
-for the recovered player, team and position must also agree on active status.
-When `ff_playerids` links an `espn_id` to a
-canonical name and matching date of birth without a populated `gsis_id`, that
-`espn_id`-bound alias may join the current-week `rosters_weekly` reference. Only
-the verified persistent `DEV` and `CUT` statuses currently establish an
-attributed exclusion. A primary ID mapping cannot bypass a conflicting
-current-week `DEV` or `CUT` reference, and an exclusion cannot retarget that
-primary identity. An unknown status, active listing, conflicting identity or
-failed source remains unresolved. Exclusion receipts never populate active
-recovered IDs or projection rows. For practice-report matching only, the
-official roster verifier may also corroborate other official statuses (including
-`ACT` when a player returns from IR while ESPN still lists them in an inactive
-group) without admitting that player to active projections.
+The offline builder retries transient schedule and player ID download failures.
+If the primary ID mapping is unavailable, the builder preserves the prior
+publication because missing injury identities could affect the whole slate.
+It checks primary ESPN identities and recovered aliases against
+the requested weekly team, position and eligibility. A current weekly reference
+with no matching identity or a conflicting affiliation leaves that player off the
+slate. If the entire weekly reference is missing, the builder discloses the gap
+and can still use the primary ESPN mapping. Unresolved identities remain visible
+in the publication metadata.
+
+Verified exclusions require an official NFL team listing and profile. The
+weekly reference can confirm development squad, cut, reserve, inactive and
+exempt listings. The limited date-of-birth exception requires an unambiguous
+two-way weekly ESPN ID match and corroborating NFL sources. It applies only to
+development squad, cut, reserve and inactive exclusions. A cut player already
+missing from the weekly feed needs a dated crosswalk identity and independent
+NFL and ESPN evidence. Exclusions never populate recovered active IDs.
+
+A player in ESPN's injured-reserve-or-out group can rejoin the projected
+population only with matching birth dates, an unambiguous weekly ESPN identity
+and matching active status on the weekly and official rosters. The same injury
+and gameday filters still apply. Official Out and inactive players remain in the
+vacancy calculations. Multiple eligible kickers generate a role warning.
 
 The builder checks gameday inactive coverage for each scheduled team once
 its kickoff is 90 minutes away. A club needs a listed player with a recognized
@@ -127,6 +129,26 @@ vacancies. The extra refreshes give the builder another opportunity to pick
 up inactives announced 90 minutes before kickoff. Check the actual forecast
 timestamp to confirm publication.
 
+Each response recomputes due lists from the current time and each game's
+kickoff. It drops started matchups from every scoring format, including on
+failed refreshes. Older snapshots use verified matchup IDs and kickoff weather
+records. A missing start time leaves a warning, and a finished slate is distinct
+from the offseason. The web and iOS clients refresh while active, show live
+affiliations and label historical player statistics with their season.
+
+The live builder uses ranks from the current team and season only. Missing ranks
+receive the existing unknown encoding. Malformed participation tables cannot
+establish full practice. Contracts report how many projected players lack current
+values. Red-zone coverage counts prior games with actual play-by-play aggregates
+for both teams before model defaults. The builder reuses the verified special
+teams play-by-play when complete, with a separate fetch available for recovery.
+
+Expert coverage counts finite forecasts after matching to eligible rows, by
+provider, position and format. Live ESPN kickers and team defenses and RotoWire
+kickers use the project's scoring functions on verified weekly stats. Missing
+inputs or uncertain identities leave blanks. One provider projection for a team
+never fills every kicker. Historical comparison rules are unchanged.
+
 An explicit club report of `(-) = Not listed` is distinct from an unavailable
 participation feed. A supported club adapter must verify the requested week and
 matchup, player/position/injury/game-status context, every required practice-day
@@ -141,8 +163,9 @@ published absence; those cases retain the existing unknown/imputation policy.
 Game-specific roof announcements from an official club or stadium override
 static venue metadata only after matchup, venue and UTC kickoff agree; provider
 season/week identifiers are checked where supplied. The current adapters discover
-Atlanta's stadium game page and Indianapolis's mutable gameday page rather than
-freezing a game URL or decision. Open roofs use the existing venue forecast;
+Atlanta and Dallas stadium event pages and Indianapolis's current gameday page.
+Dallas requires the named opponent, local date and start time in the same event
+article and an explicit, unconditional roof statement. Open roofs use the existing venue forecast;
 closed roofs use the existing indoor encoding. A missing, conditional, conflicting
 or mismatched announcement retains normal unknown-roof handling. Source URLs,
 retrieval times, effective identities and content hashes accompany accepted
@@ -247,6 +270,12 @@ Grading also requires the recorded code revision, data release and every
 source observation time.
 
 ## Changelog
+
+- **2026-12-26** — Reconcile active eligibility, recheck kickoff deadlines
+  in the API and cached clients, verify publication independently and report
+  matched source coverage. New publications record game times, canonical matchup
+  IDs, the input signature, the selected data release and the model bundle IDs
+  used for inference. (PR #1692)
 
 - **2026-12-26** — Preserve immutable forecast observations and pregame cohort
   membership at successful publication for prospective evaluation. (PR pending.)

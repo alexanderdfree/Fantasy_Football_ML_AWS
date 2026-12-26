@@ -8,6 +8,7 @@ import pytest
 
 from src.artifacts import upcoming
 from src.contracts import upcoming_status
+from src.contracts.api import SCORING_FORMATS, validate_response
 from src.prediction import upcoming as upcoming_week
 
 pytestmark = pytest.mark.unit
@@ -229,3 +230,196 @@ def test_inactives_coverage_is_reported_independently_of_injuries(inactives, exp
     assert result["status"] == expected
     if expected == "degraded":
         assert [issue["source"] for issue in result["issues"]] == ["inactives"]
+
+
+def _slate():
+    now = NOW.isoformat()
+    return {
+        "available": True,
+        "season": 2026,
+        "week": 1,
+        "generated_at": now,
+        "sources": {
+            "injuries": {"status": "available", "source_updated_at": now},
+            "inactives": {"status": "not_posted", "covered_teams": [], "missing_teams": []},
+        },
+        "data_quality": {"status": "complete", "issues": []},
+        "games": [
+            {
+                "home_team": "NE",
+                "away_team": "BUF",
+                "kickoff": (NOW + timedelta(minutes=100)).isoformat(),
+            },
+            {
+                "home_team": "KC",
+                "away_team": "LV",
+                "kickoff": (NOW + timedelta(minutes=300)).isoformat(),
+            },
+        ],
+        "positions": ["QB", "K"],
+        "scoring": {
+            fmt: [
+                {"player_id": team, "team": team, "position": "K" if team == "KC" else "QB"}
+                for team in ("NE", "BUF", "KC", "LV")
+            ]
+            for fmt in SCORING_FORMATS
+        },
+    }
+
+
+def test_read_clock_exposes_newly_due_lists_on_a_fresh_artifact():
+    payload = _slate()
+    upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(minutes=9, seconds=59))
+    assert payload["data_quality"]["status"] == "complete"
+    assert not payload["gameday"]["missing_inactive_teams"]
+
+    payload = _slate()
+    payload["sources"]["inactives"]["covered_teams"] = ["NE"]
+    upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(minutes=10))
+    assert payload["freshness"]["status"] == "fresh"
+    assert payload["data_quality"]["status"] == "degraded"
+    assert payload["gameday"]["missing_inactive_teams"] == ["BUF"]
+    assert "BUF" in payload["data_quality"]["issues"][0]["message"]
+    assert len(payload["scoring"]["ppr"]) == 4
+
+
+def test_kickoff_excludes_only_started_games_and_preserves_canonical_file(client):
+    payload = _slate()
+    clock = datetime.now(UTC)
+    payload["games"][0]["kickoff"] = (clock - timedelta(minutes=2)).isoformat()
+    payload["games"][1]["kickoff"] = (clock + timedelta(minutes=20)).isoformat()
+    payload["sources"]["inactives"]["covered_teams"] = ["KC", "LV"]
+    payload["source_status"] = {"multiple_kicker_teams": ["KC", "NE"]}
+    upcoming_week._write_artifact(payload)
+    body = client.get("/api/upcoming_week").get_json()
+    validate_response("/api/upcoming_week", body)
+    assert body["gameday"] == {
+        "started_teams": ["BUF", "NE"],
+        "missing_inactive_teams": [],
+        "all_started": False,
+    }
+    for rows in body["scoring"].values():
+        assert [row["team"] for row in rows] == ["KC", "LV"]
+    (issue,) = body["data_quality"]["issues"]
+    assert issue["source"] == "kicker_role"
+    assert "KC" in issue["message"] and "NE" not in issue["message"]
+    assert upcoming.read_cached_artifact() == payload
+
+
+def test_started_games_no_longer_raise_live_team_warnings():
+    payload = _slate()
+    payload["sources"]["inactives"].update(status="partial", missing_teams=["NE", "BUF"])
+    payload["source_status"] = {
+        "missing_kicker_teams": ["NE", "LV"],
+        "multiple_kicker_teams": ["BUF"],
+    }
+    upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(minutes=100))
+    assert payload["gameday"]["missing_inactive_teams"] == []
+    assert payload["data_quality"] == {"status": "complete", "issues": []}
+    assert payload["source_status"]["missing_kicker_teams"] == ["LV"]
+    assert payload["source_status"]["multiple_kicker_teams"] == []
+    assert payload["sources"]["inactives"]["missing_teams"] == ["NE", "BUF"]
+
+    # An unmatched name may still be relevant to the remaining game.
+    payload = _slate()
+    payload["sources"]["inactives"].update(
+        status="partial", missing_teams=["NE"], unmatched_names=["Unknown"]
+    )
+    upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(minutes=100))
+    assert payload["data_quality"]["issues"][0]["source"] == "inactives"
+
+
+def test_last_kickoff_is_not_mistaken_for_offseason():
+    payload = _slate()
+    upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(minutes=300))
+    validate_response("/api/upcoming_week", payload)
+    assert payload["available"] and payload["gameday"]["all_started"]
+    assert payload["positions"] == []
+    assert all(not rows for rows in payload["scoring"].values())
+
+
+def test_legacy_weather_ids_must_match_slate_and_kickoff_must_have_timezone():
+    payload = _slate()
+    del payload["games"]
+    payload["source_status"] = {
+        "weather": [
+            {"game_id": "2026_01_BUF_NE", "kickoff": NOW.isoformat()},
+            {"game_id": "2025_01_LV_KC", "kickoff": NOW.isoformat()},
+            {"game_id": "2026_01_LV_KC", "kickoff": NOW.replace(tzinfo=None).isoformat()},
+        ]
+    }
+    upcoming_status.apply_gameday_status(payload, now=NOW)
+    assert payload["gameday"]["started_teams"] == ["BUF", "NE"]
+    assert [row["team"] for row in payload["scoring"]["ppr"]] == ["KC", "LV"]
+    assert payload["data_quality"]["issues"][0]["source"] == "kickoff"
+
+
+def test_multiple_kicker_roles_can_be_detected_from_legacy_rows():
+    payload = _slate()
+    for rows in payload["scoring"].values():
+        rows.append({"team": "KC", "player_id": "backup", "position": "K"})
+    upcoming_status.apply_gameday_status(payload, now=NOW)
+    (issue,) = payload["data_quality"]["issues"]
+    assert issue["source"] == "kicker_role"
+    assert "KC" in issue["message"]
+
+
+def test_practice_and_roof_issues_identify_matchups_even_for_older_publications():
+    payload = _slate()
+    payload["sources"].update(
+        {
+            "practice": {"invalid_teams": ["ARI"], "unknown_players": 4},
+            "weather": {
+                "coverage": {"unknown_roof": 1, "covered_venue": 1},
+                "by_game": [
+                    {"game_id": "2026_01_JAX_DAL", "roof": "unknown", "weather": "unavailable"},
+                    {"game_id": "2026_01_CIN_IND", "roof": "closed", "weather": "indoor"},
+                ],
+            },
+        }
+    )
+    upcoming_status.apply_gameday_status(payload, now=NOW)
+    messages = {issue["source"]: issue["message"] for issue in payload["data_quality"]["issues"]}
+    assert "ARI" in messages["practice"] and "4 players" in messages["practice"]
+    assert "JAX at DAL" in messages["weather"] and "IND" not in messages["weather"]
+
+
+def test_player_history_identifies_its_own_season(client_with_data):
+    body = client_with_data.get("/api/player/QB000").get_json()
+    assert body["season"] == 2025
+
+
+def test_source_quality_reports_projected_gaps_without_flagging_optional_backups():
+    sources = {
+        "injuries": {"status": "available", "unmapped_players": 1},
+        "roster": {"weekly_reference_available": False},
+        "depth": {"missing_teams": ["NE"], "missing_players": 3},
+        "contracts": {"coverage": {"missing_players": 4}},
+        "history": {"coverage": {"redzone": upcoming_status.coverage(1, 2)}},
+        "experts": {
+            "espn": {
+                "status": "partial",
+                "coverage": {
+                    "ppr": {
+                        "QB": upcoming_status.coverage(1, 2),
+                        "DST": upcoming_status.coverage(0, 2),
+                    }
+                },
+            },
+            "rotowire": {
+                "status": "partial",
+                "coverage": {
+                    "ppr": {
+                        "K": {"status": "unsupported", "expected": 2},
+                        "WR": upcoming_status.coverage(3, 7),
+                    }
+                },
+            },
+            "nflcom": {"status": "historical_only"},
+        },
+    }
+    quality = upcoming_status.data_quality(sources)
+    messages = {entry["source"]: entry["message"] for entry in quality["issues"]}
+    assert messages.keys() == {"depth", "weekly_roster", "contracts", "redzone", "injuries", "espn"}
+    assert "DST" in messages["espn"] and "QB" not in messages["espn"]
+    assert "1 of 2 completed games" in messages["redzone"]
