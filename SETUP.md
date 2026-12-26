@@ -378,8 +378,8 @@ Claude session transcripts/subagent metadata and Codex SQLite runtime files are 
 
 ```bash
 scripts/agent-memory-sync.sh all status       # dry-run all three agents; writes nothing
-scripts/claude-memory-sync.sh pull            # S3 -> local Claude memory
-scripts/codex-memory-sync.sh pull             # S3 -> local Codex memories
+scripts/agent-memory-sync.sh claude pull      # S3 -> local Claude memory
+scripts/agent-memory-sync.sh codex pull       # S3 -> local Codex memories
 scripts/agent-memory-sync.sh gemini pull      # S3 -> local Gemini memory
 scripts/agent-memory-sync.sh all push         # local -> S3 for all three local trees
 scripts/agent-memory-sync.sh all push --prune # mirror-delete, opt-in only

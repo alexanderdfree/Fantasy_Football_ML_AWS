@@ -257,8 +257,7 @@ Layer B standing cross-cutting lenses:
   `.codex/prompts/`, `.codex/automations/audit/`, `.agents/skills/`,
   `.agents/routines/`, `.gemini/settings.json`, `.gemini/hooks/`, `routines/audit/`,
   `agent-workflows/`, `scripts/bootstrap-codex-local.sh`, `scripts/bootstrap-claude-wsl.sh`,
-  `scripts/claude-memory-sync.sh`, `scripts/codex-memory-sync.sh`,
-  `scripts/gemini-memory-sync.sh`, `scripts/agent-memory-sync.sh`, and `SETUP.md`. Report substantive provider
+  `scripts/agent-hooks-lib.sh`, `scripts/agent-memory-sync.sh`, and `SETUP.md`. Report substantive provider
   parity breaks promised by docs; do not report intentional provider differences.
 
 Budget is soft pacing only; the 2-hour run wall-clock is the only hard limit.
