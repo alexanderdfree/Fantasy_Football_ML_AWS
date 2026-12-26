@@ -1,8 +1,7 @@
-/* Global header: glowing wordmark, sun/moon theme toggle, scoring segmented
- * toggle (persisted), debounced player search. Markup mirrors index.html so
- * style.css applies unchanged. */
+/* Player search and scoring are only shown on pages that use them. */
 import { useLayoutEffect, useRef } from "react";
 import { PillGroup } from "./components/common.jsx";
+import { PageIcon } from "./Navigation.jsx";
 
 const SCORING_OPTIONS = [
     { value: "ppr", label: "Full PPR" },
@@ -28,7 +27,7 @@ function MoonIcon() {
     );
 }
 
-export function Header({ theme, onToggleTheme, scoring, onScoring, search, onSearch }) {
+export function Header({ theme, onToggleTheme, onOpenMenu, scoring, onScoring, search, onSearch }) {
     const headerRef = useRef(null);
     useLayoutEffect(() => {
         const root = document.documentElement;
@@ -45,8 +44,16 @@ export function Header({ theme, onToggleTheme, scoring, onScoring, search, onSea
     return (
         <header className="header" ref={headerRef}>
             <div className="header-left">
+                <button type="button" className="menu-button" aria-label="Open navigation"
+                    aria-controls="page-menu" aria-haspopup="dialog" onClick={onOpenMenu}>
+                    <PageIcon view="menu" />
+                </button>
+                <svg className="brand-mark" viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor"
+                    strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M3 22C5 9 14 3 26 3q3 0 3 3C29 19 21 28 7 29q-5 0-4-7Z" />
+                    <path d="m7 13 12 12m-6-18 12 12M12 20l8-8m-6 2 4 4" />
+                </svg>
                 <h1 className="logo">Fantasy Football Predictor</h1>
-                <span className="subtitle">Position-Specific ML Predictions</span>
             </div>
             <div className="header-right">
                 <button
@@ -62,14 +69,14 @@ export function Header({ theme, onToggleTheme, scoring, onScoring, search, onSea
                     <span className="theme-divider" aria-hidden="true">/</span>
                     <span className={`theme-ico${oled ? " is-active" : ""}`}><MoonIcon /></span>
                 </button>
-                <PillGroup
+                {scoring && <PillGroup
                     className="scoring-toggle pill-group"
                     id="scoring-filter"
                     options={SCORING_OPTIONS}
                     value={scoring}
                     onChange={onScoring}
-                />
-                <div className="search-box">
+                />}
+                {search != null && <div className="search-box">
                     <svg className="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                         <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
                     </svg>
@@ -81,7 +88,7 @@ export function Header({ theme, onToggleTheme, scoring, onScoring, search, onSea
                         value={search}
                         onChange={(e) => onSearch(e.target.value)}
                     />
-                </div>
+                </div>}
             </div>
         </header>
     );

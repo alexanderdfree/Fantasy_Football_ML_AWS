@@ -1,16 +1,17 @@
-/* Top-level app: header, hash-routed tabs, active view, player modal.
+/* Top-level app: header, hash-routed pages, active view, player modal.
  *
- * URL state mirrors the active tab so refresh, share-links, and the browser
- * back/forward buttons all behave as expected. Tab clicks pushState; wiki
+ * URL state mirrors the active page so refresh, share-links, and the browser
+ * back/forward buttons all behave as expected. Page links pushState; wiki
  * sub-page navigation replaceState (inside WikiView) so intra-wiki link clicks
  * don't pile up history entries. Deep-link forms: #predictions, #wiki,
  * #wiki:slug[:anchor], #history, … (unknown hashes normalize to /).
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fetchJSON } from "./api.js";
 import { VALID_SCORING } from "./lib/format.js";
 import { applyChartTheme } from "./lib/chartTheme.js";
 import { Header } from "./Header.jsx";
+import { Navigation, PageLink, PageIcon } from "./Navigation.jsx";
 import { PlayerModal } from "./PlayerModal.jsx";
 import { NextWeekView } from "./views/NextWeek.jsx";
 import { SeasonLeadersView } from "./views/SeasonLeaders.jsx";
@@ -19,25 +20,77 @@ import { ComparisonView } from "./views/Comparison.jsx";
 import { ArchitectureView } from "./views/Architecture.jsx";
 import { WikiView } from "./views/Wiki.jsx";
 import { HistoryView } from "./views/History.jsx";
-import { TimelineView } from "./views/Timeline.jsx";
+import { TimelineView, ReleaseNotesView } from "./views/Timeline.jsx";
+import { ModelGuideView } from "./views/ModelGuide.jsx";
 
-const TAB_VIEWS = ["homepage", "predictions", "model-performance", "comparison", "model-architecture", "wiki", "history", "timeline"];
-const TAB_LABELS = {
-    homepage: "Next Week",
-    predictions: "Season Leaders",
-    "model-performance": "Model Performance",
-    comparison: "Comparison",
-    "model-architecture": "Model Architecture",
-    wiki: "Wiki",
-    history: "History",
-    timeline: "Changelog & Timeline",
-};
+// Keep existing bookmark IDs independent of the names shown in the dashboard.
+const GROUPS = [
+    { label: "Players", pages: [
+        {
+            id: "homepage", title: "Upcoming projections", View: NextWeekView,
+            description: "Compare forecasts for upcoming games. Select a player to see past scores.",
+            scoring: true, related: "model-guide",
+        },
+        {
+            id: "predictions", title: "Past results", View: SeasonLeadersView,
+            description: "Check projected points against actual scores for each player and week. Expand a row for individual stats.",
+            scoring: true, related: "model-guide",
+        },
+    ] },
+    { label: "Accuracy", pages: [
+        {
+            id: "model-performance", title: "Model accuracy", View: ModelPerformanceView,
+            description: "Compare the four models on full fantasy scores. Select a position for a breakdown by stat.",
+            scoring: true, related: "model-guide",
+        },
+        {
+            id: "comparison", title: "Models vs experts", View: ComparisonView,
+            description: "Compare forecasts by position and player group using Full PPR and the stats all sources project.",
+            related: "timeline",
+        },
+        {
+            id: "timeline", title: "Weekly accuracy", View: TimelineView,
+            description: "Review each week of the regular season. Models and experts are scored on the same players and stats.",
+            scoring: true, related: "releases",
+        },
+    ] },
+    { label: "Models", pages: [
+        {
+            id: "model-guide", title: "Model guide", View: ModelGuideView,
+            description: "Each model predicts NFL stats for a specific position. The same scoring rules turn those stats into fantasy points.",
+            related: "model-architecture",
+        },
+        {
+            id: "model-architecture", title: "Model architecture", View: ArchitectureView,
+            description: "Inspect network layers, training settings and inputs by position. “Configured fallback” marks rows without saved model details.",
+            related: "model-guide",
+        },
+    ] },
+    { label: "Project", pages: [
+        {
+            id: "history", title: "Training runs", View: HistoryView,
+            description: "Compare errors in raw NFL stats across training runs, newest first. Scoring changes point equivalents in detailed mode.",
+            scoring: true, related: "releases",
+        },
+        {
+            id: "releases", title: "Release notes", View: ReleaseNotesView,
+            description: "See what changed in each major model update and the scores recorded at release.",
+            related: "history",
+        },
+        {
+            id: "wiki", title: "Project wiki", View: WikiView,
+            description: "Browse project documentation, research notes and engineering decisions.",
+            related: "model-guide",
+        },
+    ] },
+];
+const PAGES = new Map(GROUPS.flatMap(({ pages }) => pages.map((page) => [page.id, page])));
 
 function viewFromHash(hash) {
     if (!hash || hash === "#") return "homepage";
     if (hash.startsWith("#wiki:") || hash === "#wiki") return "wiki";
     const v = hash.slice(1);
-    return TAB_VIEWS.includes(v) ? v : "homepage";
+    return PAGES.has(v) ? v : "homepage";
 }
 
 function hashForView(view) {
@@ -59,8 +112,15 @@ export function App() {
         document.documentElement.getAttribute("data-theme") === "oled" ? "oled" : "midnight"
     ));
     const [modal, setModal] = useState(null); // { playerId, fallback }
-    const navRef = useRef(null);
+    const menuRef = useRef(null);
+    const headingRef = useRef(null);
+    const focusHeading = useRef(false);
+    const page = PAGES.get(view);
+    const playerPage = view === "homepage" || view === "predictions";
+    const { View } = page;
+    const related = PAGES.get(page.related);
     // Snapshot-first bootstrap (zero server compute; falls back to the live API).
+    const bootstrapStarted = useRef(false);
     const [bootstrap, setBootstrap] = useState({
         ready: false, usingSnapshot: false, snapshotData: null, weeks: [], teams: [], degraded: [],
     });
@@ -73,11 +133,12 @@ export function App() {
         searchTimer.current = setTimeout(() => setSearch(value), 300);
     };
 
-    // Hydrate the first paint from the precomputed static snapshot when
-    // available. On a miss (404 / no snapshot yet on this container) fall back
-    // to the live API: weeks + teams load here, predictions load in the view.
+    // Preload past results on either player page. Direct visits to the guide
+    // and other reports don't need the full player snapshot. The request is
+    // owned by App so leaving a player page doesn't discard a pending result.
     useEffect(() => {
-        let cancelled = false;
+        if (!playerPage || bootstrapStarted.current) return;
+        bootstrapStarted.current = true;
         (async () => {
             try {
                 const snap = await fetchJSON("/api/snapshot");
@@ -85,16 +146,14 @@ export function App() {
                     // Teams aren't carried in the snapshot payload — derive them
                     // from the rows we already have (scoring-invariant).
                     const teams = [...new Set((snap.scoring.ppr || []).map((p) => p.team).filter(Boolean))].sort();
-                    if (!cancelled) {
-                        setBootstrap({
-                            ready: true,
-                            usingSnapshot: true,
-                            snapshotData: snap,
-                            weeks: snap.weeks || [],
-                            teams,
-                            degraded: snap.degraded_positions || [],
-                        });
-                    }
+                    setBootstrap({
+                        ready: true,
+                        usingSnapshot: true,
+                        snapshotData: snap,
+                        weeks: snap.weeks || [],
+                        teams,
+                        degraded: snap.degraded_positions || [],
+                    });
                     return;
                 }
             } catch (_e) {
@@ -105,22 +164,19 @@ export function App() {
                     fetchJSON("/api/weeks").catch(() => ({ weeks: [] })),
                     fetchJSON("/api/teams").catch(() => ({ teams: [] })),
                 ]);
-                if (!cancelled) {
-                    setBootstrap({
-                        ready: true,
-                        usingSnapshot: false,
-                        snapshotData: null,
-                        weeks: weeksData.weeks || [],
-                        teams: teamsData.teams || [],
-                        degraded: [],
-                    });
-                }
+                setBootstrap({
+                    ready: true,
+                    usingSnapshot: false,
+                    snapshotData: null,
+                    weeks: weeksData.weeks || [],
+                    teams: teamsData.teams || [],
+                    degraded: [],
+                });
             } catch (_e) {
-                if (!cancelled) setBootstrap((b) => ({ ...b, ready: true }));
+                setBootstrap((b) => ({ ...b, ready: true }));
             }
         })();
-        return () => { cancelled = true; };
-    }, []);
+    }, [playerPage]);
 
     // Routing: normalize the initial hash, follow back/forward.
     useEffect(() => {
@@ -128,36 +184,34 @@ export function App() {
         if ((location.hash || "") !== expected) {
             history.replaceState(null, "", location.pathname + location.search + expected);
         }
-        const onPop = () => setView(viewFromHash(location.hash));
+        const onPop = () => {
+            menuRef.current.close();
+            setView(viewFromHash(location.hash));
+        };
         window.addEventListener("popstate", onPop);
         return () => window.removeEventListener("popstate", onPop);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     const activateView = useCallback((next) => {
+        menuRef.current.close();
         const newHash = next === "wiki" && location.hash.startsWith("#wiki:") ? location.hash : hashForView(next);
         if ((location.hash || "") !== newHash) {
             history.pushState(null, "", location.pathname + location.search + newHash);
         }
+        focusHeading.current = next !== view;
+        if (!focusHeading.current) headingRef.current.focus({ preventScroll: true });
         setView(next);
-    }, []);
-
-    // Keep deep links and back/forward navigation visible in the mobile tab
-    // strip. Scroll only the strip so restoring a tab cannot move the page.
-    useEffect(() => {
-        const nav = navRef.current;
-        const revealActiveTab = () => {
-            const active = nav.querySelector(".tab.active");
-            const bounds = nav.getBoundingClientRect();
-            const tab = active.getBoundingClientRect();
-            if (tab.left < bounds.left) nav.scrollLeft -= bounds.left - tab.left;
-            else if (tab.right > bounds.right) nav.scrollLeft += tab.right - bounds.right;
-        };
-        revealActiveTab();
-        const observer = new ResizeObserver(revealActiveTab);
-        observer.observe(nav);
-        return () => observer.disconnect();
+        window.scrollTo(0, 0);
     }, [view]);
+
+    useLayoutEffect(() => {
+        document.title = `${page.title} · Fantasy Football Predictor`;
+        if (focusHeading.current) {
+            headingRef.current.focus({ preventScroll: true });
+            focusHeading.current = false;
+        }
+    }, [page]);
 
     const onToggleTheme = useCallback(() => {
         setTheme((prev) => {
@@ -180,44 +234,38 @@ export function App() {
     }, []);
     const closeModal = useCallback(() => setModal(null), []);
 
-    const viewProps = useMemo(() => ({
-        scoring, search, theme, onPlayer: openPlayer, activateView,
-    }), [scoring, search, theme, openPlayer, activateView]);
-
     return (
         <>
             <Header
                 theme={theme}
                 onToggleTheme={onToggleTheme}
-                scoring={scoring}
+                onOpenMenu={(event) => {
+                    // WebKit doesn't focus a clicked button. Give the native
+                    // dialog an opener to return to on Escape or dismissal.
+                    event.currentTarget.focus({ preventScroll: true });
+                    menuRef.current.showModal();
+                    menuRef.current.querySelector('[aria-current="page"]').focus();
+                }}
+                scoring={page.scoring ? scoring : null}
                 onScoring={onScoring}
-                search={searchInput}
+                search={playerPage ? searchInput : null}
                 onSearch={onSearch}
             />
-            <nav className="nav-tabs" ref={navRef} aria-label="Main navigation">
-                {TAB_VIEWS.map((v) => (
-                    <button
-                        key={v}
-                        type="button"
-                        className={`tab${v === view ? " active" : ""}`}
-                        aria-current={v === view ? "page" : undefined}
-                        data-view={v}
-                        onClick={() => activateView(v)}
-                    >
-                        {TAB_LABELS[v]}
-                    </button>
-                ))}
-            </nav>
-            <main className="main-content">
-                {view === "homepage" && <NextWeekView {...viewProps} />}
-                {view === "predictions" && <SeasonLeadersView {...viewProps} bootstrap={bootstrap} />}
-                {view === "model-performance" && <ModelPerformanceView {...viewProps} />}
-                {view === "comparison" && <ComparisonView {...viewProps} />}
-                {view === "model-architecture" && <ArchitectureView {...viewProps} />}
-                {view === "wiki" && <WikiView {...viewProps} />}
-                {view === "history" && <HistoryView {...viewProps} />}
-                {view === "timeline" && <TimelineView {...viewProps} />}
-            </main>
+            <div className="dashboard-layout">
+                <Navigation groups={GROUPS} view={view} activateView={activateView} menuRef={menuRef} />
+                <main className="main-content" aria-labelledby="page-title">
+                    <div className="page-heading">
+                        <h2 id="page-title" ref={headingRef} tabIndex={-1}>{page.title}</h2>
+                        <PageLink className="related-page" view={related.id} activateView={activateView}>
+                            <PageIcon view={related.id} />
+                            {related.title}
+                        </PageLink>
+                        <p>{page.description}</p>
+                    </div>
+                    <View scoring={scoring} search={search} theme={theme} onPlayer={openPlayer}
+                        activateView={activateView} bootstrap={bootstrap} />
+                </main>
+            </div>
             {modal && (
                 <PlayerModal
                     playerId={modal.playerId}

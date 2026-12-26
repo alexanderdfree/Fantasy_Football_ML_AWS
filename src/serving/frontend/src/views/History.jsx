@@ -11,7 +11,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { fetchJSON } from "../api.js";
 import { fmt, formatTargetMae } from "../lib/format.js";
-import { ApproachBanner, PosBadge } from "../components/common.jsx";
+import { PosBadge } from "../components/common.jsx";
 
 // Layout constants for the History table. Mirror the backend's
 // _BENCHMARK_MODELS / _BENCHMARK_POSITIONS ordering so a row's per-model pill
@@ -473,9 +473,6 @@ export function HistoryView({ scoring, search, theme, onPlayer, activateView }) 
 
     return (
         <section id="view-history" className="view active">
-            <ApproachBanner icon="clock" title="Benchmark History">
-                One row per CI training run, newest first. Each cell lists every position trained in that run, on the position's raw-stat scale; toggle MAE/RMSE to switch the error metric. PRs that only touch a subset of positions retrain just those.
-            </ApproachBanner>
             <div className="history-controls">
                 <label className="history-check">
                     <input type="checkbox" id="history-detailed-toggle" checked={detailed} onChange={onDetailed} />

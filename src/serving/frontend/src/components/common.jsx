@@ -108,34 +108,4 @@ export function Pagination({ page, totalPages, onChange }) {
     );
 }
 
-/* The layered-cube / bar-chart / clock approach banners shared by the report views. */
-export function ApproachBanner({ icon, title, children }) {
-    const icons = {
-        layers: (
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="24" height="24">
-                <path d="M12 2L2 7l10 5 10-5-10-5z" /><path d="M2 17l10 5 10-5" /><path d="M2 12l10 5 10-5" />
-            </svg>
-        ),
-        chart: (
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="24" height="24">
-                <line x1="18" y1="20" x2="18" y2="10" /><line x1="12" y1="20" x2="12" y2="4" /><line x1="6" y1="20" x2="6" y2="14" />
-            </svg>
-        ),
-        clock: (
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="24" height="24">
-                <circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />
-            </svg>
-        ),
-    };
-    return (
-        <div className="approach-banner">
-            <div className="approach-icon">{icons[icon] || icons.layers}</div>
-            <div>
-                <div className="approach-title">{title}</div>
-                <div className="approach-desc">{children}</div>
-            </div>
-        </div>
-    );
-}
-
 export { fmt };
