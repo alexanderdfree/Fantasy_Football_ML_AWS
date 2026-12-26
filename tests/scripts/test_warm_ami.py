@@ -237,6 +237,46 @@ def test_workflow_uses_the_configured_bucket_for_inputs_and_evidence(tmp_path):
         assert result.stdout == (f"s3://test-bucket/{key}" if accepted else "")
 
 
+def test_actions_artifact_only_indexes_private_receipts(tmp_path):
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/warm-ami.yml").read_text())
+    steps = workflow["jobs"]["warm-ami"]["steps"]
+    runs = {step["name"]: step["run"] for step in steps if "run" in step}
+    uploads = [s["with"] for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert len(uploads) == 1
+    assert uploads[0]["name"] == "warm-ami-${{ github.run_id }}"
+    assert uploads[0]["path"] == "${{ runner.temp }}/warm-ami-summary.json"
+    private = tmp_path / "warm-ami"
+    private.mkdir()
+    prefix = "experiments/warm-ami/control/42-1"
+    payload = json.dumps({"bucket": "private-bucket", "baseline": {"subnets": ["private-network"]}})
+    for name in ("input.json", "canary.json", "private-extra.json"):
+        (private / name).write_text(payload)
+    shell = (
+        'aws() { test "$4" = "s3://$S3_BUCKET/$CONTROL_PREFIX/"; cp -R "$3" "$RUNNER_TEMP/store"; }\n'
+        + runs["Preserve evidence"]
+        + "\n"
+        + runs["Index private evidence"]
+    )
+    subprocess.run(
+        ["bash", "-eu", "-c", shell],
+        env={
+            "PATH": os.environ["PATH"],
+            "S3_BUCKET": "private-bucket",
+            "CONTROL_PREFIX": prefix,
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        check=True,
+    )
+    assert (tmp_path / "store/canary.json").read_text() == payload
+    assert (tmp_path / "store/input.json").read_text() == payload
+    assert json.loads((tmp_path / "warm-ami-summary.json").read_text()) == {
+        "control_prefix": prefix,
+        "receipt_keys": [f"{prefix}/canary.json"],
+    }
+
+
 @pytest.mark.parametrize(
     "args", [["canary"], ["check", "--checkpoint-prefix", "experiments/warm-ami/test"]]
 )

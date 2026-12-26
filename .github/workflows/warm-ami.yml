@@ -116,9 +116,23 @@ jobs:
             aws s3 sync "$RUNNER_TEMP/warm-ami/" \
               "s3://$S3_BUCKET/$CONTROL_PREFIX/" --only-show-errors
           fi
+      - name: Index private evidence
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          prefix = os.environ["CONTROL_PREFIX"]
+          names = ("manifest.json", "canary.json", "activate.json", "rollback.json")
+          keys = [f"{prefix}/{name}" for name in names if (root / "warm-ami" / name).is_file()]
+          (root / "warm-ami-summary.json").write_text(
+              json.dumps({"control_prefix": prefix, "receipt_keys": keys}, indent=2)
+          )
+          PY
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: warm-ami-${{ github.run_id }}
-          path: ${{ runner.temp }}/warm-ami/*.json
+          path: ${{ runner.temp }}/warm-ami-summary.json
           if-no-files-found: ignore

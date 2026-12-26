@@ -22,9 +22,12 @@ python infra/batch/warm_ami.py rollback --input activation.json --output rollbac
 ```
 
 `warm-ami.yml` reads the `S3_BUCKET` repository secret on manual dispatch. Each run
-keeps its evidence under `experiments/warm-ami/control/<workflow-run>-<attempt>/`
-and as a workflow artifact. Supply the preceding manifest, canary or activation
-JSON key as `evidence_uri` for the next operation. A key keeps the bucket name
+keeps full controller inputs, checkpoints and receipts in that private bucket
+under `experiments/warm-ami/control/<workflow-run>-<attempt>/`. The downloadable
+Actions artifact contains only `warm-ami-summary.json`, an index of the relative
+prefix and expected receipt keys. Check the private upload step before using a
+key. Supply the preceding manifest, canary or activation JSON key as
+`evidence_uri` for the next operation. A key keeps the bucket name
 out of the dispatch inputs. A full S3 URI in the configured bucket also works.
 Canaries checkpoint their controller state to
 S3 before creating or submitting work. A local operator can enable the same
