@@ -9,6 +9,9 @@
 ### [FIXED] Inner folds inherited later-season training rules and game histories lacked key checks
 [Read the incident record](fixed-archive/season-fold-integrity-2026-12.md).
 
+### [FIXED] Training releases omitted the 2022–2024 expert references
+[Read the incident record](fixed-archive/rolling-expert-reference-2026-12.md).
+
 ### [FIXED] Dashboard wiki source links used the placeholder GitHub owner
 [Read the incident record](fixed-archive/wiki-github-owner-2026-12.md).
 

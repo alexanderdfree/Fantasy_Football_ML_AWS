@@ -24,6 +24,7 @@ from src.config import CACHE_DIR, SCORING_HALF_PPR, SCORING_PPR, SCORING_STANDAR
 from src.data import nfl_source
 from src.data.cache_io import atomic_write_parquet
 from src.data.identity import normalize_player_name, normalize_team_code, valid_player_ids
+from src.data.release import assert_source_fetch_allowed
 from src.shared.aggregate_targets import POSITION_TARGET_MAP
 from src.shared.comparison_scoring import score_forecast_components
 from src.shared.expert_eligibility import filter_eligible_forecasts
@@ -96,6 +97,10 @@ class ProjectionFetchUnavailable(RuntimeError):
     """Missing coverage after a transient outage must never become a cache hit."""
 
 
+class NoProjectionRows(RuntimeError):
+    """A projection request yielded no usable rows across all requested pages."""
+
+
 def read_projection_url(reader, url: str, label: str, *, backoff_s: float = 0.5):
     """An absent week is expected. Retry a transient transport error once."""
     for attempt in range(2):
@@ -120,12 +125,19 @@ def read_projection_cache(path: str, complete_attr: str) -> pd.DataFrame | None:
     return None
 
 
-def _finish_projections(source, parts, path, complete_attr, complete):
-    if not parts:
-        raise RuntimeError(f"No {source} projection rows fetched for {path}, check network access.")
+def _combine_projections(parts, complete_attr, complete):
     frame = pd.concat(parts, ignore_index=True)
     frame = frame.sort_values(["season", "week", "position", "player_name"], ignore_index=True)
     frame.attrs[complete_attr] = complete
+    return frame
+
+
+def _finish_projections(source, parts, path, complete_attr, complete):
+    if not parts:
+        raise NoProjectionRows(
+            f"No {source} projection rows fetched for {path}, check network access."
+        )
+    frame = _combine_projections(parts, complete_attr, complete)
     if complete:
         atomic_write_parquet(frame, path)
     return frame
@@ -350,16 +362,30 @@ def load_sleeper_projections(
     """Fetch + cache Sleeper/RotoWire projections for offense and DST."""
     seasons = _validate_sleeper_seasons(seasons)
     weeks_to_try = tuple(weeks) if weeks is not None else SLEEPER_DEFAULT_WEEKS
-    pos_sig = "-".join(sorted(positions))
-    season_sig = "s" + "-".join(map(str, seasons))
-    cache_path = (
-        f"{cache_dir}/sleeper_projections_{_CACHE_VERSION}"
-        f"_{season_sig}_{_weeks_signature(weeks_to_try)}_{pos_sig}.parquet"
-    )
+    suffix = f"{_weeks_signature(weeks_to_try)}_{'-'.join(sorted(positions))}.parquet"
+
+    def path_for(years):
+        signature = "-".join(map(str, years))
+        return f"{cache_dir}/sleeper_projections_{_CACHE_VERSION}_s{signature}_{suffix}"
+
+    cache_path = path_for(seasons)
     if not force_refresh:
         cached = read_projection_cache(cache_path, _FETCH_COMPLETE_ATTR)
         if cached is not None:
             return cached
+        # The release producer records single-season slates. Replay a complete
+        # set in memory without introducing a new file into the sealed cache.
+        if len(seasons) > 1:
+            parts = []
+            for year in seasons:
+                part = read_projection_cache(path_for([year]), _FETCH_COMPLETE_ATTR)
+                if part is None or part.empty or not part["season"].eq(year).fillna(False).all():
+                    break
+                parts.append(part)
+            else:
+                return _combine_projections(parts, _FETCH_COMPLETE_ATTR, True)
+
+    assert_source_fetch_allowed(cache_path)
 
     def read_page(season, week):
         records = read_projection_url(

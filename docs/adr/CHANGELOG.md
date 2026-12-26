@@ -15,6 +15,7 @@
 - 2026-12-26 · Share report requests in React and single-response loading in Swift. · (PR #1679) · → ADR-0023
 
 - 2026-12-26 · Separate development, retrospective confirmation, fixed-budget refitting and timestamped forecast evaluation · (PR #1683) · → ADR-0001, ADR-0018, ADR-0024
+- 2026-12-26 · Seal archived expert references for every rolling origin and expose missing ESPN kicker slates. · → ADR-0024
 
 - 2026-12-25 · Isolate the file-based dashboard preview and portable HTML export from Flask · (PR #1677) · → ADR-0023
 

@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from src.data import expert_sources as mod
+from src.data.release import DataReleaseError, require_cached_sources
 
 pytestmark = pytest.mark.unit
 
@@ -321,3 +322,87 @@ def test_cache_does_not_reuse_ambiguous_legacy_season_key(tmp_path):
         [2023, 2025], cache_dir=str(tmp_path), weeks=[1], reader=_fake_reader
     )
     assert set(actual["season"]) == {2023, 2025}
+
+
+def test_multiple_seasons_replay_complete_singletons_without_fetch_or_write(tmp_path):
+    years = [2022, 2023, 2024, 2025]
+    frames = [
+        mod.load_sleeper_projections([year], str(tmp_path), weeks=[3, 1], reader=_fake_reader)
+        for year in years
+    ]
+    # Differing provider metadata must not erase the common completeness flag.
+    one = next(tmp_path.glob("*_s2022_*.parquet"))
+    frames[0].attrs["probe"] = "first"
+    frames[0].to_parquet(one)
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    with require_cached_sources(tmp_path):
+        replay = mod.load_sleeper_projections(
+            [2025, 2023, 2024, 2023, 2022],
+            str(tmp_path),
+            weeks=[1, 3],
+            positions=tuple(reversed(mod.SLEEPER_FETCH_POSITIONS)),
+            reader=lambda _: pytest.fail("replay reached the provider"),
+        )
+    pd.testing.assert_frame_equal(replay, pd.concat(frames, ignore_index=True))
+    assert replay.attrs[mod._FETCH_COMPLETE_ATTR] is True
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "partial", "legacy", "wrong_year", "weeks", "positions", "force"]
+)
+def test_pinned_replay_rejects_nonmatching_singletons_without_fetching(tmp_path, case):
+    kwargs = {"weeks": [1, 3]}
+    for year in [2024, 2025]:
+        if year == 2025 and case == "missing":
+            continue
+        frame = mod.load_sleeper_projections([year], str(tmp_path), reader=_fake_reader, **kwargs)
+    if case in {"partial", "legacy", "wrong_year"}:
+        if case == "partial":
+            frame.attrs[mod._FETCH_COMPLETE_ATTR] = False
+        elif case == "legacy":
+            frame.attrs.clear()
+        else:
+            frame["season"] = 2024
+        frame.to_parquet(next(tmp_path.glob("*_s2025_*.parquet")))
+    elif case == "weeks":
+        kwargs["weeks"] = [1, 2, 3]
+    elif case == "positions":
+        kwargs["positions"] = ["QB"]
+    (tmp_path / ".release.json").write_text("{}")
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    with pytest.raises(DataReleaseError, match="requires cache"):
+        mod.load_sleeper_projections(
+            [2024, 2025],
+            str(tmp_path),
+            force_refresh=case == "force",
+            reader=lambda _: pytest.fail("pinned miss reached the provider"),
+            **kwargs,
+        )
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_explicit_refresh_bypasses_singletons_and_exact_combined_cache_wins(tmp_path):
+    for year in [2024, 2025]:
+        mod.load_sleeper_projections([year], str(tmp_path), weeks=[1], reader=_fake_reader)
+
+    def refreshed(url):
+        records = _fake_reader(url)
+        records[0]["stats"]["pass_yd"] = 301
+        return records
+
+    expected = mod.load_sleeper_projections(
+        [2025, 2024], str(tmp_path), True, weeks=[1], reader=refreshed
+    )
+    assert expected.loc[expected.position.eq("QB"), "passing_yards"].tolist() == [301, 301]
+    with require_cached_sources(tmp_path):
+        actual = mod.load_sleeper_projections(
+            [2024, 2025], str(tmp_path), weeks=[1], reader=lambda _: pytest.fail("cache miss")
+        )
+    pd.testing.assert_frame_equal(actual, expected)
+
+
+def test_wholly_empty_provider_raises_specific_no_rows_outcome(tmp_path):
+    with pytest.raises(mod.NoProjectionRows, match="No Sleeper projection rows fetched"):
+        mod.load_sleeper_projections([2024], str(tmp_path), weeks=[1], reader=lambda _: [])
+    assert not list(tmp_path.iterdir())

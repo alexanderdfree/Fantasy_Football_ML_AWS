@@ -637,7 +637,7 @@ def download_release(
 
 def prewarm_training_dependencies() -> None:
     """Materialize K/DST inputs and the shared evaluation reference before sealing."""
-    from src.config import CACHE_DIR, SEASONS, TEST_SEASONS
+    from src.config import CACHE_DIR, ROLLING_ORIGIN_TEST_SEASONS, SEASONS
     from src.data.cache_io import cache_signature
     from src.data.dst_scoring import load_dst_scoring_events
     from src.data.identity import load_player_id_bridge
@@ -649,7 +649,7 @@ def prewarm_training_dependencies() -> None:
         reconstruct_kicker_weekly_from_pbp,
     )
     from src.scripts.build_evaluation_reference import write_reference
-    from src.shared.evaluation_cohorts import REFERENCE_FILENAME, REFERENCE_VERSION
+    from src.shared.evaluation_cohorts import REFERENCE_FILENAME
 
     # Check the exact dependencies that produced the baked splits before any
     # later producer can mask an earlier optional-source failure by retrying it.
@@ -664,20 +664,7 @@ def prewarm_training_dependencies() -> None:
     reconstruct_kicker_weekly_from_pbp([s for s in kicker_seasons if s <= 2024])
     reconstruct_kicker_kicks_from_pbp(kicker_seasons)
     load_data()  # also materialize modern-weekly PBP backfill inputs
-    reference = write_reference(TEST_SEASONS, upload=False)
-    # write_reference deliberately preserves historical recipes. A stale
-    # version cannot satisfy the current release's coverage requirement.
-    reference = reference[reference["reference_version"].eq(REFERENCE_VERSION)]
-    expected = {
-        (position, season)
-        for position in ("QB", "RB", "WR", "TE", "K", "DST")
-        for season in TEST_SEASONS
-    }
-    available = set(zip(reference["position"], reference["season"], strict=True))
-    if expected - available:
-        raise DataReleaseError(
-            f"Evaluation reference unavailable for {sorted(expected - available)}; refusing partial release"
-        )
+    write_reference(ROLLING_ORIGIN_TEST_SEASONS, upload=False, require_coverage=True)
     historical = [s for s in kicker_seasons if s <= 2024]
     signature = cache_signature(SEASONS)
     required = [

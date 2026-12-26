@@ -165,16 +165,33 @@ The NFL.com cutoff is also enforced at projection and metric boundaries through
 `src/shared/expert_eligibility.py`, including cached and injected forecast totals.
 Raw archives remain readable for provenance diagnostics.
 
-The [release producer](../../src/data/release.py) builds the reference for the
-configured test seasons and seals it with the raw inputs. The
+The [release producer](../../src/data/release.py) builds the reference for
+every configured rolling origin (2022–2025) and seals it with the raw inputs.
+Request one season at a time so the release also contains the exact single-season
+RotoWire cache used for offline dashboard replay. Multi-year analyses can
+combine complete matching seasonal caches in memory. Missing historical
+caches in a pinned release cannot trigger a fresh pull. Before replacing the artifact,
+require 24 distinct current-recipe ranks in every regular-season position-week.
+Two ESPN limitations are allowed at build time and remain visible to grading.
+
+- In 2022 none of the 544 weekly kicker forecasts with attempts published
+  projected made field-goal yards (stat 214). Using the actual yards would leak
+  outcomes. K has no reference that year.
+- In 2023 Week 1 only 27 kickers had complete projections. Five other records
+  contained only metadata. Keep the existing ESPN exclusion for the whole week.
+  K coverage is partial for 2023.
+
+The read-only preflight still fails for either gap. The
 [snapshot builder](../../src/prediction/build_snapshot.py) reads that release's
 reference without fetching a newer slate. Neither the metric helper nor the
 models fetch provider data. The reference is used only for evaluation.
 
 In an unpinned producer directory,
-`python -m src.scripts.build_evaluation_reference --seasons 2025` rebuilds
-the local reference. The [standalone command](../../src/scripts/build_evaluation_reference.py)
-can also upload to the legacy raw prefix, which cannot update a sealed release.
+`python -m src.scripts.build_evaluation_reference` rebuilds all rolling origins.
+An explicit `--seasons` supports partial local diagnostics. The
+[standalone command](../../src/scripts/build_evaluation_reference.py) checks
+the merged archive for all rolling origins before any upload to the legacy raw
+prefix, which cannot update a sealed release.
 Refreshes preserve other seasons and recipe versions and reject replacements
 that lose archived player-week coverage.
 
@@ -248,6 +265,9 @@ Historical static tables remain dated research snapshots and are not comparable
 to the corrected primary metric without rerunning their evaluation.
 
 ## Changelog
+
+- 2026-12-26 · Build and validate reference slates for every rolling origin.
+  Preserve the two documented ESPN gaps in preflight and grading.
 
 - 2026-12-26 · [Comparison scoring](../../src/shared/comparison_scoring.py)
   governs the remaining diagnostic joins. Retire the standalone NFL.com

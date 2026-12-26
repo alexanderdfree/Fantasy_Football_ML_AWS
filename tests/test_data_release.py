@@ -451,8 +451,11 @@ def test_operator_launchers_forward_the_selected_release(kind, monkeypatch):
     assert env["FF_DATA_RELEASE"] == "c" * 64
 
 
-@pytest.mark.parametrize("omit_position", [None, "K"])
-def test_release_prewarms_and_requires_the_shared_reference(producer, monkeypatch, omit_position):
+@pytest.mark.parametrize(
+    "missing",
+    [None, ("DST", 2022, 1), ("K", 2023, 2), ("WR", 2024, 18), ("K", 2025, 1)],
+)
+def test_release_prewarms_and_requires_the_shared_reference(producer, monkeypatch, missing):
     from types import SimpleNamespace
 
     from src import config
@@ -501,28 +504,62 @@ def test_release_prewarms_and_requires_the_shared_reference(producer, monkeypatc
         kicker_data, "load_data", lambda: materialize("kicker_backfill_pbp_v1_2025.parquet")
     )
 
-    def reference(seasons, *, upload):
-        assert seasons == [2025] and upload is False
-        positions = [p for p in ("QB", "RB", "WR", "TE", "K", "DST") if p != omit_position]
-        frame = pd.DataFrame(
-            {"position": positions, "season": 2025, "reference_version": REFERENCE_VERSION}
+    origins = [2022, 2023, 2024, 2025]
+    slate = pd.MultiIndex.from_product(
+        [config.POSITIONS, origins, range(1, 19), range(1, 25)],
+        names=["position", "season", "week", "reference_rank"],
+    ).to_frame(index=False)
+    # ESPN does not supply the yardage component in 2022. Its 2023 opener
+    # is excluded. The remaining 413 position-weeks require all 24 ranks.
+    slate = slate.loc[
+        ~(
+            slate.position.eq("K")
+            & (slate.season.eq(2022) | (slate.season.eq(2023) & slate.week.eq(1)))
         )
-        if omit_position:
-            frame.loc[len(frame)] = [omit_position, 2025, "earlier_recipe"]
-        frame.to_parquet(raw / REFERENCE_FILENAME)
-        return frame
+    ].copy()
+    slate["player_id"] = "p" + slate.reference_rank.astype(str)
+    slate["reference_version"] = REFERENCE_VERSION
+    slate["reference_source"] = slate.position.map(lambda p: "espn" if p == "K" else "rotowire")
+    slate["reference_pred"] = 25 - slate.reference_rank
+    path = raw / REFERENCE_FILENAME
+    # Stale, complete slates must never satisfy current-version coverage.
+    slate.assign(reference_version="earlier_recipe").to_parquet(path)
+    before = path.read_bytes()
 
-    monkeypatch.setattr(build_evaluation_reference, "write_reference", reference)
-    if omit_position:
-        with pytest.raises(release.DataReleaseError, match="Evaluation reference unavailable.*K"):
+    def reference(seasons, **kwargs):
+        assert seasons == origins
+        if missing is None:
+            return slate
+        pos, season, week = missing
+        remove = slate.position.eq(pos) & slate.season.eq(season) & slate.week.eq(week)
+        if pos == "WR":
+            remove &= slate.reference_rank.eq(24)
+        if pos == "K" and season == 2025:
+            return slate.assign(
+                reference_version=slate.reference_version.mask(remove, "earlier_recipe")
+            )
+        return slate[~remove]
+
+    monkeypatch.setattr(build_evaluation_reference, "reference_path", lambda: path)
+    monkeypatch.setattr(build_evaluation_reference, "build_reference", reference)
+    if missing:
+        with pytest.raises(release.DataReleaseError, match="Evaluation reference unavailable"):
             release.prewarm_training_dependencies()
+        assert path.read_bytes() == before
     else:
         release.prewarm_training_dependencies()
+        saved = pd.read_parquet(path)
+        assert saved.reference_version.value_counts().to_dict() == {
+            "earlier_recipe": 413 * 24,
+            REFERENCE_VERSION: 413 * 24,
+        }
         manifest = release.seal_inputs(**producer)
         assert "raw/player_id_bridge_v2.parquet" in manifest["files"]
         assert "raw/player_metadata_v1.parquet" in manifest["files"]
         assert f"raw/{REFERENCE_FILENAME}" in manifest["files"]
-        assert manifest["coverage"][f"raw/{REFERENCE_FILENAME}"]["rows"] == 6
+        coverage = manifest["coverage"][f"raw/{REFERENCE_FILENAME}"]
+        assert coverage["seasons_present"] == origins
+        assert coverage["rows"] == len(saved)
 
 
 def test_compatible_recipe_stays_reachable_after_other_source_promotion(producer):

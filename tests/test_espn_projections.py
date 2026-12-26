@@ -12,6 +12,17 @@ from src.data import espn_projections as mod
 pytestmark = pytest.mark.unit
 
 
+def test_missing_pinned_espn_season_cannot_refetch(tmp_path, monkeypatch):
+    from src.data.release import DataReleaseError
+
+    monkeypatch.setenv("FF_DATA_RELEASE", "a" * 64)
+    with pytest.raises(DataReleaseError):
+        mod.load_espn_projections(
+            [2024], cache_dir=tmp_path, reader=lambda *a, **k: pytest.fail("unexpected fetch")
+        )
+    assert not list(tmp_path.iterdir())
+
+
 def _split(stats, *, season=2025, week=1, source=1, split=1):
     return {
         "seasonId": season,

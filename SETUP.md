@@ -216,14 +216,17 @@ settings. Set the A/B year in the launcher environment. Earlier, unversioned
 screen results cannot seed a new selection round. See
 [ADR-0001](docs/adr/0001-temporal-split.md) for the different roles of these years.
 
-Use a matching sealed data release. On an unpinned producer, prepare optional
-historical references with `python -m src.scripts.build_evaluation_reference
---seasons 2022 2023 2024 2025` before the final `python -m src.data.build`.
-Check each origin's coverage before interpreting protected cohorts. Incomplete
-coverage remains visible and cannot satisfy a promotion gate requiring that cohort.
+Use a matching sealed data release. `python -m src.data.build` now prepares
+the expert reference for every rolling origin (2022–2025). Rebuild or download
+a matching release if your old one contains only 2025. The read-only preflight
+checks all positions by default and exits 1 for incomplete coverage. ESPN lacks
+projected field-goal yardage for K in 2022 and has an incomplete 2023 opener.
+These gaps remain visible and cannot satisfy a gate requiring that cohort.
+Check the complete subsets separately before running experiments.
 
 ```bash
-python -m src.scripts.build_evaluation_reference --preflight --seasons 2022 2023 2024 2025
+python -m src.scripts.build_evaluation_reference --preflight --positions QB RB WR TE DST
+python -m src.scripts.build_evaluation_reference --preflight --seasons 2024 2025
 run=analysis_output/season-policy-01
 python -m src.tuning.season_campaign development --output "$run" --dry-run
 python -m src.tuning.season_campaign smoke --output "$run"
@@ -336,12 +339,14 @@ placeholders are unavailable. The secondary `weekly_reference_top24` uses
 archived RotoWire projections for offense and DST and ESPN for K. Neither
 this view nor season leaders carry a verdict. See [ADR-0024](docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
 
-The data producer already prepares the reference. To inspect a separate
-reference build in an **unpinned scratch checkout**, run the following.
-Replacing a sealed input invalidates its seal.
+To inspect a separate reference build in an **unpinned scratch checkout**,
+run the following. The default build checks every rolling origin before writing.
+Use an explicit subset such as `--seasons 2024` for local diagnostics that may
+contain incomplete slates. Replacing a sealed input invalidates its seal.
 
 ```bash
-python -m src.scripts.build_evaluation_reference --seasons 2025
+python -m src.scripts.build_evaluation_reference
+python -m src.scripts.build_evaluation_reference --preflight  # reports both known K gaps
 ```
 
 ### Tuning and A/B experiments
