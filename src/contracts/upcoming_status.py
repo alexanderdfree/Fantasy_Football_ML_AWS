@@ -85,6 +85,14 @@ def data_quality(sources: dict) -> dict:
                 "message": "Injury-report freshness has not been verified for this update.",
             }
         )
+    inactives = sources.get("inactives") or {}
+    if inactives.get("status") in {"partial", "unavailable"} or inactives.get("missing_teams"):
+        issues.append(
+            {
+                "source": "inactives",
+                "message": "Some gameday inactive lists could not be verified. Projections may include late scratches.",
+            }
+        )
     history = sources.get("history") or {}
     labels = {
         "snap_counts": "Snap counts",

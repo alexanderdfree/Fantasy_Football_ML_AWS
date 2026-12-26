@@ -307,18 +307,25 @@ class OfficialRosterVerifier:
         if espn_player is not None:
             incoming = _espn_id(espn_player.get("espn_id"))
             espn_birthday = _birthday(espn_player.get("roster_birth_date"))
-            dob_matches = espn_birthday == birthday or (
-                espn_birthday is not None and incoming is not None and reference_espn == {incoming}
-            )
             if (
                 name_key(espn_player.get("espn_name")) != name_key(name)
-                or not dob_matches
+                or espn_birthday is None
                 or _team_code(espn_player.get("recent_team")) != team
                 or espn_player.get("position") != position
                 or incoming is None
                 or (reference_espn and reference_espn != {incoming})
             ):
                 return None
+            if espn_birthday != birthday:
+                # Only tolerate a typo if this week's entire reference binds
+                # each identifier uniquely to the other, even across teams.
+                if reference_espn != {incoming}:
+                    return None
+                weekly_ids = current["espn_id"].map(_espn_id)
+                if set(current.loc[weekly_ids.eq(incoming), "player_id"]) != {pid}:
+                    return None
+                if set(weekly_ids.loc[current["player_id"].eq(pid)].dropna()) != {incoming}:
+                    return None
         team_name = self._team_name(team)
         if not isinstance(team_name, str) or not team_name:
             return None

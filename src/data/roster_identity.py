@@ -69,19 +69,17 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
         if not (query_names & _names(row)):
             continue
         espn = pd.to_numeric(row.get("espn_id"), errors="coerce")
-        if pd.notna(espn) and (espn % 1 or str(int(espn)) != player["espn_id"]):
-            return None, "conflicting_espn_identity"
         row_birthday = _birth_date(row.get("birth_date"))
-        explicit_espn_match = bool(
-            player.get("espn_id")
-            and pd.notna(espn)
-            and not (espn % 1)
-            and str(int(espn)) == player["espn_id"]
-        )
-        if row_birthday is None or birthday is None or (
-            row_birthday != birthday and not explicit_espn_match
+        if row_birthday is None or birthday is None:
+            continue
+        # A DOB discrepancy can only be referred for independent official
+        # DEV/CUT verification. It must never create an active projection.
+        if row_birthday != birthday and not (
+            row.get("status") in {"DEV", "CUT"} and pd.notna(espn)
         ):
             continue
+        if pd.notna(espn) and (espn % 1 or str(int(espn)) != player["espn_id"]):
+            return None, "conflicting_espn_identity"
         candidates.append(row)
     identities = {row["player_id"] for row in candidates}
     if len(identities) != 1:

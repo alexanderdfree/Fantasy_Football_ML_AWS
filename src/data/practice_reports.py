@@ -228,11 +228,9 @@ def fetch_practice_report(
                 # inactive identity, without admitting him to projections or
                 # overriding any validated identity in another context.
                 try:
-                    verify_fn = getattr(
-                        official_roster_verifier,
-                        "verify_report_identity",
-                        official_roster_verifier.verify_inactive_identity,
-                    )
+                    verify_fn = getattr(official_roster_verifier, "verify_report_identity", None)
+                    if verify_fn is None:
+                        verify_fn = official_roster_verifier.verify_inactive_identity
                     evidence = verify_fn(key[0], key[1], row["name"], reference)
                     if evidence:
                         candidate = str(evidence["player_id"])

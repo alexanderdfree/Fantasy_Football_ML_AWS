@@ -222,6 +222,59 @@ def test_fetch_official_inactives_resolves_scheduled_players_and_ignores_off_sla
     assert report.metadata["articles"][0]["sha256"] == "a" * 64
 
 
+@pytest.mark.parametrize(
+    ("body", "published", "status", "covered", "missing"),
+    [
+        ("TEXANS\nWR Tank Dell", "2026-12-25T23:45:00Z", "not_posted", [], ["LA", "SEA"]),
+        ("RAMS\nLB Omar Speights", "2026-12-25T23:45:00Z", "partial", ["LA"], ["SEA"]),
+        (
+            "RAMS\nLB Omar Speights\nSEAHAWKS\nCB Alex Smith",
+            "2026-12-25T23:45:00Z",
+            "available",
+            ["LA", "SEA"],
+            [],
+        ),
+        ("SEAHAWKS\nRB Zach Charbonnet", "2026-12-26T01:00:00Z", "not_posted", [], ["LA", "SEA"]),
+    ],
+)
+def test_only_on_slate_teams_due_by_the_observation_time_count_toward_coverage(
+    monkeypatch, body, published, status, covered, missing
+):
+    url = "https://www.nfl.com/news/week-16-sunday-inactives"
+    pages = {
+        inactives.INACTIVES_INDEX_URL: (f'<a href="{url}">Inactives</a>', "0" * 64),
+        url: (_article_html(body, published=published), "a" * 64),
+    }
+    monkeypatch.setattr(inactives.nfl_source, "teams", _teams_df)
+    monkeypatch.setattr(inactives, "_read_html", pages.__getitem__)
+    report = inactives.fetch_official_inactives(
+        2026,
+        16,
+        pd.DataFrame(
+            [
+                {
+                    "player_id": "00-zc",
+                    "espn_name": "Zach Charbonnet",
+                    "position": "RB",
+                    "recent_team": "SEA",
+                }
+            ]
+        ),
+        scheduled_teams={"SEA", "LA", "GB", "CHI"},
+        schedule_rows=pd.DataFrame(
+            [
+                {"home_team": "SEA", "away_team": "LA", "kickoff": "2026-12-26T01:15:00Z"},
+                {"home_team": "GB", "away_team": "CHI", "kickoff": "2026-12-27T18:00:00Z"},
+            ]
+        ),
+        now=datetime(2026, 12, 26, 0, 15, tzinfo=UTC),
+    )
+    assert report.inactive_ids == set()
+    assert report.metadata["status"] == status
+    assert report.metadata["covered_teams"] == covered
+    assert report.metadata["missing_teams"] == missing
+
+
 def test_fetch_official_inactives_degrades_gracefully_on_network_failure(monkeypatch):
     monkeypatch.setattr(inactives.nfl_source, "teams", _teams_df)
 

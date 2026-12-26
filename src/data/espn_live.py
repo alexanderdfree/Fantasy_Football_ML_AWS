@@ -618,11 +618,8 @@ def fetch_active_rosters(
                     needs_resolution = True
             if needs_resolution:
                 alias = crosswalk_aliases.get(p["espn_id"])
-                if alias is not None and (
-                    alias[1] is None
-                    or roster_identity._birth_date(alias[1])
-                    == roster_identity._birth_date(p.get("roster_birth_date"))
-                ):
+                birthday = roster_identity._birth_date(p.get("roster_birth_date"))
+                if alias is not None and birthday is not None and alias[1] == birthday.isoformat():
                     p = {**p, "crosswalk_name": alias[0]}
                 gsis, reason = roster_identity.resolve_player(p, identity_reference)
                 if not gsis:
@@ -633,7 +630,7 @@ def fetch_active_rosters(
                             team_code,
                             p["position"],
                             p["espn_name"],
-                            identity_reference,
+                            reference,  # Check reverse ESPN-ID uniqueness across all teams.
                             espn_player=p,
                         )
                         if exclusion is not None and (
