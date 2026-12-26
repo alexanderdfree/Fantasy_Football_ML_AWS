@@ -56,6 +56,7 @@ from src.data.loader import compute_fantasy_points
 from src.data.nflcom_loader import load_nflcom_with_gsis_id
 from src.data.providers.snapshot import live_provider_sources
 from src.data.release import SEAL_NAME as DATA_RELEASE_SEAL_NAME
+from src.data.split import read_splits
 from src.evaluation.metrics import compute_metrics
 from src.shared.aggregate_targets import (
     DST_TARGETS,
@@ -476,23 +477,11 @@ def _ensure_base_data():
         cache.pop("base_load_error", None)
 
 
-def _load_reg(path):
-    """Read a split parquet, filtering to REG-season rows. Module-level so the
-    boot path (``_load_base_data_locked``) and the hydrated-container refresh
-    path (``_load_splits_locked``) share one definition of a loaded split."""
-    df = pd.read_parquet(path)
-    if "season_type" in df.columns:
-        df = df[df["season_type"] == "REG"].copy()
-    return df
-
-
 def _load_base_splits():
     """Load the skill train/val/test splits (REG-filtered + scoring formats).
     Shared by the boot path and the hydrated-container refresh path so the two
     can't drift (training/inference-path parity, AGENTS.md)."""
-    train = _load_reg("data/splits/train.parquet")
-    val = _load_reg("data/splits/val.parquet")
-    test = _load_reg("data/splits/test.parquet")
+    train, val, test = read_splits()
     for df in [train, val, test]:
         _compute_scoring_formats(df)
     return train, val, test
@@ -722,14 +711,16 @@ def _load_splits_locked(results):
         print(f"[app] _load_splits_locked failed: {e!r} — splits unavailable")
         return
     cache = app_pkg.current_cache()
-    reindexed = {"K": k_test, "DST": dst_test}
+    splits = _build_splits_dict(
+        train, val, test, (k_train, k_val, k_test), (dst_train, dst_val, dst_test)
+    )
     for pos_label in _APPENDED_POSITIONS:
-        pos_test = reindexed[pos_label]
+        pos_train, pos_val, pos_test = splits[pos_label]
         existing_index = results.index[results["position"] == pos_label]
         if len(existing_index) == len(pos_test):
             pos_test = pos_test.copy()
             pos_test.index = existing_index
-            reindexed[pos_label] = pos_test
+            splits[pos_label] = (pos_train, pos_val, pos_test)
         else:
             # Row counts diverged, so the fresh frame's index can't be aligned
             # to the shared results frame; writing preds against its range index
@@ -741,21 +732,15 @@ def _load_splits_locked(results):
                 f"({len(existing_index)} cached rows vs {len(pos_test)} fresh) — "
                 f"marking {pos_label} failed (cannot align pred writes)"
             )
-            cache.setdefault("positions_failed", set()).add(pos_label)
-            cache.setdefault("positions_failed_mtime", {})[pos_label] = refresh_sentinel_mtime(
-                pos_label
-            )
-            cache.setdefault("position_load_errors", {})[pos_label] = (
+            _record_position_failure(
+                pos_label,
+                refresh_sentinel_mtime(pos_label),
                 f"{pos_label} split row-count mismatch on hydrated container "
-                f"({len(existing_index)} cached vs {len(pos_test)} fresh)"
+                f"({len(existing_index)} cached vs {len(pos_test)} fresh)",
             )
-    cache["splits"] = _build_splits_dict(
-        train,
-        val,
-        test,
-        (k_train, k_val, reindexed["K"]),
-        (dst_train, dst_val, reindexed["DST"]),
-    )
+            # A later retry must not write predictions against an unaligned index.
+            del splits[pos_label]
+    cache["splits"] = splits
     cache["k_kicks_df"] = k_kicks_df
 
 
@@ -799,6 +784,32 @@ def _sentinel_advanced(cache, pos):
     return stored is not None and refresh_sentinel_mtime(pos) > stored
 
 
+def _record_position_failure(pos, sentinel, message):
+    """A failed replacement must not leave the previous forecasts marked healthy."""
+    cache = app_pkg.current_cache()
+    if "metrics_by_format" in cache or app_pkg.current_state().snapshots.current() is not None:
+        snapshot_runtime._invalidate_metrics_cache(reason=f"position-failed:{pos}")
+    # This worker has already handled revocation. A second discard on the next
+    # request would erase the failure and the healthy positions along with it.
+    cache.pop("snapshot_generation", None)
+    cache.get("positions_loaded", set()).discard(pos)
+    cache.get("positions_mtime", {}).pop(pos, None)
+    for key in ("position_details", "model_metadata", "model_bundle_ids"):
+        cache.get(key, {}).pop(pos, None)
+    results = cache.get("results")
+    if isinstance(results, pd.DataFrame) and "position" in results:
+        prefixes = tuple(
+            prefix
+            for model in _MODEL_PRED_PREFIXES
+            for prefix in (f"{model}_pred", f"{model}_comparison_pred", f"pred_{model}_")
+        )
+        columns = [col for col in results if col.startswith(prefixes)]
+        results.loc[results["position"] == pos, columns] = np.nan
+    cache.setdefault("positions_failed", set()).add(pos)
+    cache.setdefault("positions_failed_mtime", {})[pos] = sentinel
+    cache.setdefault("position_load_errors", {})[pos] = message
+
+
 def _load_positions_locked(positions):
     """One refresh policy for targeted inference and aggregate pre-warm.
 
@@ -811,11 +822,11 @@ def _load_positions_locked(positions):
     if "splits" not in cache and cache.get("results") is not None:
         _load_splits_locked(cache["results"])
     if "splits" not in cache:
-        if len(positions) == 1:
-            pos = positions[0]
-            cache.setdefault("positions_failed", set()).add(pos)
-            cache.setdefault("positions_failed_mtime", {})[pos] = refresh_sentinel_mtime(pos)
-            cache.setdefault("position_load_errors", {})[pos] = f"Missing splits for {pos}"
+        for pos in positions:
+            if pos not in cache.get("positions_loaded", ()) or _sentinel_advanced(cache, pos):
+                _record_position_failure(
+                    pos, refresh_sentinel_mtime(pos), f"Missing splits for {pos}"
+                )
         return
     loaded = cache.setdefault("positions_loaded", set())
     failed = cache.setdefault("positions_failed", set())
@@ -866,9 +877,7 @@ def _load_positions_locked(positions):
             mtimes[pos] = sentinel
         else:
             traceback.print_exception(error)
-            failed.add(pos)
-            failed_mtimes[pos] = sentinel
-            errors[pos] = repr(error)
+            _record_position_failure(pos, sentinel, repr(error))
             print(f"[app] {pos} fully failed: {error!r} — serving degraded")
 
 

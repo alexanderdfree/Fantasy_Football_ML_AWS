@@ -9,8 +9,9 @@ import pytest
 
 from src.shared.pipeline import run_pipeline
 from src.shared.registry import get_runner
+from src.shared.run_pipeline_factory import build_tiny_config
 from src.training.context import RunContext
-from tests._pipeline_e2e_utils import ALL_POSITIONS, build_tiny_config, load_tiny_splits
+from tests._pipeline_e2e_utils import ALL_POSITIONS, load_tiny_splits
 from tests._skip_helpers import require_splits
 
 pytestmark = pytest.mark.e2e
@@ -56,6 +57,11 @@ def test_real_pipeline_cache_hit_preserves_predictions_models_and_metrics(
             np.testing.assert_array_equal(second.predictions[family][target], predictions)
         assert second[f"{family}_metrics"] == first[f"{family}_metrics"]
     assert second["cohorts"] == first["cohorts"]
+    columns = [name for name in first["test_df"] if name.startswith("pred_")]
+    assert columns == [name for name in second["test_df"] if name.startswith("pred_")]
+    for name in columns:
+        np.testing.assert_array_equal(first["test_df"][name], second["test_df"][name])
+    assert second["sim_results"]["season_summary"] == first["sim_results"]["season_summary"]
     original = context.output_dir(position) / "models"
     replay = tmp_path / "second" / position.lower() / "outputs/models"
     for path in original.rglob("*"):
@@ -75,22 +81,6 @@ def rb_reuse_setup(tmp_path, monkeypatch):
         load_tiny_splits("RB"),
         RunContext(tmp_path / "outputs", root / "data", reuse_results=True, report_sink=None),
     )
-
-
-def test_replay_preserves_elasticnet_public_columns(rb_reuse_setup):
-    from src.evaluation.metrics import pred_columns_from_test_df
-
-    cfg, splits, context = rb_reuse_setup
-    cfg.update(train_elasticnet=True, enet_l1_ratios=[0.5])
-    first = run_pipeline("RB", cfg, *splits, context=context)
-    second = run_pipeline("RB", cfg, *splits, context=replace(context, run_id="second"))
-    assert second["reuse"]["cache_hit"]
-    assert "ElasticNet" in pred_columns_from_test_df(first["test_df"])
-    assert "ElasticNet" in pred_columns_from_test_df(second["test_df"])
-    for target in ["total", *cfg["targets"]]:
-        np.testing.assert_array_equal(
-            first["test_df"][f"pred_enet_{target}"], second["test_df"][f"pred_enet_{target}"]
-        )
 
 
 @pytest.mark.parametrize("sink", [None, lambda effect: None])

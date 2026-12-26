@@ -163,7 +163,9 @@ def test_image_revision_hashes_are_independent_of_advanced_checkout(producers, m
         str(retired): hashlib.sha256(retired.read_bytes()).hexdigest(),
     }
     retired.unlink()
-    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "retire shim")
+    git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "retire shim"
+    )
     assert gate.producer_hashes_at_revision("HEAD") == data_producer_hashes(producers)
     (producers / "src/config.py").write_text("SEASONS = [2026]\n")
     assert gate.producer_hashes_at_revision(image) == expected

@@ -12,9 +12,12 @@ exercise the cache-invalidation logic without real model artifacts.
 
 from __future__ import annotations
 
+import pandas as pd
 import pytest
 
+from src.artifacts import snapshot_runtime
 from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
+from src.serving.app import create_app
 from src.serving.state import core
 
 
@@ -317,3 +320,51 @@ def test_splits_missing_without_results_marks_failed(monkeypatch):
 
     assert not derived["called"], "_load_splits_locked must not run without results"
     assert "QB" in current_cache().get("positions_failed", set())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pos", ["QB", "K", "DST"])
+def test_hydrated_refresh_failure_revokes_snapshot_until_next_attempt(monkeypatch, tmp_path, pos):
+    """A failed split recovery cannot leave the last good snapshot in /health."""
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", tmp_path)
+    positions = core._ALL_POSITIONS
+    results = pd.DataFrame({"position": positions, "week": 1, "ridge_pred_ppr": 10.0})
+    cache = current_cache()
+    del cache["splits"]
+    cache.update(
+        results=results,
+        positions_loaded=set(positions),
+        positions_mtime=dict.fromkeys(positions, 1.0),
+        position_details={pos: {"stale": True}},
+        prediction_inputs_fingerprint="old",
+        snapshot_generation="a" * 64,
+        metrics={"old": True},
+        metrics_by_format={"ppr": {"old": True}},
+    )
+    DEFAULT_STATE.publish()
+    _stub_sentinel(monkeypatch, {pos: 2.0})
+    counts = _stub_apply(monkeypatch)
+    if pos == "QB":
+        monkeypatch.setattr(core, "_load_splits_locked", lambda results: None)
+    else:
+
+        def frames(position):
+            return None, None, results[results.position == position].iloc[: int(position != pos)]
+
+        monkeypatch.setattr(core, "_load_base_splits", lambda: (None, None, None))
+        monkeypatch.setattr(core, "_load_k_splits", lambda: (*frames("K"), None))
+        monkeypatch.setattr(core, "_load_dst_splits", lambda: frames("DST"))
+    client = create_app(serving_state=DEFAULT_STATE).test_client()
+    response = client.get(f"/api/predictions?position={pos}")
+    assert response.status_code == 200
+    assert response.json["players"][0]["ridge_pred"] is None
+    health = client.get("/health")
+    assert health.json["status"] == "degraded"
+    assert pos in health.json["position_load_errors"]
+    assert pos not in health.json["positions_loaded"]
+    assert pos not in cache["positions_mtime"]
+    assert pos not in cache["position_details"]
+    assert cache["positions_failed_mtime"][pos] == 2.0
+    assert "metrics_by_format" not in cache
+    assert DEFAULT_STATE.snapshots.current() is None
+    assert not counts

@@ -70,8 +70,7 @@ def producer_hashes_at_revision(revision: str, *, repo_root=".") -> dict[str, st
         name
         for name in names
         if any(
-            name == path or (name.startswith(path + "/") and name.endswith(".py"))
-            for path in paths
+            name == path or (name.startswith(path + "/") and name.endswith(".py")) for path in paths
         )
     ]
     return {
