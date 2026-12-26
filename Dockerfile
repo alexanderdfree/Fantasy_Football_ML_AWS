@@ -1,10 +1,10 @@
-# syntax=docker/dockerfile:1.7
-FROM python:3.12-slim
+# syntax=docker/dockerfile:1
+FROM python:3.15-slim
 
 # uv: pinned single-binary installer (~10x faster than pip, parallel wheels).
 # Pin the same minor as batch/Dockerfile.train so wheel resolution stays
 # consistent across training and serving images.
-COPY --from=ghcr.io/astral-sh/uv:0.12.12 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /usr/local/bin/
 
 WORKDIR /app
 

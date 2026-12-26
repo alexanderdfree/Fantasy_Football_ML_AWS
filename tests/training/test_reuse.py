@@ -8,7 +8,7 @@ import pytest
 from src.shared.registry import get_config
 from src.training.context import RunContext, training_entrypoint
 from src.training.contracts import PreparedDataset, TrainingResult
-from src.training.reuse_identity import digest, fit_identity, stable
+from src.training.reuse_identity import code_identity, digest, fit_identity, stable
 
 pytestmark = pytest.mark.unit
 
@@ -141,6 +141,17 @@ def test_callbacks_are_executed_instead_of_reused(environment):
     run("RB", cfg, df, df, df, context=environment)
     run("RB", cfg, df, df, df, context=environment)
     assert calls == [42, 42]
+
+
+def test_literal_slice_bounds_and_step_are_part_of_code_identity():
+    # Use positive steps so CPython folds each slice into a constant.
+    functions = (
+        lambda x: x[:5:2],
+        lambda x: x[1:5:2],
+        lambda x: x[1:6:2],
+        lambda x: x[1:5:3],
+    )
+    assert len({code_identity(fn.__code__) for fn in functions}) == len(functions)
 
 
 def test_frame_order_and_dtype_are_part_of_identity():

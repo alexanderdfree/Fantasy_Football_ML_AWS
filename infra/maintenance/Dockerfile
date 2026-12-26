@@ -1,6 +1,6 @@
-# syntax=docker/dockerfile:1.7
-FROM python:3.12-slim
-COPY --from=ghcr.io/astral-sh/uv:0.12.12 /uv /uvx /usr/local/bin/
+# syntax=docker/dockerfile:1
+FROM python:3.15-slim
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /usr/local/bin/
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 ca-certificates \
     && rm -rf /var/lib/apt/lists/*

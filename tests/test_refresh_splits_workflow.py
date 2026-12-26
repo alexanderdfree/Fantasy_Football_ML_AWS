@@ -146,6 +146,7 @@ def test_regen_http_timeout_reaches_nflreadpy_without_changing_cache_policy(monk
     for name in ("NFLREADPY_CACHE", "NFLREADPY_TIMEOUT"):
         monkeypatch.setenv(name, step["env"][name])
     monkeypatch.setattr(config, "config", config.NflreadpyConfig(_env_file=None))
+    assert config.get_config().cache_mode == config.CacheMode.OFF
     downloader = NflverseDownloader()
     downloader.cache = SimpleNamespace(get=lambda *a, **kw: None, set=lambda *a, **kw: None)
     buffer = BytesIO()
@@ -153,9 +154,10 @@ def test_regen_http_timeout_reaches_nflreadpy_without_changing_cache_policy(monk
     response = SimpleNamespace(headers={}, content=buffer.getvalue(), raise_for_status=lambda: None)
     get = Mock(return_value=response)
     monkeypatch.setattr(downloader.session, "get", get)
-    result = downloader.download("nflverse-data", "pbp/play_by_play_2012.parquet", season=2012)
+    result = downloader.download("nflverse-data", "pbp/play_by_play_2012.parquet")
     assert result["season"].to_list() == [2012]
-    assert get.call_args.kwargs == {"timeout": 120, "stream": True}
+    assert get.call_args.kwargs["timeout"] == 120
+    assert get.call_args.kwargs["stream"] is True
     assert get.call_args.args == (
         "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_2012.parquet",
     )

@@ -61,8 +61,11 @@ stat targets. Keep studies separate by objective and execution regime.
   sizing, batch, scheduler and static backbone fixed at `POSITION_CONFIG`.
   Joint tuning previously masked the smaller history effects (#1239).
   [Study storage](../src/tuning/tune_nn_storage.py) uses separate roots
-  `history_v3_fp_rmse_ppr_v1` and `scheduler_v3_fp_rmse_ppr_v1` for history
-  and full scope. Preserve prior studies.
+  `history_v4_fp_rmse_ppr_v1` and `scheduler_v4_fp_rmse_ppr_v1` for history
+  and full scope. Torch 2.16 starts fresh studies. The Batch launcher checks
+  the selected image revision for the matching study root before submission.
+  For older results, pass the complete v3 version to
+  `python -m src.tuning.aggregate_results --search-space-version`.
 - Preview Batch tuning without submitting a job with
   `python -m src.tuning.launch_tune --positions RB --scope history --dry-run`.
   Omit `--dry-run` only for an authorized launch.

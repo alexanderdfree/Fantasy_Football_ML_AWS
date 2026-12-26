@@ -116,11 +116,9 @@ jobs:
       # install (~2-3 min) re-opened the train-batch race: the batch-image
       # build (~9 min) could let Batch jobs download stale splits before the
       # marker existed (#857).
-      # Pinned per CodeQL actions/unpinned-tag — bump SHA when upgrading the
-      # major version comment. SHA = aws-actions/configure-aws-credentials v4
-      # tip as of 2026-05-21.
+      # Keep the commit SHA and release comment in sync for CodeQL actions/unpinned-tag.
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -150,10 +148,10 @@ jobs:
       # the first consumer of the deps.
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "requirements*.txt"

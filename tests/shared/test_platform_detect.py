@@ -50,10 +50,10 @@ def _force_os(monkeypatch, system, release="", machine="x86_64"):
             "Tesla T4",
             "sm_75",
             False,
-            "cu130",
-        ),  # g4dn (retired) — no native BF16; cu130 still ships sm_75
-        ((8, 9), "NVIDIA L4", "sm_89", True, "cu130"),  # g6 — BF16-capable
-        ((12, 0), "NVIDIA GeForce RTX 5080", "sm_120", True, "cu130"),  # Blackwell
+            "cu132",
+        ),  # g4dn (retired) — no native BF16; cu132 still ships sm_75
+        ((8, 9), "NVIDIA L4", "sm_89", True, "cu132"),  # g6 — BF16-capable
+        ((12, 0), "NVIDIA GeForce RTX 5080", "sm_120", True, "cu132"),  # Blackwell
     ],
 )
 def test_cuda_backend_fields(monkeypatch, capability, name, sm, bf16, wheel):
@@ -142,7 +142,7 @@ def test_detect_platform_on_real_host_is_self_consistent():
     assert info.backend in {"cuda", "mps", "cpu"}
     if info.backend == "cuda":
         assert info.sm is not None and info.sm.startswith("sm_")
-        assert info.recommended_cuda_wheel in {"cu126", "cu130"}
+        assert info.recommended_cuda_wheel in {"cu126", "cu132"}
     else:
         # CUDA-only fields are cleared off-CUDA.
         assert info.compute_capability is None

@@ -1,17 +1,17 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "fantasy-football-ml"
 version = "0.1.0"
 description = "Position-specific NFL prediction, evaluation, and serving tools"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 dependencies = [
     "numpy==2.5.5",
     "pandas==3.1.2",
-    "pyarrow==26.0.1",
-    "nflreadpy==0.1.5",
+    "pyarrow==27.0.0",
+    "nflreadpy==0.2.0",
     "polars==2.2.0",
     "scikit-learn==1.10.0",
     "scipy==1.18.1",
@@ -21,11 +21,11 @@ dependencies = [
     "gunicorn==27.0.1",
     "lightgbm==4.7.0",
     "mord==0.7",
-    "shap>=0.52.0,<0.53",
+    "shap>=0.54.1,<0.55",
     "appdirs==1.4.4",
     "requests==2.34.2",
-    "boto3==1.44.23",
-    "markdown==3.11.4",
+    "boto3==1.45.8",
+    "markdown==3.11.5",
     "bleach==6.4.0",
 ]
 
@@ -50,18 +50,18 @@ include = ["src", "src.*"]
 [tool.ffp.dependencies]
 serving = ["numpy", "pandas", "pyarrow", "flask", "gunicorn", "requests", "boto3", "markdown", "bleach"]
 batch = ["numpy", "pandas", "pyarrow", "nflreadpy", "polars", "scikit-learn", "scipy", "matplotlib", "joblib", "lightgbm", "mord", "boto3", "optuna"]
-torch-version = "2.14.0"
-cuda-variant = "cu130"
+torch-version = "2.16.0"
+cuda-variant = "cu132"
 cpu-index = "https://download.pytorch.org/whl/cpu"
-cuda-index = "https://download.pytorch.org/whl/cu130"
+cuda-index = "https://download.pytorch.org/whl/cu132"
 
 [dependency-groups]
 tools = [
     "pytest==9.2.0",
     "pytest-timeout>=2.4.0",
     "pytest-cov>=7.1.0",
-    "pytest-xdist>=3.8.0",
-    "ruff==0.17.7",
+    "pytest-xdist>=3.9.0",
+    "ruff==0.17.8",
     "optuna==5.1.0",
 ]
 
@@ -94,6 +94,7 @@ branch = false
 
 [tool.ruff]
 line-length = 100
+# Standalone runner scripts also run under the system Python before setup-python.
 target-version = "py311"
 extend-exclude = [
     "data", "outputs", "analysis_output", "infra",

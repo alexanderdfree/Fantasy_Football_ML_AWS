@@ -81,7 +81,7 @@ jobs:
 
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -91,7 +91,7 @@ jobs:
       - name: Login to ECR
         id: login-ecr
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783  # v2.2.0
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47  # v2.2.1
 
       - name: Set up Docker Buildx
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
@@ -155,7 +155,7 @@ jobs:
       - name: Update image and GitHub links in task definition
         id: render-task-def
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/amazon-ecs-render-task-definition@8d79160660ad39c402a16e5fc7cd2a32e8f7d6b7  # v1.9.1
+        uses: aws-actions/amazon-ecs-render-task-definition@312c0ac6c469114106a46ec75c89d84f232c0ddc  # v1.9.2
         with:
           task-definition: task-definition.json
           container-name: fantasy-predictor

@@ -190,7 +190,8 @@ def player_metadata() -> pd.DataFrame:
 
 @snapshot_source
 def teams() -> pd.DataFrame:
-    return _to_pandas(_nflreadpy.load_teams())
+    # nflreadpy 0.2 defaults to current teams, dropping historical abbreviations.
+    return _to_pandas(_nflreadpy.load_teams(current=False))
 
 
 @snapshot_source
@@ -270,7 +271,7 @@ def contracts() -> pd.DataFrame:
     return _to_pandas(_nflreadpy.load_contracts())
 
 
-# nflreadpy 0.1.5 has no QBR loader. Follow nflreadr's maintained release;
+# Keep the validated weekly release path when upgrading nflreadpy.
 # espnscrapeR-data/master/data/qbr-nfl-weekly.csv stopped updating in 2023.
 _QBR_WEEKLY_URL = (
     "https://github.com/nflverse/nflverse-data/releases/download/espn_data/qbr_week_level.parquet"

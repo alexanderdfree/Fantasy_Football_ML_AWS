@@ -23,7 +23,7 @@ front:
 
 - `tests/test_app.py::TestStaticAssets` forbids external `<script>` sources on
   `/` (Chart.js is vendored for exactly this reason) — CDN React is out.
-- The serving image is single-stage `python:3.12-slim` + `uv` (ADR-0008/D10);
+- The serving image is single-stage `python:3.15-slim` + `uv` (ADR-0008/D10);
   the pre-PR hook and CI pytest shards run without Node.
 - `tests/test_app.py` greps the served `/static/js/app.js` for the literal
   ESPN-combiner resize string — the bundle must keep that path and survive
@@ -35,8 +35,8 @@ front:
 
 - **esbuild** (`build.mjs`): `--bundle --jsx=automatic --minify-whitespace
   --minify-syntax` with **identifier minification off** so the pinned
-  headshot-combiner literal survives byte-for-byte; React 19.3 from npm is
-  bundled in; Chart.js 4.5.1 stays the vendored `window.Chart` global (never
+  headshot-combiner literal survives byte-for-byte; React 19.3.1 from npm is
+  bundled in; Chart.js 4.6.4 stays the vendored `window.Chart` global (never
   bundled), keeping `test_vendored_chartjs_is_served` authoritative.
 - **Committed bundle** at `src/serving/static/js/app.js` alongside
   vendored Chart.js. Pytest, the
@@ -80,6 +80,10 @@ front:
   (`frontend-bundle` job), `tests/test_app.py::TestStaticAssets` (pinned assets).
 
 ## Changelog
+
+- 2026-12-26 · Build on Node.js 26 LTS with React and React DOM 19.3.1.
+  Update the vendored Chart.js distribution to 4.6.4 and the browser
+  test runner to Playwright 1.66.1.
 
 - 2026-12-26 · Dashboard reports use [useJSON](../../src/serving/frontend/src/hooks/useJSON.js)
   for navigation and request reuse. Swift screens share

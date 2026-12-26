@@ -7,7 +7,7 @@ or [lint](#lint). The [README](README.md) covers the models and evaluation.
 
 ## Prerequisites
 
-- Git and Python 3.12 to match [CI](.github/workflows/tests.yml) and the
+- Git and Python 3.15 to match [CI](.github/workflows/tests.yml) and the
   [training image](src/batch/Dockerfile.train).
 - Network access for the initial install and data pull. Allow space for the
   Python environment, several seasons of raw data, splits and fitted models.
@@ -25,7 +25,7 @@ For NVIDIA on Linux, substitute `requirements-gpu.txt` in the last command.
 [Windows](#native-windows) and [WSL2](#wsl2) have separate commands below.
 
 ```bash
-python3.12 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 ```
@@ -76,12 +76,12 @@ device before drawing any performance conclusions. See the [platform guide](agen
 
 ## Windows 11 + NVIDIA GPU install (e.g. RTX 5080)
 
-Install Python 3.12 with the Windows launcher and a driver compatible with the
-CUDA build in [requirements-gpu.txt](requirements-gpu.txt). Run in PowerShell
+Install Python 3.15 with the Windows launcher and an NVIDIA driver supporting the
+CUDA 13.2 build in [requirements-gpu.txt](requirements-gpu.txt). Run in PowerShell
 from the repository root. For CPU only, substitute `requirements-dev.txt`.
 
 ```powershell
-py -3.12 -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements-gpu.txt
 ```
@@ -135,7 +135,7 @@ Create a Linux environment inside WSL2. Use the CUDA check above before
 training. A Windows virtual environment cannot supply the Linux wheels.
 
 ```bash
-uv venv --python 3.12
+uv venv --python 3.15
 source .venv/bin/activate
 uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements-gpu.txt
 ```
@@ -363,7 +363,7 @@ To explore the dashboard with synthetic data, open `src/serving/templates/index.
 from disk. See [Offline preview](src/serving/frontend/README.md#offline-preview)
 for the portable HTML export.
 
-Edit [the React sources](src/serving/frontend/). Use Node.js 22 to match
+Edit [the React sources](src/serving/frontend/). Use Node.js 26 to match
 [CI](.github/workflows/tests.yml). From the repository root, install after
 dependency changes, run the frontend unit tests and rebuild.
 

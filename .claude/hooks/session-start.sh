@@ -44,7 +44,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # Remote (Claude Code on the web) venv bootstrap. Mirrors CI (tests.yml):
-# Python 3.12 + `uv pip install -r requirements-dev.txt`, which pulls in
+# Python 3.15 + `uv pip install -r requirements-dev.txt`, which pulls in
 # requirements.txt (numpy/pandas/sklearn/lightgbm/boto3/…), the CPU torch wheel
 # via that file's --extra-index-url, and pytest/ruff/optuna. Idempotent: a warm
 # re-run (resume/compact, or a container restored from cache) audits in ~1s.
@@ -59,7 +59,7 @@ cd "$repo_root"
 venv="$repo_root/.venv"
 py="$venv/bin/python"
 
-# uv: fetches a Python 3.12 when the image lacks one and installs far faster than
+# uv: fetches a Python 3.15 when the image lacks one and installs far faster than
 # pip. The web image ships it in ~/.local/bin; self-heal if a future image doesn't.
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 if ! command -v uv >/dev/null 2>&1; then
@@ -67,13 +67,12 @@ if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
 
-# Recreate a half-built venv (dir present, no interpreter) instead of trusting
-# `-d .venv`; a venv with a working interpreter is kept and topped up in place.
-if [ ! -x "$py" ]; then
+# Rebuild incomplete environments and cached environments from an older Python.
+if [ ! -x "$py" ] || ! "$py" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 15))'; then
   rm -rf "$venv"
   # --seed adds pip so an ad-hoc `pip install …` in-session lands in the venv
   # instead of silently targeting the system interpreter.
-  uv venv --python 3.12 --seed "$venv"
+  uv venv --python 3.15 --seed "$venv"
 fi
 "$py" -m pip --version >/dev/null 2>&1 || uv pip install --python "$py" pip
 

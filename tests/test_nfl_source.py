@@ -130,13 +130,23 @@ def test_pbp_data_tolerates_missing_columns(monkeypatch):
 def test_teams_passthrough_has_logo_columns(monkeypatch):
     """``load_teams`` already exposes ``team_abbr`` + ``team_logo_espn``; the
     shim passes them through unchanged so dst/data.py's logo map is untouched."""
-    teams = pl.DataFrame({"team_abbr": ["KC"], "team_logo_espn": ["https://example.test/kc.png"]})
-    monkeypatch.setattr(nfl_source._nflreadpy, "load_teams", lambda: teams)
+    teams = pl.DataFrame(
+        {
+            "team_abbr": ["KC", "OAK"],
+            "team_logo_espn": ["https://example.test/kc.png", "https://example.test/oak.png"],
+        }
+    )
+    monkeypatch.setattr(
+        nfl_source._nflreadpy,
+        "load_teams",
+        lambda *, current=True: teams.head(1) if current else teams,
+    )
 
     out = nfl_source.teams()
 
     assert isinstance(out, pd.DataFrame)
     assert {"team_abbr", "team_logo_espn"} <= set(out.columns)
+    assert out["team_abbr"].tolist() == ["KC", "OAK"]
     assert out.iloc[0]["team_logo_espn"].endswith("kc.png")
 
 

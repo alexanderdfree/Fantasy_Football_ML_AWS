@@ -35,9 +35,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "requirements*.txt"
@@ -57,6 +57,7 @@ jobs:
     outputs:
       shards: ${{ steps.scope.outputs.shards }}
       frontend: ${{ steps.scope.outputs.frontend }}
+      training_image: ${{ steps.scope.outputs.training_image }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -91,7 +92,7 @@ jobs:
           PY
             exit 0
           fi
-          # Use one diff for both gates. Keep the bundle check independent
+          # Share the diff across all three checks. Keep the bundle check independent
           # of the test-matrix opt-out. Renames must expose both paths.
           files=$(git diff --name-only --no-renames "${diff_args[@]}")
           frontend=false
@@ -102,9 +103,29 @@ jobs:
           if bash scripts/docs-only.sh "${commit_args[@]}"; then
             shards='[]'
           else
+            if grep -qE '^src/batch/(Dockerfile\.train(\.dockerignore)?|requirements\.txt)$' <<< "$files"; then
+              echo "training_image=true" >> "$GITHUB_OUTPUT"
+            fi
             shards=$(python3 -m src.scripts.scope_positions --mode test <<< "$files")
           fi
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
+
+  # Exercise the CUDA wheel's imports on native Linux before a dependency
+  # upgrade reaches the publishing workflow. No registry push or GPU needed.
+  training-image:
+    needs: detect
+    if: github.event_name == 'pull_request' && needs.detect.outputs.training_image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the training image and run its import smoke test
+        run: |
+          docker buildx build --platform linux/amd64 --output=type=cacheonly \
+            --build-arg TRAIN_GIT_SHA="$(git rev-parse HEAD)" \
+            --file src/batch/Dockerfile.train .
 
   test:
     needs: detect
@@ -145,14 +166,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.15
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Set up uv
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "requirements*.txt"
@@ -250,7 +271,7 @@ jobs:
         # the whole step.
         continue-on-error: true
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage-${{ matrix.shard }}.xml
@@ -265,7 +286,7 @@ jobs:
         # Codecov upload/auth error (dependabot has no token; infra can flake).
         continue-on-error: true
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./junit-${{ matrix.shard }}.xml
@@ -287,7 +308,7 @@ jobs:
       - uses: actions/setup-node@v7
         if: needs.detect.outputs.frontend == 'true'
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: src/serving/frontend/package-lock.json
 
@@ -311,7 +332,7 @@ jobs:
   tests-pass:
     name: tests-pass
     runs-on: ubuntu-latest
-    needs: [lint, detect, test, frontend-bundle]
+    needs: [lint, detect, test, frontend-bundle, training-image]
     if: always()
     steps:
       - name: Aggregate matrix result
@@ -336,6 +357,10 @@ jobs:
           fi
           if [[ "${{ needs.frontend-bundle.result }}" != "success" ]]; then
             echo "::error::frontend bundle check failed: ${{ needs.frontend-bundle.result }}"
+            exit 1
+          fi
+          if [[ "${{ needs.training-image.result }}" != "success" && "${{ needs.training-image.result }}" != "skipped" ]]; then
+            echo "::error::training image build failed: ${{ needs.training-image.result }}"
             exit 1
           fi
           echo "All required jobs passed (test=${{ needs.test.result }})."

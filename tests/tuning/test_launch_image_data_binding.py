@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -35,6 +36,13 @@ def configure(monkeypatch, name):
         }
         resolver = MagicMock(return_value=binding)
         monkeypatch.setattr(module, "resolve_launch_binding", resolver)
+        if name == "launch_tune":
+            storage = Path(module.__file__).with_name("tune_nn_storage.py")
+            monkeypatch.setattr(
+                module,
+                "subprocess",
+                SimpleNamespace(check_output=MagicMock(return_value=storage.read_bytes())),
+            )
         expected_definition = binding["gpu_definition"]
     else:
         argv += ["--image-sha", IMAGE_A, "--skip-image-check", "--seeds", "42"]
@@ -56,6 +64,22 @@ def configure(monkeypatch, name):
             monkeypatch.setattr(module, "load_ablation_module", lambda _: fake_module)
     monkeypatch.setattr(sys, "argv", argv)
     return module, batch, s3, resolver, expected_definition
+
+
+@pytest.mark.parametrize("scope", ["full", "history"])
+def test_old_worker_cannot_resume_a_previous_torch_study(monkeypatch, scope):
+    module, batch, _, _, _ = configure(monkeypatch, "launch_tune")
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--scope", scope])
+    lookup = module.subprocess.check_output
+    current = module.SCOPE_ROOTS[scope].encode()
+    lookup.return_value = lookup.return_value.replace(current, b"previous_study_root")
+    pin = MagicMock()
+    monkeypatch.setattr(module, "pin_data_release", pin)
+    with pytest.raises(ValueError, match=f"expected {scope} study root"):
+        module.main()
+    lookup.assert_called_once_with(["git", "show", f"{IMAGE_A}:src/tuning/tune_nn_storage.py"])
+    pin.assert_not_called()
+    batch.submit_job.assert_not_called()
 
 
 @pytest.mark.parametrize("name", LAUNCHERS)

@@ -46,6 +46,7 @@ def code_identity(code):
     return digest(
         {
             "bytecode": code.co_code.hex(),
+            "exception_table": code.co_exceptiontable.hex(),
             "names": code.co_names,
             "variables": code.co_varnames,
             "free": code.co_freevars,
@@ -90,6 +91,8 @@ def stable(value):
         return value if math.isfinite(value) else {"float": repr(value)}
     if isinstance(value, np.generic):
         return stable(value.item())
+    if isinstance(value, complex):
+        return {"complex": [value.real.hex(), value.imag.hex()]}
     if isinstance(value, Path):
         return str(value.resolve())
     if isinstance(value, inspect.Signature):
@@ -110,6 +113,9 @@ def stable(value):
         }
     if isinstance(value, bytes):
         return {"bytes": value.hex()}
+    if isinstance(value, slice):
+        # CPython can fold literal slices into co_consts. Every bound affects the fit.
+        return {"slice": [stable(value.start), stable(value.stop), stable(value.step)]}
     if value is Ellipsis:
         return {"ellipsis": True}
     if isinstance(value, (pd.DataFrame, pd.Series, np.ndarray)):
