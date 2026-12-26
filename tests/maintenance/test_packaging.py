@@ -28,10 +28,10 @@ def test_maintenance_image_keeps_cpu_runtime_without_development_tools():
     assert f"-r {manifest}" in dockerfile and f"!{manifest}" in ignore
     assert "requirements-dev.txt" not in dockerfile
     requirements = (ROOT / manifest).read_text().splitlines()
-    dev = (ROOT / "requirements-dev.txt").read_text().splitlines()
+    cpu = (ROOT / "src/batch/requirements-torch-cpu.txt").read_text().splitlines()
     assert "-r requirements.txt" in requirements
     assert [line for line in requirements if line.startswith(("torch==", "--extra-index-url"))] == [
-        line for line in dev if line.startswith(("torch==", "--extra-index-url"))
+        line for line in cpu if line.startswith(("torch==", "--extra-index-url"))
     ]
     assert not any(line.startswith(("pytest", "ruff", "optuna")) for line in requirements)
 

@@ -18,6 +18,30 @@ def _steps(workflow, job):
     return document["jobs"][job]["steps"]
 
 
+def test_pr_smoke_builds_both_devices_for_all_training_manifests():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
+    smoke = jobs["training-image"]
+    assert set(smoke["strategy"]["matrix"]["device"]) == {"cpu", "gpu"}
+    build = smoke["steps"][-1]
+    assert build["env"]["TRAIN_DEVICE"] == "${{ matrix.device }}"
+    assert '--build-arg TRAIN_DEVICE="$TRAIN_DEVICE"' in build["run"]
+    assert "--push" not in build["run"]
+    assert "training-image" in jobs["tests-pass"]["needs"]
+    detect = next(step["run"] for step in jobs["detect"]["steps"] if step.get("id") == "scope")
+    pattern = next(line.split("'")[1] for line in detect.splitlines() if "Dockerfile" in line)
+    inputs = [
+        "src/batch/Dockerfile.train",
+        "src/batch/Dockerfile.train.dockerignore",
+        "requirements.txt",
+        ".github/workflows/refresh-splits.yml",
+        *(p.relative_to(ROOT).as_posix() for p in (ROOT / "src/batch").glob("requirements*.txt")),
+    ]
+    selected = subprocess.check_output(
+        ["grep", "-E", pattern], input="\n".join(inputs + ["README.md"]), text=True
+    )
+    assert selected.splitlines() == inputs
+
+
 @pytest.fixture(scope="module")
 def training_checkout(tmp_path_factory):
     repo = tmp_path_factory.mktemp("image-source")

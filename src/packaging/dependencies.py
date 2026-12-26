@@ -24,6 +24,9 @@ def render_manifests(project: dict) -> dict[str, str]:
 
     header = "# Generated from pyproject.toml; run python -m src.packaging.dependencies.\n"
     cpu = [f"--extra-index-url {config['cpu-index']}", f"torch=={config['torch-version']}"]
+    # Both Linux container architectures have a dedicated CPU wheel. Keep
+    # the unqualified version for local developers on other platforms.
+    linux_cpu = [cpu[0], f"{cpu[1]}+cpu"]
     cuda = [
         f"--extra-index-url {config['cuda-index']}",
         f"torch=={config['torch-version']}+{config['cuda-variant']}",
@@ -31,7 +34,7 @@ def render_manifests(project: dict) -> dict[str, str]:
     rows = {
         "requirements.txt": runtime,
         "requirements-serving.txt": group("serving"),
-        "requirements-maintenance.txt": ["-r requirements.txt", *cpu],
+        "requirements-maintenance.txt": ["-r requirements.txt", *linux_cpu],
         "requirements-dev.txt": ["-r requirements.txt", *cpu, *tools],
         "requirements-gpu.txt": ["-r requirements.txt", *cuda, *tools],
         # Preserve the complete GPU manifest for existing operators and AMI
@@ -40,7 +43,7 @@ def render_manifests(project: dict) -> dict[str, str]:
         "src/batch/requirements.txt": [*cuda, *group("batch")],
         "src/batch/requirements-common.txt": group("batch"),
         "src/batch/requirements-torch-gpu.txt": cuda,
-        "src/batch/requirements-torch-cpu.txt": [cpu[0], f"{cpu[1]}+cpu"],
+        "src/batch/requirements-torch-cpu.txt": linux_cpu,
     }
     return {name: header + "\n".join(lines) + "\n" for name, lines in rows.items()}
 

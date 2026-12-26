@@ -238,10 +238,12 @@ def test_batch_images_isolate_torch_and_preserve_the_complete_gpu_manifest():
     dockerfile = DOCKERFILE_TRAIN.read_text()
     torch_layer = dockerfile.index("COPY src/batch/requirements-torch-${TRAIN_DEVICE}.txt")
     common_layer = dockerfile.index("COPY src/batch/requirements-common.txt")
-    assert torch_layer < dockerfile.index("-r requirements-torch.txt") < common_layer
+    install = "uv pip install --python /opt/venv/bin/python -r"
+    assert 'ENV PATH="/opt/venv/bin:${PATH}"' in dockerfile
+    assert torch_layer < dockerfile.index(f"{install} requirements-torch.txt") < common_layer
     assert (
         common_layer
-        < dockerfile.index("-r requirements-common.txt")
+        < dockerfile.index(f"{install} requirements-common.txt")
         < dockerfile.index("COPY src/ src/")
     )
     assert "torch.version.cuda is None" in dockerfile
