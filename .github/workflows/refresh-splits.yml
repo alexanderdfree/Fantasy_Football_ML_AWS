@@ -94,8 +94,7 @@ permissions:
   # ``actions: write`` is needed only for the optional ``kick_off_train``
   # step's ``gh workflow run batch-image.yml`` call. Scoped to this workflow.
   actions: write
-  # ``issues: write`` is needed only for the ``File issue on failure`` step's
-  # ``gh issue create``/``gh issue comment`` stale-splits alert.
+  # File or update the stale-splits alert and close it on main's recovery.
   issues: write
 
 jobs:
@@ -562,7 +561,8 @@ jobs:
           fi
 
       - name: Close stale-splits issue on recovery
-        if: success()
+        # A manual dispatch against another ref cannot certify main's inputs.
+        if: success() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -572,7 +572,7 @@ jobs:
           TITLE="[refresh-splits] run failed — S3 splits going stale"
           EXISTING=$(gh issue list --state open --search 'refresh-splits run failed in:title' --json number,title --jq "[.[] | select(.title == \"$TITLE\")][0].number" 2>/dev/null)
           if [ -n "$EXISTING" ]; then
-            BODY=$(printf 'Resolved by green refresh-splits run: %s (release `%s`). S3 data/splits/ is back in sync with main.' "$RUN_URL" "$RELEASE_ID")
+            BODY=$(printf 'Main refreshed the S3 splits in %s and published data release %s.' "$RUN_URL" "$RELEASE_ID")
             gh issue close "$EXISTING" --comment "$BODY" || true
           fi
 

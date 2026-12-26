@@ -329,6 +329,24 @@ def test_missing_birthday_in_espn_is_not_a_name_only_match(sources):
     assert fetch(reference).empty
 
 
+def test_explicit_weekly_espn_id_cannot_override_dob_for_active_recovery(sources):
+    _, reference = sources
+    reference["espn_id"] = "4431346"
+    reference["birth_date"] = "2002-01-21"
+    result = fetch(reference)
+    assert result.empty
+    assert result.attrs["recovered_ids"] == {}
+    assert result.attrs["source_metadata"]["status"] == "partial"
+
+
+@pytest.mark.parametrize("dob", [None, "2002-01-21"])
+def test_crosswalk_alias_requires_a_verified_birthday(sources, monkeypatch, dob):
+    _, reference = sources
+    reference["full_name"] = "Marcus Redman"
+    monkeypatch.setattr(espn_live, "_espn_to_crosswalk_alias", {"4431346": ("Marcus Redman", dob)})
+    assert fetch(reference).empty
+
+
 def test_authoritative_crosswalk_still_works_without_weekly_reference(sources, monkeypatch):
     monkeypatch.setattr(espn_live, "_espn_to_gsis", {"4431346": "00-0040598"})
     verify = Mock(side_effect=AssertionError("A missing weekly reference is not a conflict"))

@@ -209,3 +209,23 @@ def test_legacy_history_without_coverage_is_not_called_complete():
     )
     assert result["status"] == "degraded"
     assert "history" in {issue["source"] for issue in result["issues"]}
+
+
+@pytest.mark.parametrize(
+    ("inactives", "expected"),
+    [
+        ({"status": "not_needed"}, "complete"),
+        ({"status": "not_posted", "missing_teams": []}, "complete"),
+        ({"status": "not_posted", "missing_teams": ["SEA"]}, "degraded"),
+        ({"status": "partial"}, "degraded"),
+        ({"status": "unavailable"}, "degraded"),
+        ({"status": "available"}, "complete"),
+    ],
+)
+def test_inactives_coverage_is_reported_independently_of_injuries(inactives, expected):
+    result = upcoming_status.data_quality(
+        {"injuries": {"status": "available"}, "inactives": inactives}
+    )
+    assert result["status"] == expected
+    if expected == "degraded":
+        assert [issue["source"] for issue in result["issues"]] == ["inactives"]

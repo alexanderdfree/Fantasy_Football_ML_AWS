@@ -600,9 +600,6 @@ def test_official_report_identity_resolves_unprojected_active_player_for_teammat
     }
 
     class ReportVerifier:
-        def verify_inactive_identity(self, *args):
-            pytest.fail("Should call verify_report_identity when available")
-
         def verify_report_identity(self, team, position, name, current):
             assert (team, position, name) == ("BAL", "WR", "Jeremiyah Love")
             return receipt

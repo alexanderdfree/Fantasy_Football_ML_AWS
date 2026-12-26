@@ -192,6 +192,7 @@ def parse_inactives_article(
 
     body = html_lib.unescape(article["articleBody"]).replace("\xa0", " ")
     current_team: str | None = None
+    listed_teams: set[str] = set()
     records: list[dict] = []
     for raw_line in body.splitlines():
         line = " ".join(raw_line.split())
@@ -208,6 +209,9 @@ def parse_inactives_article(
         if not match:
             continue
         raw_pos, player_name = match.group(1), match.group(2).strip()
+        # A club may have only linemen or defenders on its inactive list.
+        # Require an actual entry, not just a heading for a pending list.
+        listed_teams.add(current_team)
         norm_pos = _POS_NORMALIZATION.get(raw_pos, raw_pos)
         if norm_pos not in MODELED_POSITIONS or not player_name:
             continue
@@ -222,6 +226,7 @@ def parse_inactives_article(
     return {
         "headline": article["headline"],
         "published_at": published_utc.isoformat(),
+        "listed_teams": sorted(listed_teams),
         "records": records,
     }
 
@@ -304,10 +309,9 @@ def fetch_official_inactives(
             value_kind="before_inactive_window",
             reason="no_kickoff_window",
         )
-    kickoffs = pd.to_datetime(schedule_rows["kickoff"], utc=True, errors="coerce").dropna()
-    if kickoffs.empty or not any(
-        _POST_KICKOFF_WINDOW <= (kickoff - now_ts) <= _PRE_KICKOFF_WINDOW for kickoff in kickoffs
-    ):
+    kickoffs = pd.to_datetime(schedule_rows["kickoff"], utc=True, errors="coerce")
+    until_kickoff = kickoffs - now_ts
+    if not until_kickoff.between(_POST_KICKOFF_WINDOW, _PRE_KICKOFF_WINDOW).any():
         return _empty_report(
             season,
             week,
@@ -321,6 +325,16 @@ def fetch_official_inactives(
         kickoffs.min() - pd.Timedelta(days=7),
         kickoffs.max() + pd.Timedelta(days=2),
     )
+    # Poll early, but do not flag Sunday or Monday teams as missing before
+    # they reach their respective 90-minute reporting windows.
+    due = until_kickoff.between(_POST_KICKOFF_WINDOW, pd.Timedelta(minutes=90))
+    expected_teams = {
+        team
+        for side in ("home_team", "away_team")
+        if side in schedule_rows
+        for team in schedule_rows.loc[due, side]
+        if team in scheduled_teams
+    }
 
     errors: list[str] = []
     articles_meta: list[dict] = []
@@ -344,7 +358,9 @@ def fetch_official_inactives(
                     season=season,
                     week=week,
                     team_nicks=team_nicks,
-                    retrieved_at=retrieved_at,
+                    # Validate against this build's observation window while
+                    # preserving the actual retrieval time in the receipt.
+                    retrieved_at=now_ts,
                     valid_date_window=valid_date_window,
                 )
             except Exception as exc:  # noqa: BLE001 - optional gameday boundary
@@ -352,9 +368,10 @@ def fetch_official_inactives(
                 continue
             if parsed is None:
                 continue
-            article_teams = sorted(
-                {rec["team"] for rec in parsed["records"] if rec["team"] in scheduled_teams}
-            )
+            article_teams = sorted(scheduled_teams.intersection(parsed["listed_teams"]))
+            if not article_teams:
+                continue
+            covered_teams.update(article_teams)
             articles_meta.append(
                 {
                     "url": url,
@@ -368,7 +385,6 @@ def fetch_official_inactives(
             for rec in parsed["records"]:
                 if rec["team"] not in scheduled_teams:
                     continue
-                covered_teams.add(rec["team"])
                 key = (rec["team"], rec["position"], name_key(rec["name"]))
                 matches = lookup.get(key, set())
                 if len(matches) == 1:
@@ -405,9 +421,11 @@ def fetch_official_inactives(
         else pd.DataFrame(columns=INACTIVE_COLUMNS)
     )
     fetched_at = datetime.now(UTC).isoformat()
+    missing_teams = sorted(expected_teams - covered_teams)
     if articles_meta:
-        status = "partial" if errors or unmatched_names else "available"
-        src_status = SourceStatus.PARTIAL if errors or unmatched_names else SourceStatus.AVAILABLE
+        incomplete = errors or unmatched_names or missing_teams
+        status = "partial" if incomplete else "available"
+        src_status = SourceStatus.PARTIAL if incomplete else SourceStatus.AVAILABLE
     elif errors:
         status = "unavailable"
         src_status = SourceStatus.UNAVAILABLE
@@ -421,6 +439,7 @@ def fetch_official_inactives(
         "fetched_at": fetched_at,
         "articles": articles_meta,
         "covered_teams": sorted(covered_teams),
+        "missing_teams": missing_teams,
         "inactive_players": len(inactive_ids),
         "unmatched_names": sorted(set(unmatched_names)),
         "errors": errors,
@@ -434,6 +453,7 @@ def fetch_official_inactives(
         coverage={
             "articles": len(articles_meta),
             "covered_teams": len(covered_teams),
+            "missing_teams": len(missing_teams),
             "inactive_players": len(inactive_ids),
             "unmatched_names": len(metadata["unmatched_names"]),
         },
