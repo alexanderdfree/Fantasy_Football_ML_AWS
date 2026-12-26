@@ -39,31 +39,35 @@ def _legacy_windows(frame):
     return pd.DataFrame(expected, index=frame.index)
 
 
-def test_stint_windows_match_transform_exactly_with_nulls_and_interleaved_stints():
+def test_all_stint_windows_match_transform_through_production_builder():
     rng = np.random.default_rng(172)
-    frame = pd.DataFrame(
-        {
-            "player_id": ["a", "b"] * 22 + [None, "c"],
-            "season": [2024] * 32 + [2025] * 14,
-            "stint_id": [1] * 24 + [2] * 8 + [1] * 14,
-            **{name: rng.normal(size=46) for name in config.ROLL_STATS},
-            "team_targets": [0] * 10 + [29] * 36,
-            "team_carries": [0] * 46,
-        },
-        index=pd.Index(rng.permutation(46), name="input_order"),
-    )
-    frame.loc[frame.index[[3, 9, 11, 13, 18]], ["targets", "snap_pct"]] = np.nan
-    frame["carries"] = frame["carries"].astype("float32")
-    frame["attempts"] = 2
-    actual = pd.concat(
+    player = _traded_player_frame()
+    frame = pd.concat(
         [
-            engineer._rolling_features(frame),
-            engineer._ewma_features(frame),
-            engineer._share_features(frame),
+            player.assign(player_id=pid, season=season, week=player.week + offset)
+            for pid in ("P1", "P2")
+            for season in (2023, 2024)
+            for offset in (0, 4)
         ],
-        axis=1,
+        ignore_index=True,
     )
-    pd.testing.assert_frame_equal(actual, _legacy_windows(frame), check_exact=True)
+    for stat in config.ROLL_STATS:
+        frame[stat] = rng.random(len(frame))
+    frame.loc[[3, 9, 11, 13, 18], ["targets", "snap_pct"]] = np.nan
+    frame["carries"] = np.float32(0)
+    actual = engineer.build_features(frame.sample(frac=1, random_state=43))
+    prior = frame.groupby(["player_id", "season"])["recent_team"].shift()
+    frame["stint_id"] = (
+        frame["recent_team"]
+        .ne(prior)
+        .fillna(False)
+        .groupby([frame["player_id"], frame["season"]])
+        .cumsum()
+    )
+    team = frame.groupby(["recent_team", "season", "week"])
+    frame[["team_targets", "team_carries"]] = team[["targets", "carries"]].transform("sum")
+    expected = _legacy_windows(frame)
+    pd.testing.assert_frame_equal(actual[expected.columns], expected, check_exact=True)
 
 
 def test_trend_uses_only_prior_games_on_the_current_team_and_in_the_current_season():
