@@ -78,11 +78,17 @@ are recomputed. The result records the original run and separates lookup
 time from fit time. Artifact-based analysis matches the pinned model contents
 and inference inputs separately.
 
-- To measure fresh training, use `--fresh` on supporting CLIs, including
-  `ab_harness` and `launch_ab`, or set `FF_FRESH=1` in the executing process.
+- Use `--fresh` on supporting CLIs, including `ab_harness` and `launch_ab`,
+  or set `FF_FRESH=1` in the executing process to bypass fitted-result reuse.
   Production training, full training benchmarks and fits with callbacks run
   fresh by default. Stacked A/Bs can reuse the complete non-attention
   baseline while fitting attention again.
+- **For fresh Batch timings, use both `--fresh` and a new run ID.** Omit
+  `--run-id` to let [launch_ab](../src/tuning/launch_ab.py) generate one,
+  or supply an unused ID. The [Batch worker](../src/tuning/ab_batch.py)
+  checks S3 checkpoints before starting training. Reusing an ID can skip
+  completed cells or entire stacked groups even with `--fresh`. Reserve an
+  existing ID for resuming or collecting that run.
 - The [result store](../src/training/result_store.py) defaults to
   `.cache/results` (`FF_RESULT_CACHE_DIR`). Batch defaults to `S3_BUCKET`.
   Elsewhere S3 requires `FF_RESULT_CACHE_BUCKET`. An empty override disables

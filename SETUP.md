@@ -224,6 +224,11 @@ python -m src.benchmarking.benchmark --no-sync
 python -m src.benchmarking.benchmark QB RB WR --rolling-origin --no-sync
 ```
 
+On native Windows, [parallel rolling-origin workers](src/benchmarking/parallel_train.py)
+need permission to create a directory symlink. If that permission is unavailable,
+use `python -m src.benchmarking.benchmark QB RB WR --rolling-origin --sequential --no-sync`.
+The sequential path uses temporary output directories without the symlink.
+
 **History publishing.** `--no-sync` skips the benchmark JSON upload while
 keeping local outputs. To intentionally publish a run, configure
 `FF_MODEL_S3_BUCKET` and AWS credentials and omit `--no-sync`. The mirror
@@ -233,8 +238,13 @@ at startup. This upload leaves deployed weights unchanged.
 
 ### Evaluation inputs
 
-Local, Batch and rolling-origin reports score shared projected components on
-both forecasts and actuals. Inspect [cohort status and sample counts](src/shared/evaluation_cohorts.py)
+The [top-level benchmark metrics](src/shared/benchmark_utils.py) report errors
+on each position's ordinary fantasy totals. For example, DST totals include
+the points-allowed tier. The `results[].cohorts` entries in local, Batch and
+rolling-origin reports use only components shared by forecasts and actuals.
+They exclude that tier on both sides. Compare numbers on the same scoring basis.
+
+Inspect [cohort status and sample counts](src/shared/evaluation_cohorts.py)
 before interpreting the prior-season `elite_top24` results. The dashboard
 also reports `weekly_depth_starters`. Missing components and all-zero provider
 placeholders are unavailable. The secondary `weekly_reference_top24` uses
@@ -261,8 +271,10 @@ python -m src.tuning.ab_example --list
 python -m src.tuning.ab_example --positions RB --seeds 42 --only baseline --no-stacked-seeds --fresh
 ```
 
-Eligible experiments reuse exact fits by default. `--fresh` bypasses this for
-new training evidence. Full benchmarks train fresh by default. See
+Eligible experiments reuse exact fits by default. `--fresh` bypasses fitted
+results. For [fresh Batch A/B timings](agent-guides/experiments.md#exact-result-reuse)
+also use a new run ID to avoid resuming S3 checkpoints. Full benchmarks train
+fresh by default. See
 [ADR-0030](docs/adr/0030-exact-experiment-result-reuse.md).
 
 ```bash

@@ -32,9 +32,9 @@ infrastructure. A newly trained system may already have both.
    for `data/raw` and `data/splits` and pin the matching release ID. The seeder
    alone never publishes predictions.
 
-These read-only S3 checks mirror the bootstrap preflight. They validate
-the model objects and complete snapshot files. The later deployment check
-also binds the release to the rendered task and data producer.
+These read-only S3 checks mirror the bootstrap preflight. They validate the
+model objects and complete snapshot files. Bootstrap registers the task
+template directly, without binding it to a specific data release or generation.
 
 ```bash
 export AWS_REGION=us-east-1
@@ -72,8 +72,20 @@ Run `bash infra/aws/bootstrap.sh` once the checks pass and the image exists.
 Follow the ACM validation instructions, then create the application CNAME from
 the requested subdomain to the ALB DNS name printed at the end. Resource IDs
 are saved in the ignored `infra/aws/.env.out`. Confirm HTTPS and a 200 response
-from `/ready`. Rerunning bootstrap reconciles IAM, registers a new task definition
-and deploys it, including on an existing service.
+from `/ready`.
+
+**Complete the first deployment.** Run a compatible [code deployment](../../.github/workflows/deploy.yml)
+after bootstrap. Its `serving_snapshot wait --bind-data` step pins the release
+to the rendered task. Check the running task definition for `FF_DATA_RELEASE`,
+`FF_DATA_PRODUCER_SHA256` and `FF_SERVING_SNAPSHOT_GENERATION`. Verify that
+the values match the selected release, producer and snapshot. Without these
+pins, [data advancement](../../src/scripts/advance_data_release.py) waits for
+the first compatible code deployment.
+
+Rerunning bootstrap on an existing service reconciles IAM and deploys the
+unpinned template again, removing any previous pins. Use the deployment
+workflow for routine updates. If bootstrap must be repeated, restore and
+verify the pins through that workflow before relying on subsequent rollouts.
 
 ## Ongoing
 
