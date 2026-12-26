@@ -1,0 +1,68 @@
+# Pure dependency-only CUDA training runtime image (contains ZERO src/ code).
+# Promoted by SHA-256 digest into ff-training-pinned and bound in infra/images.lock.json.
+# Training attempts stage an immutable application bundle verified and activated at boot
+# by /opt/ff/application_bootstrap.py, eliminating per-commit CUDA image rebuilds and
+# yielding exact-digest cache hits on warm AMIs.
+ARG PULL_THROUGH_PREFIX=
+ARG CUDA_BASE_DIGEST=sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5
+ARG UV_DIGEST=sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f
+
+FROM --platform=linux/amd64 ${PULL_THROUGH_PREFIX}nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS dep_builder
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends g++ libgomp1 ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /usr/local/bin/
+
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_LINK_MODE=copy \
+    UV_INDEX_STRATEGY=unsafe-best-match
+RUN uv python install 3.15 && uv venv --python 3.15 /opt/venv
+
+WORKDIR /opt/ff
+COPY src/batch/requirements.txt /opt/ff/requirements.txt
+COPY src/packaging/venv_layers.py /opt/ff/venv_layers.py
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python -r /opt/ff/requirements.txt && \
+    /opt/venv/bin/python /opt/ff/venv_layers.py --source /opt/venv --destination /opt/ff/venv-layers
+
+FROM --platform=linux/amd64 ${PULL_THROUGH_PREFIX}nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends g++ libgomp1 ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /usr/local/bin/uv
+COPY --from=dep_builder /opt/python /opt/python
+COPY --from=dep_builder /opt/ff/venv-layers/nvidia/ /opt/venv/
+COPY --from=dep_builder /opt/ff/venv-layers/torch/ /opt/venv/
+COPY --from=dep_builder /opt/ff/venv-layers/triton/ /opt/venv/
+COPY --from=dep_builder /opt/ff/venv-layers/remainder/ /opt/venv/
+
+COPY pyproject.toml uv.lock /opt/ff/runtime-build/
+COPY src/batch/requirements.txt /opt/ff/runtime-build/src/batch/requirements.txt
+COPY src/batch/Dockerfile.runtime /opt/ff/runtime-build/src/batch/Dockerfile.runtime
+COPY src/packaging/venv_layers.py /opt/ff/runtime-build/src/packaging/venv_layers.py
+COPY src/packaging/dependency_manifest.py /opt/ff/runtime-build/src/packaging/dependency_manifest.py
+COPY src/packaging/application_bootstrap.py /opt/ff/runtime-build/src/packaging/application_bootstrap.py
+COPY src/packaging/application_bootstrap.py /opt/ff/application_bootstrap.py
+
+ARG CUDA_BASE_DIGEST
+ARG UV_DIGEST
+RUN /opt/venv/bin/python /opt/ff/runtime-build/src/packaging/dependency_manifest.py \
+      --repo /opt/ff/runtime-build --out /opt/ff/RUNTIME_INFO.json --profile cuda \
+      --input "cuda_base=${CUDA_BASE_DIGEST}" --input "uv=${UV_DIGEST}" && \
+    /opt/venv/bin/python -c "import torch, lightgbm, sklearn, scipy, pandas, numpy, pyarrow; print('runtime smoke OK; torch', torch.__version__)" && \
+    chmod 0444 /opt/ff/RUNTIME_INFO.json /opt/ff/application_bootstrap.py
+
+WORKDIR /opt/ml/code
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    PATH="/opt/venv/bin:${PATH}" \
+    UV_NO_SYNC=1 \
+    FF_DEPENDENCY_RUNTIME_INFO=/opt/ff/RUNTIME_INFO.json \
+    PYTHONUNBUFFERED=1
+
+ENTRYPOINT ["python", "-I", "/opt/ff/application_bootstrap.py"]

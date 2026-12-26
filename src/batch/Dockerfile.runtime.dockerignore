@@ -1,0 +1,12 @@
+# Override of root .dockerignore for dependency-only runtime builds
+# (src/batch/Dockerfile.runtime). Keeps all application source out of the
+# build context while admitting the lockfile, Batch manifest, runtime
+# definition, and stdlib runtime/bootstrap scripts.
+**
+!pyproject.toml
+!uv.lock
+!src/batch/requirements.txt
+!src/batch/Dockerfile.runtime
+!src/packaging/venv_layers.py
+!src/packaging/dependency_manifest.py
+!src/packaging/application_bootstrap.py

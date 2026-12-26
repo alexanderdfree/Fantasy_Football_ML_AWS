@@ -60,10 +60,10 @@ env:
   # separate static site, so a /warm probe there 404s (was the bug here).
   SERVICE_URL: ${{ vars.SERVICE_URL || 'https://fantasy.example.com' }}
 
-# Read-only GITHUB_TOKEN — the deploy job authenticates to AWS via secrets
-# (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), not via OIDC, so no
-# ``id-token: write`` is needed. The only repo-side action is ``actions/checkout``.
-# Explicit minimum satisfies CodeQL's actions/missing-workflow-permissions rule.
+# Read-only GITHUB_TOKEN — the deploy job authenticates to AWS via OIDC when
+# AWS_OIDC_SERVING_ROLE_ARN/AWS_OIDC_ROLE_ARN is configured (falling back to
+# legacy secrets until cutover). Explicit minimum satisfies CodeQL's
+# actions/missing-workflow-permissions rule.
 permissions:
   contents: read
 
@@ -76,12 +76,25 @@ jobs:
     # on Ampere/Cobalt avoids QEMU emulation (was ~3-5x slower for Python C
     # extension installs).
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_SERVING_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_SERVING_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-deploy-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_SERVING_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -102,7 +115,7 @@ jobs:
       # do not persist uv download-cache mounts across fresh builders.
       - name: Cache BuildKit state
         id: buildx-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /tmp/.buildx-cache
           key: buildx-serving-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements-serving.txt', 'Dockerfile') }}

@@ -64,6 +64,43 @@ tools = [
     "ruff==0.17.8",
     "optuna==5.1.0",
 ]
+lint = [
+    "ruff==0.17.8",
+    "zizmor==1.33.1",
+    "shellcheck-py==0.12.0.1",
+    "hadolint-py==2.17.0.0",
+    "cfn-lint==1.64.0",
+    "deptry==0.25.1",
+    "vulture==2.16",
+    "ty==1.5.0",
+    "types-boto3-lite[batch,cloudformation,dynamodb,ec2,ecr,ecs,elbv2,iam,logs,s3,scheduler,service-quotas,stepfunctions,sns,ssm,sts]>=1.44.23",
+    "pyyaml==6.0.5",
+    "setuptools>=84.2.1",
+]
+foundation = [
+    "boto3==1.45.8",
+    "pyyaml==6.0.5",
+]
+infra-test = [
+    "pytest==9.2.0",
+    "pytest-timeout>=2.4.0",
+    "pyyaml==6.0.5",
+]
+dev = [
+    { include-group = "tools" },
+    { include-group = "lint" },
+    { include-group = "foundation" },
+    "torch==2.16.0",
+    "coverage==7.18.0",
+]
+
+[tool.uv]
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
 
 [tool.pytest.ini_options]
 markers = [
@@ -72,6 +109,8 @@ markers = [
     "e2e: full-pipeline tests (<60s)",
     "regression: model quality thresholds",
     "slow: excluded from default run",
+    "exclusive: needs dedicated CPU workers; runs in budgeted slots or serial lane",
+    "deadline: asserts wall-clock bounds or termination grace; runs in serial lane",
 ]
 timeout = 60
 timeout_method = "thread"
@@ -97,7 +136,7 @@ line-length = 100
 # Standalone runner scripts also run under the system Python before setup-python.
 target-version = "py311"
 extend-exclude = [
-    "data", "outputs", "analysis_output", "infra",
+    "data", "outputs", "analysis_output", "infra/.local",
     "docs", "src/serving/static", "src/serving/templates", "src/serving/frontend",
     "models", "notebooks", "*.ipynb",
 ]
@@ -128,3 +167,119 @@ ignore = [
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+
+[tool.deptry]
+extend_exclude = [
+    "^tests/",
+    "^conftest\\.py$",
+    "^ios/",
+    "^\\.venv/",
+    "^infra/\\.local/",
+    "^data/",
+    "^outputs/",
+    "^analysis_output/",
+    "^models/",
+    "^notebooks/",
+    "^src/serving/frontend/",
+    "^build/",
+    "^dist/",
+]
+known_first_party = [
+    "src",
+    "scripts",
+    "infra",
+    "tests",
+    "file_shards",
+    "foundation",
+    "warm_ami",
+]
+
+[tool.deptry.package_module_name_map]
+appdirs = "appdirs"
+bleach = "bleach"
+cfn-lint = "cfn_lint"
+coverage = "coverage"
+markdown = "markdown"
+nflreadpy = "nflreadpy"
+pytest-cov = "pytest_cov"
+pytest-timeout = "pytest_timeout"
+pytest-xdist = "pytest_xdist"
+pyyaml = "yaml"
+scikit-learn = "sklearn"
+types-boto3-lite = [
+    "boto3",
+    "types_boto3_batch",
+    "types_boto3_cloudformation",
+    "types_boto3_dynamodb",
+    "types_boto3_ec2",
+    "types_boto3_ecr",
+    "types_boto3_ecs",
+    "types_boto3_elbv2",
+    "types_boto3_iam",
+    "types_boto3_logs",
+    "types_boto3_s3",
+    "types_boto3_scheduler",
+    "types_boto3_service_quotas",
+    "types_boto3_stepfunctions",
+    "types_boto3_sns",
+    "types_boto3_ssm",
+    "types_boto3_sts",
+]
+
+[tool.deptry.per_rule_ignores]
+# Opt-in TabPFN benchmark dependency is installed separately (ADR-0003);
+# werkzeug is transitive via flask (DEP003 in dev venv, DEP001 in slim CI lint venv).
+DEP001 = ["tabpfn", "werkzeug"]
+DEP002 = [
+    "appdirs",
+    "cfn-lint",
+    "coverage",
+    "deptry",
+    "gunicorn",
+    "hadolint-py",
+    "pytest",
+    "pytest-cov",
+    "pytest-timeout",
+    "pytest-xdist",
+    "ruff",
+    "setuptools",
+    "shellcheck-py",
+    "ty",
+    "types-boto3-lite",
+    "vulture",
+    "zizmor",
+]
+DEP003 = ["botocore", "urllib3", "werkzeug"]
+# torch, optuna, and yaml live in variant/foundation groups rather than lean serving runtime.
+DEP004 = ["torch", "optuna", "yaml"]
+
+[tool.vulture]
+paths = ["src/packaging", "src/contracts", "src/maintenance", "infra/foundation", "infra/warm_ami", "scripts"]
+exclude = ["infra/.local/"]
+min_confidence = 80
+ignore_names = ["pytest_addoption", "pytest_collection_modifyitems", "pytest_ignore_collect"]
+
+[tool.ty.environment]
+python-version = "3.15"
+python-platform = "all"
+extra-paths = [
+    ".",
+    "src",
+    "tests",
+    "infra",
+    "scripts",
+    "scripts/maintenance",
+    "scripts/validation",
+]
+
+[tool.ty.src]
+include = [
+    "src/packaging",
+    "src/orchestration/bundle_stage.py",
+    "infra/foundation",
+    "infra/warm_ami",
+    "scripts/maintenance",
+    "scripts/validation",
+    "tests/file_shards.py",
+    "tests/shard_plugin.py",
+]

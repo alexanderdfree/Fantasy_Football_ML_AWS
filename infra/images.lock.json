@@ -1,0 +1,15 @@
+{
+  "dependency_runtime": {
+    "compatibility_key": "",
+    "image_digest": "",
+    "image_uri": "",
+    "inputs": {
+      "cuda_base": "sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5",
+      "uv": "sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f"
+    },
+    "profile": "cuda",
+    "registry_region": "us-east-1",
+    "repository": "ff-training-pinned",
+    "status": "pending_initial_promotion"
+  }
+}

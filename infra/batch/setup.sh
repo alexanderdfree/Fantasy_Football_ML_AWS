@@ -72,6 +72,7 @@ if [ -n "${FF_BATCH_AMI_ID:-}" ]; then
   exit 2
 fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=infra/artifact-bucket.sh
 source "$SCRIPT_DIR/../artifact-bucket.sh"
 # A typo must not replace the existing job policy with an unusable resource.
 aws s3api head-bucket --bucket "$S3_BUCKET" --region "$REGION"
@@ -116,6 +117,7 @@ resolve_default_subnets_for_instance_type() {
     log "ERROR: $instance_type is not offered in any AZ of $REGION."
     exit 1
   fi
+  # shellcheck disable=SC2086
   offering_azs=$(printf '%s\n' $offering_azs | sort -u)
   offering_azs_csv=$(printf '%s\n' "$offering_azs" | paste -sd, -)
   subnet_ids=$(aws ec2 describe-subnets \
@@ -129,7 +131,9 @@ resolve_default_subnets_for_instance_type() {
   fi
 
   RESOLVED_SUBNET_IDS="$subnet_ids"
+  # shellcheck disable=SC2086
   RESOLVED_SUBNETS_JSON=$(printf '"%s",' $subnet_ids | sed 's/,$//')
+  # shellcheck disable=SC2086
   RESOLVED_SUBNETS_SORTED=$(printf '%s\n' $subnet_ids | sort | paste -sd' ' -)
   RESOLVED_OFFERING_AZS_DISPLAY=$(printf '%s\n' "$offering_azs" | paste -sd' ' -)
   RESOLVED_SUBNET_COUNT="$subnet_count"
@@ -329,8 +333,10 @@ ensure_compute_environment() {
   local instance_types_str="$2"
   local primary_type="${instance_types_str%% *}"
   local instance_types_json
+  # shellcheck disable=SC2086
   instance_types_json="$(json_array $instance_types_str)"
   local desired_types_sorted
+  # shellcheck disable=SC2086
   desired_types_sorted="$(printf '%s\n' $instance_types_str | sort | paste -sd' ' -)"
 
   # Resolve subnets on the representative (primary) type; the listed GPU types are
@@ -380,12 +386,14 @@ ensure_compute_environment() {
       --region "$REGION" \
       --query 'computeEnvironments[0].computeResources.instanceTypes' \
       --output text 2>/dev/null || echo "None")
+    # shellcheck disable=SC2086
     CURRENT_INSTANCE_TYPES_SORTED=$(printf '%s\n' $CURRENT_INSTANCE_TYPES | sort | paste -sd' ' -)
     CURRENT_SUBNETS=$(aws batch describe-compute-environments \
       --compute-environments "$ce_name" \
       --region "$REGION" \
       --query 'computeEnvironments[0].computeResources.subnets' \
       --output text 2>/dev/null || echo "None")
+    # shellcheck disable=SC2086
     CURRENT_SUBNETS_SORTED=$(printf '%s\n' $CURRENT_SUBNETS | sort | paste -sd' ' -)
     CURRENT_MAX=$(aws batch describe-compute-environments \
       --compute-environments "$ce_name" \
@@ -438,6 +446,7 @@ else
     --region "$REGION" \
     --query 'computeEnvironments[0].computeResources.maxvCpus' \
     --output text 2>/dev/null || echo "0")
+  # shellcheck disable=SC2016
   CURRENT_CPU_TYPES=$(aws batch describe-compute-environments \
     --compute-environments "$CPU_COMPUTE_ENV" \
     --region "$REGION" \

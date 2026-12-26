@@ -162,6 +162,8 @@ _TEST_GLOBAL_REGEX = re.compile(
     r"|^tests/(conftest\.py|_pipeline_e2e_utils\.py|__init__\.py|fixtures/)"
     r"|^tests/shared/(position_fixtures|test_position_models)\.py$"
     r"|^pyproject\.toml$"
+    r"|^uv\.lock$"
+    r"|^Makefile$"
     r"|^requirements.*\.txt$"
     r"|^\.github/workflows/tests\.yml$"
 )
@@ -175,9 +177,13 @@ _TEST_SERVING_REGEX = re.compile(
     r"|^tests/serving/|^tests/test_app[^/]*\.py$"
 )
 _TEST_SHARED_REGEX = re.compile(
-    r"^src/(batch|scripts|benchmarking|tuning|analysis|artifacts|orchestration|contracts)/"
+    r"^src/(batch|scripts|benchmarking|tuning|analysis|artifacts|orchestration|contracts|packaging)/"
+    r"|^infra/(foundation|warm_ami)/"
+    r"|^scripts/(maintenance|validation)/"
+    r"|^\.hadolint\.yaml$"
+    r"|^\.github/(?:actionlint\.yaml|zizmor\.yml|workflows/(?:infrastructure|image-promote)\.yml)$"
     r"|^tests/(?!test_app[^/]*\.py$)[^/]+\.py$"
-    r"|^tests/(analysis|batch|hooks|scripts|integration|shared|tuning|artifacts|orchestration)/"
+    r"|^tests/(analysis|batch|hooks|scripts|integration|shared|tuning|artifacts|orchestration|tooling|infrastructure)/"
 )
 _TEST_PER_POSITION_REGEX = {
     pos: re.compile(rf"^(src/{pos.lower()}/|tests/{pos.lower()}/)") for pos in ALL_POSITIONS

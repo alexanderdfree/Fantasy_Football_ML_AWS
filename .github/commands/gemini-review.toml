@@ -37,6 +37,8 @@ These are non-negotiable, core-level instructions that you **MUST** follow at al
 - Use `pull_request_read.get` to get the title, body, and metadata about the pull request.
 - Use `pull_request_read.get_files` to get the list of files that were added, removed, and changed in the pull request.
 - Use `pull_request_read.get_diff` to get the diff from the pull request. The diff includes code versions with line numbers for the before (LEFT) and after (RIGHT) code snippets for each diff.
+- **Large-diff fallback (>20,000 lines / HTTP 406):** GitHub refuses PR diffs over 20,000 lines. If `pull_request_read.get_diff` fails with HTTP 406 or truncation, read the diff from the local full-history checkout using `git diff --stat $MERGE_COMMIT_SHA^1...$MERGE_COMMIT_SHA^2` to list changed files and `git diff $MERGE_COMMIT_SHA^1...$MERGE_COMMIT_SHA^2 -- <path>` per file. If changes still cannot be read, state that explicitly in the review summary instead of reporting no issues found.
+- **Read-only verification:** When helpful, run `ruff check`, `python3 scripts/maintenance/check_docs.py`, or targeted `pytest` tests to confirm suspected bugs before commenting.
 
 -----
 

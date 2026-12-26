@@ -612,6 +612,33 @@ class TestComputeTestShards:
         )
 
     @pytest.mark.parametrize(
+        "path",
+        [
+            "src/packaging/execution_bundle.py",
+            "infra/foundation/templates.py",
+            "infra/warm_ami/plan.py",
+            "scripts/maintenance/check_docs.py",
+            "scripts/validation/unit_tests.py",
+            ".hadolint.yaml",
+            ".github/actionlint.yaml",
+            ".github/workflows/infrastructure.yml",
+            ".github/workflows/image-promote.yml",
+            "tests/tooling/test_check_docs.py",
+            "tests/infrastructure/test_foundation.py",
+        ],
+    )
+    def test_devops_tooling_and_infra_scope_shared_without_retraining(self, path):
+        assert scope_positions.compute_positions([path]) == []
+        assert scope_positions.compute_test_shards([path]) == ["shared"]
+        scope = scope_positions.compute_benchmark_scope([path])
+        assert scope["shared"] is False and scope["positions"] == []
+
+    @pytest.mark.parametrize("path", ["uv.lock", "Makefile"])
+    def test_lockfile_and_makefile_run_all_shards_without_retraining(self, path):
+        assert scope_positions.compute_positions([path]) == []
+        assert scope_positions.compute_test_shards([path]) == ALL_EIGHT
+
+    @pytest.mark.parametrize(
         "unknown",
         [
             "Dockerfile",

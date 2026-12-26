@@ -58,7 +58,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           # Partial clone: commits only are read here; the ~200 MB of dead blobs are never downloaded.
@@ -99,15 +99,26 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
           [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
-      - name: Configure AWS credentials
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-batch-image-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -153,7 +164,7 @@ jobs:
       - name: Cache BuildKit state
         id: buildx-cache
         if: steps.preflight.outputs.reused != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /tmp/.buildx-cache
           key: buildx-training-${{ matrix.device }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/batch/requirements-common.txt', format('src/batch/requirements-torch-{0}.txt', matrix.device), 'src/batch/Dockerfile.train', 'src/batch/Dockerfile.train.dockerignore') }}
@@ -233,11 +244,21 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-batch-image-register-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
         with:
           mask-aws-account-id: true
@@ -298,12 +319,23 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           filter: blob:none
-      - name: Configure AWS credentials
+          persist-credentials: false
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-batch-image-promote-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
         with:
           mask-aws-account-id: true
@@ -324,3 +356,42 @@ jobs:
             repositories=("$ECR_REPOSITORY_CPU" "$ECR_REPOSITORY")
           fi
           promote_training_images "$AWS_REGION" "$GITHUB_SHA" "${repositories[@]}"
+
+  stage-runtime-bundle:
+    # Opt-in decoupled dependency-runtime bundle check/staging (ADR-0032).
+    # Gated behind FF_DEPENDENCY_RUNTIME_ACTIVE=true so existing training image
+    # builds stay zero-downtime until the runtime image is promoted.
+    needs: check-docs-only
+    if: needs.check-docs-only.outputs.skip != 'true' && vars.FF_DEPENDENCY_RUNTIME_ACTIVE == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) != '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+          role-session-name: ff-runtime-bundle-${{ github.run_id }}
+      - name: Configure AWS credentials (legacy key fallback)
+        if: ${{ (vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN) == '' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          mask-aws-account-id: true
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Verify runtime image lock and bundle manifest
+        run: python -m src.orchestration.bundle_stage --check-lock

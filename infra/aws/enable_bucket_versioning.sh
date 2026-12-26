@@ -22,6 +22,7 @@ set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=infra/artifact-bucket.sh
 source "$SCRIPT_DIR/../artifact-bucket.sh"
 
 echo "Enabling versioning on s3://${S3_BUCKET} (region=${REGION})..."

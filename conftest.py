@@ -70,6 +70,8 @@ _MARKERS = (
     ("e2e", "full-pipeline tests (<60s)"),
     ("regression", "model quality thresholds"),
     ("slow", "excluded from default run"),
+    ("exclusive", "needs dedicated CPU workers; runs in budgeted slots or serial lane"),
+    ("deadline", "asserts wall-clock bounds or termination grace; runs in serial lane"),
 )
 
 

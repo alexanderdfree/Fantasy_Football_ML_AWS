@@ -1,0 +1,81 @@
+name: Pin Container Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_digest:
+        description: Complete sha256 digest in ff-training
+        required: true
+        type: string
+      permanent_tag:
+        description: New immutable tag in ff-training-pinned (e.g. pinned-20261225)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: ff-image-promotion
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      FF_AWS_ACCOUNT_ID: ${{ secrets.FF_AWS_ACCOUNT_ID }}
+      SOURCE_DIGEST: ${{ inputs.source_digest }}
+      PERMANENT_TAG: ${{ inputs.permanent_tag }}
+    steps:
+      - name: Require AWS account secret and OIDC image publisher role
+        env:
+          ROLE_ARN: ${{ vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+        run: |
+          test -n "$FF_AWS_ACCOUNT_ID" || { echo "::error::set FF_AWS_ACCOUNT_ID secret (see infra/README.md)"; exit 1; }
+          test -n "$ROLE_ARN" || { echo "::error::set AWS_OIDC_IMAGE_ROLE_ARN or AWS_OIDC_ROLE_ARN (see infra/README.md)"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install registry copy tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --yes --no-install-recommends skopeo
+          skopeo --version
+
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_IMAGE_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.FF_AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+          role-session-name: ff-image-promote-${{ github.run_id }}
+
+      - name: Sync foundation management dependencies
+        run: uv sync --locked --only-group foundation
+
+      - name: Copy and verify the pinned digest
+        run: >-
+          uv run --no-sync python infra/foundation/manage.py
+          --output infra/.local/promotion.json promote
+          --digest "$SOURCE_DIGEST" --tag "$PERMANENT_TAG"
+
+      - name: Save verified promotion receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ff-promotion-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: infra/.local/promotion.json
+          retention-days: 90

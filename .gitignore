@@ -78,8 +78,9 @@ htmlcov/
 dist/
 build/
 
-# AWS bootstrap resource-ID outputs
+# AWS bootstrap resource-ID outputs and offline rendered foundation templates/receipts
 infra/aws/.env.out
+infra/.local/
 
 # Claude Code
 .claude/*

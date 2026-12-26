@@ -1,0 +1,5 @@
+rules:
+  # Reusable same-repo workflow calls retain `./.github/workflows/...` for
+  # actionlint and tests/scripts/test_wait_data_release.py compatibility.
+  self-repository:
+    disable: true

@@ -25,6 +25,7 @@ cd "${CLAUDE_PROJECT_DIR:-.}" 2>/dev/null || true
 
 # Claude's successful Bash result normally carries stdout/stderr, without an
 # exit-code field. Reject explicit failures, then verify the remote PR itself.
+# shellcheck disable=SC2016
 printf '%s' "$input" | "$jq_bin" -e '
   (.tool_response // {}) as $r |
   if ($r | type) == "object" then

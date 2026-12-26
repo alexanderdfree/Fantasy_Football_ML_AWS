@@ -1,0 +1,135 @@
+name: Infrastructure Foundation
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Validate offline, create a reviewable change set, or apply a reviewed change set
+        type: choice
+        options: [validate, plan, apply]
+        default: validate
+      stack:
+        description: Target CloudFormation stack
+        type: choice
+        options: [access, foundation, maintenance]
+        default: foundation
+      change_set_id:
+        description: For apply, the exact change-set ARN from the plan output
+        type: string
+        default: ""
+      template_sha256:
+        description: For apply, the exact template SHA-256 from the plan output
+        type: string
+        default: ""
+      allow_remove:
+        description: Optional comma-separated non-stateful LogicalResourceIds approved for removal
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: ci-trimmed
+          cache-dependency-glob: uv.lock
+          save-cache: false
+
+      - name: Sync lint and infra-test dependencies
+        run: uv sync --locked --no-install-project --only-group lint --only-group infra-test --only-group foundation
+
+      - name: Validate CloudFormation templates and run offline infrastructure tests
+        run: make infra-check
+
+      - name: Save rendered templates for review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: foundation-templates
+          include-hidden-files: true
+          path: infra/.local/templates/*.json
+          if-no-files-found: error
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation != 'validate' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: ff-foundation-deployment
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      FF_AWS_ACCOUNT_ID: ${{ secrets.FF_AWS_ACCOUNT_ID }}
+      FF_ARTIFACT_BUCKET: ${{ secrets.S3_BUCKET }}
+      FF_ALERT_EMAIL: ${{ secrets.FF_ALERT_EMAIL }}
+      FF_DOCKERHUB_CREDENTIAL_ARN: ${{ secrets.FF_DOCKERHUB_CREDENTIAL_ARN }}
+      ROLE_ARN: ${{ vars.AWS_OIDC_INFRA_ROLE_ARN || vars.AWS_OIDC_ROLE_ARN }}
+      STACK: ${{ inputs.stack }}
+      CHANGE_SET_ID: ${{ inputs.change_set_id }}
+      TEMPLATE_SHA256: ${{ inputs.template_sha256 }}
+      ALLOW_REMOVE: ${{ inputs.allow_remove }}
+    steps:
+      - name: Require AWS account secret and OIDC deploy role
+        run: |
+          test -n "$FF_AWS_ACCOUNT_ID" || { echo "::error::set FF_AWS_ACCOUNT_ID secret (see infra/README.md)"; exit 1; }
+          test -n "$ROLE_ARN" || { echo "::error::set AWS_OIDC_INFRA_ROLE_ARN or AWS_OIDC_ROLE_ARN variable"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.FF_AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+          role-session-name: ff-infra-${{ github.run_id }}
+
+      - name: Sync foundation management dependencies
+        run: uv sync --locked --no-install-project --only-group foundation
+
+      - name: Create an unapplied change set
+        if: inputs.operation == 'plan'
+        run: uv run --no-sync python infra/foundation/manage.py --output infra/.local/plan.json plan "$STACK"
+
+      - name: Apply the reviewed change set
+        if: inputs.operation == 'apply'
+        run: >-
+          uv run --no-sync python infra/foundation/manage.py
+          --output infra/.local/applied.json "apply-$STACK"
+          --change-set-id "$CHANGE_SET_ID" --template-sha256 "$TEMPLATE_SHA256"
+          ${ALLOW_REMOVE:+--allow-remove "$ALLOW_REMOVE"}
+
+      - name: Save the plan or deployment receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ff-foundation-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: infra/.local/*.json
+          retention-days: 30

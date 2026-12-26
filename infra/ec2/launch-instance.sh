@@ -23,6 +23,7 @@ INSTANCE_NAME="ff-training"
 # "Running On-Demand G and VT instances" quota code.
 GPU_QUOTA_CODE="L-DB2E81BA"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=infra/artifact-bucket.sh
 source "$SCRIPT_DIR/../artifact-bucket.sh"
 
 log() { echo "[launch-instance] $*"; }

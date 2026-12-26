@@ -18,20 +18,35 @@
 # controller delegated to the user slice), so it is safe to use everywhere.
 #
 #   Usage:  scripts/pytest-fair.sh [pytest args]      # e.g. -m unit -q
+#           scripts/pytest-fair.sh --balanced [unit_tests.py args]
 #   Env:    PYTEST_FAIR_CPUWEIGHT=100   # scope weight (systemd default is 100)
 #           PYTEST_FAIR_NO_SCOPE=1      # force plain pytest (skip the scope)
+#           PYTEST_FAIR_BALANCED=1      # delegate to scripts/validation/unit_tests.py
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 weight="${PYTEST_FAIR_CPUWEIGHT:-100}"
+balanced="${PYTEST_FAIR_BALANCED:-0}"
+
+if [ "${1:-}" = "--balanced" ]; then
+  balanced=1
+  shift
+fi
+
+if [ "$balanced" = "1" ]; then
+  cmd=(python3 "$script_dir/validation/unit_tests.py" "$@")
+else
+  cmd=(pytest "$@")
+fi
 
 if [ -z "${PYTEST_FAIR_NO_SCOPE:-}" ] \
   && command -v systemd-run >/dev/null 2>&1 \
   && systemctl --user show-environment >/dev/null 2>&1 \
   && grep -qw cpu /sys/fs/cgroup/user.slice/cgroup.subtree_control 2>/dev/null; then
-  echo "[pytest-fair] running pytest in a user scope (CPUWeight=${weight})" >&2
+  echo "[pytest-fair] running in a user scope (CPUWeight=${weight})" >&2
   exec systemd-run --user --scope --quiet --collect \
-    -p "CPUWeight=${weight}" -- pytest "$@"
+    -p "CPUWeight=${weight}" -- "${cmd[@]}"
 fi
 
-echo "[pytest-fair] systemd user cpu scope unavailable — running pytest directly" >&2
-exec pytest "$@"
+echo "[pytest-fair] systemd user cpu scope unavailable — running directly" >&2
+exec "${cmd[@]}"

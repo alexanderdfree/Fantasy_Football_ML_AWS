@@ -6,9 +6,13 @@
 
 ### Test scope and missing checks
 
-[Run Tests](../.github/workflows/tests.yml) uses `uv`, Ruff and pytest with
-per-position, serving and shared shards. [Codecov](../codecov.yml) owns the
-80% component targets and diagnostic CLI exclusions.
+[Run Tests](../.github/workflows/tests.yml) uses `uv.lock`, `Makefile` static
+quality gates (`ruff`, `zizmor`, `actionlint`, `shellcheck`, `hadolint`,
+`cfn-lint`, `deptry`, `vulture`, `ty`, and
+[doc checks](../scripts/maintenance/check_docs.py)), and pytest with
+per-position, serving and shared shards combining `.coverage.*` into one
+Codecov upload with rolling duration weights. [Codecov](../codecov.yml) owns
+the 80% component targets and diagnostic CLI exclusions.
 [scope_positions.py](../src/scripts/scope_positions.py) computes **separate**
 test, local benchmark and retraining scopes. Keep its
 [contract tests](../tests/scripts/test_scope_positions.py) in sync.
@@ -96,6 +100,18 @@ copies and distinguish their checksums from those of the remote originals.
   and remove them afterwards.
 - Use the [platform policy](platform.md#device-and-dtype-policy) for wheel,
   hardware and dtype compatibility.
+- [ADR-0032](../docs/adr/0032-declarative-foundation-oidc-and-runtime-packaging.md)
+  and the [infra foundation guide](../infra/README.md) cover the declarative
+  `ff-access` / `ff-foundation` CloudFormation stacks
+  ([templates.py](../infra/foundation/templates.py),
+  [manage.py](../infra/foundation/manage.py),
+  [infrastructure.yml](../.github/workflows/infrastructure.yml)), zero-downtime
+  GitHub OIDC cutover (`AWS_OIDC_*_ROLE_ARN` / `AWS_OIDC_ROLE_ARN` with static
+  key fallback), digest-pinned Dockerfiles and opt-in decoupled runtime bundles
+  (`FF_DEPENDENCY_RUNTIME_ACTIVE=true`, [images.lock.json](../infra/images.lock.json),
+  [image-promote.yml](../.github/workflows/image-promote.yml)), and warm-AMI
+  cost/expiry guardrails ([plan.py](../infra/warm_ami/plan.py),
+  [deadline.py](../infra/warm_ami/deadline.py)).
 
 ## Serving and publication
 

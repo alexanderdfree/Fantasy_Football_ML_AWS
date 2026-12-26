@@ -48,7 +48,7 @@ for JOB_QUEUE in "${JOB_QUEUES[@]}"; do
     log "Disabling Job Queue $JOB_QUEUE..."
     aws batch update-job-queue --job-queue "$JOB_QUEUE" --state DISABLED --region "$REGION" || true
     log "Waiting for JQ to reach VALID (after disable)..."
-    for i in $(seq 1 30); do
+    for _ in $(seq 1 30); do
       STATUS=$(aws batch describe-job-queues \
         --job-queues "$JOB_QUEUE" \
         --region "$REGION" \
@@ -58,7 +58,7 @@ for JOB_QUEUE in "${JOB_QUEUES[@]}"; do
     done
     log "Deleting Job Queue $JOB_QUEUE..."
     aws batch delete-job-queue --job-queue "$JOB_QUEUE" --region "$REGION" || true
-    for i in $(seq 1 30); do
+    for _ in $(seq 1 30); do
       EXISTS=$(aws batch describe-job-queues \
         --job-queues "$JOB_QUEUE" \
         --region "$REGION" \
@@ -83,7 +83,7 @@ for compute_env in "${COMPUTE_ENVS[@]}"; do
       --state DISABLED \
       --region "$REGION" || true
     log "Waiting for CE to reach VALID (after disable)..."
-    for i in $(seq 1 30); do
+    for _ in $(seq 1 30); do
       STATUS=$(aws batch describe-compute-environments \
         --compute-environments "$compute_env" \
         --region "$REGION" \

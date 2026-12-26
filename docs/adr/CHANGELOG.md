@@ -1,10 +1,12 @@
 # ADR Changelog
 
+- 2026-12-26 · Add cross-platform `uv.lock`, static security/doc/typecheck lint gates, declarative CloudFormation foundation with GitHub OIDC migration, digest-pinned Dockerfiles with opt-in decoupled runtime bundles, warm-AMI cost/expiry plans, balanced test sharding, and AI quota protection · (PR #1693) · → ADR-0032
+
 - 2026-12-26 · Reconcile live player status, verify publication and kickoff deadlines, and disclose matched provider coverage across six positions · (PR #1692) · → ADR-0018
 
 - 2026-12-26 · Isolate RB, WR and TE tuning studies after correcting reception expectations. · (PR #1608) · → ADR-0015
 
-- 2026-12-26 · Pin league-wide roster releases for forecasts, grading and the player directory. · (PR pending) · → ADR-0031
+- 2026-12-26 · Pin league-wide roster releases for forecasts, grading and the player directory. · (PR #1691) · → ADR-0031
 
 - 2026-12-26 · Share seasonal play-by-play downloads within one data refresh. · (PR #1687) · → ADR-0026
 

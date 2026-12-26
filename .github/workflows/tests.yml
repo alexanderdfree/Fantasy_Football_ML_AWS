@@ -6,12 +6,8 @@ on:
   pull_request:
     branches: [main, "codex/**", "claude/**"]
 
-# Docs-only PRs no longer need a separate workflow to emit a green
-# `tests-pass`: the `detect` job below strips docs files from the diff
-# and emits an empty matrix when nothing else changed, the test job is
-# skipped, and the `tests-pass` aggregator treats `skipped` as success.
-# A previous `tests-skip.yml` covered this case via a positive paths
-# filter — that file was removed in favor of unified detect handling.
+# Docs-only PRs emit an empty matrix from `detect`, skipping `test` while
+# `tests-pass` treats `skipped` as success.
 
 concurrency:
   group: tests-${{ github.workflow }}-${{ github.ref }}
@@ -20,70 +16,116 @@ concurrency:
 env:
   # pytorch CPU index hosts older numpy/etc; fall through to PyPI like pip does.
   UV_INDEX_STRATEGY: unsafe-best-match
+  UV_HTTP_RETRIES: "6"
+  PYTHONUNBUFFERED: "1"
 
-# Default GITHUB_TOKEN to read-only at the workflow level. None of the jobs in
-# this file push commits, comment on PRs, or otherwise mutate repo state —
-# they only check out source, install deps, and run tests. Explicit minimum
-# satisfies CodeQL's actions/missing-workflow-permissions rule.
 permissions:
   contents: read
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
-      # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        id: lint_uv
         with:
+          version: "0.14.0"
           enable-cache: true
-          cache-dependency-glob: "requirements*.txt"
-      - name: Install Ruff
-        run: uv pip install --system "$(awk '/^ruff==/ { print $1 }' requirements-dev.txt)"
-      - name: ruff check
-        run: ruff check .
-      - name: ruff format --check
-        run: ruff format --check .
+          prune-cache: false
+          cache-suffix: ci-trimmed
+          cache-dependency-glob: uv.lock
+
+      - name: Verify lockfile is current
+        run: uv lock --check
+
+      - name: Sync lint and infra-test environment
+        run: uv sync --locked --no-install-project --only-group lint --only-group foundation --only-group infra-test
+
+      - name: Install actionlint
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          archive="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors \
+            -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" actionlint
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Run static lint suite
+        env:
+          CI: "true"
+        run: make -j"$(nproc)" --output-sync=target lint
+
+      - name: Check Markdown documentation contracts
+        run: make docs
+
+      - name: Typecheck
+        run: make typecheck
+
+      - name: Offline Docker wheel and bootstrap check
+        run: make image-package-check
+
+      - name: Offline infrastructure unit tests
+        run: make infra-unit
+
+      - name: Trim heavy accelerator wheels before saving uv cache
+        if: steps.lint_uv.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import shutil
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          with Path("uv.lock").open("rb") as handle:
+              packages = tomllib.load(handle)["package"]
+          names = {package["name"] for package in packages}
+          trimmed = sorted(
+              name
+              for name in names
+              if name in {"fantasy-football-ml", "torch", "triton"}
+              or name.startswith(("cuda-", "cupti-", "nccl", "nvidia-"))
+          )
+          if trimmed:
+              if Path(".venv").exists():
+                  shutil.rmtree(".venv")
+              subprocess.run(["uv", "cache", "clean", *trimmed], check=True)
+          PY
 
   detect:
-    # Decide which shards to run so a PR touching only e.g. `src/qb/` doesn't
-    # spin up all 8 shards. Mirrors train-ec2.yml's detect job in spirit:
-    # global infrastructure changes fan out to all shards; per-position
-    # changes scope down. Default to "all 8" on uncertainty.
     runs-on: ubuntu-latest
     outputs:
       shards: ${{ steps.scope.outputs.shards }}
       frontend: ${{ steps.scope.outputs.frontend }}
       training_image: ${{ steps.scope.outputs.training_image }}
+      shard_weights_b64: ${{ steps.freeze_weights.outputs.history_b64 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Need history to diff against the merge base / previous commit.
           fetch-depth: 0
-          # Partial clone: commits + trees only (history walks/diffs work); the ~200 MB of dead blobs are never downloaded.
           filter: blob:none
+          persist-credentials: false
 
       - id: scope
         run: |
           set -eu
-          # On a PR merge preview, exclude the current base (first parent)
-          # from the PR head. A stale event base can falsely skip tests when
-          # an unrelated tagged commit lands on main during review (#367).
           if git rev-parse --verify "HEAD^2" >/dev/null 2>&1; then
-            # Merge commit: pull_request event (or a real merge pushed to main).
             commit_args=(HEAD^2 --not HEAD^1)
             diff_args=(HEAD^1...HEAD^2)
           elif git rev-parse --verify "HEAD~1" >/dev/null 2>&1; then
-            # Linear history: push to main after a squash merge, or a PR whose
-            # merge commit couldn't be computed (checkout falls back to the PR
-            # head). Scan the single new commit against its parent.
             commit_args=(HEAD~1..HEAD)
             diff_args=(HEAD~1 HEAD)
           else
-            # Root commit / no parent to diff against — run the full matrix.
             echo "frontend=true" >> "$GITHUB_OUTPUT"
             python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
@@ -92,8 +134,6 @@ jobs:
           PY
             exit 0
           fi
-          # Share the diff across all three checks. Keep the bundle check independent
-          # of the test-matrix opt-out. Renames must expose both paths.
           files=$(git diff --name-only --no-renames "${diff_args[@]}")
           frontend=false
           if grep -qE '^src/serving/(frontend/|static/js/app\.js)' <<< "$files"; then
@@ -103,12 +143,32 @@ jobs:
           if bash scripts/docs-only.sh "${commit_args[@]}"; then
             shards='[]'
           else
-            if grep -qE '^(src/batch/(Dockerfile\.train(\.dockerignore)?|requirements(-[a-z-]+)?\.txt)|infra/batch/training-ecr\.sh|requirements\.txt|\.github/workflows/(batch-image|refresh-splits)\.yml)$' <<< "$files"; then
+            if grep -qE '^(src/batch/(Dockerfile\.(train|runtime)(\.dockerignore)?|requirements(-[a-z-]+)?\.txt)|infra/batch/training-ecr\.sh|requirements\.txt|\.github/workflows/(batch-image|refresh-splits)\.yml|src/packaging/venv_layers\.py)$' <<< "$files"; then
               echo "training_image=true" >> "$GITHUB_OUTPUT"
             fi
             shards=$(python3 -m src.scripts.scope_positions --mode test <<< "$files")
           fi
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
+
+      - name: Restore rolling shard weights
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/shard-weights
+          key: ff-shard-weights-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ff-shard-weights-v1-
+
+      - name: Freeze rolling shard weights
+        id: freeze_weights
+        env:
+          HISTORY_PATH: ${{ runner.temp }}/shard-weights/history.json
+        run: |
+          if [[ -f "$HISTORY_PATH" && ! -L "$HISTORY_PATH" ]] &&
+             (( $(wc -c < "$HISTORY_PATH") <= 1048576 )) &&
+             encoded=$(gzip -nc "$HISTORY_PATH" | base64 | tr -d '\n') &&
+             (( ${#encoded} <= 100000 )); then
+            echo "history_b64=$encoded" >> "$GITHUB_OUTPUT"
+          fi
 
   # Exercise both training wheels' imports on native Linux before a dependency
   # upgrade reaches the publishing workflow. No registry push or GPU needed.
@@ -122,7 +182,7 @@ jobs:
       matrix:
         device: [cpu, gpu]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Build the training image and run its import smoke test
@@ -138,75 +198,51 @@ jobs:
 
   test:
     needs: detect
-    # The detect step always emits at least one shard for code changes (it
-    # falls back to all 8 on uncertainty), but guard against an empty list
-    # so a future detect-rule bug surfaces as a skip rather than a crash.
     if: needs.detect.outputs.shards != '[]'
     runs-on: ubuntu-latest
-    # DIAGNOSTIC bound: a healthy shard finishes in <5 min; the faulthandler_timeout
-    # (180s) only DUMPS a hung test's threads, it does not kill it. This caps total
-    # job time so a true hang is terminated minutes after the dump lands in the log,
-    # not at the 360-min GHA default. Drop back to the implicit default once the flake
-    # is root-caused.
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.detect.outputs.shards) }}
     env:
-      # E2E / reproducibility tests need data/splits/*.parquet, which CI does
-      # not yet build (see tests/_skip_helpers.py::require_splits). Without
-      # this flag those tests would fail loudly in CI; with it they skip
-      # silently, matching the historical behavior. Remove the moment a CI
-      # data step is wired up — that's the whole point of the latent guard.
       ALLOW_SKIP_E2E: "1"
-      # OOM "node down" flake, round 2 (#1056/#1057 reduced but did not close it).
-      # The procs that crash are the pytest-xdist workers themselves (addopts
-      # ``-n auto``, capped to ``-n2`` by #1057) on the 4 vCPU / ~15 GiB runner;
-      # their dominant per-worker cost is COVERAGE — the default C-trace core
-      # instruments the whole ``src`` tree and holds it per-worker, so the two
-      # workers peak together past RAM (recent #1061/#1054 growth re-tipped it).
-      # Python 3.12's sys.monitoring backend cuts coverage memory sharply for
-      # identical line coverage (coverage>=7.4) — the per-worker lever #1057 left
-      # on the table. (#1057's "loky CV processes" note was a misread: those are
-      # the xdist workers; the alpha-CV is ``prefer="threads"``.)
       COVERAGE_CORE: "sysmon"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.15
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.15"
 
       - name: Set up uv
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.14.0"
           enable-cache: true
-          cache-dependency-glob: "requirements*.txt"
+          prune-cache: false
+          cache-suffix: ci-trimmed
+          cache-dependency-glob: uv.lock
+          save-cache: false
 
       - name: Install dependencies
         run: uv pip install --system -r requirements-dev.txt
 
-      # data/raw/ is gitignored (28 MB of player stats). The pipeline_e2e +
-      # regression tests load data/raw/schedules_2012_2025.parquet via
-      # src.shared.weather_features and src.features.engineer. Fetch it through
-      # the nfl_source shim (same call src/data/loader.load_raw_data uses) and
-      # cache across CI runs since completed-season schedules don't change.
       - name: Cache schedule parquet across CI runs
         id: sched-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: data/raw/schedules_2012_2025.parquet
-          # v2: schedules now sourced via nflreadpy, not nfl_data_py.
           key: schedules-2012-2025-v2
 
       - name: Download schedule parquet via nflreadpy (cache miss)
         if: steps.sched-cache.outputs.cache-hit != 'true'
         env:
-          NFLREADPY_CACHE: "off"  # data/raw is the authoritative cache
+          NFLREADPY_CACHE: "off"
         run: |
           mkdir -p data/raw
           python - <<'PY'
@@ -218,23 +254,20 @@ jobs:
 
       - name: Resolve shard test paths and coverage flags
         id: shard
-        run: |
+        run: | # zizmor: ignore[template-injection] -- matrix.shard is enum-validated by scope_positions.py and exercised by test_scope_positions.py
           shard="${{ matrix.shard }}"
           case "$shard" in
             serving)
-              # Run fixture currency on both serving and shared changes.
               paths="tests/test_app*.py tests/serving/ tests/test_client_fixture_generation.py"
               cov="--cov=src.serving --cov=src"
               dist=worksteal
               ;;
             shared)
-              # Keep the six-pipeline module fixture on one worker.
               paths="tests/ --ignore=tests/qb --ignore=tests/rb --ignore=tests/wr --ignore=tests/te --ignore=tests/k --ignore=tests/dst --ignore=tests/serving --ignore-glob=tests/test_app*.py"
               cov="--cov=src"
               dist=loadfile
               ;;
             *)
-              # conftest groups memory-heavy pipeline tests together (#1056).
               position=$(echo "$shard" | tr '[:upper:]' '[:lower:]')
               paths="tests/$position/"
               cov="--cov=src.$position --cov=src"
@@ -255,66 +288,47 @@ jobs:
           grep -E 'MemTotal|MemAvailable' /proc/meminfo || true
 
       - name: Run tests
-        # Fail on worker loss and dump thread stacks on stalls. conftest
-        # limits math threads per worker, allowing full CPU parallelism.
         env:
           PYTHONFAULTHANDLER: "1"
-        run: >-
-          python -m pytest
-          ${{ steps.shard.outputs.paths }}
-          -n auto --dist=${{ steps.shard.outputs.dist }}
-          --max-worker-restart=0
-          -o faulthandler_timeout=180
-          -ra
-          --durations=25
-          ${{ steps.shard.outputs.cov }}
-          --cov-report=xml:coverage-${{ matrix.shard }}.xml
-          --junitxml=junit-${{ matrix.shard }}.xml
+          SHARD_NAME: ${{ matrix.shard }}
+          SHARD_PATHS: ${{ steps.shard.outputs.paths }}
+          SHARD_COV: ${{ steps.shard.outputs.cov }}
+          SHARD_DIST: ${{ steps.shard.outputs.dist }}
+          COVERAGE_FILE: ${{ runner.temp }}/ci-test-data/cov/.coverage.${{ matrix.shard }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-test-data/cov" "$RUNNER_TEMP/ci-test-data/junit"
+          # SHARD_PATHS and SHARD_COV carry intentionally space-delimited pytest args.
+          # shellcheck disable=SC2086
+          python -m pytest \
+            $SHARD_PATHS \
+            -n auto --dist="$SHARD_DIST" \
+            --max-worker-restart=0 \
+            -o faulthandler_timeout=180 \
+            -ra \
+            --durations=25 \
+            $SHARD_COV \
+            --cov-report= \
+            "--junitxml=$RUNNER_TEMP/ci-test-data/junit/junit-${SHARD_NAME}.xml"
 
-      - name: Upload coverage to Codecov
-        # Codecov uploads must never fail the test job: dependabot branches get
-        # no CODECOV_TOKEN (the CLI's "commit creating" auth step then errors on
-        # protected branches), codecov infra can also flake, and the real
-        # coverage gate is codecov's own commit status, not this step's exit
-        # code. fail_ci_if_error:false does NOT cover that auth error, so guard
-        # the whole step.
-        continue-on-error: true
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: ./coverage-${{ matrix.shard }}.xml
-          flags: ${{ matrix.shard }}
-          report_type: coverage
-          disable_search: true
-          fail_ci_if_error: false
-
-      - name: Upload test results to Codecov
+      - name: Upload shard JUnit and coverage data
         if: ${{ !cancelled() }}
-        # Same rationale as the coverage upload above: never fail the job on a
-        # Codecov upload/auth error (dependabot has no token; infra can flake).
-        continue-on-error: true
-        # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
-        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: ./junit-${{ matrix.shard }}.xml
-          flags: ${{ matrix.shard }}
-          report_type: test_results
-          disable_search: true
-          fail_ci_if_error: false
+          name: test-data-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ci-test-data
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
 
-  # Staleness guard for the committed React bundle: src/serving/static/js/app.js
-  # is a build artifact of src/serving/frontend/ (esbuild; see its build.mjs).
-  # A .jsx edit without a rebuild would ship stale UI, so when the frontend
-  # sources or the bundle change, rebuild and require a byte-identical match.
-  # Cheap no-op (no node setup) when neither changed.
   frontend-bundle:
     needs: detect
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: needs.detect.outputs.frontend == 'true'
         with:
           node-version: 26
@@ -333,43 +347,157 @@ jobs:
             exit 1
           fi
 
-  # Single aggregator check for branch protection. `detect` emits an empty
-  # matrix when only docs/markdown/license files changed, so the `test`
-  # job is skipped and this aggregator reports green without running any
-  # shard. Branch protection should require `tests-pass` instead of the
-  # individual shard names.
+  # Single aggregator check for branch protection, coverage combine, rolling
+  # JUnit shard-weight refresh (on main), and combined Codecov upload.
   tests-pass:
     name: tests-pass
     runs-on: ubuntu-latest
     needs: [lint, detect, test, frontend-bundle, training-image]
     if: always()
+    env:
+      LINT_RESULT: ${{ needs.lint.result }}
+      DETECT_RESULT: ${{ needs.detect.result }}
+      TEST_RESULT: ${{ needs.test.result }}
+      FRONTEND_RESULT: ${{ needs.frontend-bundle.result }}
+      TRAINING_IMAGE_RESULT: ${{ needs.training-image.result }}
+      SHARDS_JSON: ${{ needs.detect.outputs.shards }}
     steps:
       - name: Aggregate matrix result
         run: |
-          # `test.result` is "success" when all matrix entries pass and
-          # "skipped" when detect narrowed the matrix to zero shards (or a
-          # future detect-rule bug). Both are acceptable; we only fail
-          # `tests-pass` on a real lint or matrix failure. `detect` itself
-          # must succeed — a detect failure means we cannot trust the
-          # matrix decision.
-          if [[ "${{ needs.lint.result }}" != "success" ]]; then
-            echo "::error::lint failed: ${{ needs.lint.result }}"
+          if [[ "$LINT_RESULT" != "success" ]]; then
+            echo "::error::lint failed: $LINT_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.detect.result }}" != "success" ]]; then
-            echo "::error::detect failed: ${{ needs.detect.result }}"
+          if [[ "$DETECT_RESULT" != "success" ]]; then
+            echo "::error::detect failed: $DETECT_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.test.result }}" != "success" && "${{ needs.test.result }}" != "skipped" ]]; then
-            echo "::error::test matrix failed: ${{ needs.test.result }}"
+          if [[ "$TEST_RESULT" != "success" && "$TEST_RESULT" != "skipped" ]]; then
+            echo "::error::test matrix failed: $TEST_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.frontend-bundle.result }}" != "success" ]]; then
-            echo "::error::frontend bundle check failed: ${{ needs.frontend-bundle.result }}"
+          if [[ "$FRONTEND_RESULT" != "success" ]]; then
+            echo "::error::frontend bundle check failed: $FRONTEND_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.training-image.result }}" != "success" && "${{ needs.training-image.result }}" != "skipped" ]]; then
-            echo "::error::training image build failed: ${{ needs.training-image.result }}"
+          if [[ "$TRAINING_IMAGE_RESULT" != "success" && "$TRAINING_IMAGE_RESULT" != "skipped" ]]; then
+            echo "::error::training image build failed: $TRAINING_IMAGE_RESULT"
             exit 1
           fi
-          echo "All required jobs passed (test=${{ needs.test.result }})."
+          echo "All required jobs passed (test=$TEST_RESULT)."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.test.result == 'success' && needs.detect.outputs.shards != '[]'
+        with:
+          persist-credentials: false
+
+      - name: Download shard JUnit and coverage data
+        id: download_data
+        if: needs.test.result == 'success' && needs.detect.outputs.shards != '[]'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: test-data-*
+          path: ${{ runner.temp }}/ci-test-data
+          merge-multiple: true
+
+      - name: Update rolling shard weights on main
+        id: refresh_weights
+        if: github.ref == 'refs/heads/main' && steps.download_data.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          HISTORY_B64: ${{ needs.detect.outputs.shard_weights_b64 }}
+        run: |
+          if [ -n "$HISTORY_B64" ]; then
+            printf %s "$HISTORY_B64" | base64 -d | gzip -dc > "$RUNNER_TEMP/prev-weights-history.json"
+          fi
+          mkdir -p "$RUNNER_TEMP/shard-weights"
+          python3 tests/file_shards.py \
+            --history "$RUNNER_TEMP/prev-weights-history.json" \
+            --junit "$RUNNER_TEMP/ci-test-data/junit" \
+            --write-history "$RUNNER_TEMP/shard-weights/history.json" \
+            --output "$RUNNER_TEMP/resolved-shard-weights.json"
+
+      - name: Save rolling shard weights cache
+        if: github.ref == 'refs/heads/main' && steps.refresh_weights.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/shard-weights
+          key: ff-shard-weights-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Set up Python 3.15 for coverage combine
+        id: coverage_py
+        if: steps.download_data.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+
+      - name: Set up uv for coverage combine
+        id: coverage_uv
+        if: steps.coverage_py.outcome == 'success'
+        continue-on-error: true
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
+      - name: Combine shard coverage and write step summary
+        id: coverage_combine
+        if: steps.coverage_uv.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          version=$(python3 -c 'import tomllib; from pathlib import Path; print(next(p["version"] for p in tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))["package"] if p["name"] == "coverage"))')
+          uv run --no-project --with "coverage==$version" python - "$RUNNER_TEMP/ci-test-data/cov" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          from coverage import Coverage
+          from coverage.results import display_covered
+
+          cov_dir = Path(sys.argv[1])
+          expected = set(json.loads(os.environ["SHARDS_JSON"]))
+          present = {path.name.split(".", 2)[2] for path in cov_dir.glob(".coverage.*")}
+          if present != expected:
+              raise RuntimeError(f"incomplete shard coverage: expected {sorted(expected)}, got {sorted(present)}")
+
+          cov = Coverage(messages=True)
+          cov.combine(data_paths=[str(cov_dir)], strict=True)
+          total = cov.xml_report(outfile="coverage.xml")
+          precision = int(cov.get_option("report:precision") or 2)
+          summary = f"Combined coverage ({', '.join(sorted(expected))}): {display_covered(total, precision)}%"
+          print(summary)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as handle:
+              handle.write(summary + "\n")
+          PY
+
+      - name: Upload combined coverage to Codecov
+        if: steps.coverage_combine.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          flags: ${{ join(fromJSON(needs.detect.outputs.shards), ',') }}
+          report_type: coverage
+          disable_search: true
+          fail_ci_if_error: false
+
+      - name: Upload combined JUnit results to Codecov
+        if: steps.download_data.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          directory: ${{ runner.temp }}/ci-test-data/junit
+          flags: ${{ join(fromJSON(needs.detect.outputs.shards), ',') }}
+          report_type: test_results
+          fail_ci_if_error: false

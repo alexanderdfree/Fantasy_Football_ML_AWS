@@ -504,19 +504,25 @@ python -m pytest -m unit
 python -m pytest
 ```
 
-[pytest configuration](pyproject.toml) defines markers and enables xdist with
-`-n auto --dist=loadfile`. A single local file or test ID runs in process
-because only one worker could run that file. A numeric `-n` or
-`PYTEST_XDIST_AUTO_NUM_WORKERS` overrides this choice. In a shared Bash environment, use
-`scripts/pytest-fair.sh -m unit` for CPU sharing via systemd when available.
+[pytest configuration](pyproject.toml) defines markers (including `exclusive`
+and `deadline` for serial lanes) and enables xdist with `-n auto --dist=loadfile`.
+A single local file or test ID runs in process because only one worker could
+run that file. A numeric `-n` or `PYTEST_XDIST_AUTO_NUM_WORKERS` overrides this
+choice. In a shared Bash environment, use `scripts/pytest-fair.sh -m unit` for
+CPU sharing via systemd when available (or `--balanced` / `make unit` for
+duration-balanced file sharding via [unit_tests.py](scripts/validation/unit_tests.py)).
 The wrapper falls back to plain pytest elsewhere.
 
 ## Lint
 
 ```bash
-ruff check .
-ruff format --check .
+uv sync --locked --group dev
+make check
 ```
+
+Individual targets in [Makefile](Makefile) run `make lint` (Ruff, `zizmor`,
+`actionlint`, `shellcheck`, `hadolint`, `cfn-lint`, `deptry`, `vulture`),
+`make docs`, `make typecheck`, `make image-package-check`, and `make infra-check`.
 
 ## Train in the cloud (owner only)
 

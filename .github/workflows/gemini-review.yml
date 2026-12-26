@@ -12,6 +12,9 @@ concurrency:
   group: '${{ github.workflow }}-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}'
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 defaults:
   run:
     shell: 'bash'
@@ -19,18 +22,21 @@ defaults:
 jobs:
   review:
     runs-on: 'ubuntu-latest'
-    timeout-minutes: 7
+    timeout-minutes: 15
     permissions:
       contents: 'read'
       id-token: 'write'
       issues: 'write'
       pull-requests: 'write'
+    outputs:
+      quota_limit_reached: '${{ steps.quota_limit.outputs.quota_limit_reached }}'
+      resets_at: '${{ steps.quota_limit.outputs.resets_at }}'
     steps:
       - name: 'Mint identity token'
         id: 'mint_identity_token'
         if: |-
           ${{ vars.APP_ID }}
-        uses: 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e' # ratchet:actions/create-github-app-token@v3.5.0
+        uses: 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e' # v3.5.0
         with:
           app-id: '${{ vars.APP_ID }}'
           private-key: '${{ secrets.APP_PRIVATE_KEY }}'
@@ -39,16 +45,44 @@ jobs:
           permission-pull-requests: 'write'
 
       - name: 'Checkout repository'
-        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # ratchet:actions/checkout@v7.0.1
+        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 'Set up Python 3.15'
+        continue-on-error: true
+        uses: 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0' # v7
+        with:
+          python-version: "3.15"
+
+      - name: 'Set up uv'
+        continue-on-error: true
+        uses: 'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951' # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: ci-trimmed
+          cache-dependency-glob: uv.lock
+          save-cache: false
+
+      - name: 'Sync read-only review verification tools'
+        continue-on-error: true
+        run: |
+          uv sync --locked --no-install-project --only-group lint --only-group infra-test
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: 'Run Gemini pull request review'
-        uses: 'google-github-actions/run-gemini-cli@v0' # ratchet:exclude
+        uses: 'google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489' # v0
         id: 'gemini_pr_review'
+        continue-on-error: true
         env:
           GITHUB_TOKEN: '${{ steps.mint_identity_token.outputs.token || secrets.GITHUB_TOKEN || github.token }}'
           ISSUE_TITLE: '${{ github.event.pull_request.title || github.event.issue.title }}'
           ISSUE_BODY: '${{ github.event.pull_request.body || github.event.issue.body }}'
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          MERGE_COMMIT_SHA: '${{ github.sha }}'
           REPOSITORY: '${{ github.repository }}'
           ADDITIONAL_CONTEXT: '${{ inputs.additional_context }}'
           GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}'
@@ -66,7 +100,6 @@ jobs:
           use_vertex_ai: '${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}'
           upload_artifacts: '${{ vars.UPLOAD_ARTIFACTS }}'
           workflow_name: 'gemini-review'
-          # Explicitly set the PR number to handle `issue_comment` triggers (which GitHub treats as issues, not PRs)
           github_pr_number: '${{ github.event.pull_request.number }}'
           settings: |-
             {
@@ -105,7 +138,13 @@ jobs:
                   "run_shell_command(echo)",
                   "run_shell_command(grep)",
                   "run_shell_command(head)",
-                  "run_shell_command(tail)"
+                  "run_shell_command(tail)",
+                  "run_shell_command(git diff)",
+                  "run_shell_command(git log)",
+                  "run_shell_command(git show)",
+                  "run_shell_command(ruff)",
+                  "run_shell_command(pytest)",
+                  "run_shell_command(python3 scripts/maintenance/check_docs.py)"
                 ]
               }
             }
@@ -114,3 +153,41 @@ jobs:
               "https://github.com/gemini-cli-extensions/code-review"
             ]
           prompt: '/pr-code-review'
+
+      - name: 'Check sustained quota exhaustion'
+        id: 'quota_limit'
+        if: '${{ !cancelled() }}'
+        env:
+          STEP_OUTCOME: '${{ steps.gemini_pr_review.outcome }}'
+          GEMINI_TELEMETRY_FILE: '.gemini/telemetry.log'
+        run: python3 scripts/maintenance/check_ai_quota_limit.py
+
+  disable-on-quota-limit:
+    if: ${{ !cancelled() && needs.review.outputs.quota_limit_reached == 'true' }}
+    needs: [review]
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: '${{ github.token }}'
+      RESETS_AT: '${{ needs.review.outputs.resets_at }}'
+    steps:
+      - name: 'Disable Gemini automated workflows'
+        run: |
+          for workflow in gemini-dispatch.yml gemini-scheduled-triage.yml; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow" --jq .state)
+            if [ "$state" = "active" ]; then
+              gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/disable"
+              echo "Disabled $workflow"
+            else
+              echo "$workflow is already $state"
+            fi
+          done
+          {
+            echo "### Gemini review workflows disabled (sustained quota exhausted)"
+            if [ -n "$RESETS_AT" ]; then
+              echo "- Quota resets at: \`$RESETS_AT\`"
+            fi
+            echo "- Re-enable with: \`gh workflow enable gemini-dispatch.yml --repo $GITHUB_REPOSITORY && gh workflow enable gemini-scheduled-triage.yml --repo $GITHUB_REPOSITORY\`"
+          } >> "$GITHUB_STEP_SUMMARY"

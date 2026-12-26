@@ -1,0 +1,3 @@
+ignored:
+  - DL3008  # Base images are digest-pinned; system packages stay slim without brittle OS patch pins
+  - DL3029  # CUDA training Dockerfiles intentionally pin --platform=linux/amd64 for Spot x86_64 GPU hosts
