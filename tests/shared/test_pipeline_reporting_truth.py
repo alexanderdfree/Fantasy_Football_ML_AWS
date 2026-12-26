@@ -152,7 +152,9 @@ def _fake_training(monkeypatch, tmp_path, position, *, certified=True, missing_r
     seen = {}
 
     class Exact(ExactModel):
-        pass
+        # The CV initializer inspects output heads. This stub returns truth
+        # directly and has no trainable Poisson layers to initialize.
+        heads = {}
 
     Exact.truth = truth
 
