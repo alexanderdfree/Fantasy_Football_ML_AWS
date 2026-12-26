@@ -1,8 +1,7 @@
 """Disk-backed cache for ``_prepare_position_data`` output.
 
 Feature engineering for each (position, train_df, val_df, test_df, cfg) tuple
-is deterministic but expensive: ~20-30s per call between the schedule merge
-and the position-specific rolling/lag work. CV folds (4 folds per position)
+repeats schedule merges and position-specific rolling/lag work. CV folds (4 folds per position)
 and Optuna re-runs (~50 trials × 4 positions) call it many times with the same
 inputs — caching the result lets us pay that cost once.
 
@@ -63,6 +62,7 @@ _PREPARATION_SOURCES = (
     "src/shared/position_config.py",
     "src/features/engineer.py",
     "src/features/roster_availability.py",
+    "src/features/windows.py",
     "src/data/loader.py",
     "src/data/external_sources.py",
     "src/data/nflcom_loader.py",

@@ -71,17 +71,10 @@ def compute_features(df: pd.DataFrame) -> None:
     df["long_fg_rate_L3"] = safe_divide(long_roll, total_att_roll)
 
     # k_pts_trend (L3 - L8 momentum)
-    short = _mean("_k_total_pts", 3)
-    long = _mean("_k_total_pts", 8)
-    df["k_pts_trend"] = (short - long).fillna(0)
+    df["k_pts_trend"] = (df["total_k_pts_L3"] - _mean("_k_total_pts", 8)).fillna(0)
 
-    # k_pts_std_L3 (consistency) — keeps the inline transform: rolling std
-    # needs ``min_periods=2`` (single-sample std is undefined), which our
-    # helper's default doesn't cover.
-    df["k_pts_std_L3"] = (
-        df.groupby(grp)["_k_total_pts"]
-        .transform(lambda x: x.shift(1).rolling(3, min_periods=2).std())
-        .fillna(0)
+    df["k_pts_std_L3"] = rolling_agg(
+        df, "_k_total_pts", grp, window=3, agg="std", min_periods=2, fill=0
     )
 
     # ---------------------------------------------------------------

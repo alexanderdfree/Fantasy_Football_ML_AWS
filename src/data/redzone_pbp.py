@@ -17,6 +17,8 @@ zeros downstream targets when ``fillna(0)`` runs).
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 import pandas as pd
 
@@ -199,22 +201,23 @@ def reconstruct_redzone_from_pbp(
         return pd.read_parquet(cache_path)
     assert_source_fetch_allowed(cache_path)
 
+    def fetch(yr: int) -> pd.DataFrame:
+        print(f"  Loading PBP red-zone aggregates for {yr}...")
+        pbp = nfl_source.pbp_data([yr], nfl_source.PBP_REDZONE_COLS)
+        return _aggregate_one_season(pbp[pbp["season_type"] == "REG"])
+
     all_weekly: list[pd.DataFrame] = []
     skipped_seasons: list[int] = []
-    for yr in seasons:
-        print(f"  Loading PBP red-zone aggregates for {yr}...")
-        # Per-year try/except so a single 502 / schema break doesn't abort the
-        # whole load — mirrors the defensive posture of
-        # reconstruct_kicker_weekly_from_pbp.
-        try:
-            pbp = nfl_source.pbp_data([yr], nfl_source.PBP_REDZONE_COLS)
-            pbp = pbp[pbp["season_type"] == "REG"]
-            weekly = _aggregate_one_season(pbp)
-            all_weekly.append(weekly)
-        except Exception as e:
-            print(f"  WARNING: red-zone PBP extraction failed for {yr} ({e}); skipping")
-            skipped_seasons.append(yr)
-            continue
+    # Each download temporarily decodes a full, wide season while other
+    # loaders are also running. Limit that peak to two and retain year order.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(copy_context().run, fetch, yr) for yr in seasons]
+        for yr, future in zip(seasons, futures, strict=True):
+            try:
+                all_weekly.append(future.result())
+            except Exception as e:
+                print(f"  WARNING: red-zone PBP extraction failed for {yr} ({e}); skipping")
+                skipped_seasons.append(yr)
 
     if not all_weekly:
         return pd.DataFrame(columns=sorted(_REQUIRED_RZ_PBP_COLUMNS))

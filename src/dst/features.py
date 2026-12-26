@@ -1,7 +1,8 @@
 import pandas as pd
 
 from src.dst.config import POSITION_CONFIG
-from src.shared.feature_build import fill_nans_with_train_means, rolling_agg
+from src.features.windows import GroupedHistory
+from src.shared.feature_build import fill_nans_with_train_means
 
 
 def get_feature_columns() -> list[str]:
@@ -45,33 +46,6 @@ def compute_features(df: pd.DataFrame) -> None:
     # Pre-compute turnovers forced (INTs + fumble recoveries)
     df["_turnovers"] = df["def_ints"].fillna(0) + df["def_fumble_rec"].fillna(0)
 
-    grp = ["team", "season"]
-
-    def _mean(col, window):
-        return rolling_agg(df, col, grp, window=window, agg="mean", fill=0)
-
-    df["sacks_L3"] = _mean("def_sacks", 3)
-    df["ints_L3"] = _mean("def_ints", 3)
-    df["fumble_rec_L3"] = _mean("def_fumble_rec", 3)
-    df["pts_allowed_L3"] = _mean("points_allowed", 3)
-    df["pts_allowed_L5"] = _mean("points_allowed", 5)
-    df["dst_pts_L3"] = _mean("_dst_total_pts", 3)
-    df["dst_pts_L5"] = _mean("_dst_total_pts", 5)
-    df["dst_pts_L8"] = _mean("_dst_total_pts", 8)
-
-    df["sack_trend"] = (_mean("def_sacks", 3) - _mean("def_sacks", 8)).fillna(0)
-    df["turnover_trend"] = (_mean("_turnovers", 3) - _mean("_turnovers", 8)).fillna(0)
-    df["pts_allowed_trend"] = (_mean("points_allowed", 3) - _mean("points_allowed", 8)).fillna(0)
-
-    # Rolling std for consistency — keeps the inline transform: the helper's
-    # ``min_periods=1`` default would produce NaN for single-sample std,
-    # while these features require ``min_periods=2``.
-    df["pts_allowed_std_L3"] = (
-        df.groupby(grp)["points_allowed"]
-        .transform(lambda x: x.shift(1).rolling(3, min_periods=2).std())
-        .fillna(0)
-    )
-
     # dst_scoring_std_L3 — derived from raw stats (post raw-target migration),
     # same linear combo ``defensive_production`` used to represent. Point
     # weights mirror the DST scoring in
@@ -90,38 +64,50 @@ def compute_features(df: pd.DataFrame) -> None:
         + df["def_blocked_kicks"].fillna(0) * 2
         + df["special_teams_tds"].fillna(0) * 6
     )
-    df["dst_scoring_std_L3"] = (
-        df.groupby(grp)["_dst_defensive_production_tmp"]
-        .transform(lambda x: x.shift(1).rolling(3, min_periods=2).std())
-        .fillna(0)
+    # Reuse one lagged frame across all three windows and the trend features.
+    scoring = ["points_allowed", "_dst_total_pts", "yards_allowed"]
+    short = [
+        *scoring,
+        "def_sacks",
+        "def_ints",
+        "def_fumble_rec",
+        "_turnovers",
+        "def_fumbles_forced",
+    ]
+    medium = [*scoring, "def_sacks", "def_blocked_kicks"]
+    long = ["points_allowed", "_dst_total_pts", "def_sacks", "_turnovers"]
+    consistency = ["points_allowed", "_dst_defensive_production_tmp"]
+    history = GroupedHistory(
+        df, ["team", "season"], list(dict.fromkeys(short + medium + long + consistency))
     )
+    mean3 = history.rolling(3, "mean", columns=short).fillna(0)
+    mean5 = history.rolling(5, "mean", columns=medium).fillna(0)
+    mean8 = history.rolling(8, "mean", columns=long).fillna(0)
+    std3 = history.rolling(3, "std", min_periods=2, columns=consistency).fillna(0)
+    ewma = history.ewma(scoring, span=3).fillna(0)
     df.drop(columns=["_dst_defensive_production_tmp"], inplace=True)
 
-    df["sacks_L5"] = _mean("def_sacks", 5)
-
-    # EWMA features — helper only covers rolling, not exponential smoothing,
-    # so these stay as inline transforms.
-    df["pts_allowed_ewma"] = (
-        df.groupby(grp)["points_allowed"]
-        .transform(lambda x: x.shift(1).ewm(span=3, min_periods=1).mean())
-        .fillna(0)
-    )
-    df["dst_pts_ewma"] = (
-        df.groupby(grp)["_dst_total_pts"]
-        .transform(lambda x: x.shift(1).ewm(span=3, min_periods=1).mean())
-        .fillna(0)
-    )
-
-    df["forced_fumbles_L3"] = _mean("def_fumbles_forced", 3)
-    df["blocked_kicks_L5"] = _mean("def_blocked_kicks", 5)
-    df["yards_allowed_L3"] = _mean("yards_allowed", 3)
-    df["yards_allowed_L5"] = _mean("yards_allowed", 5)
-
-    df["yards_allowed_ewma"] = (
-        df.groupby(grp)["yards_allowed"]
-        .transform(lambda x: x.shift(1).ewm(span=3, min_periods=1).mean())
-        .fillna(0)
-    )
+    df["sacks_L3"] = mean3["def_sacks"]
+    df["ints_L3"] = mean3["def_ints"]
+    df["fumble_rec_L3"] = mean3["def_fumble_rec"]
+    df["pts_allowed_L3"] = mean3["points_allowed"]
+    df["pts_allowed_L5"] = mean5["points_allowed"]
+    df["dst_pts_L3"] = mean3["_dst_total_pts"]
+    df["dst_pts_L5"] = mean5["_dst_total_pts"]
+    df["dst_pts_L8"] = mean8["_dst_total_pts"]
+    df["sack_trend"] = (mean3["def_sacks"] - mean8["def_sacks"]).fillna(0)
+    df["turnover_trend"] = (mean3["_turnovers"] - mean8["_turnovers"]).fillna(0)
+    df["pts_allowed_trend"] = (mean3["points_allowed"] - mean8["points_allowed"]).fillna(0)
+    df["pts_allowed_std_L3"] = std3["points_allowed"]
+    df["dst_scoring_std_L3"] = std3["_dst_defensive_production_tmp"]
+    df["sacks_L5"] = mean5["def_sacks"]
+    df["pts_allowed_ewma"] = ewma["points_allowed"]
+    df["dst_pts_ewma"] = ewma["_dst_total_pts"]
+    df["forced_fumbles_L3"] = mean3["def_fumbles_forced"]
+    df["blocked_kicks_L5"] = mean5["def_blocked_kicks"]
+    df["yards_allowed_L3"] = mean3["yards_allowed"]
+    df["yards_allowed_L5"] = mean5["yards_allowed"]
+    df["yards_allowed_ewma"] = ewma["yards_allowed"]
 
     # opp_scoring_L3 is computed in src/dst/data.py via opponent merge to ensure
     # correct opponent alignment; just make sure it survives this pass.

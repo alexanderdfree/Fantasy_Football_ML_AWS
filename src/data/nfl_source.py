@@ -10,6 +10,9 @@ from __future__ import annotations
 import hashlib
 import io
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
 
 import nflreadpy as _nflreadpy
 import pandas as pd
@@ -248,9 +251,43 @@ def _load_pbp_with_retry(seasons: list[int]) -> pl.DataFrame:
     return _nflreadpy.load_pbp(seasons)
 
 
+_training_pbp = ContextVar("training_pbp", default=None)
+
+
+@contextmanager
+def _share_training_pbp():
+    """Keep just the training columns from each season for one producer run.
+
+    The red-zone, D/ST and kicker stages request different projections of the
+    same download. Keep reuse *inside* snapshot_source so each request still
+    captures and replays its own exact columns, including missing-column cases.
+    The loader threads inherit this build's cache through copy_context().
+    """
+    from src.data.dst_scoring import PBP_COLUMNS
+
+    columns = frozenset((*PBP_REDZONE_COLS, *PBP_COLUMNS, *PBP_KICKER_COLS))
+
+    @cache
+    def load_season(season: int) -> pl.DataFrame:
+        frame = _load_pbp_with_retry([season])
+        return frame.select([c for c in frame.columns if c in columns])
+
+    token = _training_pbp.set((columns, load_season))
+    try:
+        yield
+    finally:
+        _training_pbp.reset(token)
+        load_season.cache_clear()
+
+
 @snapshot_source
 def pbp_data(seasons: list[int], cols: tuple[str, ...]) -> pd.DataFrame:
-    df = _load_pbp_with_retry(_native_int_seasons(seasons))
+    years = _native_int_seasons(seasons)
+    shared = _training_pbp.get()
+    if shared is not None and len(years) == 1 and shared[0].issuperset(cols):
+        df = shared[1](years[0])
+    else:
+        df = _load_pbp_with_retry(years)
     available = [c for c in cols if c in df.columns]
     return _to_pandas(df.select(available))
 

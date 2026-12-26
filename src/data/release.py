@@ -284,9 +284,8 @@ def _coverage(files: dict[str, Path]) -> dict:
         parquet = pq.ParquetFile(path)
         item = {"rows": parquet.metadata.num_rows}
         if "season" in parquet.schema.names:
-            present = sorted(
-                set(parquet.read(columns=["season"]).column(0).drop_null().to_pylist())
-            )
+            years = parquet.read(columns=["season"]).column(0)
+            present = sorted(years.unique().drop_null().to_pylist())
             item["seasons_present"] = present
             # Missing 2012 snaps are unavailable context, not fabricated zeros.
             # K's narrower scope is visible here alongside the producer config.

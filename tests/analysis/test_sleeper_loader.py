@@ -10,6 +10,7 @@ exercised without network.
 from __future__ import annotations
 
 import re
+from threading import Barrier
 
 import pandas as pd
 import pytest
@@ -17,6 +18,19 @@ import pytest
 from src.data import expert_sources as mod
 
 pytestmark = pytest.mark.unit
+
+
+def test_weeks_fetch_concurrently_and_keep_the_same_rows(tmp_path):
+    both_started = Barrier(2, timeout=5)
+
+    def reader(url):
+        both_started.wait()
+        return _fake_reader(url)
+
+    frame = mod.load_sleeper_projections([2025], str(tmp_path), weeks=[2, 1], reader=reader)
+    assert frame.week.is_monotonic_increasing
+    assert set(frame.week) == {1, 2}
+    assert frame.attrs[mod._FETCH_COMPLETE_ATTR] is True
 
 
 @pytest.mark.parametrize("failure", ["http", "url", "timeout"])

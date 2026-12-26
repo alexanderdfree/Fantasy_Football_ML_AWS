@@ -241,14 +241,20 @@ def load_team_week_stats(
     assert_source_fetch_allowed(path)
     parts = []
     skipped = []
-    for s in seasons:
-        try:
-            parts.append(nfl_source.team_week_stats_release(s))
-        except Exception as e:
-            # nflverse release for the current season can 404 mid-season;
-            # skip so cache build succeeds on older seasons.
-            skipped.append(s)
-            print(f"WARNING: team_stats fetch failed for {s} ({e}); skipping")
+    # Fetch independent releases together, retaining input order and the
+    # producer's capture/replay context for each provider request.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            pool.submit(copy_context().run, nfl_source.team_week_stats_release, s) for s in seasons
+        ]
+        for s, future in zip(seasons, futures, strict=True):
+            try:
+                parts.append(future.result())
+            except Exception as e:
+                # nflverse release for the current season can 404 mid-season;
+                # skip so cache build succeeds on older seasons.
+                skipped.append(s)
+                print(f"WARNING: team_stats fetch failed for {s} ({e}); skipping")
 
     if not parts:
         # Don't poison the cache with an empty frame — let the next call retry.
@@ -273,8 +279,8 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
 
     Most network/parquet fetches (weekly, rosters, schedules, snap counts,
     injuries, red-zone PBP) run in a ``ThreadPoolExecutor`` so a cold cache
-    populates in parallel. Depth charts run *after* the pool: the 2025+ ESPN
-    format needs schedule kickoff dates to map its daily snapshots onto NFL
+    populates in parallel. Depth charts start as soon as schedules are ready:
+    the 2025+ ESPN format needs kickoffs to map its daily snapshots onto NFL
     weeks (see ``_fetch_depth`` / ``_normalize_espn_depth``). Each fetch is
     HTTP/parquet I/O and so spends most of its time off the GIL. Cache hits
     short-circuit at the start of each helper so warm starts pay only the
@@ -429,17 +435,33 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         qbr_f = submit(load_qbr_weekly, seasons, cache_dir=cache_dir)
         contracts_f = submit(load_contracts, seasons, cache_dir=cache_dir)
 
-        weekly = weekly_f.result()
-        # Weekly aliases include midseason team changes and short stints.
-        weekly_rosters = weekly_rosters_f.result()
-        rosters = pd.concat([rosters_f.result(), weekly_rosters], ignore_index=True)
         schedules = schedules_f.result()
+        depth_f = submit(_fetch_depth, schedules)
+        weekly = weekly_f.result()
+        weekly_rosters = weekly_rosters_f.result()
+        # Only identity and position enter this merge. Keep distinct weekly
+        # aliases and short stints, with seasonal position taking precedence.
+        roster_keys = [
+            "player_id",
+            "season",
+            "position",
+            "team",
+            "pfr_id",
+            "espn_id",
+            "full_name",
+            "player_name",
+        ]
+        rosters = pd.concat(
+            [frame.filter(items=roster_keys) for frame in (rosters_f.result(), weekly_rosters)],
+            ignore_index=True,
+        ).drop_duplicates()
         snap_counts = snap_counts_f.result()
         injuries = injuries_f.result()
         redzone = redzone_f.result()
         ff_opp = ff_opp_f.result()
         qbr = qbr_f.result()
         contracts = contracts_f.result()
+        depth = depth_f.result()
 
     covered = set(snap_counts["season"].dropna().astype(int)) if "season" in snap_counts else set()
     missing_seasons = sorted(set(seasons) - covered)
@@ -448,11 +470,6 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
             f"WARNING: snap-count source has no rows for seasons {missing_seasons}; "
             "snap coverage is unknown, not observed zero participation"
         )
-
-    # Depth charts depend on the schedule (as-of join for the 2025+ ESPN format),
-    # so they run after the pool rather than inside it. Cold cache pays one extra
-    # HTTP read; the warm path short-circuits on the parquet.
-    depth = _fetch_depth(schedules)
 
     # --- Merge rosters for position override ---
     invalid_ids = ~valid_player_ids(weekly["player_id"])

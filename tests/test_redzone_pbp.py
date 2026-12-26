@@ -459,11 +459,8 @@ def test_reconstruct_redzone_partial_failure_does_not_cache(tmp_path, monkeypatc
     but does NOT cache it (same poisoning-prevention rule as K's loader)."""
     import src.data.redzone_pbp as rz
 
-    call_count = {"n": 0}
-
     def _flaky(seasons, cols):
-        call_count["n"] += 1
-        if call_count["n"] == 1:
+        if seasons == [2020]:
             return _synthetic_pbp(seasons[0])
         raise RuntimeError("upstream 502")
 

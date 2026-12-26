@@ -14,7 +14,8 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 
 import numpy as np
 import pandas as pd
@@ -136,7 +137,8 @@ def load_projection_pages(source, tasks, read_page, path, complete_attr, *, work
     complete = True
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(read_page, *task) for task in tasks]
-        for future in as_completed(futures):
+        # Keep the first page's column order and any tied rows deterministic.
+        for future in futures:
             try:
                 page = future.result()
             except ProjectionFetchUnavailable:
@@ -359,24 +361,20 @@ def load_sleeper_projections(
         if cached is not None:
             return cached
 
-    parts: list[pd.DataFrame] = []
-    fetch_complete = True
-    for season in seasons:
-        for week in weeks_to_try:
-            try:
-                records = read_projection_url(
-                    reader, _projection_url(season, week, positions), f"Sleeper {season} W{week}"
-                )
-            except ProjectionFetchUnavailable:
-                fetch_complete = False
-                continue
-            if not records:
-                continue
-            frame = _normalize_sleeper_week(records, season, week)
-            if not frame.empty:
-                parts.append(frame)
+    def read_page(season, week):
+        records = read_projection_url(
+            reader, _projection_url(season, week, positions), f"Sleeper {season} W{week}"
+        )
+        return _normalize_sleeper_week(records, season, week) if records else None
 
-    return _finish_projections("Sleeper", parts, cache_path, _FETCH_COMPLETE_ATTR, fetch_complete)
+    return load_projection_pages(
+        "Sleeper",
+        product(seasons, weeks_to_try),
+        read_page,
+        cache_path,
+        _FETCH_COMPLETE_ATTR,
+        workers=4,
+    )
 
 
 def load_sleeper_with_gsis_id(

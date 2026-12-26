@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+from src.features.windows import GroupedHistory
 from src.shared.team_box_score import merge_team_box_score_features
 from src.shared.weather_features import merge_schedule_features
 
@@ -302,9 +303,8 @@ def rolling_agg(
     ``fill=None`` because their rolling outputs feed into ``safe_divide``,
     which already maps NaN to 0.
     """
-    result = df.groupby(groupby)[col].transform(
-        lambda x: getattr(x.shift(shift).rolling(window, min_periods=min_periods), agg)()
-    )
+    history = GroupedHistory(df, groupby, [col], shift=shift)
+    result = history.rolling(window, agg, min_periods=min_periods)[col]
     if fill is not None:
         result = result.fillna(fill)
     return result

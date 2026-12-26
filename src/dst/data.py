@@ -5,6 +5,7 @@ from src import config
 from src.data import nfl_source
 from src.data.dst_scoring import SCORING_COLUMNS, SCORING_KEYS, load_dst_scoring_events
 from src.data.loader import load_team_week_stats
+from src.features.windows import GroupedHistory
 from src.shared.weather_features import TEAM_CODE_NORMALIZATION
 from src.training.context import raw_data_dir
 
@@ -255,26 +256,18 @@ def build_data(
     away_scoring.columns = ["season", "week", "team", "team_score"]
     team_scoring = pd.concat([home_scoring, away_scoring], ignore_index=True)
 
-    # 7b. Team turnovers committed (as offense) — how turnover-prone is this team?
+    # 7b/c. Turnovers and sacks allowed use exactly the same offensive team-weeks.
     weekly["_total_turnovers"] = weekly["_total_fumbles_lost"] + weekly["interceptions"].fillna(0)
-    team_turnovers = (
+    team_offense = (
         weekly.groupby(["recent_team", "season", "week"])
         .agg(
             team_turnovers=("_total_turnovers", "sum"),
-        )
-        .reset_index()
-    )
-    team_turnovers.columns = ["team", "season", "week", "team_turnovers"]
-
-    # 7c. Team sacks allowed (as offense) — how vulnerable is this OL?
-    team_sacks_allowed = (
-        weekly.groupby(["recent_team", "season", "week"])
-        .agg(
             team_sacks_allowed=("sacks", "sum"),
         )
         .reset_index()
+        .rename(columns={"recent_team": "team"})
+        .sort_values(["team", "season", "week"])
     )
-    team_sacks_allowed.columns = ["team", "season", "week", "team_sacks_allowed"]
 
     # 7d. Opposing QB quality — isolate quarterback-level signal from team noise.
     #     EPA captures efficiency, INT/sack rates predict D/ST scoring components
@@ -315,35 +308,16 @@ def build_data(
 
     # 7d (cont). Lagged rolling windows for opposing QB metrics
     qb_team_sorted = qb_team.sort_values(["team", "season", "week"])
-    for raw_col, out_col in [
-        ("qb_passing_epa", "qb_epa_L5"),
-        ("qb_int_rate", "qb_int_rate_L5"),
-        ("qb_sack_rate", "qb_sack_rate_L5"),
-        ("qb_rush_yards", "qb_rush_yds_L5"),
-    ]:
-        qb_team_sorted[out_col] = qb_team_sorted.groupby(["team", "season"])[raw_col].transform(
-            lambda x: x.shift(1).rolling(5, min_periods=1).mean()
-        )
-    opp_qb = qb_team_sorted[
-        [
-            "team",
-            "season",
-            "week",
-            "qb_epa_L5",
-            "qb_int_rate_L5",
-            "qb_sack_rate_L5",
-            "qb_rush_yds_L5",
-        ]
-    ].copy()
-    opp_qb.columns = [
-        "opponent_team",
-        "season",
-        "week",
-        "opp_qb_epa_L5",
-        "opp_qb_int_rate_L5",
-        "opp_qb_sack_rate_L5",
-        "opp_qb_rush_yds_L5",
-    ]
+    group = ["team", "season"]
+    qb_metrics = {
+        "qb_passing_epa": "opp_qb_epa_L5",
+        "qb_int_rate": "opp_qb_int_rate_L5",
+        "qb_sack_rate": "opp_qb_sack_rate_L5",
+        "qb_rush_yards": "opp_qb_rush_yds_L5",
+    }
+    qb_history = GroupedHistory(qb_team_sorted, group, list(qb_metrics))
+    opp_qb = qb_team_sorted[["team", "season", "week"]].rename(columns={"team": "opponent_team"})
+    opp_qb[list(qb_metrics.values())] = qb_history.rolling(5, "mean")
 
     # --- Merge everything into a single team-week DataFrame ---
     dst_df = pts_allowed.copy()
@@ -360,13 +334,10 @@ def build_data(
 
     # Merge opponent offensive quality histories (scoring, turnovers, sacks allowed)
     team_scoring_sorted = team_scoring.sort_values(["team", "season", "week"])
-    team_scoring_sorted["scoring_L5"] = team_scoring_sorted.groupby(["team", "season"])[
-        "team_score"
-    ].transform(lambda x: x.shift(1).rolling(5, min_periods=1).mean())
+    scores = GroupedHistory(team_scoring_sorted, group, ["team_score"])
+    team_scoring_sorted["scoring_L5"] = scores.rolling(5, "mean")["team_score"]
     # Short-window opponent scoring (more responsive to recent form)
-    team_scoring_sorted["scoring_L3"] = team_scoring_sorted.groupby(["team", "season"])[
-        "team_score"
-    ].transform(lambda x: x.shift(1).rolling(3, min_periods=1).mean())
+    team_scoring_sorted["scoring_L3"] = scores.rolling(3, "mean")["team_score"]
     opp_scoring = team_scoring_sorted[["team", "season", "week", "scoring_L5", "scoring_L3"]].copy()
     opp_scoring.columns = [
         "opponent_team",
@@ -377,23 +348,10 @@ def build_data(
     ]
     dst_df = dst_df.merge(opp_scoring, on=["opponent_team", "season", "week"], how="left")
 
-    # Opponent turnover tendency (how turnover-prone is this offense?)
-    team_turnovers_sorted = team_turnovers.sort_values(["team", "season", "week"])
-    team_turnovers_sorted["turnovers_L5"] = team_turnovers_sorted.groupby(["team", "season"])[
-        "team_turnovers"
-    ].transform(lambda x: x.shift(1).rolling(5, min_periods=1).mean())
-    opp_to = team_turnovers_sorted[["team", "season", "week", "turnovers_L5"]].copy()
-    opp_to.columns = ["opponent_team", "season", "week", "opp_turnovers_L5"]
-    dst_df = dst_df.merge(opp_to, on=["opponent_team", "season", "week"], how="left")
-
-    # Opponent sack vulnerability (how often does this OL give up sacks?)
-    team_sa_sorted = team_sacks_allowed.sort_values(["team", "season", "week"])
-    team_sa_sorted["sacks_allowed_L5"] = team_sa_sorted.groupby(["team", "season"])[
-        "team_sacks_allowed"
-    ].transform(lambda x: x.shift(1).rolling(5, min_periods=1).mean())
-    opp_sa = team_sa_sorted[["team", "season", "week", "sacks_allowed_L5"]].copy()
-    opp_sa.columns = ["opponent_team", "season", "week", "opp_sacks_allowed_L5"]
-    dst_df = dst_df.merge(opp_sa, on=["opponent_team", "season", "week"], how="left")
+    offense = GroupedHistory(team_offense, group, ["team_turnovers", "team_sacks_allowed"])
+    opp_offense = team_offense[["team", "season", "week"]].rename(columns={"team": "opponent_team"})
+    opp_offense[["opp_turnovers_L5", "opp_sacks_allowed_L5"]] = offense.rolling(5, "mean")
+    dst_df = dst_df.merge(opp_offense, on=["opponent_team", "season", "week"], how="left")
 
     # Opposing QB quality features
     dst_df = dst_df.merge(opp_qb, on=["opponent_team", "season", "week"], how="left")
