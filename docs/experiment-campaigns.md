@@ -31,7 +31,9 @@ The manifest freezes resolved A/B variants/seeds, source bytes, execution
 overrides, the image digest and one compatible immutable data release. Local
 data must have been produced and sealed by the current data builder. An explicit
 `dataset_id` can select a privately staged release; producer compatibility is
-still required. Resume rejects changed source, data or campaign settings.
+still required. Resume requires an existing manifest in the original location.
+It rejects a changed ID, backend, bucket, region or campaign settings. Use
+`--status` during an active run to inspect the latest journal entries.
 
 Batch groups steps into one job per position and resource type. A/B, NN tuning
 and benchmark steps normally share a GPU allocation; LightGBM uses the CPU
@@ -57,10 +59,14 @@ Tuner objectives remain the current validation PPR RMSE objectives. History-scop
 tuning remains limited to QB/RB/WR/TE. A/B Batch grids default to a 120-cell cap;
 larger intentional grids must specify `max_cells`.
 
-Allowed `env` entries are numerical `FF_*` overrides. Credentials, dispatch
-switches and managed output/data/identity variables are rejected. The parent
-process cannot inject new numerical flags into a resumed step. Explicit CUDA or
-MPS requests fail if the worker cannot use that device.
+Use `env` for a step's numerical `FF_*` overrides, including custom A/B
+parameters. Only known execution settings are copied from the controller.
+An explicit step device overrides the controller's `FF_DEVICE` when assigning
+Batch resources. The manifest and controller artifact include all step settings,
+so keep credentials out of them. Dispatch switches and managed output, data and
+identity variables are rejected. The parent process cannot inject new numerical
+flags into a resumed step. Explicit CUDA or MPS requests fail if the worker
+cannot use that device.
 
 Completed work is verified before skipping it. A/B cells or whole stacked groups
 and benchmark folds checkpoint as they complete. SQLite studies use SQLite's

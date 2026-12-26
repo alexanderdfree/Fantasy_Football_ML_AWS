@@ -56,11 +56,21 @@ EXECUTION_ENV = (
     "FF_CUDA_GRAPH",
     "FF_CUDA_GRAPH_FULL",
     "FF_CUDA_GRAPH_OPT",
+    "FF_CUDA_GRAPH_RESTORE_BN",
     "FF_DETERMINISTIC",
+    "FF_FEATURE_CACHE_DISABLE",
     "FF_NN_NORM",
     "FF_NN_FIXED_EPOCHS",
     "FF_FORCE_DROPOUT_ZERO",
     "FF_COMPILE",
+    "FF_TUNE_N_JOBS",
+    "FF_TUNE_SCOPE",
+    "FF_TUNE_STACKED_EPOCHS",
+    "FF_TUNE_STACKED_SEEDS",
+    "FF_CONFIRM_POSITION",
+    "FF_CONFIRM_DROP_COLS",
+    "FF_SUBSCREEN_POSITION",
+    "FF_SUBSCREEN_FAMILY",
     "OPENBLAS_NUM_THREADS",
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
@@ -83,6 +93,14 @@ def canonical(value):
 
 def identity(value):
     return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def verify_manifest(manifest):
+    """Check the frozen plan before trusting its image, inputs or unit list."""
+    if identity({k: v for k, v in manifest.items() if k != "manifest_id"}) != manifest.get(
+        "manifest_id"
+    ):
+        raise RuntimeError("Campaign manifest checksum mismatch")
 
 
 def safe_id(value):
@@ -168,7 +186,7 @@ def validate(document):
         elif "spec" in step:
             raise ValueError("spec is only valid for A/B steps")
         positions = step.get("positions", None if kind == "ab" else list(POSITIONS))
-        if positions is not None and (
+        if (kind != "ab" or positions is not None) and (
             not isinstance(positions, list)
             or not positions
             or not all(isinstance(pos, str) for pos in positions)
@@ -236,11 +254,15 @@ def validate(document):
                 or not re.fullmatch(r"FF_[A-Z0-9_]+", key)
                 or key.startswith(PROTECTED_ENV)
                 or key in {"FF_FRESH", "FF_CACHE_DIR", *DISPATCH_ENV}
-                or re.search(r"TOKEN|PASSWORD|SECRET|CREDENTIAL|API_KEY", key)
+                or re.search(
+                    r"TOKEN|PASSWORD|SECRET|CREDENTIAL|API_KEY|ACCESS_KEY|PRIVATE_KEY", key
+                )
             ):
                 raise ValueError(f"Environment key is managed or unsupported: {key}")
             if not isinstance(value, str):
                 raise ValueError("Environment values must be strings")
+            if key == "FF_DEVICE" and value not in {"auto", "cpu", "cuda", "mps"}:
+                raise ValueError(f"Unsupported FF_DEVICE: {value}")
     canonical(result)
     return result
 
@@ -276,14 +298,6 @@ def work_units(spec, backend):
 
 
 def execution_environment():
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if key in EXECUTION_ENV
-        or (
-            key.startswith("FF_")
-            and not key.startswith(PROTECTED_ENV)
-            and key not in {"FF_FRESH", "FF_CACHE_DIR", *DISPATCH_ENV}
-            and not re.search(r"TOKEN|PASSWORD|SECRET|CREDENTIAL|API_KEY", key)
-        )
-    }
+    # This mapping is persisted in S3 and in workflow artifacts. An FF_ prefix
+    # alone does not identify a publishable numerical override.
+    return {key: os.environ[key] for key in EXECUTION_ENV if key in os.environ}

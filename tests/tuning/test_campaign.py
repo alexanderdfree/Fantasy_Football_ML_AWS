@@ -71,6 +71,9 @@ def test_campaign_groups_work_by_position_and_resource_without_extra_allocations
     "change",
     [
         lambda s: s.update(id="../escape"),
+        lambda s: s["steps"][1].update(positions=None),
+        lambda s: s["steps"][0].update(env={"FF_DEVICE": "unrecognized"}),
+        lambda s: s["steps"][0].update(env={"FF_ACCESS_KEY": "private"}),
         lambda s: s["steps"][0].update(options={"command": "anything"}),
         lambda s: s["steps"][0].update(env={"FF_MODEL_S3_PREFIX": "models"}),
         lambda s: s["steps"][0].update(env={"FF_CACHE_DIR": "/unverified/raw"}),
@@ -106,6 +109,110 @@ def test_local_campaign_has_one_active_controller(tmp_path):
         local_lock(tmp_path),
     ):
         pytest.fail("lock was acquired twice")
+
+
+@pytest.mark.parametrize("case", ["missing", "tampered", "wrong-region"])
+def test_resume_never_launches_a_new_or_mismatched_campaign(case, tmp_path, monkeypatch):
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(spec()))
+    clients = {"s3": Mock(), "batch": Mock()}
+    monkeypatch.setattr(campaign, "_clients", lambda region: clients)
+    frozen = manifest()
+    frozen.pop("manifest_id")
+    frozen.update(region="us-east-1", fresh=False)
+    frozen["manifest_id"] = identity(frozen)
+    if case == "tampered":
+        frozen["image_uri"] = "changed"
+    saved = None if case == "missing" else frozen
+    monkeypatch.setattr(Journal, "read", lambda *args: (saved, None))
+    freeze, submit = Mock(), Mock()
+    monkeypatch.setattr(campaign, "freeze", freeze)
+    monkeypatch.setattr(campaign, "submit_units", submit)
+    with pytest.raises((ValueError, RuntimeError), match="does not exist|checksum|region"):
+        campaign.main(
+            [
+                "--file",
+                str(path),
+                "--output-dir",
+                str(tmp_path),
+                "--backend",
+                "batch",
+                "--bucket",
+                "bucket",
+                "--region",
+                "us-west-2" if case == "wrong-region" else "us-east-1",
+                "--resume",
+            ]
+        )
+    freeze.assert_not_called()
+    submit.assert_not_called()
+
+
+def test_status_can_read_active_campaign_and_detect_lost_local_outputs(tmp_path, capsys):
+    path = tmp_path / "request.json"
+    value = spec()
+    path.write_text(json.dumps(value))
+    root = tmp_path / value["id"]
+    journal = Journal(root)
+    frozen = {"id": value["id"], "backend": "local", "units": work_units(value, "local")}
+    frozen["manifest_id"] = identity(frozen)
+    journal.immutable("manifest.json", frozen)
+    argv = ["--file", str(path), "--output-dir", str(tmp_path), "--status"]
+    with local_lock(root):
+        assert campaign.main(argv) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "RUNNING"
+    steps = {s["id"]: {"state": "SUCCEEDED", "outputs": {}} for s in value["steps"]}
+    journal.write("units/local/progress.json", {"steps": steps})
+    assert campaign.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "FAILED"
+
+
+def test_batch_cannot_overwrite_a_local_campaign_directory(tmp_path, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(spec()))
+    local = Journal(tmp_path / "example")
+    local.write("manifest.json", {"backend": "local"})
+    s3 = Mock()
+    s3.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+    monkeypatch.setattr(campaign, "_clients", lambda region: {"s3": s3})
+    with pytest.raises(ValueError, match="Controller directory"):
+        campaign.main(["--file", str(path), "--output-dir", str(tmp_path), "--backend", "batch"])
+    assert local.read("manifest.json")[0] == {"backend": "local"}
+    s3.put_object.assert_not_called()
+
+
+def test_status_reads_final_outputs_when_job_finishes_during_poll(tmp_path):
+    value = manifest()
+    unit = value["units"][0]
+    value["units"] = [unit]
+    prefix = f"units/{unit['id']}"
+    journal = Journal(tmp_path)
+    journal.write(f"{prefix}/submission.json", {"job_id": "job-1"})
+
+    def finish(jobs):
+        steps = {}
+        for name in unit["steps"]:
+            path = tmp_path / prefix / "steps" / name
+            path.mkdir(parents=True)
+            (path / "result.json").write_text("{}")
+            steps[name] = {"state": "SUCCEEDED", "outputs": journal.upload_outputs(path, "")}
+        journal.write(f"{prefix}/progress.json", {"steps": steps})
+        return {"jobs": [{"status": "SUCCEEDED"}]}
+
+    batch = Mock()
+    batch.describe_jobs.side_effect = finish
+    assert campaign.status(value, journal, batch)["state"] == "SUCCEEDED"
+
+
+def test_batch_respects_frozen_device_and_explicit_step_override(monkeypatch):
+    monkeypatch.setenv("FF_DEVICE", "cpu")
+    value = spec()
+    value["steps"] = value["steps"][1:]
+    value["steps"][-1]["options"]["device"] = "cuda"
+    plan = campaign.resolve_workloads(value, "batch")
+    assert [unit["id"] for unit in work_units(plan, "batch")] == ["RB-cpu", "WR-cpu", "WR-gpu"]
 
 
 def test_batch_resume_attaches_active_jobs_and_reuses_pinned_definition(tmp_path, monkeypatch):
@@ -191,4 +298,8 @@ def test_raw_cache_override_is_not_frozen_from_the_controller(monkeypatch):
     from src.tuning.campaign_contracts import execution_environment
 
     monkeypatch.setenv("FF_CACHE_DIR", "/unverified/raw")
-    assert "FF_CACHE_DIR" not in execution_environment()
+    monkeypatch.setenv("FF_UNRELATED_SETTING", "private")
+    monkeypatch.setenv("FF_NN_FIXED_EPOCHS", "12")
+    frozen = execution_environment()
+    assert "FF_CACHE_DIR" not in frozen and "FF_UNRELATED_SETTING" not in frozen
+    assert frozen["FF_NN_FIXED_EPOCHS"] == "12"

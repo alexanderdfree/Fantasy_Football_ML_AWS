@@ -19,6 +19,7 @@ from src.tuning.campaign_contracts import (
     safe_id,
     source_fingerprint,
     validate,
+    verify_manifest,
     work_units,
 )
 from src.tuning.campaign_io import Journal, atomic_json, local_lock, snapshot_local_inputs
@@ -66,7 +67,12 @@ def _clients(region):
 
 def resolve_workloads(spec, backend):
     resolved = copy.deepcopy(spec)
+    frozen = execution_environment()
+    resolver_env = {k: v for k, v in os.environ.items() if not k.startswith("FF_")}
+    resolver_env.update(frozen)
     for step in resolved["steps"]:
+        if backend == "batch" and step["kind"] != "lgbm_tune" and "FF_DEVICE" in frozen:
+            step["env"].setdefault("FF_DEVICE", frozen["FF_DEVICE"])
         if step["kind"] != "ab":
             continue
         with tempfile.TemporaryDirectory(prefix="ff-campaign-resolve-") as temporary:
@@ -85,12 +91,13 @@ def resolve_workloads(spec, backend):
                     str(response),
                 ],
                 cwd=ROOT,
+                env=resolver_env,
                 check=True,
                 timeout=120,
                 stdout=subprocess.DEVNULL,
             )
             step.update(json.loads(response.read_text()))
-    return resolved
+    return validate(resolved)
 
 
 def freeze(
@@ -335,23 +342,29 @@ def status(manifest, journal, batch=None):
     failed = False
     active = False
     for unit in manifest["units"]:
-        progress, _ = journal.read(f"units/{unit['id']}/progress.json")
-        steps = (progress or {}).get("steps", {})
-        states = {name: steps.get(name, {}).get("state", "PENDING") for name in unit["steps"]}
-        entry = {"steps": states}
+        # Read progress after Batch status. A worker may publish its final
+        # result and exit between the two reads.
+        entry = {}
         submitted, _ = journal.read(f"units/{unit['id']}/submission.json")
         if submitted and submitted.get("job_id") and batch is not None:
             jobs = batch.describe_jobs(jobs=[submitted["job_id"]])["jobs"]
             entry["job_state"] = jobs[0]["status"] if jobs else "UNKNOWN"
             failed |= entry["job_state"] == "FAILED"
             active |= entry["job_state"] not in {"FAILED", "SUCCEEDED", "UNKNOWN"}
-            if entry["job_state"] == "SUCCEEDED" and not _unit_complete(unit, journal):
-                entry["error"] = "Job ended without verified complete outputs"
-                failed = True
             complete &= entry["job_state"] == "SUCCEEDED"
-        complete &= all(state == "SUCCEEDED" for state in states.values()) and _unit_complete(
-            unit, journal
-        )
+        progress, _ = journal.read(f"units/{unit['id']}/progress.json")
+        steps = (progress or {}).get("steps", {})
+        states = {name: steps.get(name, {}).get("state", "PENDING") for name in unit["steps"]}
+        entry["steps"] = states
+        successful = all(state == "SUCCEEDED" for state in states.values())
+        verified = successful and _unit_complete(unit, journal)
+        if entry.get("job_state") == "SUCCEEDED" and not verified:
+            entry["error"] = "Job ended without verified complete outputs"
+            failed = True
+        elif batch is None and successful and not verified:
+            entry["error"] = "Completed step outputs failed verification"
+            failed = True
+        complete &= verified
         failed |= any(state == "FAILED" for state in states.values())
         result["units"][unit["id"]] = entry
     result["state"] = (
@@ -375,6 +388,7 @@ def run_batch_entry(position):
     manifest, _ = journal.read("manifest.json")
     if manifest is None or manifest["manifest_id"] != os.environ["FF_CAMPAIGN_MANIFEST_ID"]:
         raise RuntimeError("Missing or mismatched campaign manifest")
+    verify_manifest(manifest)
     if image_source_sha() != manifest["code_sha"]:
         raise RuntimeError("Campaign source differs from the built image")
     unit = next(unit for unit in manifest["units"] if unit["id"] == unit_id)
@@ -441,25 +455,38 @@ def main(argv=None):
     journal = Journal(
         root, s3=clients["s3"] if clients else None, bucket=args.bucket, campaign_id=spec["id"]
     )
-    with local_lock(root):
+
+    def read_manifest():
         existing, _ = journal.read("manifest.json")
-        if args.status:
-            if existing is None:
-                raise ValueError("Campaign does not exist")
-            print(
-                json.dumps(
-                    status(existing, journal, clients["batch"] if clients else None), indent=2
-                )
-            )
-            return 0
+        if existing is None:
+            if args.status or args.resume:
+                raise ValueError("Campaign does not exist; check the ID and storage location")
+            return None
+        verify_manifest(existing)
+        if existing["id"] != spec["id"] or existing["backend"] != args.backend:
+            raise ValueError("Campaign identity differs from the requested ID or backend")
+        if args.backend == "batch" and (
+            existing["bucket"] != args.bucket or existing["region"] != args.region
+        ):
+            raise ValueError("Campaign bucket or region differs from the frozen plan")
+        return existing
+
+    if args.status:
+        # All journal updates are atomic. Readers can inspect an active run
+        # while the controller retains its exclusive writer lock.
+        current = status(read_manifest(), journal, clients["batch"] if clients else None)
+        print(json.dumps(current, indent=2))
+        return 0
+    with local_lock(root):
+        existing = read_manifest()
+        if args.backend == "batch" and (root / "manifest.json").exists():
+            cached, _ = Journal(root).read("manifest.json")
+            if cached != existing:
+                raise ValueError("Controller directory belongs to a different campaign")
         if existing is not None:
             if not args.resume:
                 raise ValueError("Campaign already exists; use --resume or a new ID")
-            if (
-                existing["spec"] != spec
-                or existing["backend"] != args.backend
-                or existing["fresh"] != args.fresh
-            ):
+            if existing["spec"] != spec or existing["fresh"] != args.fresh:
                 raise ValueError("Campaign settings changed; choose a new ID")
             if args.image_sha and args.image_sha != existing["code_sha"]:
                 raise ValueError("Resume cannot change the image source")

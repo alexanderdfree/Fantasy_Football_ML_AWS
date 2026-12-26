@@ -45,6 +45,7 @@ Aggregation happens on the launcher via the harness's own ``aggregate()`` /
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -92,6 +93,20 @@ def _require_env(name: str) -> str:
     return value
 
 
+def _campaign_metadata(body):
+    return {
+        "manifest": _require_env("FF_CAMPAIGN_MANIFEST_ID"),
+        "step": _require_env("FF_CAMPAIGN_STEP"),
+        "sha256": hashlib.sha256(body).hexdigest(),
+    }
+
+
+def _upload_result(s3, bucket, key, result):
+    body = json.dumps(result).encode()
+    kwargs = {"Metadata": _campaign_metadata(body)} if os.environ.get("FF_CAMPAIGN_ID") else {}
+    s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", **kwargs)
+
+
 def _list_done_cells(
     s3, bucket: str, s3_prefix: str, run_id: str, *, successful_only=False
 ) -> set[str]:
@@ -105,8 +120,13 @@ def _list_done_cells(
             name = obj["Key"][len(prefix) :]
             if name.endswith(".json"):
                 if successful_only:
-                    row = json.loads(s3.get_object(Bucket=bucket, Key=obj["Key"])["Body"].read())
-                    if row.get("ok") is not True:
+                    saved = s3.get_object(Bucket=bucket, Key=obj["Key"])
+                    body = saved["Body"].read()
+                    if saved.get("Metadata") != _campaign_metadata(body):
+                        continue
+                    row = json.loads(body)
+                    expected = f"{row['position']}-{row['variant']}-{row['seed']}.json"
+                    if row.get("ok") is not True or name != expected:
                         continue
                 done.add(name[: -len(".json")])
     return done
@@ -199,12 +219,7 @@ def run_batch_entry(position: str) -> None:
             key = cell_result_key(
                 s3_prefix, run_id, Cell(work.position, work.variant, row["seed"]).key
             )
-            s3.put_object(
-                Bucket=bucket,
-                Key=key,
-                Body=json.dumps(row).encode(),
-                ContentType="application/json",
-            )
+            _upload_result(s3, bucket, key, row)
             tag = "ok" if row["ok"] else "FAILED"
             print(f"{prefix} {tag} in {elapsed}s -> s3://{bucket}/{key}", flush=True)
 

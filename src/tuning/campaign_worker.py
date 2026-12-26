@@ -14,16 +14,18 @@ import tempfile
 import time
 from pathlib import Path
 
-from src.tuning.campaign_contracts import EXECUTION_ENV, ROOT, identity, source_fingerprint
+from src.tuning.campaign_contracts import (
+    EXECUTION_ENV,
+    ROOT,
+    identity,
+    source_fingerprint,
+    verify_manifest,
+)
 from src.tuning.campaign_io import CellCheckpoint, Journal, atomic_json, clean, verify_snapshot
 
 
 def verify_runtime(manifest, data_dir):
-    if (
-        identity({k: v for k, v in manifest.items() if k != "manifest_id"})
-        != manifest["manifest_id"]
-    ):
-        raise RuntimeError("Campaign manifest checksum mismatch")
+    verify_manifest(manifest)
     if manifest["backend"] == "local":
         if source_fingerprint() != manifest["source_fingerprint"]:
             raise RuntimeError("Campaign source changed; create a new campaign")
