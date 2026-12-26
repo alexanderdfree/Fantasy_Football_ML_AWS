@@ -1,8 +1,8 @@
 """Unit tests for src/benchmarking/parallel_train.py.
 
 Covers the pure scheduling logic (heaviest-first ordering), the
-single-consolidated-record merge, and the dry-run plan path — all without launching a
-subprocess or training a model. The orchestration loop's process management is left to
+single-consolidated-record merge, and the dry-run plan path. The device check
+launches a real child with training stubbed. The orchestration loop is left to
 the integration smoke (a real ``--dry-run`` / small run) documented in SETUP.md.
 """
 
@@ -109,6 +109,52 @@ def test_launch_preserves_device_selection_and_wires_pool_env(tmp_path, monkeypa
     assert "LGBM_N_JOBS" not in env  # no longer frozen per slice
     assert "LOKY_MAX_CPU_COUNT" not in env
     assert "--origin" not in captured["argv"]  # no origin flag for a single-split cell
+
+
+@pytest.mark.parametrize("device", [None, "cpu", "cuda"])
+def test_launch_worker_respects_device_selection_without_cuda(tmp_path, monkeypatch, device):
+    """Use a real child and the production CUDA selector, stubbing only training."""
+    if device is None:
+        monkeypatch.delenv("FF_DEVICE", raising=False)
+    else:
+        monkeypatch.setenv("FF_DEVICE", device)
+    worker = tmp_path / "worker.py"
+    root = Path(__file__).resolve().parents[1]
+    worker.write_text(
+        "import sys, torch\n"
+        f"sys.path.insert(0, {str(root)!r})\n"
+        "from src.benchmarking import parallel_train as pt\n"
+        "from src.shared.utils import cuda_enabled, requested_device\n"
+        "torch.cuda.is_available = lambda: False\n"
+        "pt.benchmark.score_single_split = lambda pos, *, significance: "
+        "{'position': pos, 'device': requested_device(), "
+        "'cuda_enabled': cuda_enabled()}\n"
+        "raise SystemExit(pt.main())\n"
+    )
+    popen = subprocess.Popen
+
+    def launch(argv, **kwargs):
+        assert argv[:3] == [sys.executable, "-m", "src.benchmarking.parallel_train"]
+        return popen([argv[0], str(worker), *argv[3:]], **kwargs)
+
+    monkeypatch.setattr(pt.subprocess, "Popen", launch)
+    info = pt._launch(
+        "QB", "QB", None, [0], str(tmp_path), str(tmp_path), False, pool_addr="/tmp/unused"
+    )
+    try:
+        returncode = info["proc"].wait(timeout=45)
+    finally:
+        info["logf"].close()
+    if device == "cuda":
+        assert returncode != 0
+        assert "FF_DEVICE=cuda" in Path(info["log_path"]).read_text()
+    else:
+        assert returncode == 0, Path(info["log_path"]).read_text()
+        assert json.loads(Path(info["summary_path"]).read_text()) == {
+            "position": "QB",
+            "device": device or "auto",
+            "cuda_enabled": False,
+        }
 
 
 def test_launch_rolling_origin_cell_isolates_files_and_passes_origin(tmp_path, monkeypatch):

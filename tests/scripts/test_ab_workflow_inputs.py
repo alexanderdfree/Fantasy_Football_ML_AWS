@@ -31,7 +31,7 @@ def _command(tmp_path, name, source):
     return str(path.parent) + os.pathsep + os.environ["PATH"]
 
 
-def _launch_ab(tmp_path, only, argv_stub=None):
+def _launch_ab(tmp_path, only, spec="src.tuning.ab_example"):
     args_file = tmp_path / "args.json"
     path = _command(
         tmp_path,
@@ -49,7 +49,7 @@ def _launch_ab(tmp_path, only, argv_stub=None):
             **os.environ,
             "PATH": path,
             "ARGS_FILE": str(args_file),
-            "SPEC": "src.tuning.ab_example",
+            "SPEC": spec,
             "POSITIONS": "RB",
             "SEEDS": "42",
             "ONLY": only,
@@ -71,6 +71,7 @@ def _launch_ab(tmp_path, only, argv_stub=None):
         ("baseline", ["baseline"]),
         ("+season_recency", ["baseline", "+season_recency"]),
         ("baseline +season_recency", ["baseline", "+season_recency"]),
+        ("+season_recency nn_dropout=0", ["baseline", "+season_recency", "nn_dropout=0"]),
     ],
 )
 def test_ab_workflow_forwards_variant_names_as_argv_data(tmp_path, only, expected):
@@ -84,6 +85,13 @@ def test_ab_workflow_forwards_variant_names_as_argv_data(tmp_path, only, expecte
     assert args.positions == ["RB"]
     assert args.seeds == [42]
     assert list(resolve_spec(args.spec, only=args.only).variants) == expected
+
+
+def test_ab_workflow_passes_leading_dash_as_variant_data(tmp_path):
+    result, args_file = _launch_ab(tmp_path, "-opp_def", "src.tuning.ab_opp_def")
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = _build_parser().parse_args(json.loads(args_file.read_text())[2:])
+    assert list(resolve_spec(args.spec, only=args.only).variants) == ["baseline", "-opp_def"]
 
 
 @pytest.mark.parametrize("only", ["$(touch${IFS}injected)", "baseline;touch injected", "*", "../x"])

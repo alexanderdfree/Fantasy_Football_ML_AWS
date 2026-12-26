@@ -119,8 +119,8 @@ jobs:
             echo "Invalid seeds: $SEEDS (expected space-separated non-negative integers)"; exit 1
           fi
           for v in $ONLY; do
-            if ! printf '%s' "$v" | grep -Eq '^[A-Za-z0-9_+]+$'; then
-              echo "Invalid variant name: $v (expected [A-Za-z0-9_+]+)"; exit 1
+            if ! printf '%s' "$v" | grep -Eq '^[A-Za-z0-9_+=-]+$'; then
+              echo "Invalid variant name: $v (expected [A-Za-z0-9_+=-]+)"; exit 1
             fi
           done
           # Default to the dispatched ref's head SHA — with checkout@v6 that
@@ -139,7 +139,8 @@ jobs:
           # splitting from also expanding filename patterns.
           if [ -n "$POSITIONS" ]; then ARGS+=(--positions $POSITIONS); fi
           if [ -n "$SEEDS" ]; then ARGS+=(--seeds $SEEDS); fi
-          if [ -n "$ONLY" ]; then ARGS+=(--only $ONLY); fi
+          # Bind each name to --only so e.g. -opp_def remains data for argparse.
+          for v in $ONLY; do ARGS+=("--only=$v"); done
           printf 'launch_ab args: %s\n' "${ARGS[*]}"
           python -m src.tuning.launch_ab "${ARGS[@]}" 2>&1 | tee /tmp/ab_run.log
 
