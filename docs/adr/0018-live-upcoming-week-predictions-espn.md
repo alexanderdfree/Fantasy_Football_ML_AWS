@@ -92,7 +92,9 @@ reference must agree; available ESPN identity fields must agree too, except that
 an explicit bidirectional `espn_id` match in `rosters_weekly` can corroborate an
 ESPN record whose `roster_birth_date` disagrees while both official NFL sources
 still agree on date of birth. This exception is limited to verified exclusions.
-An active fallback always requires matching dates of birth. When `ff_playerids` links an `espn_id` to a
+An active fallback always requires matching dates of birth. Weekly records
+for the recovered player, team and position must also agree on active status.
+When `ff_playerids` links an `espn_id` to a
 canonical name and matching date of birth without a populated `gsis_id`, that
 `espn_id`-bound alias may join the current-week `rosters_weekly` reference. Only
 the verified persistent `DEV` and `CUT` statuses currently establish an
@@ -106,9 +108,11 @@ official roster verifier may also corroborate other official statuses (including
 group) without admitting that player to active projections.
 
 The builder checks gameday inactive coverage for each scheduled team once
-its kickoff is 90 minutes away. Reports for completed games cannot satisfy
-that check. Unavailable or partial reports, unresolved names and missing
-lists flag degraded `data_quality` while preserving usable projections.
+its kickoff is 90 minutes away. A club needs a listed player with a recognized
+position. A heading or pending notice alone leaves its list unverified.
+Live checks use the observation time at the source so a slow refresh can
+include new scratches. Unavailable or partial reports, unresolved names and
+missing lists flag degraded `data_quality` while preserving usable projections.
 
 During multi-day NFL weeks, `build_upcoming_week_frame` requires completed
 player and team box scores strictly for weeks before the target week
