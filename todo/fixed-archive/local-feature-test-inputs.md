@@ -1,6 +1,7 @@
 ### [FIXED] Synthetic feature tests could fetch team statistics
 
-- **Files** in `6de072c1` include [the QB matrix check](../../tests/shared/test_pipeline_branches.py)
+- **Files** changed in [PR #1689](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/pull/1689)
+  include [the QB matrix check](../../tests/shared/test_pipeline_branches.py)
   and [the split workflow check](../../tests/test_refresh_splits_workflow.py).
 - **What happened.** Both tests supplied synthetic rows, but the feature builder
   still merged team box scores for each split. On a cold cache the loader could
