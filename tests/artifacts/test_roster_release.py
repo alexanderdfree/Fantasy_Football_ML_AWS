@@ -1,11 +1,15 @@
 """One roster release is the unit of publication, replay and recovery."""
 
 import gzip
+import io
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
+import yaml
 from botocore.exceptions import ClientError
 
 from src.analysis.season_accuracy import _roster_inputs
@@ -84,6 +88,8 @@ def test_shadow_isolation_and_replay_after_a_trade(monkeypatch):
     storage.promote(s3, BUCKET, second)
     current, meta = storage.load_frames(s3, BUCKET)
     assert meta["release_id"] == second
+    assert storage.load_metadata(s3, BUCKET) == meta
+    assert meta["missing_player_ids"] == 1
     assert "raw" not in meta
     assert current["transactions"].espn_id.tolist() == ["1", "4"]
     assert current["transactions"].previous_team.tolist() == ["T1", "T4"]
@@ -96,6 +102,38 @@ def test_shadow_isolation_and_replay_after_a_trade(monkeypatch):
     selected, selected_id = _roster_inputs(s3, BUCKET)
     assert selected_id == first
     assert set(selected) == {"weekly_rosters", "seasonal_rosters", "crosswalk"}
+
+
+def test_athena_catalog_targets_only_the_selected_table_and_release():
+    catalog = Path(__file__).resolve().parents[2] / "infra/aws/roster-catalog.yaml"
+    resources = yaml.safe_load(catalog.read_text())["Resources"]
+    tables, info = snapshot()
+    tables["rosters"] = tables["rosters"].assign(season=2026, week=3)
+    tables["players"] = tables["rosters"][
+        ["espn_id", "player_id", "name", "position", "birth_date"]
+    ]
+    tables["player_ids"] = tables["players"][["espn_id", "player_id"]].dropna()
+    s3 = MemoryS3()
+    release_id = producer.stage_frames(s3, BUCKET, tables, info)
+    for resource in resources.values():
+        if resource["Type"] != "AWS::Glue::Table":
+            continue
+        table = resource["Properties"]["TableInput"]
+        params = table["Parameters"]
+        assert params["projection.release_id.type"] == "injected"
+        location = params["storage.location.template"]["Fn::Sub"]
+        key = location.removeprefix("s3://${ArtifactBucket}/").replace("${!release_id}", release_id)
+        assert key == f"football/releases/{release_id}/{table['Name']}/"
+        schema = pq.read_schema(io.BytesIO(s3.objects[key + "data.parquet"]))
+        for col in table["StorageDescriptor"]["Columns"]:
+            physical = str(schema.field(col["Name"]).type)
+            assert {
+                "string": "string",
+                "large_string": "string",
+                "int64": "bigint",
+                "bool": "boolean",
+                "double": "double",
+            }[physical] == col["Type"]
 
 
 @pytest.mark.parametrize("bad", ["missing_team", "duplicate_id", "duplicate_gsis", "blank_name"])

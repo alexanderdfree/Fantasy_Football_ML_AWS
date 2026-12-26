@@ -446,6 +446,8 @@ def publish_forecast(s3, bucket, result):
         raise RuntimeError("A newer forecast is already published")
     evidence = None
     if payload.get("available"):
+        if payload.get("roster_release_id") != result["request"].get("roster_release_id"):
+            raise ValueError("Staged forecast and pinned roster disagree")
         evidence = json.loads(verified_blob(s3, bucket, result["forecast_evidence"]))
         forecast_archive.verify_pair(evidence, payload)
     s3.put_object(
@@ -661,6 +663,7 @@ def verify(s3, ecs, settings, run_id, *, fetcher=fetch_public):
 def watchdog(s3, settings, *, fetcher=fetch_public, now=None):
     now = now or datetime.now(UTC)
     problems = []
+    roster_counts = {}
     for name, limit, time_key in [
         ("source-check", 26 * 3600, "checked_at"),
         ("weekly", 8 * 86400, "verified_at"),
@@ -680,6 +683,7 @@ def watchdog(s3, settings, *, fetcher=fetch_public, now=None):
             healthy = False
         if not healthy:
             problems.append(f"{name} failed or overdue")
+    offseason = False
     try:
         payload = fetcher(settings["url"])
         cutoff = payload.get("inputs_fetched_at", payload.get("generated_at", ""))
@@ -693,20 +697,39 @@ def watchdog(s3, settings, *, fetcher=fetch_public, now=None):
             or payload.get("freshness", {}).get("status") != "fresh"
         ):
             problems.append("Forecast unavailable, degraded, or stale")
-        if not offseason and _roster_mode(settings) == "active":
-            from src.artifacts.roster_release import current_manifest
-
-            manifest = current_manifest(s3, settings["bucket"])
-            if (
-                not manifest
-                or not -300 <= (now - timestamp(manifest["as_of"])).total_seconds() <= 4 * 3600
-            ):
-                problems.append("Roster release missing or overdue")
-            if not payload.get("roster_release_id"):
-                problems.append("Forecast does not identify its roster release")
+        if (
+            not offseason
+            and _roster_mode(settings) == "active"
+            and not payload.get("roster_release_id")
+        ):
+            problems.append("Forecast does not identify its roster release")
     except Exception as error:
         problems.append(f"Public forecast check failed: {str(error)[:150]}")
-    return {"ok": not problems, "problems": problems, "checked_at": now.isoformat()}
+    if not offseason and _roster_mode(settings) == "active":
+        from src.artifacts.roster_release import load_metadata
+
+        try:
+            metadata = load_metadata(s3, settings["bucket"])
+            if not -300 <= (now - timestamp(metadata["as_of"])).total_seconds() <= 4 * 3600:
+                problems.append("Roster release missing or overdue")
+            # An unresolved athlete must stay visible without treating every
+            # unmapped identity as a publication failure.
+            missing = metadata.get("missing_player_ids")
+            unresolved = metadata["sources"]["roster"].get("unresolved_players")
+            if isinstance(missing, int):
+                roster_counts["RosterMissingPlayerIds"] = missing
+            if isinstance(unresolved, list):
+                roster_counts["RosterUnresolvedActive"] = len(unresolved)
+        except FileNotFoundError:
+            problems.append("Roster release missing or overdue")
+        except Exception as error:
+            problems.append(f"Roster verification failed: {str(error)[:150]}")
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "checked_at": now.isoformat(),
+        "roster_counts": roster_counts,
+    }
 
 
 def handler(event, context):
@@ -747,10 +770,12 @@ def handler(event, context):
             return restore_activation(s3, ecs, {**settings, "assert_lease": owned}, result)
     if action == "watchdog":
         result = watchdog(s3, settings)
+        counts = {"FreshnessFailure": int(not result["ok"]), **result["roster_counts"]}
         boto3.client("cloudwatch").put_metric_data(
             Namespace="Fantasy/Maintenance",
             MetricData=[
-                {"MetricName": "FreshnessFailure", "Value": int(not result["ok"]), "Unit": "Count"}
+                {"MetricName": name, "Value": value, "Unit": "Count"}
+                for name, value in counts.items()
             ],
         )
         put_json(s3, settings["bucket"], "maintenance/status/watchdog.json", result)

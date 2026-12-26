@@ -262,9 +262,13 @@ backdate a retry or copy staged evidence directly into a published prefix.
 
 The watchdog monitors public input age/availability plus daily source-check and
 weekly correction receipts. In active roster mode it independently checks the
-current roster's age and the forecast's roster ID. Initial thresholds are four hours for in-season
-forecast and roster inputs, 26 hours for source checks/verified offseason updates, and eight
-days for the correction pass. CloudWatch alarms notify on state changes. A
+current roster's age and the forecast's roster ID. CloudWatch metrics in
+`Fantasy/Maintenance` report `RosterMissingPlayerIds` across the full directory
+and `RosterUnresolvedActive` for active player identity or eligibility conflicts.
+These counts do not trigger freshness failures. Initial thresholds are four
+hours for in-season forecast and roster inputs, 26 hours for source checks and
+verified offseason updates, and eight days for the correction pass.
+CloudWatch alarms notify on state changes. A
 scheduler delivery DLQ and separate alarm cover invocations that never reached
 their target; workflow failures report separately.
 

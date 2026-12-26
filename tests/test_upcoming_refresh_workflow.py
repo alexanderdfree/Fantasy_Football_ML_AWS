@@ -35,6 +35,24 @@ def test_only_eligible_refreshes_share_the_pending_slot():
     assert workflow["concurrency"].get("queue", "single") == "single"
 
 
+def test_roster_publication_precedes_model_dependencies_and_serving_is_read_only():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-upcoming-week.yml").read_text())
+    assert workflow["env"]["FF_ROSTER_MODE"] == "${{ vars.FF_ROSTER_MODE || 'off' }}"
+    steps = workflow["jobs"]["refresh"]["steps"]
+    roster = next(
+        i for i, s in enumerate(steps) if "src.prediction.publish_rosters" in s.get("run", "")
+    )
+    assert roster < next(i for i, s in enumerate(steps) if "wait_data_release" in s.get("run", ""))
+    assert steps[roster]["continue-on-error"] == "${{ env.FF_ROSTER_MODE == 'shadow' }}"
+    policy = json.loads((ROOT / "infra/aws/task-role-policy.json").read_text())
+    statement = next(s for s in policy["Statement"] if s["Sid"] == "ReadPublishedRosterDirectory")
+    assert statement["Action"] == ["s3:GetObject"]
+    assert statement["Resource"] == [
+        "arn:aws:s3:::__S3_BUCKET__/football/current.json",
+        "arn:aws:s3:::__S3_BUCKET__/football/releases/*/directory.json",
+    ]
+
+
 def test_version_recovery_permission_is_scoped_to_the_upcoming_snapshot():
     policy = json.loads((ROOT / "infra/aws/task-role-policy.json").read_text())
     statements = {statement["Sid"]: statement for statement in policy["Statement"]}

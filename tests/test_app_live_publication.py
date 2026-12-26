@@ -536,6 +536,11 @@ def test_pinned_roster_supplies_statuses_and_changes_forecast_identity(
         injuries=report,
         inactives=inactive,
         ranks={"00-rb": 2.0},
+        observed_depth={("KC", "RB", "00-rb"): 2.0},
+        source_times={
+            key: (datetime.now(UTC) - timedelta(minutes=i)).isoformat()
+            for i, key in enumerate(("depth", "inactives", "injuries", "roster"), 1)
+        },
         release_id="a" * 64,
         as_of=(datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
         tables={"crosswalk": pd.DataFrame(), "seasonal_rosters": pd.DataFrame()},
@@ -569,6 +574,13 @@ def test_pinned_roster_supplies_statuses_and_changes_forecast_identity(
 
     monkeypatch.setattr(live, "build_upcoming_week_frame", build)
     first = live.refresh_upcoming_week_cache()
+    evidence = builder_boundary.archived.call_args.args[0]
+    assert evidence["forecast"] == first
+    assert release.source_times.items() <= evidence["source_observed_at"].items()
+    players = {row["player_id"]: row for row in evidence["players"]}
+    assert players["00-rb"]["weekly_depth_starters"] is False
+    assert players["00-qb"]["weekly_depth_starters"] is None
+    assert players["00-inactive"]["eligible"] is False
     assert first["roster_release_id"] == "a" * 64
     assert first["inputs_fetched_at"] == release.as_of
     assert first["sources"]["roster"]["injury_excluded_players"] == 1

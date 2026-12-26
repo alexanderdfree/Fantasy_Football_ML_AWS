@@ -168,6 +168,11 @@ def test_roundtrip_uses_one_response_per_endpoint_and_excludes_byes(league, monk
     assert loaded.release_id == release_id
     assert set(loaded.active["player_id"]) == {"p10", "p12", "p20", "p22"}
     assert loaded.ranks == {"p10": 1.0, "p20": 1.0}
+    assert loaded.observed_depth == {("ARI", "QB", "p10"): 1.0, ("ATL", "QB", "p20"): 1.0}
+    assert loaded.source_times == {
+        name: meta["sources"]["depth_charts" if name == "depth" else name]["fetched_at"]
+        for name in ("roster", "injuries", "inactives", "depth")
+    }
     assert loaded.injuries.statuses == {"p10": 0.0}
     assert loaded.injuries.injuries["report_status"].tolist() == ["Out"]
     assert loaded.inactives.inactive_ids == set()
@@ -249,3 +254,22 @@ def test_directory_identity_requires_independent_unambiguous_evidence(league, mo
     assert meta["sources"]["roster"]["directory_coverage"]["unresolved"] == len(unknown)
     assert "p41" not in set(tables["player_ids"].player_id)
     assert "p41" not in set(tables["active_rosters"].player_id)
+
+
+def test_prior_chart_may_inform_model_but_never_establish_starter_membership(league, monkeypatch):
+    def fetch(url):
+        if url.endswith("/2026/teams/1/depthcharts"):
+            return {"items": []}
+        return league.fetch(url.replace("/2025/", "/2026/"))
+
+    monkeypatch.setattr(espn_live, "_get_json", fetch)
+    tables, metadata = roster_sources.collect(2026, 1)
+    assert metadata["sources"]["depth_charts"]["prior_season_teams"] == ["ARI"]
+    metadata["release_id"] = "a" * 64
+    monkeypatch.setenv("FF_ROSTER_MODE", "active")
+    monkeypatch.setenv("FF_MODEL_S3_BUCKET", "bucket")
+    monkeypatch.setattr(roster_sources.boto3, "client", lambda _: None)
+    monkeypatch.setattr(roster_release, "load_frames", lambda *a, **kw: (tables, metadata))
+    loaded = roster_sources.for_forecast(2026, 1, league.slate, league.schedule, datetime.now(UTC))
+    assert loaded.ranks == {"p10": 1.0, "p20": 1.0}
+    assert loaded.observed_depth == {("ATL", "QB", "p20"): 1.0}

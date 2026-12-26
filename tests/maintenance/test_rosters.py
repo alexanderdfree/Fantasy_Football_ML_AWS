@@ -24,10 +24,17 @@ def run(system, monkeypatch, tmp_path):
     (tmp_path / "maintenance-image.json").write_text(json.dumps(metadata))
 
     def collect(client, bucket, *, shadow):
+        files = {k: b"fixture" for k in roster_release._FILES}
+        files["metadata.json"] = json.dumps(
+            {
+                "missing_player_ids": 25,
+                "sources": {"roster": {"unresolved_players": [{}, {}]}},
+            }
+        ).encode()
         return roster_release.stage(
             client,
             bucket,
-            {k: b"fixture" for k in roster_release._FILES},
+            files,
             season=2026,
             week=3,
             as_of=storage.now_iso(),
@@ -80,6 +87,7 @@ def test_publish_before_model_resolution_and_pin_for_retries(run, tmp_path, monk
     assert begin(request={"resume_run_id": inference["run_id"]}) == inference
 
     def wrong_forecast(command, env, check):
+        assert env["FF_STAGE_FORECAST_EVIDENCE"] == "1"
         assert env["FF_MODEL_S3_BUCKET"] == ""
         assert env["FF_ROSTER_MODE"] == "active"
         assert env["FF_ROSTER_BUCKET"] == "bucket"
@@ -160,7 +168,7 @@ def test_watchdog_checks_roster_age_independently_from_forecast(run):
     request = begin()
     stage(request)
     control.finish(s3, Dynamo(), ecs, settings, request["run_id"])
-    now = datetime.now(UTC) + timedelta(hours=5)
+    now = datetime.now(UTC)
     stamp = now.isoformat()
     put_json(
         s3,
@@ -175,6 +183,11 @@ def test_watchdog_checks_roster_age_independently_from_forecast(run):
         "freshness": {"status": "fresh"},
         "roster_release_id": "some",
     }
+    healthy = control.watchdog(s3, settings, fetcher=lambda _: payload, now=now)
+    assert healthy["ok"]
+    assert healthy["roster_counts"] == {"RosterMissingPlayerIds": 25, "RosterUnresolvedActive": 2}
+    now += timedelta(hours=5)
+    payload["inputs_fetched_at"] = now.isoformat()
     result = control.watchdog(s3, settings, fetcher=lambda _: payload, now=now)
     assert result["problems"] == ["Roster release missing or overdue"]
     payload.update(available=False, reason="offseason")
