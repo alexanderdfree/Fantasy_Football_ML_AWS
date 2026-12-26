@@ -88,6 +88,23 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Export only this validation revision and its tracked test fixtures
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/codex/count-validated-runtime-20261226
+          mkdir .diagnostic-checkout
+          git archive --format=tar HEAD | tar -x -C .diagnostic-checkout
+          mkdir -p .diagnostic-checkout/.git/refs
+          cp -a .git/objects .diagnostic-checkout/.git/
+          rm -f .diagnostic-checkout/.git/objects/info/alternates
+          git rev-parse HEAD > .diagnostic-checkout/.git/HEAD
+          cp .diagnostic-checkout/.git/HEAD .diagnostic-checkout/.git/shallow
+          git -C .diagnostic-checkout read-tree HEAD
+          git -C .diagnostic-checkout diff --quiet HEAD --
+          test ! -e .diagnostic-checkout/.git/config
 
       - name: Require S3_BUCKET to be a bucket name without a prefix
         run: |
