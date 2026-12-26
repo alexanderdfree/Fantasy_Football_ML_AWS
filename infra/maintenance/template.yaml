@@ -860,6 +860,7 @@ Resources:
                 execution_id.$: $$.Execution.Id
                 request:
                   check_sources: false
+                  expected_mode.$: $.activation.value.mode
                   data_release.$: $.activation.value.data_release
                   expected_data_release.$: $.activation.value.data_release
             ResultSelector:

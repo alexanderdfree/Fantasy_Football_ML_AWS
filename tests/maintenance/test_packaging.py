@@ -20,6 +20,22 @@ def template():
     return yaml.safe_load((ROOT / "infra/maintenance/template.yaml").read_text())
 
 
+def test_shadow_operations_are_manual_main_only_and_never_update_the_stack():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/maintenance-image.yml").read_text())
+    # PyYAML parses the unquoted Actions "on" key as a boolean.
+    operation = workflow[True]["workflow_dispatch"]["inputs"]["operation"]
+    assert operation["default"] == "build"
+    assert operation["options"] == ["build", "install-shadow", "rehearse-shadow"]
+    job = workflow["jobs"]["build"]
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    update, manual = job["steps"][-2:]
+    assert update["if"] == "github.event_name == 'workflow_run' || inputs.operation == 'build'"
+    assert manual["if"] == "github.event_name == 'workflow_dispatch' && inputs.operation != 'build'"
+    assert '"$SOURCE_SHA" == "$GITHUB_SHA"' in manual["run"]
+    assert "src.maintenance.shadow" in manual["run"]
+    assert "src.maintenance.update_runtime" not in manual["run"]
+
+
 def test_two_small_workflows_wait_for_workers_and_verify_publication():
     resources = template()["Resources"]
     machines = [r for r in resources.values() if r["Type"] == "AWS::StepFunctions::StateMachine"]
@@ -36,6 +52,10 @@ def test_two_small_workflows_wait_for_workers_and_verify_publication():
             if state["Type"] == "Task":
                 assert state["Resource"] != "arn:aws:states:::ecs:runTask"
     weekly = resources["WeeklyWorkflow"]["Properties"]["Definition"]["States"]
+    assert (
+        weekly["BeginInference"]["Parameters"]["Payload"]["request"]["expected_mode.$"]
+        == "$.activation.value.mode"
+    )
     assert weekly["Prepare"]["Next"] == "Activate"
     assert weekly["Activate"]["Next"] == "VerifyActivation"
     assert weekly["Activate"]["Catch"][0]["Next"] == "Rollback"
