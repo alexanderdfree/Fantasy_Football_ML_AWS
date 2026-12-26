@@ -14,6 +14,7 @@ from src.config import (
 )
 from src.data.external_sources import EXTERNAL_PRIOR_STATS
 from src.features.roster_availability import weekly_roster_status
+from src.features.windows import GroupedHistory
 
 # ``_load_schedules`` is deliberately NOT from-imported: the tests/conftest.py
 # autouse schedules stub (and per-test patches) rebind the *module attribute*,
@@ -82,30 +83,32 @@ def build_features(
     # Ridge collapse — see the fixed-archive entry "Ridge collapsed every elite
     # projection at Week 1"; a future re-fix needs a Week-1-specific treatment
     # (e.g. ridge-side imputation), not a blanket carry into every model.
-    df["team_changed"] = (
-        df.groupby(["player_id", "season"])["recent_team"].shift(1) != df["recent_team"]
-    ).fillna(False)
-    df["stint_id"] = df.groupby(["player_id", "season"])["team_changed"].cumsum()
+    player_season = df.groupby(["player_id", "season"], sort=False)
+    df["team_changed"] = (player_season["recent_team"].shift() != df["recent_team"]).fillna(False)
+    df["stint_id"] = player_season["team_changed"].cumsum()
 
     # --- Rolling Features (84: 81 mean/std/max + 3 min) ---
-    rolling_cols: dict[str, pd.Series] = {}
-    for stat in ROLL_STATS:
-        grouped = df.groupby(["player_id", "season", "stint_id"])[stat]
-        for window in ROLLING_WINDOWS:
-            rolling_cols[f"rolling_mean_{stat}_L{window}"] = grouped.transform(
-                lambda x, w=window: x.shift(1).rolling(w, min_periods=1).mean()
-            )
-            rolling_cols[f"rolling_std_{stat}_L{window}"] = grouped.transform(
-                lambda x, w=window: x.shift(1).rolling(w, min_periods=1).std()
-            )
-            rolling_cols[f"rolling_max_{stat}_L{window}"] = grouped.transform(
-                lambda x, w=window: x.shift(1).rolling(w, min_periods=1).max()
-            )
-            if stat == "fantasy_points":
-                rolling_cols[f"rolling_min_{stat}_L{window}"] = grouped.transform(
-                    lambda x, w=window: x.shift(1).rolling(w, min_periods=1).min()
-                )
+    stint = ["player_id", "season", "stint_id"]
+    history = GroupedHistory(df, stint, list(dict.fromkeys(ROLL_STATS + EWMA_STATS)))
+    # Evaluate each window across all stats at once, then emit columns in the
+    # original stat-major order. Trend below uses these same L3/L8 means.
+    aggs = ("mean", "std", "max", "min")
+    windows = {
+        (window, agg): history.rolling(
+            window, agg, columns=["fantasy_points"] if agg == "min" else None
+        )
+        for window in ROLLING_WINDOWS
+        for agg in aggs
+    }
+    rolling_cols = {
+        f"rolling_{agg}_{stat}_L{window}": windows[window, agg][stat]
+        for stat in ROLL_STATS
+        for window in ROLLING_WINDOWS
+        for agg in aggs
+        if agg != "min" or stat == "fantasy_points"
+    }
     df = pd.concat([df, pd.DataFrame(rolling_cols, index=df.index)], axis=1)
+    del windows, rolling_cols
 
     # --- Prior-Season Summary Features (27 = 9 stats x 3 aggs) ---
     prior_stats = list(ROLL_STATS)
@@ -265,66 +268,32 @@ def build_features(
     # Stint-scoped like the rolling block (see the stint/REVERT comment above):
     # resets at the season boundary and at a team change. ``shift(1)`` keeps it
     # leakage-safe.
-    ewma_cols: dict[str, pd.Series] = {}
-    for stat in EWMA_STATS:
-        grouped = df.groupby(["player_id", "season", "stint_id"])[stat]
-        for span in EWMA_SPANS:
-            ewma_cols[f"ewma_{stat}_L{span}"] = grouped.transform(
-                lambda x, s=span: x.shift(1).ewm(span=s, min_periods=1).mean()
-            )
+    ewmas = {span: history.ewma(EWMA_STATS, span) for span in EWMA_SPANS}
+    ewma_cols = {
+        f"ewma_{stat}_L{span}": ewmas[span][stat] for stat in EWMA_STATS for span in EWMA_SPANS
+    }
     df = pd.concat([df, pd.DataFrame(ewma_cols, index=df.index)], axis=1)
+    del history, ewmas, ewma_cols
 
     # --- Trend / Momentum Features (4) ---
     # Stint-scoped, matching the rolling/EWMA blocks above (see the REVERT
     # comment): short/long trailing means reset at season + team boundaries.
     for stat in TREND_STATS:
-        short = df.groupby(["player_id", "season", "stint_id"])[stat].transform(
-            lambda x: x.shift(1).rolling(3, min_periods=1).mean()
-        )
-        long = df.groupby(["player_id", "season", "stint_id"])[stat].transform(
-            lambda x: x.shift(1).rolling(8, min_periods=1).mean()
-        )
-        df[f"trend_{stat}"] = short - long
+        df[f"trend_{stat}"] = df[f"rolling_mean_{stat}_L3"] - df[f"rolling_mean_{stat}_L8"]
 
     # --- Share / Usage Features (5) ---
-    team_totals = (
-        df.groupby(["recent_team", "season", "week"])
-        .agg(
-            team_targets=("targets", "sum"),
-            team_carries=("carries", "sum"),
-        )
-        .reset_index()
-    )
-    df = df.merge(team_totals, on=["recent_team", "season", "week"], how="left")
-
-    # ``stint_id`` is the up-front key built right after the initial sort (top of
-    # build_features, #722); the (player_id, season) merges above are all
-    # left-joins on keys unique in the right frame, so they preserve row order
-    # and ``stint_id`` survives unchanged. Re-sort defensively to restore the
-    # (player_id, season, week) order the stint-aware ``shift(1)`` below assumes.
-    df = df.sort_values(["player_id", "season", "week"])
-
+    # The prior-season left joins preserve the sorted player-week order.
+    team = df.groupby(["recent_team", "season", "week"])
+    df[["team_targets", "team_carries"]] = team[["targets", "carries"]].transform("sum")
+    usage = GroupedHistory(df, stint, ["targets", "team_targets", "carries", "team_carries"])
     share_cols: dict[str, pd.Series] = {}
-    stint_g = df.groupby(["player_id", "season", "stint_id"])
     for window in SHARE_WINDOWS:
-        player_tgt = stint_g["targets"].transform(
-            lambda x, w=window: x.shift(1).rolling(w, min_periods=1).sum()
-        )
-        team_tgt = stint_g["team_targets"].transform(
-            lambda x, w=window: x.shift(1).rolling(w, min_periods=1).sum()
-        )
+        totals = usage.rolling(window, "sum")
         share_cols[f"target_share_L{window}"] = (
-            (player_tgt / team_tgt).replace([np.inf, -np.inf], 0).fillna(0)
-        )
-
-        player_car = stint_g["carries"].transform(
-            lambda x, w=window: x.shift(1).rolling(w, min_periods=1).sum()
-        )
-        team_car = stint_g["team_carries"].transform(
-            lambda x, w=window: x.shift(1).rolling(w, min_periods=1).sum()
+            (totals["targets"] / totals["team_targets"]).replace([np.inf, -np.inf], 0).fillna(0)
         )
         share_cols[f"carry_share_L{window}"] = (
-            (player_car / team_car).replace([np.inf, -np.inf], 0).fillna(0)
+            (totals["carries"] / totals["team_carries"]).replace([np.inf, -np.inf], 0).fillna(0)
         )
     df = pd.concat([df, pd.DataFrame(share_cols, index=df.index)], axis=1)
 
@@ -333,9 +302,7 @@ def build_features(
     # above): a player traded mid-season starts fresh at the new team rather than
     # carrying the previous team's last-week air-yards share into his first game.
     if "receiving_air_yards" in df.columns:
-        team_air_yards = df.groupby(["recent_team", "season", "week"])[
-            "receiving_air_yards"
-        ].transform("sum")
+        team_air_yards = team["receiving_air_yards"].transform("sum")
         df["_raw_air_yards_share"] = (
             (df["receiving_air_yards"] / team_air_yards).replace([np.inf, -np.inf], 0).fillna(0)
         )
@@ -465,6 +432,8 @@ def _build_inheritance_features(
     information-reconstruction assumption; it never defines upcoming availability.
     Other missing/unknown roster populations yield neutral features with a warning.
     """
+    from bisect import bisect_left
+
     df = df.reset_index(drop=True)
     is_top = np.zeros(len(df))
     inh = np.zeros(len(df))
@@ -491,9 +460,10 @@ def _build_inheritance_features(
     if injuries_df is not None and len(injuries_df):
         cols = ("report_status", "position", "season", "team", "week", "gsis_id")
         if all(c in injuries_df.columns for c in cols):
-            out = injuries_df[
+            out = injuries_df.loc[
                 injuries_df["report_status"].isin(["Out", "Doubtful"])
-                & injuries_df["position"].isin(_INHERITANCE_POSITIONS)
+                & injuries_df["position"].isin(_INHERITANCE_POSITIONS),
+                list(cols),
             ].dropna(subset=["gsis_id", "season", "team", "week"])
             # Normalize legacy relocation codes (OAK/SD/STL) to modern ones: the
             # raw injuries frame carries pre-relocation codes for those seasons
@@ -503,11 +473,11 @@ def _build_inheritance_features(
             # exactly when a starter is Out (#1269; same class as the schedule
             # merges above).
             for pos, s, t, w, g in zip(
-                out["position"],
+                out["position"].to_numpy(),
                 out["season"].astype(int),
-                out["team"].replace(_OUT_SET_TEAM_NORMALIZATION),
+                out["team"].replace(_OUT_SET_TEAM_NORMALIZATION).to_numpy(),
                 out["week"].astype(int),
-                out["gsis_id"].astype(str),
+                out["gsis_id"].astype(str).to_numpy(),
                 strict=True,
             ):
                 outmap.setdefault((pos, s, t, w), set()).add(g)
@@ -542,9 +512,12 @@ def _build_inheritance_features(
                     "reserve/inactive out-set is effectively empty",
                     max_weeks,
                 )
-            weekly_roster = rosters_df[rosters_df["position"].isin(_INHERITANCE_POSITIONS)].dropna(
-                subset=["player_id", "season", "team", "week"]
-            )
+            # Filter only the availability columns. The full weekly roster carries
+            # dozens of unrelated attributes across hundreds of thousands of rows.
+            optional = [c for c in ("game_type", "status_description_abbr") if c in rosters_df]
+            weekly_roster = rosters_df.loc[
+                rosters_df["position"].isin(_INHERITANCE_POSITIONS), [*rcols, *optional]
+            ].dropna(subset=["player_id", "season", "team", "week"])
             if "game_type" in weekly_roster:
                 # Postseason week numbering can overlap regular-season weeks.
                 weekly_roster = weekly_roster[
@@ -555,12 +528,12 @@ def _build_inheritance_features(
             # (ARZ/BLT/CLV/HST/SL — see _OUT_SET_TEAM_NORMALIZATION); recent_team
             # is modern.
             for pos, s, t, w, g, status in zip(
-                weekly_roster["position"],
+                weekly_roster["position"].to_numpy(),
                 weekly_roster["season"].astype(int),
-                weekly_roster["team"].replace(_OUT_SET_TEAM_NORMALIZATION),
+                weekly_roster["team"].replace(_OUT_SET_TEAM_NORMALIZATION).to_numpy(),
                 weekly_roster["week"].astype(int),
-                weekly_roster["player_id"].astype(str),
-                weekly_roster_status(weekly_roster),
+                weekly_roster["player_id"].astype(str).to_numpy(),
+                weekly_roster_status(weekly_roster).to_numpy(),
                 strict=True,
             ):
                 key = (pos, s, t, w)
@@ -589,69 +562,73 @@ def _build_inheritance_features(
         observed = df["position"].eq(pos) & df["player_id"].notna()
         if "_is_upcoming" in df:
             observed &= ~df["_is_upcoming"].eq(True)
-        sub_pos = df.loc[observed, ["player_id", "season", "week", col]].copy()
+        sub_pos = df.loc[observed, ["player_id", "season", "week", col]]
         sub_pos["player_id"] = sub_pos["player_id"].astype(str)
         sub_pos[col] = np.nan_to_num(sub_pos[col].to_numpy(float), nan=0.0)
-        for (p, s), sub in sub_pos.sort_values("week").groupby(["player_id", "season"]):
-            wks = sub["week"].to_numpy()
-            vals = sub[col].to_numpy(float)
-            table[(p, s)] = (wks, np.cumsum(vals) / np.arange(1, len(vals) + 1))
+        # Slice arrays by group indices instead of building a frame per player-season.
+        # Preserve NumPy's accumulation order for the within-season history.
+        ordered = sub_pos.sort_values("week")
+        weeks = ordered["week"].to_numpy()
+        values = ordered[col].to_numpy(float)
+        for key, rows in ordered.groupby(["player_id", "season"], sort=False).indices.items():
+            means = np.cumsum(values[rows]) / np.arange(1, len(rows) + 1)
+            table[key] = (weeks[rows].tolist(), means)
         pref[pos] = table
         # mean role per (player, season), exposed as the fallback in the FOLLOWING season
         season_mean = sub_pos.groupby(["player_id", "season"])[col].mean()
         prior_role[pos] = {(p, int(s) + 1): float(v) for (p, s), v in season_mean.items()}
 
     def role_before(pos, p, s, w):
-        e = pref.get(pos, {}).get((p, s))
+        e = pref[pos].get((p, s))
         if e is not None:
             wks, cm = e
-            i = int(np.searchsorted(wks, w, side="left")) - 1  # largest week < w
+            i = bisect_left(wks, w) - 1  # largest week < w
             if i >= 0:
                 return float(cm[i])
         # No current-season history yet (Week 1 / cold-start) -> prior-season mean role.
-        return prior_role.get(pos, {}).get((p, s), 0.0)
+        return prior_role[pos].get((p, s), 0.0)
 
     missing_groups = 0
     qb_depth_fallbacks = 0
-    for pos in _INHERITANCE_POSITIONS:
+    groups = df.groupby(["position", "season", "recent_team", "week"], sort=False).indices
+    for (pos, s, tm, w), rows in groups.items():
         if pos not in pref:
             continue
-        grp = df[df["position"] == pos]
-        for (s, tm, w), idx in grp.groupby(["season", "recent_team", "week"]).groups.items():
-            si, wi = int(s), int(w)
-            key = (pos, si, tm, wi)
-            rows = idx.to_numpy()  # df is reset_index'd → labels ARE row positions
-            pids = pid[rows]
-            roles = np.array([role_before(pos, p, si, wi) for p in pids])
-            out_set = outmap.get(key, set())
-            historical_qb = pos == "QB" and not upcoming[rows].any()
-            if historical_qb:
-                # Owner-intended historical stand-in for sparse/lagged role and injury
-                # feeds. Keep corrected out-set semantics for absent players; an observed
-                # participant cannot also be an unavailable teammate in this proxy.
-                available = set(pids)
-                out_set = out_set - available
-            else:
-                if key not in roster_groups or key in unknown_groups:
-                    missing_groups += 1
-                    continue
-                available = available_map.get(key, set()) - out_set
-            if not available:
+        si, wi = int(s), int(w)
+        key = (pos, si, tm, wi)
+        out_set = outmap.get(key, set())
+        historical_qb = pos == "QB" and not upcoming[rows].any()
+        if historical_qb:
+            # Owner-intended historical stand-in for sparse/lagged role and injury
+            # feeds. Keep corrected out-set semantics for absent players; an observed
+            # participant cannot also be an unavailable teammate in this proxy.
+            available = set(pid[rows])
+            out_set = out_set - available
+        else:
+            if key not in roster_groups or key in unknown_groups:
+                missing_groups += 1
                 continue
-            if pos == "QB" and not historical_qb:
-                known_depth = {p: qb_depth[p] for p in available if p in qb_depth}
-                if known_depth:
-                    best_depth = min(known_depth.values())
-                    available = {p for p, rank in known_depth.items() if rank == best_depth}
-                else:
-                    qb_depth_fallbacks += 1
-            top_role = max(role_before(pos, p, si, wi) for p in available)
+            available = available_map.get(key, set()) - out_set
+        if not available:
+            continue
+        if pos == "QB" and not historical_qb:
+            known_depth = {p: qb_depth[p] for p in available if p in qb_depth}
+            if known_depth:
+                best_depth = min(known_depth.values())
+                available = {p for p, rank in known_depth.items() if rank == best_depth}
+            else:
+                qb_depth_fallbacks += 1
+        # Rank the entire eligible population once, including nonparticipants.
+        # Every tied winner inherits the same sum, and other rows stay zero.
+        roles = {p: role_before(pos, p, si, wi) for p in available}
+        top_role = max(roles.values())
+        winners = [i for i in rows if roles.get(pid[i]) == top_role]
+        if not winners:
+            continue
+        is_top[winners] = 1.0
+        if out_set:
             out_roles = np.array([role_before(pos, g, si, wi) for g in out_set])
-            for j, rp in enumerate(roles):
-                top = float(pids[j] in available and rp >= top_role)
-                oa = float(out_roles[out_roles > rp].sum()) if out_roles.size else 0.0
-                is_top[rows[j]] = top
-                inh[rows[j]] = top * oa
+            inh[winners] = out_roles[out_roles > top_role].sum()
 
     if missing_groups:
         logger.warning(
@@ -1189,10 +1166,9 @@ def _build_matchup_features(df: pd.DataFrame) -> pd.DataFrame:
         # Per-season grouping (reverted with #1109's player-window carry — see
         # the REVERT note in build_features): points-allowed-to-position resets
         # at the season boundary. shift(1) keeps it leakage-safe.
-        for col in ["pts_allowed_to_pos", "rush_pts_allowed_to_pos", "recv_pts_allowed_to_pos"]:
-            def_pts[f"opp_{col}"] = def_pts.groupby(["opponent", "position", "season"])[
-                col
-            ].transform(lambda x: x.shift(1).rolling(OPP_ROLLING_WINDOW, min_periods=1).mean())
+        points = ["pts_allowed_to_pos", "rush_pts_allowed_to_pos", "recv_pts_allowed_to_pos"]
+        history = GroupedHistory(def_pts, ["opponent", "position", "season"], points)
+        def_pts[[f"opp_{col}" for col in points]] = history.rolling(OPP_ROLLING_WINDOW, "mean")
 
         def_pts.rename(
             columns={
@@ -1292,10 +1268,8 @@ def _build_defense_matchup_features(df: pd.DataFrame) -> pd.DataFrame:
         "_def_ints": "opp_def_ints_L5",
         "_def_rush_yds": "opp_def_rush_yds_allowed_L5",
     }
-    for raw_col, out_col in stat_map.items():
-        def_stats[out_col] = def_stats.groupby(["opponent_team", "season"])[raw_col].transform(
-            lambda x: x.shift(1).rolling(OPP_ROLLING_WINDOW, min_periods=1).mean()
-        )
+    history = GroupedHistory(def_stats, ["opponent_team", "season"], list(stat_map))
+    def_stats[list(stat_map.values())] = history.rolling(OPP_ROLLING_WINDOW, "mean")
 
     # Merge onto player rows via opponent_team
     merge_cols = ["opponent_team", "season", "week"] + list(stat_map.values())
@@ -1331,9 +1305,10 @@ def _build_defense_matchup_features(df: pd.DataFrame) -> pd.DataFrame:
     # PR #1137 reverted #1109's cross-season carry (it regressed season openers);
     # this single line was the site that revert missed. Sorted by (team, season,
     # week), so shift(1) stays leakage-safe.
-    pts_allowed["opp_def_pts_allowed_L5"] = pts_allowed.groupby(["team", "season"])[
+    history = GroupedHistory(pts_allowed, ["team", "season"], ["points_allowed"])
+    pts_allowed["opp_def_pts_allowed_L5"] = history.rolling(OPP_ROLLING_WINDOW, "mean")[
         "points_allowed"
-    ].transform(lambda x: x.shift(1).rolling(OPP_ROLLING_WINDOW, min_periods=1).mean())
+    ]
 
     pts_merge = pts_allowed[["team", "season", "week", "opp_def_pts_allowed_L5"]].drop_duplicates()
     n_before = len(df)
@@ -1391,13 +1366,11 @@ def _build_contextual_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # is_returning_from_absence
     df = df.sort_values(["player_id", "season", "week"])
-    df["weeks_since_last_game"] = df.groupby(["player_id", "season"])["week"].diff().fillna(1)
-    df["is_returning_from_absence"] = (df["weeks_since_last_game"] > 1).astype(int)
-    df.drop(columns=["weeks_since_last_game"], inplace=True)
+    weeks_since_last_game = df.groupby(["player_id", "season"])["week"].diff().fillna(1)
+    df["is_returning_from_absence"] = (weeks_since_last_game > 1).astype(int)
 
     # days_rest (approximate: 7 days per week gap)
-    df["days_rest"] = df.groupby(["player_id", "season"])["week"].diff().fillna(1) * 7
-    df["days_rest"] = df["days_rest"].clip(lower=4, upper=21)
+    df["days_rest"] = (weeks_since_last_game * 7).clip(lower=4, upper=21)
 
     # Injury status (merged in loader; ensure defaults for missing data)
     if "practice_status" not in df.columns:

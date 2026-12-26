@@ -1,5 +1,7 @@
 # ADR Changelog
 
+- 2026-12-26 · Share seasonal play-by-play downloads within one data refresh. · (PR #1687) · → ADR-0026
+
 - 2026-12-26 · Upgrade Python to 3.15, Torch to 2.16 with CUDA 13.2, and the dashboard toolchain to Node.js 26 LTS · (PR #1685) · → ADR-0008, ADR-0015, ADR-0017, ADR-0023
 
 - 2026-12-26 · Share the final holdout fit and the offense target builder. · (PR #1682) · → ADR-0002

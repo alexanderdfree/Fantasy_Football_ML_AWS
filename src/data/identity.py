@@ -273,9 +273,12 @@ def bridge_snap_counts(
         ref = ref.loc[valid_player_ids(ref["pfr_player_id"])]
         fill_unique(ref, ["pfr_player_id", "season"])
 
-    if {"player", "team", "season"}.issubset(out):
-        out["_name"] = out["player"].fillna("").map(normalize_player_name)
-        out["_team"] = snap_team_codes(out["team"])
+    missing = out["gsis_id"].isna()
+    if missing.any() and {"player", "team", "season"}.issubset(out):
+        # Only unresolved snaps need a name lookup. Keep all distinct aliases
+        # on the reference side so an ambiguous team-season stays ambiguous.
+        out["_name"] = out.loc[missing, "player"].fillna("").map(normalize_player_name)
+        out["_team"] = snap_team_codes(out.loc[missing, "team"])
         candidates = []
         for source, team_col, names in (
             (rosters, "team", ("full_name", "player_name")),
@@ -286,7 +289,7 @@ def bridge_snap_counts(
             for name in names:
                 if name not in source:
                     continue
-                ref = source[["player_id", "season", team_col, name]].copy()
+                ref = source[["player_id", "season", team_col, name]].drop_duplicates()
                 ref["_name"] = ref[name].fillna("").map(normalize_player_name)
                 ref["_team"] = snap_team_codes(ref[team_col])
                 ref = ref.rename(columns={"player_id": "gsis_id"})

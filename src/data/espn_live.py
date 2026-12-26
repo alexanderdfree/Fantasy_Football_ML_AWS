@@ -35,6 +35,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -557,6 +558,12 @@ def fetch_slate(season: int, week: int) -> tuple[pd.DataFrame, pd.DataFrame]:
     return pd.DataFrame(team_rows), pd.DataFrame(sched_rows)
 
 
+def _fetch_teams(team_id_to_code: dict[str, str], fetch):
+    """Overlap independent ESPN requests, preserving slate order for duplicate players."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(fetch, (team_id for team_id in team_id_to_code if team_id)))
+
+
 def fetch_active_rosters(
     team_id_to_code: dict[str, str],
     *,
@@ -585,20 +592,27 @@ def fetch_active_rosters(
     recovered = {}
     parsed = 0
     failed_teams = []
-    for team_id, team_code in team_id_to_code.items():
-        if not team_id:
-            continue
+
+    def fetch_roster(team_id):
+        team_code = team_id_to_code[team_id]
         try:
             payload = _get_json(f"{_ESPN_BASE}/teams/{team_id}/roster")
         except Exception as e:  # noqa: BLE001 - network boundary
             print(f"[espn_live] roster fetch failed for team {team_id}: {e!r}")
-            failed_teams.append(team_code)
-            continue
+            return team_code, None
         if season is not None and (payload.get("season") or {}).get("year") != season:
             raise ValueError(f"ESPN roster for {team_code} did not confirm season {season}")
-        for p in _parse_roster_players(
+        return team_code, _parse_roster_players(
             payload, team_code=team_code, include_kickers=include_kickers
-        ):
+        )
+
+    # Only the HTTP requests and pure parsing run in parallel. Keep the shared
+    # official verifier, identity reconciliation and coverage on the caller.
+    for team_code, players in _fetch_teams(team_id_to_code, fetch_roster):
+        if players is None:
+            failed_teams.append(team_code)
+            continue
+        for p in players:
             parsed += 1
             gsis = roster_identity.player_id(crosswalk.get(p["espn_id"]))
             primary_gsis = gsis
@@ -694,10 +708,8 @@ def fetch_depth_chart_ranks(
     """
     crosswalk = id_map if id_map is not None else espn_to_gsis_map()
     ranks: dict[str, float] = {}
-    for team_id in team_id_to_code:
-        if not team_id:
-            continue
-        entries: list[dict] = []
+
+    def fetch_chart(team_id):
         for yr in (season, season - 1):
             try:
                 payload = _get_json(f"{_CORE_BASE}/seasons/{yr}/teams/{team_id}/depthcharts")
@@ -706,7 +718,10 @@ def fetch_depth_chart_ranks(
                 continue
             entries = _parse_depthchart(payload)
             if entries:
-                break
+                return entries
+        return []
+
+    for entries in _fetch_teams(team_id_to_code, fetch_chart):
         team_ranks: dict[str, float] = {}
         for e in entries:
             gsis = crosswalk.get(e["espn_id"])

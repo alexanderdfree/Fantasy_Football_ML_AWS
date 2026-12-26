@@ -12,6 +12,7 @@ def build_training_data() -> dict:
     from src.config import CACHE_DIR, SEASONS
     from src.data.cache_io import cache_signature
     from src.data.loader import load_raw_data
+    from src.data.nfl_source import _share_training_pbp
     from src.data.preprocessing import preprocess
     from src.data.providers.snapshot import capture_provider_sources
     from src.data.release import (
@@ -22,7 +23,7 @@ def build_training_data() -> dict:
     from src.data.split import temporal_split
     from src.features.engineer import build_features
 
-    with capture_provider_sources(Path(CACHE_DIR) / "provider_sources"):
+    with capture_provider_sources(Path(CACHE_DIR) / "provider_sources"), _share_training_pbp():
         raw = load_raw_data()
         verify_historical_loader_inputs(CACHE_DIR, SEASONS)
         # Use the same inputs as the weekly merge, including on a warm local
@@ -35,6 +36,7 @@ def build_training_data() -> dict:
             raise ValueError(f"rosters frame is not weekly-granular ({max_weeks} distinct weeks)")
         full = build_features(preprocess(raw), injuries_df=injuries, rosters_df=rosters)
         temporal_split(full)
+        del raw, injuries, rosters, full
         prewarm_training_dependencies()
     return seal_inputs(raw_dir=CACHE_DIR, repo_root=Path(__file__).resolve().parents[2])
 
