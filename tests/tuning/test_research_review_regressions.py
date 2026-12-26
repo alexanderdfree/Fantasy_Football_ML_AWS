@@ -1,6 +1,6 @@
 """Research integration: explicit inputs, fair populations, and eager execution."""
 
-import re
+import json
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +11,8 @@ from src.training.context import RunContext, use_context
 from src.tuning import ab_harness as harness
 from src.tuning import ab_oline_confirm as confirm
 from src.tuning import ab_qb_context_receivers as receivers
+from src.tuning.launch_ab import _build_parser
+from tests.scripts.test_ab_workflow_inputs import _launch_ab
 
 pytestmark = pytest.mark.unit
 
@@ -134,10 +136,26 @@ def test_cuda_auto_selection_routes_research_to_eager(monkeypatch, capsys):
     assert "24 cells" in capsys.readouterr().out
 
 
-def test_workflow_accepts_historical_plus_variants_and_rejects_shell_metacharacters():
-    workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ab-batch.yml").read_text()
-    assert "'^[A-Za-z0-9_+]+$'" in workflow
-    for variant in receivers.VARIANTS:
-        assert re.fullmatch(r"[A-Za-z0-9_+]+", variant.name)
-    for value in ("x;y", "$(whoami)", "`id`", "a b", "x|y"):
-        assert re.fullmatch(r"[A-Za-z0-9_+]+", value) is None
+def test_workflow_accepts_historical_plus_variants_and_rejects_shell_metacharacters(tmp_path):
+    # Exercise the checked-in shell and parser so the test cannot drift from
+    # the workflow's accepted names or argument boundaries.
+    for value in ("x;y", "$(whoami)", "`id`", "x|y"):
+        result, args_file = _launch_ab(tmp_path, value, receivers.__name__)
+        assert result.returncode != 0 and "Invalid variant name" in result.stdout
+        assert not args_file.exists()
+
+    names = [variant.name for variant in receivers.VARIANTS]
+    result, args_file = _launch_ab(tmp_path, " ".join(names), receivers.__name__)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = _build_parser().parse_args(json.loads(args_file.read_text())[2:])
+    assert args.only == names
+    assert list(harness.resolve_spec(args.spec, only=args.only).variants) == names
+
+
+def test_workflow_treats_spaces_as_variant_separators(tmp_path):
+    result, args_file = _launch_ab(tmp_path, "a b", receivers.__name__)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = _build_parser().parse_args(json.loads(args_file.read_text())[2:])
+    assert args.only == ["a", "b"]
+    with pytest.raises(ValueError, match="names not in spec"):
+        harness.resolve_spec(args.spec, only=args.only)
