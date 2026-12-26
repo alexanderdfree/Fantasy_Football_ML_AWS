@@ -123,6 +123,10 @@ remote_for_agent() {
 }
 
 preflight_s3() {
+  if [[ ! ${FF_MEMORY_S3_BUCKET:-} =~ [^[:space:]] ]]; then
+    log "FF_MEMORY_S3_BUCKET unset - skipping memory sync (no-op)."
+    exit 0
+  fi
   command -v aws >/dev/null 2>&1 || {
     log "aws CLI not found - skipping memory sync (no-op)."
     exit 0
@@ -250,7 +254,6 @@ if [ "$cmd" = "generate" ]; then
   exit 0
 fi
 
-: "${FF_MEMORY_S3_BUCKET:=__S3_BUCKET__}"
 preflight_s3
 
 if [ "$agent" = "all" ]; then

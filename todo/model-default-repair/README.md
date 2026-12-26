@@ -12,7 +12,7 @@ Immutable S3 copies are listed in the [publication index](evidence/publication.j
 
 The owner-approved protocol is preserved byte-for-byte in `protocol.json`.
 SHA-256: `caae4d8eea1ba16b8a4dcf6baf7fcec07db2b150950ae3f7ef0244b6018984e3`.
-It was recovered from task `<private-task>` on 2026-09-17.
+It was recovered on 2026-09-17.
 
 The 2026-09-17 execution used the pinned baseline and PR heads in the report.
 All training, including smoke runs and test fixtures that fit models, must run
@@ -102,11 +102,13 @@ and incompatible paired execution. Each model's sample count must equal the
 declared protected-cohort count; overall counts must match the baseline Ridge
 sample count across models and arms. Recorded eager/device/seed overrides,
 actual neural AMP/graph settings, and TF32 settings must be complete and paired.
-Run/job IDs may differ. Archived JSON reports remain byte-identical historical
-outputs; the extracted tools enforce these additional checks on fresh inputs.
+Run/job IDs may differ. The extracted tools enforce these additional checks on
+fresh inputs. The public reports replace private job IDs with stable labels.
+The publication index preserves the hashes and sizes of the original objects
+and identifies local copies with `redacted_sha256` and `redacted_bytes`.
 All 66 content-addressed campaign manifests were downloaded and hash-verified
 for this review. The stricter reporter reproduced identical parsed JSON for
-all three archived reports, with no provenance errors or qualifying repairs.
+all three original reports, with no provenance errors or qualifying repairs.
 
 The earlier CPU-era #1575 evidence remains available at its
 immutable source report (`2a97c93fe493692e765969bb6d3b2eda1b16ac2a:todo/inheritance-reception-fix-validation.md`).

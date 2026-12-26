@@ -39,8 +39,8 @@ and pinned data release. Each CI attempt uses a distinct split run ID.
 The default staging paths are
 
 ```text
-s3://__S3_BUCKET__/split-runs/{run_id}/{POS}/nn/
-s3://__S3_BUCKET__/split-runs/{run_id}/{POS}/cpu/
+s3://${S3_BUCKET}/split-runs/{run_id}/{POS}/nn/
+s3://${S3_BUCKET}/split-runs/{run_id}/{POS}/cpu/
 ```
 
 The launcher requires `FF_JOB_DEFINITION_CPU` and `FF_JOB_QUEUE_CPU` for

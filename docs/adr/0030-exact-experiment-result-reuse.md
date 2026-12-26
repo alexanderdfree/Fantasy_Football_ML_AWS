@@ -38,7 +38,7 @@ to opt into S3. An empty override disables remote reuse. Entries expire after
 30 days; install the matching prefix-only S3 lifecycle rule with:
 
 ```sh
-python -m src.training.result_store --configure-s3-expiration --bucket __S3_BUCKET__
+python -m src.training.result_store --configure-s3-expiration --bucket "$S3_BUCKET"
 ```
 
 This preserves other bucket lifecycle rules and never expires durable run

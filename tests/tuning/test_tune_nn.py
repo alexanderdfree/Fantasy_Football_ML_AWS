@@ -531,7 +531,7 @@ def test_concurrent_thread_trials_force_eager(monkeypatch, capsys):
     """thread backend + n_jobs > 1 on a would-capture host must force
     FF_CUDA_GRAPH=0 (and the full-step variant) with a loud explanation:
     concurrent in-process trials race torch.cuda.graph's global-mode capture
-    (cudaErrorIllegalState on Batch g6/L4, 2026-06-11, job <job-ref-06>). Even an
+    (cudaErrorIllegalState on Batch g6/L4, 2026-06-11). Even an
     explicit FF_CUDA_GRAPH=1 is overridden — that is the config that crashed."""
     monkeypatch.setenv("FF_CUDA_GRAPH", "1")
     monkeypatch.delenv("FF_CUDA_GRAPH_FULL", raising=False)
@@ -1064,7 +1064,7 @@ def test_resolve_n_jobs_auto_mps_cpu_bound_when_ram_ample(monkeypatch):
 def test_default_n_jobs_text_prefers_env(monkeypatch):
     """FF_TUNE_N_JOBS feeds the --n-jobs default: the Batch env-over-argv
     channel, since the fixed ENTRYPOINT (src/batch/train.py) parses --n-jobs
-    as type=int and can't carry the 'auto' sentinel (exit 2, job <job-ref-03>)."""
+    as type=int and can't carry the 'auto' sentinel (exit 2)."""
     monkeypatch.setenv("FF_TUNE_N_JOBS", "auto")
     assert tune_nn._default_n_jobs_text() == "auto"
     monkeypatch.setenv("FF_TUNE_N_JOBS", " 4 ")

@@ -1,7 +1,7 @@
 name: Refresh data splits in S3
 
 # Workflow that regenerates ``data/splits/{train,val,test}.parquet`` from
-# nflverse + PBP and uploads the result to s3://__S3_BUCKET__/data/.
+# nflverse + PBP and uploads the result to s3://$S3_BUCKET/data/.
 #
 # Fires on:
 #   - workflow_dispatch (manual, with optional kick_off_train chain)
@@ -83,7 +83,7 @@ concurrency:
 env:
   FF_MAINTENANCE_LOCK_TABLE: ${{ vars.FF_MAINTENANCE_LOCK_TABLE }}
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: __S3_BUCKET__
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   # Mirrors tests.yml / train-batch.yml — uv otherwise refuses to fall
   # through the PyTorch CPU index for transitive deps that exist on multiple
   # registries (e.g. `requests`).
@@ -109,6 +109,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Require S3_BUCKET to be a bucket name without a prefix
+        run: |
+          [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
+
       # AWS creds + the pending race-gate marker go FIRST (right after checkout)
       # so the marker lands ~30s in. Sitting behind setup-python + the uv
       # install (~2-3 min) re-opened the train-batch race: the batch-image
@@ -120,6 +124,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
+          mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
@@ -585,7 +590,6 @@ jobs:
           {
             echo "## Refresh splits run"
             echo ""
-            echo "- Bucket: \`s3://${S3_BUCKET}/data/\`"
             echo "- Region: \`${AWS_REGION}\`"
             echo "- Trigger: \`$TRIGGER\`"
             echo "- kick_off_train: \`$KICK_OFF\`"
@@ -601,5 +605,6 @@ jobs:
       release_id: ${{ needs.refresh.outputs.release_id }}
       timeout_minutes: 360  # Preserve the refresh job's default runner budget.
     secrets:
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

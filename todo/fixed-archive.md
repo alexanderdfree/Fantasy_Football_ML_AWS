@@ -3,6 +3,9 @@
 ### [FIXED] Dashboard wiki source links used the placeholder GitHub owner
 [Read the incident record](fixed-archive/wiki-github-owner-2026-12.md).
 
+### [FIXED] Public examples and research records exposed private deployment details
+[Read the incident record](fixed-archive/public-deployment-identifiers-2026-12.md).
+
 ### [FIXED] Mid-week completed games froze upcoming refreshes and Week 16 live source gaps degraded coverage
 [Read the incident record](fixed-archive/live-midweek-inactives-coverage-2026-12.md).
 

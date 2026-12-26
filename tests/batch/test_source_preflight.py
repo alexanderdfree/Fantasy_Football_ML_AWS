@@ -20,6 +20,7 @@ SHA = "a" * 40
 
 @pytest.fixture(autouse=True)
 def publication_context(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
     for key in (
         "FF_BUILD_PLAN_ID",
         "FF_DATASET_ID",

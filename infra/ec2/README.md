@@ -10,22 +10,28 @@ image and rollout contracts.
 ## First-time setup
 
 Use AWS CLI v2 and the GitHub CLI with the intended account and region.
+Export `S3_BUCKET` with the existing training bucket name and configure the
+matching `S3_BUCKET` repository secret for GitHub Actions. The launch script
+uses the local value for companion files, the role policy and first-boot user data.
 [launch-instance.sh](launch-instance.sh) needs a default VPC, the training
 bucket, access to IAM, EC2, Secrets Manager, S3 and CloudWatch Logs, and
-at least four on-demand G-instance vCPUs. It uploads bootstrap assets and
-updates policies even when it finds an existing host by name. Check that
-the returned instance is the intended trainer before setting its ID.
+at least four on-demand G-instance vCPUs. On an existing host, setup checks
+the current bucket grant with `iam:GetRolePolicy` before uploading files or
+changing IAM. To switch buckets, migrate the [installed wrapper](../../docs/ec2_design.md)
+and its policy together. Rerunning bootstrap alone cannot change first-boot
+configuration. Check that the returned instance is the intended trainer
+before setting its ID.
 
 ```bash
 bash infra/ec2/launch-instance.sh
 ```
 
-Record the selected host in `EC2_TRAINER_INSTANCE_ID`. Keep `BATCH_ACTIVE`
+Record the selected host in the `EC2_TRAINER_INSTANCE_ID` repository secret. Keep `BATCH_ACTIVE`
 unchanged for a manual verification. Set it to `false` only when switching
 future automatic training to EC2.
 
 ```bash
-gh variable set EC2_TRAINER_INSTANCE_ID --body "${INSTANCE_ID:?set the verified trainer ID}"
+printf '%s' "${INSTANCE_ID:?set the verified trainer ID}" | gh secret set EC2_TRAINER_INSTANCE_ID
 ```
 
 ## Verification

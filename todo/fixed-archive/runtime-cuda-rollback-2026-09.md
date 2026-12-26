@@ -30,7 +30,7 @@ optimizer reset errors were exactly zero, failed-phase eager fallbacks matched,
 and two successful replays preserved LR refresh while changing parameters.
 The normal tiny QB pipeline supplied 686 test rows. Exact job, image and result
 provenance is archived under
-`s3://__S3_BUCKET__/ab_runs/cuda-capture-0f0fec55dfcd-20260910-od`
+`s3://${S3_BUCKET}/ab_runs/cuda-capture-0f0fec55dfcd-20260910-od`
 (`ok: true`). Spot capacity was unavailable; the isolated on-demand validation
 used its own queue and at most one GPU instance.
 

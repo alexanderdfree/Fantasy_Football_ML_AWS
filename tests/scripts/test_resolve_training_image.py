@@ -55,6 +55,7 @@ def test_manual_batch_pins_actual_current_revision_when_latest_changes(monkeypat
         "revision": "14",
         "cpu_revision": "",
     }
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setattr(launch, "JOB_DEFINITION", "ff-training-job")
     monkeypatch.setattr(launch, "JOB_DEFINITION_REVISION", resolved["revision"])
     monkeypatch.setattr(launch, "TRAIN_GIT_SHA", resolved["image_sha"])
@@ -153,6 +154,7 @@ def test_manual_ec2_requires_explicit_sha_if_current_digest_has_ambiguous_source
 
 
 def test_cli_forwards_verified_pin_to_workflow_output(monkeypatch, tmp_path):
+    monkeypatch.delenv("S3_BUCKET", raising=False)
     ecr = Mock()
     ecr.describe_images.return_value = {"imageDetails": [{"imageDigest": DIGEST}]}
     ecr.describe_repositories.return_value = {"repositories": [{"repositoryUri": REPO}]}

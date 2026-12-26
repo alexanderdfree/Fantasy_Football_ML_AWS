@@ -16,7 +16,7 @@ import pytest
 from src.tuning import launch_ab
 from src.tuning.ab_harness import resolve_spec
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("launch_bucket")]
 
 SPEC = "src.tuning.ab_example"
 TEMPLATE_IMAGE = "123.dkr.ecr.us-east-1.amazonaws.com/ff-training:oldsha"
@@ -249,7 +249,7 @@ def test_submit_ab_job_shape(data_prefix):
     assert env["FF_TRAIN_GIT_SHA"] == "abc1234"
     assert env["FF_CUDA_GRAPH"] == "0"
     # S3 data bootstrap for _ensure_data_from_s3 inside the container.
-    assert env["S3_BUCKET"] == launch_ab.S3_BUCKET
+    assert env["S3_BUCKET"] == "test-bucket"
     assert env["S3_DATA_PREFIX"] == (data_prefix or "data")
 
 

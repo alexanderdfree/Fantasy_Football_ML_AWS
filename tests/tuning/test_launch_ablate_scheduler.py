@@ -14,7 +14,7 @@ import pytest
 from src.tuning import launch_ablate_scheduler as las
 from tests.batch.test_remote_data_binding import RECIPE_A, SHA_A, remote  # noqa: F401
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("launch_bucket")]
 
 
 def test_submit_ablate_job_builds_expected_command():

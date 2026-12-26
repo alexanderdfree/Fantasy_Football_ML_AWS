@@ -16,7 +16,7 @@ Usage:
     # (stable → current → previous) and extract the embedded gpu_profile_{POS}.csv
     python -m src.scripts.analyze_gpu_profile --s3 \
         --positions QB RB WR TE K DST \
-        --s3-bucket __S3_BUCKET__
+        --s3-bucket "$S3_BUCKET"
 
 Caveat: the sampling window covers the *entire* ``run_pipeline`` call —
 ridge tuning + regular NN + attention NN + lightgbm. ``util_avg`` is a lower
@@ -200,7 +200,12 @@ def main() -> int:
         help="Download each --positions tarball from --s3-bucket and extract its CSV",
     )
     parser.add_argument("--positions", nargs="+", help="Positions for --s3 mode")
-    parser.add_argument("--s3-bucket", default="__S3_BUCKET__")
+    parser.add_argument(
+        "--s3-bucket",
+        type=str.strip,
+        default=os.environ.get("S3_BUCKET", ""),
+        help="S3 bucket (defaults to $S3_BUCKET)",
+    )
     args = parser.parse_args()
 
     pairs: list[tuple[str, str]] = []
@@ -221,6 +226,8 @@ def main() -> int:
     else:
         if not args.positions:
             parser.error("--s3 requires --positions")
+        if not args.s3_bucket:
+            parser.error("--s3 requires --s3-bucket or S3_BUCKET")
         pairs = _download_from_s3(args.positions, args.s3_bucket)
 
     if not pairs:

@@ -114,7 +114,7 @@ separately on a GPU.
 
 | Variable | Purpose |
 |---|---|
-| `S3_BUCKET`, `S3_DATA_PREFIX` | Worker bucket and data prefix, defaulting to `__S3_BUCKET__` and `data` |
+| `S3_BUCKET`, `S3_DATA_PREFIX` | Required worker bucket and optional data prefix (default `data`) |
 | `TRAINING_DATA_DIR`, `MODEL_OUTPUT_DIR` | Default `/opt/ml/input/data/training` and `/opt/ml/model` |
 | `FF_BUILD_PLAN_ID`, `FF_REQUIRE_BUILD_PLAN` | CI selects and requires a verified immutable plan |
 | `FF_TRAIN_GIT_SHA`, `FF_TRAIN_IMAGE_ID` | Full Git SHA and image reference from the selected definition |
@@ -126,7 +126,7 @@ separately on a GPU.
 
 | Variable | Description |
 |---|---|
-| `FF_S3_BUCKET` | Defaults to `__S3_BUCKET__` |
+| `FF_S3_BUCKET` | Overrides `S3_BUCKET` on the launcher. Set one of the two for remote runs. |
 | `FF_BUILD_PLAN_ID` | Select the immutable plan and its matching source and release variables |
 | `FF_LEGACY_RUN_ID` | Standalone request ID, mutually exclusive with a plan. Reuse only when retrying the same request. |
 | `FF_TRAIN_GIT_SHA` | Full image source SHA. The launcher checks the selected revision against it. |

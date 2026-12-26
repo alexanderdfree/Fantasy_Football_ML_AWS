@@ -38,9 +38,9 @@ from src.batch.launch import (  # noqa: E402
     JOB_DEFINITION,
     JOB_QUEUE,
     RETRY_STRATEGY,
-    S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     data_release_environment,
+    launch_bucket,
     pin_data_release,
     resolve_launch_binding,
     submit_positions,
@@ -63,6 +63,7 @@ def submit_ablate_job(
     binding: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """Submit one Batch scheduler-type ablation job. Returns (position, job_id)."""
+    bucket = launch_bucket()
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
     timestamp = int(time.time())
     suffix = uuid.uuid4().hex[:6]
@@ -84,7 +85,7 @@ def submit_ablate_job(
         containerOverrides={
             "command": command,
             "environment": [
-                {"name": "S3_BUCKET", "value": S3_BUCKET},
+                {"name": "S3_BUCKET", "value": bucket},
                 {"name": "S3_DATA_PREFIX", "value": "data"},
                 *data_release_environment(),
                 *([{"name": "FF_TRAIN_GIT_SHA", "value": binding["image_sha"]}] if binding else []),
@@ -104,9 +105,10 @@ def submit_ablate_job(
 
 
 def _print_plan(positions: list[str], seeds: str, attempt_timeout: int) -> None:
+    bucket = launch_bucket(required=False)
     print("DRY RUN — no AWS calls will be made.")
     print(f"  region:       {AWS_REGION}")
-    print(f"  bucket:       {S3_BUCKET}")
+    print(f"  bucket:       {bucket}")
     print(f"  queue:        {JOB_QUEUE}")
     print(f"  definition:   {JOB_DEFINITION}")
     print(f"  wait timeout: {WAIT_TIMEOUT_SECONDS}s")
@@ -116,7 +118,7 @@ def _print_plan(positions: list[str], seeds: str, attempt_timeout: int) -> None:
     print("  jobs:")
     for pos in positions:
         print(f"    - {pos:<4} -> --ablation scheduler-type --seeds {seeds}")
-    print(f"  results -> s3://{S3_BUCKET}/{RESULT_PREFIX}/{{pos}}/result.json")
+    print(f"  results -> s3://{bucket}/{RESULT_PREFIX}/{{pos}}/result.json")
 
 
 def main():
@@ -162,6 +164,7 @@ def main():
         _print_plan(positions, args.seeds, args.attempt_timeout)
         return
 
+    bucket = launch_bucket()
     batch_client = boto3.client("batch", region_name=AWS_REGION)
     s3 = boto3.client("s3", region_name=AWS_REGION)
     binding = resolve_launch_binding(batch_client, s3, positions, gpu_only=True)
@@ -178,7 +181,7 @@ def main():
 
     if not wait:
         print("\nJobs submitted. Use 'aws batch describe-jobs' to check status.")
-        print(f"Results land at s3://{S3_BUCKET}/{RESULT_PREFIX}/{{pos}}/result.json per position.")
+        print(f"Results land at s3://{bucket}/{RESULT_PREFIX}/{{pos}}/result.json per position.")
         if submit_failures:
             raise SystemExit(f"Failed to submit scheduler ablations: {submit_failures}")
         return
@@ -186,7 +189,7 @@ def main():
     succeeded = wait_for_positions(job_ids, wait_timeout, batch_client)
     if succeeded:
         print(f"\nSucceeded positions: {succeeded}")
-        print(f"  Per-position results: s3://{S3_BUCKET}/{RESULT_PREFIX}/{{pos}}/result.json")
+        print(f"  Per-position results: s3://{bucket}/{RESULT_PREFIX}/{{pos}}/result.json")
         print("  Run `python -m src.tuning.aggregate_scheduler` to merge per-position JSONs.")
 
     # A partially completed fleet run must fail the caller's completion gate.

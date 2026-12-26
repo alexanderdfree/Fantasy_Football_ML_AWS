@@ -61,9 +61,9 @@ from src.batch.launch import (  # noqa: E402
     AWS_REGION,
     JOB_QUEUE,
     RETRY_STRATEGY,
-    S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     data_release_environment,
+    launch_bucket,
     pin_data_release,
     submit_positions,
 )
@@ -118,9 +118,10 @@ def submit_ablate_job(
     """Submit one per-position eager-ablation job. Returns (position, job_id)."""
     import boto3
 
+    bucket = launch_bucket()
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
     environment = [
-        {"name": "S3_BUCKET", "value": S3_BUCKET},
+        {"name": "S3_BUCKET", "value": bucket},
         {"name": "S3_DATA_PREFIX", "value": "data"},
         {"name": "FF_DEVICE", "value": "cuda"},
         {"name": ENV_MOD, "value": mod_dotted},
@@ -234,9 +235,10 @@ def _default_run_id(mod_dotted: str, image_sha: str) -> str:
 def _print_plan(
     *, module, mod_dotted, positions, variants, seeds, run_id, image_sha, args, cells
 ) -> None:
+    bucket = launch_bucket(required=False)
     print("DRY RUN — no AWS calls will be made.")
     print(f"  region:        {AWS_REGION}")
-    print(f"  bucket:        {S3_BUCKET}")
+    print(f"  bucket:        {bucket}")
     print(f"  queue:         {JOB_QUEUE}")
     print(f"  job def:       ff-ab-job (cloned, image ff-training:{image_sha})")
     print(f"  module:        {mod_dotted}  baseline={module.BASELINE}")
@@ -245,7 +247,7 @@ def _print_plan(
     print(f"  seeds:         {seeds}")
     print(f"  cells:         {cells} ({len(variants)} variants x {len(seeds)} seeds per position)")
     print(f"  run id:        {run_id}")
-    print(f"  results:       s3://{S3_BUCKET}/{_run_prefix(args.s3_prefix, run_id)}/")
+    print(f"  results:       s3://{bucket}/{_run_prefix(args.s3_prefix, run_id)}/")
     print(f"  cuda graph:    {args.cuda_graph} (false = eager bit-comparable A/B)")
     print(f"  attempt cap:   {args.attempt_timeout}s")
     print("  jobs:")
@@ -322,6 +324,7 @@ def main() -> None:
 
     import boto3
 
+    bucket = launch_bucket(required=not args.dry_run)
     s3 = None
     if args.collect_only:
         if not args.run_id:
@@ -329,7 +332,7 @@ def main() -> None:
         if not args.dry_run:
             s3 = boto3.client("s3", region_name=AWS_REGION)
             manifest = load_run_manifest(
-                s3, bucket=S3_BUCKET, s3_prefix=args.s3_prefix, run_id=args.run_id
+                s3, bucket=bucket, s3_prefix=args.s3_prefix, run_id=args.run_id
             )
             if manifest:
                 # The manifest is authoritative for the grid (this invocation may
@@ -376,7 +379,7 @@ def main() -> None:
             positions=positions,
             variants=variants,
             seeds=seeds,
-            bucket=S3_BUCKET,
+            bucket=bucket,
             s3_prefix=args.s3_prefix,
             run_id=run_id,
             s3_client=s3,
@@ -421,7 +424,7 @@ def main() -> None:
 
     write_run_manifest(
         s3,
-        bucket=S3_BUCKET,
+        bucket=bucket,
         s3_prefix=args.s3_prefix,
         run_id=run_id,
         manifest={
@@ -456,7 +459,7 @@ def main() -> None:
         positions=positions,
         variants=variants,
         seeds=seeds,
-        bucket=S3_BUCKET,
+        bucket=bucket,
         s3_prefix=args.s3_prefix,
         run_id=run_id,
         s3_client=s3,

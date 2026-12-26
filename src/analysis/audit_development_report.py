@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import io
 import json
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -855,9 +856,16 @@ def main():
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--markdown", type=Path)
-    parser.add_argument("--bucket", default="__S3_BUCKET__")
+    parser.add_argument(
+        "--bucket",
+        type=str.strip,
+        default=os.environ.get("S3_BUCKET", ""),
+        help="Expected bucket for S3 receipts, even offline (defaults to $S3_BUCKET)",
+    )
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
+    if not args.bucket:
+        parser.error("specify --bucket or set S3_BUCKET")
     report = analyze(
         json.loads(args.plan.read_text()),
         Archive(args.cache_dir, args.bucket, offline=args.offline),

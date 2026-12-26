@@ -29,7 +29,7 @@ concurrency:
 
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: __S3_BUCKET__
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   FF_MODEL_S3_PREFIX: models
 
 permissions:
@@ -59,10 +59,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require S3_BUCKET to be a bucket name without a prefix
+        run: |
+          [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
+          mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
@@ -101,10 +105,11 @@ jobs:
 
       - name: Resolve instance ID
         id: inst
+        env:
+          ID: ${{ secrets.EC2_TRAINER_INSTANCE_ID }}
         run: |
-          ID="${{ vars.EC2_TRAINER_INSTANCE_ID }}"
-          if [ -z "$ID" ]; then
-            echo "EC2_TRAINER_INSTANCE_ID repo variable is not set. Run infra/ec2/launch-instance.sh first."
+          if [[ ! "$ID" =~ ^i-[a-f0-9]{8}([a-f0-9]{9})?$ ]]; then
+            echo "Set EC2_TRAINER_INSTANCE_ID to a valid instance ID in repository secrets. Run infra/ec2/launch-instance.sh first."
             exit 1
           fi
           echo "id=$ID" >> "$GITHUB_OUTPUT"
@@ -442,5 +447,6 @@ jobs:
     with:
       release_id: ${{ needs.train.outputs.data_release }}
     secrets:
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

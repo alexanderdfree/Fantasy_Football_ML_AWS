@@ -16,6 +16,11 @@ from src.shared.models import RidgeModel
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def configured_bucket(monkeypatch):
+    monkeypatch.setenv("FF_S3_BUCKET", "test-bucket")
+
+
 class LocalS3:
     def __init__(self, objects, *, stable="new", previous=None):
         self.objects = objects

@@ -1,5 +1,5 @@
 {
-  "bucket": "__S3_BUCKET__",
+  "bucket": "${S3_BUCKET}",
   "fixed_release": "556115711494d5f7c10af9fe3e97b94b200e97a661078a3a1e4a874ca4b20340",
   "fixed_source": "b9d24f9259c7fd261ab1a4e77d4212d821726420",
   "records": [

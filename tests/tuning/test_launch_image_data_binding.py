@@ -11,7 +11,7 @@ import pytest
 
 from src.data.release import DataReleaseError
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("launch_bucket")]
 IMAGE_A = "a" * 40
 CHECKOUT_B = "b" * 40
 RELEASE_A = "c" * 64
@@ -59,6 +59,16 @@ def configure(monkeypatch, name):
 
 
 @pytest.mark.parametrize("name", LAUNCHERS)
+def test_missing_bucket_fails_before_aws(monkeypatch, name):
+    module, *_ = configure(monkeypatch, name)
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr("boto3.client", lambda *a, **kw: pytest.fail("unexpected AWS request"))
+    with pytest.raises(RuntimeError, match="FF_S3_BUCKET or S3_BUCKET"):
+        module.main()
+
+
+@pytest.mark.parametrize("name", LAUNCHERS)
 def test_actual_image_source_is_checked_then_frozen_binding_is_submitted(monkeypatch, name):
     module, batch, s3, resolver, definition = configure(monkeypatch, name)
     calls = []
@@ -84,6 +94,7 @@ def test_actual_image_source_is_checked_then_frozen_binding_is_submitted(monkeyp
     call = batch.submit_job.call_args.kwargs
     assert call["jobDefinition"] == definition
     env = {e["name"]: e["value"] for e in call["containerOverrides"]["environment"]}
+    assert env["S3_BUCKET"] == "test-bucket"
     assert env["FF_TRAIN_GIT_SHA"] == IMAGE_A
     assert env["FF_DATA_RELEASE"] == RELEASE_A
     assert env["FF_DATASET_ID"] == RELEASE_A
@@ -141,6 +152,8 @@ def test_collect_only_needs_no_image_or_data_preflight(monkeypatch, name):
 
 @pytest.mark.parametrize("name", ["launch_ab", "launch_ablate"])
 def test_ablation_dry_run_stays_offline(monkeypatch, name):
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
     module, _batch, _s3, resolver, _definition = configure(monkeypatch, name)
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--dry-run"])
     monkeypatch.setattr("boto3.client", lambda *a, **kw: pytest.fail("dry-run contacted AWS"))

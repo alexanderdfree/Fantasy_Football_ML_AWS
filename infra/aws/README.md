@@ -10,9 +10,12 @@ and [scheduled maintenance](../maintenance/README.md) for the artifact producers
 
 Use the [project Python environment](../../SETUP.md#install), AWS CLI v2,
 Docker with buildx and jq. Confirm the account, region, default VPC with public
-subnets, and access to the `__S3_BUCKET__` bucket. Run from the repository
-root. Set `DOMAIN` and `DNS_ZONE` to the real application host and zone. The
-script defaults (`fantasy.example.com` and `example.com`) are placeholders.
+subnets and access to the existing artifact bucket. Export `S3_BUCKET` with
+the bucket name only and configure the matching `S3_BUCKET` repository secret
+for GitHub Actions. Bootstrap uses the local value for both the serving role
+policy and the task definition. Run from the repository root. Set `DOMAIN`
+and `DNS_ZONE` to the real application host and zone. The defaults
+`fantasy.example.com` and `example.com` are placeholders.
 
 ### Prepare approved models and a serving generation
 
@@ -40,7 +43,7 @@ template directly, without binding it to a specific data release or generation.
 export AWS_REGION=us-east-1
 bash infra/aws/seed_s3_models.sh --verify-only
 python -m src.artifacts.serving_snapshot wait \
-  --bucket __S3_BUCKET__ --prefix models --timeout 0
+  --bucket "$S3_BUCKET" --prefix models --timeout 0
 ```
 
 To publish a missing generation with approved models, set `RELEASE_ID` to the
@@ -48,7 +51,7 @@ verified canonical data release in a clean environment without a previous run's
 plan or request variables.
 
 ```bash
-FF_MODEL_S3_BUCKET=__S3_BUCKET__ FF_MODEL_S3_PREFIX=models \
+FF_MODEL_S3_BUCKET="$S3_BUCKET" FF_MODEL_S3_PREFIX=models \
   FF_DATA_RELEASE="${RELEASE_ID:?set the data release ID}" FF_DEVICE=cpu \
   FF_ALLOW_RUNTIME_INFERENCE=1 python -m src.prediction.build_snapshot
 ```
@@ -138,7 +141,8 @@ running and $0.10/month after teardown described the original deployment only.
 
 Prior-version recovery requires S3 versioning, `GetObjectVersion` for only
 `models/predictions_cache/upcoming_week.json`, and `ListBucketVersions` with that
-exact prefix. Bootstrap reconciles these statements from `task-role-policy.json`.
+exact prefix. Bootstrap replaces `__S3_BUCKET__` in `task-role-policy.json`
+before applying these statements.
 Deploy does not reconcile IAM: apply those statements before rolling out recovery
 (or use bootstrap for full infrastructure reconciliation). The task remains a
 read-only consumer and cannot publish prediction caches.

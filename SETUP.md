@@ -143,9 +143,10 @@ uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r r
 For a many-core Linux or WSL2 machine, `source scripts/wsl-env.sh` defaults
 OMP, MKL, OpenBLAS and NumExpr to one thread so parallel jobs avoid nested
 thread pools. This is a throughput setting on Linux. The [script](scripts/wsl-env.sh)
-also defaults `LGBM_N_JOBS` to 16 and **sets the S3 History destination**.
-Existing nonempty values win. Adjust for your host, use `--no-sync` on local
-benchmarks and `unset LGBM_N_JOBS` before running tuners or tests.
+also defaults `LGBM_N_JOBS` to 16. Existing nonempty values win. Adjust for
+your host and `unset LGBM_N_JOBS` before running tuners or tests. Benchmark
+history stays local unless you export `FF_MODEL_S3_BUCKET`. Use `--no-sync`
+to skip uploads for a run when a bucket is configured.
 
 ### Parallel local training — all six positions at once
 
@@ -190,11 +191,12 @@ the shared evaluation reference. It seals the inputs in
 
 ### Reproduce a published release
 
-With read access to the training bucket, use the [release downloader](src/data/release.py).
+With read access to the training bucket, set `S3_BUCKET` for this command
+and use the [release downloader](src/data/release.py).
 Add `--release <hash>` to select a specific release.
 
 ```bash
-python -m src.data.release --bucket __S3_BUCKET__
+python -m src.data.release --bucket "${S3_BUCKET:?set the artifact bucket}"
 ```
 
 The downloader verifies checksums and writes `data/raw/.release.json`.
@@ -384,7 +386,9 @@ ruff format --check .
 
 Automatic training follows a successful [training image build](.github/workflows/batch-image.yml)
 on `main` when [scope detection](src/scripts/scope_positions.py) selects positions.
-Check the current repository variables before choosing an operator runbook.
+Configure the [artifact bucket](agent-guides/operations.md#private-deployment-configuration)
+as the `S3_BUCKET` repository secret before running these workflows. Check the
+current repository variables before choosing an operator runbook.
 
 | Variable | Routing |
 |---|---|
@@ -414,6 +418,9 @@ other projects' data. Check the actual runtime location before relying on it.
 | Gemini | `~/.gemini/tmp/<project>/memory/` or `GEMINI_MEMORY_DIR` | `gemini-memory/<repo>/memory/` |
 
 Keep transcripts, runtime databases and credentials outside these trees.
+To enable transfers, export `FF_MEMORY_S3_BUCKET` with the name of a private
+bucket you control. Without it, the sync commands and hooks skip all transfers,
+even if AWS credentials or a model bucket are configured.
 The script syncs directory contents with specific exclusions, without a file
 extension allowlist. A dry run transfers no files but can create local directories.
 
@@ -429,8 +436,7 @@ scripts/agent-memory-sync.sh all push         # local -> S3 for configured trees
   files. `--prune` also deletes destination-only
   files, so preview with `--dry-run` first and reserve deletion for explicit
   mirror requests.
-- Set `FF_MEMORY_S3_BUCKET` to override the bucket, and
-  `FF_CLAUDE_MEMORY_S3_PREFIX`, `FF_CODEX_MEMORY_S3_PREFIX` or
+- Set `FF_CLAUDE_MEMORY_S3_PREFIX`, `FF_CODEX_MEMORY_S3_PREFIX` or
   `FF_GEMINI_MEMORY_S3_PREFIX` to override a prefix. `FF_MEMORY_S3_PREFIX`
   remains a Claude-only alias. Without the AWS CLI or detected credentials,
   sync skips transfers. Check the log for warnings even when the script exits

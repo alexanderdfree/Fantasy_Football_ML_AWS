@@ -41,7 +41,7 @@ checks that changing the validation partition does not change training
 gradients or the checkpoint. `src/analysis/verify_validation_reduction.py` is
 the real-CUDA acceptance probe (sm_80+, graph capture engaged); its L4 run is
 recorded in the #1565 cell
-`s3://__S3_BUCKET__/ab_runs/model-corrections-e3ed317f-20260910/cells/RB-verify-42.json`
+`s3://${S3_BUCKET}/ab_runs/model-corrections-e3ed317f-20260910/cells/RB-verify-42.json`
 (`validation_reduction.passed_cases = 3`; batch-3 prefix 3 rows / tail 1 row;
 loss 103.0 at every partition). Every production config uses
 `cosine_warm_restarts` or `onecycle`, so trained weights are expected to be

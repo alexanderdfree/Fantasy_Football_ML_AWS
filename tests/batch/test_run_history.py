@@ -60,6 +60,7 @@ class MemoryS3:
 
 @pytest.fixture
 def s3(monkeypatch):
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setenv("FF_MODEL_S3_PREFIX", "test-history")
     for key in (
         "FF_BUILD_PLAN_ID",

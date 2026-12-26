@@ -5,14 +5,13 @@
 # Prereqs:
 #   - AWS CLI v2 with credentials for the target account.
 #   - G-instance vCPU quota >= 4 (this script refuses to proceed otherwise).
-#   - S3 bucket __S3_BUCKET__ exists (it already does — training uses it).
+#   - Export S3_BUCKET naming the existing training bucket.
 #
 # Run from the repo root:  bash infra/ec2/launch-instance.sh
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
-BUCKET="__S3_BUCKET__"
 INFRA_PREFIX="infra/ec2"
 INSTANCE_TYPE="g6.xlarge"
 ROLE_NAME="ff-training-ec2-role"
@@ -24,6 +23,7 @@ INSTANCE_NAME="ff-training"
 # "Running On-Demand G and VT instances" quota code.
 GPU_QUOTA_CODE="L-DB2E81BA"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../artifact-bucket.sh"
 
 log() { echo "[launch-instance] $*"; }
 
@@ -53,10 +53,31 @@ if [ "$VPC_ID" = "None" ] || [ -z "$VPC_ID" ]; then
 fi
 log "Account $ACCOUNT_ID, default VPC $VPC_ID"
 
+# An existing host retains its installed ff-train wrapper. A bucket migration
+# must update that wrapper and the job policy together, outside this bootstrap.
+find_existing_trainer() {
+  aws ec2 describe-instances \
+    --filters "Name=tag:Name,Values=$INSTANCE_NAME" \
+              "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+    --query 'Reservations[0].Instances[0].InstanceId' \
+    --output text --region "$REGION"
+}
+
+EXISTING_ID=$(find_existing_trainer)
+if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
+  CURRENT_RESOURCES=$(aws iam get-role-policy \
+    --role-name "$ROLE_NAME" --policy-name ff-training-workload \
+    --query "PolicyDocument.Statement[?Sid=='S3TrainingBucket'].Resource[]" --output text)
+  if ! printf '%s\n' "$CURRENT_RESOURCES" | tr '\t' '\n' | grep -Fx "arn:aws:s3:::$S3_BUCKET" >/dev/null; then
+    log "ERROR: S3_BUCKET differs from the existing trainer policy. Migrate the wrapper and IAM policy together."
+    exit 1
+  fi
+fi
+
 # --- 2. Upload companion files to S3 ------------------------------------
-log "Uploading companion files to s3://$BUCKET/$INFRA_PREFIX/..."
+log "Uploading companion files to s3://$S3_BUCKET/$INFRA_PREFIX/..."
 for f in cloudwatch-agent.json auto-shutdown.sh auto-shutdown.service auto-shutdown.timer; do
-  aws s3 cp "$SCRIPT_DIR/$f" "s3://$BUCKET/$INFRA_PREFIX/$f" --region "$REGION"
+  aws s3 cp "$SCRIPT_DIR/$f" "s3://$S3_BUCKET/$INFRA_PREFIX/$f" --region "$REGION"
 done
 
 # --- 3. IAM role + instance profile -------------------------------------
@@ -76,13 +97,7 @@ for p in \
 done
 
 log "Putting inline policy ff-training-workload..."
-POLICY_FILE="$(mktemp)"
-sed -e "s|__REGION__|$REGION|g" "$SCRIPT_DIR/iam-instance-policy.json" > "$POLICY_FILE"
-aws iam put-role-policy \
-  --role-name "$ROLE_NAME" \
-  --policy-name ff-training-workload \
-  --policy-document "file://$POLICY_FILE"
-rm -f "$POLICY_FILE"
+put_artifact_policy "$SCRIPT_DIR/iam-instance-policy.json" "$ROLE_NAME" ff-training-workload
 
 if ! aws iam get-instance-profile --instance-profile-name "$PROFILE_NAME" >/dev/null 2>&1; then
   log "Creating instance profile $PROFILE_NAME..."
@@ -150,18 +165,20 @@ fi
 log "AMI: $AMI_ID"
 
 # --- 8. Launch (skip if an instance with Name=ff-training already exists) ---
-EXISTING_ID=$(aws ec2 describe-instances \
-  --filters "Name=tag:Name,Values=$INSTANCE_NAME" \
-            "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-  --query 'Reservations[0].Instances[0].InstanceId' \
-  --output text --region "$REGION" 2>/dev/null || echo "None")
 if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
   log "Instance already exists: $EXISTING_ID — not launching a second one."
   INSTANCE_ID="$EXISTING_ID"
 else
+  # A trainer first seen during provisioning did not pass our bucket check.
+  # Its installed wrapper may differ even if the shared role now matches.
+  NEW_ID=$(find_existing_trainer)
+  if [ "$NEW_ID" != "None" ] && [ -n "$NEW_ID" ]; then
+    log "ERROR: A trainer appeared during setup. Verify its wrapper and bucket before retrying."
+    exit 1
+  fi
   log "Launching $INSTANCE_TYPE..."
   USER_DATA_FILE="$(mktemp)"
-  sed -e "s|__REGION__|$REGION|g" "$SCRIPT_DIR/user-data.sh" > "$USER_DATA_FILE"
+  render_artifact_template "$SCRIPT_DIR/user-data.sh" > "$USER_DATA_FILE"
   INSTANCE_ID=$(aws ec2 run-instances \
     --image-id "$AMI_ID" \
     --instance-type "$INSTANCE_TYPE" \
@@ -200,8 +217,8 @@ Next steps:
        aws ssm start-session --target $INSTANCE_ID
        # inside session:
        test -f /opt/ff/config/bootstrap-complete && echo OK
-  3. Set the GitHub repo variable:
-       gh variable set EC2_TRAINER_INSTANCE_ID --body "$INSTANCE_ID"
+  3. Configure the GitHub host secret and routing variable:
+       printf '%s' "$INSTANCE_ID" | gh secret set EC2_TRAINER_INSTANCE_ID
        gh variable set BATCH_ACTIVE --body "false"
   4. Smoke test: /usr/local/bin/ff-train K 42
 ────────────────────────────────────────────────────────────────

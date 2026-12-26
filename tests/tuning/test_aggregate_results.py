@@ -186,8 +186,24 @@ def test_aggregate_defaults_cover_all_attention_positions():
     assert aggregate_results.ALL_TUNABLE_POSITIONS == ("QB", "RB", "WR", "TE", "K", "DST")
 
 
+@pytest.mark.parametrize("aggregator", ["aggregate_results", "aggregate_scheduler"])
+def test_remote_download_requires_bucket(monkeypatch, capsys, aggregator):
+    from src.tuning import aggregate_scheduler
+
+    monkeypatch.setattr("sys.argv", [aggregator])
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr("boto3.client", lambda *a, **kw: pytest.fail("unexpected AWS request"))
+    with pytest.raises(SystemExit) as exc:
+        (aggregate_results if aggregator == "aggregate_results" else aggregate_scheduler).main()
+    assert exc.value.code == 2
+    assert "S3_BUCKET or supply --bucket" in capsys.readouterr().err
+
+
 def test_main_writes_merged_and_summary(tmp_path, monkeypatch):
     """End-to-end --no-s3 happy path: writes the merged JSON + GITHUB_STEP_SUMMARY."""
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
     _write_pos_result(tmp_path, "QB", 100.0, 32, 2, 0.001)
     _write_pos_result(tmp_path, "RB", 80.0, 24, 4, 0.0005)
 

@@ -14,7 +14,7 @@ All 66 decision-bearing development cells completed successfully in 16 AWS Batch
 - Baseline: `a9ae2a12a9ea3408d133d5bc231948cbea9b694a`. At campaign completion, main was `6d67c9871130b85804083a47dbb208e1f3dcffa7`, differing only by setup-uv action updates. This is historical evidence against that pinned baseline, not a fresh comparison against later main revisions.
 - Frozen data release: `4d196674393af2bbdc09e4269117bfe84ef7d98cad3243b27b982c6270dfa6d7`. The original protocol remains byte-identical with SHA-256 `caae4d8eea1ba16b8a4dcf6baf7fcec07db2b150950ae3f7ef0244b6018984e3`.
 - Every completed cell had saved-inference parity and immutable evidence. Paired NN arms matched transformed inputs, player-weeks, scored truth, source, data and hardware; Ridge/LightGBM controls remained equivalent. Selector comparisons used identical trajectories and independently rescored restored checkpoints.
-- Raw rows, count parameters, validation truth, cross-head errors, checkpoint states, manifests and run records remain under `s3://__S3_BUCKET__/ab_runs/model-default-repair-20260917/`. The JSON reports beside this document list content-addressed manifest proofs.
+- Raw rows, count parameters, validation truth, cross-head errors, checkpoint states, manifests and run records remain under `s3://${S3_BUCKET}/ab_runs/model-default-repair-20260917/`. The JSON reports beside this document list content-addressed manifest proofs.
 
 | Study | Worker source SHA | Immutable image digest |
 |---|---|---|

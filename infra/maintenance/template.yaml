@@ -4,7 +4,8 @@ Description: 'Opt-in data maintenance: two small Standard workflows, isolated Fa
 Parameters:
   ArtifactBucket:
     Type: String
-    Default: __S3_BUCKET__
+    Description: Existing S3 bucket for training and serving artifacts
+    AllowedPattern: '[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]'
   WorkerImage:
     Type: String
     Description: Immutable ARM64 image URI built from the same source as the Lambda package and serving

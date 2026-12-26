@@ -19,8 +19,8 @@ Usage:
     python -m src.tuning.launch_tune --wait false                     # fire and forget
     python -m src.tuning.launch_tune --dry-run                        # print plan, touch nothing
 
-Config (env vars, all optional — same names as ``launch.py``):
-    FF_S3_BUCKET        (default: __S3_BUCKET__)
+Config (same environment variables as ``launch.py``):
+    FF_S3_BUCKET        (or S3_BUCKET, required for remote operations)
     FF_JOB_QUEUE        (default: ff-training-queue)
     FF_JOB_DEFINITION   (default: ff-training-job)        GPU queue/def
     FF_WAIT_TIMEOUT     (default: 10800, i.e. 3h — bumped via --wait-timeout
@@ -53,9 +53,9 @@ from src.batch.launch import (  # noqa: E402
     JOB_QUEUE,
     POLL_INTERVAL_SECONDS,
     RETRY_STRATEGY,
-    S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     data_release_environment,
+    launch_bucket,
     pin_data_release,
     resolve_launch_binding,
     submit_positions,
@@ -169,10 +169,11 @@ def submit_tune_job(
 
     ``n_jobs`` rides the FF_TUNE_N_JOBS env for the same reason, never the
     command: train.py's ``--n-jobs`` is ``type=int``, so the "auto" sentinel
-    dies at its argparse (exit 2 — Batch job <job-ref-03>, 2026-06-11). tune_nn
+    dies at its argparse (exit 2 on Batch, 2026-06-11). tune_nn
     reads the env as its ``--n-jobs`` default; an explicit ``--n-jobs``
     in a hand-built submission's command still wins over the env.
     """
+    bucket = launch_bucket()
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
     timestamp = int(time.time())
     suffix = uuid.uuid4().hex[:6]
@@ -230,7 +231,7 @@ def submit_tune_job(
         containerOverrides={
             "command": command,
             "environment": [
-                {"name": "S3_BUCKET", "value": S3_BUCKET},
+                {"name": "S3_BUCKET", "value": bucket},
                 {"name": "S3_DATA_PREFIX", "value": "data"},
                 *data_release_environment(),
                 *([{"name": "FF_TRAIN_GIT_SHA", "value": binding["image_sha"]}] if binding else []),
@@ -305,9 +306,10 @@ def _print_plan(
         stacked_epochs=stacked_epochs,
         scope=scope,
     )
+    bucket = launch_bucket(required=False)
     print("DRY RUN — no AWS calls will be made.")
     print(f"  region:       {AWS_REGION}")
-    print(f"  bucket:       {S3_BUCKET}")
+    print(f"  bucket:       {bucket}")
     print(f"  queue:        {JOB_QUEUE}")
     # Render the resolved (revision-pinned) job def actually submitted, not
     # the bare name — mirrors launch.py's _print_plan.
@@ -520,6 +522,7 @@ def main():
         )
         return
 
+    bucket = launch_bucket()
     batch_client = boto3.client("batch", region_name=AWS_REGION)
     s3 = boto3.client("s3", region_name=AWS_REGION)
     binding = resolve_launch_binding(batch_client, s3, positions, gpu_only=True)
@@ -550,9 +553,7 @@ def main():
             print(f"ERROR: {len(submit_failures)} positions failed to submit: {submit_failures}")
             sys.exit(1)
         for pos, version in storage_versions.items():
-            print(
-                f"{pos} results: s3://{S3_BUCKET}/{s3_prefix(version)}/{pos.lower()}/results.json"
-            )
+            print(f"{pos} results: s3://{bucket}/{s3_prefix(version)}/{pos.lower()}/results.json")
         return
 
     succeeded = wait_for_positions(job_ids, wait_timeout, batch_client)
@@ -560,7 +561,7 @@ def main():
         print(f"\nSucceeded positions: {succeeded}")
         for pos in succeeded:
             version = storage_versions[pos]
-            prefix = f"s3://{S3_BUCKET}/{s3_prefix(version)}/{pos.lower()}"
+            prefix = f"s3://{bucket}/{s3_prefix(version)}/{pos.lower()}"
             print(f"  {pos} results: {prefix}/results.json; resumable study: {prefix}/study.db")
             print(
                 "  Run `python -m src.tuning.aggregate_results "

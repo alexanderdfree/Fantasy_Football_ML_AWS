@@ -125,7 +125,7 @@ current-week starter-news feed (#1134), not a derivable feature.
 ## Code shipped
 
 The completed recalibration and multi-season confirmation commands below
-belong to [the archived source tree](https://github.com/owner/Fantasy_Football_ML_AWS/tree/e7be5987e097cc53171fa5aa22679435a88de813).
+belong to the archived source tree (`e7be5987e097cc53171fa5aa22679435a88de813`).
 They require the original local substrate and archived RotoWire parquet.
 The regular rolling-origin benchmark remains in `src.benchmarking.benchmark`.
 

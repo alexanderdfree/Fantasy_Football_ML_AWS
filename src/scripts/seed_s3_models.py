@@ -100,10 +100,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--verify-only", action="store_true", help="Only download and verify; no S3 writes"
     )
-    parser.add_argument("--bucket", default="__S3_BUCKET__")
+    parser.add_argument(
+        "--bucket",
+        type=str.strip,
+        default=os.environ.get("S3_BUCKET", ""),
+        help="S3 bucket (defaults to $S3_BUCKET)",
+    )
     parser.add_argument("--prefix", default="models")
     parser.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
     args = parser.parse_args(argv)
+    if not args.bucket:
+        parser.error("specify --bucket or set S3_BUCKET")
     root = Path(__file__).resolve().parents[2]
     prefix = args.prefix.strip("/")
     if not prefix:

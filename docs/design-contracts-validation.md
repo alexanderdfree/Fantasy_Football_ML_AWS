@@ -2,7 +2,7 @@
 
 This report records CPU eager validation for
 [ADR-0027](adr/0027-versioned-prediction-and-execution-contracts.md) in
-[PR #1566](https://github.com/owner/Fantasy_Football_ML_AWS/pull/1566).
+PR #1566.
 The two comparisons answer different questions.
 
 | Date | What ran | Scope of the exact match |

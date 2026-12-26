@@ -11,7 +11,8 @@ pytestmark = pytest.mark.unit
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_agent_memory_sync_uses_separate_remote_prefixes(tmp_path: Path) -> None:
+@pytest.fixture
+def sync_env(tmp_path: Path) -> dict[str, str]:
     call_log = tmp_path / "aws-calls.txt"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -22,7 +23,7 @@ def test_agent_memory_sync_uses_separate_remote_prefixes(tmp_path: Path) -> None
     )
     fake_aws.chmod(0o755)
 
-    env = {
+    return {
         **os.environ,
         "AWS_CALL_LOG": str(call_log),
         "AWS_PROFILE": "dummy",
@@ -30,21 +31,46 @@ def test_agent_memory_sync_uses_separate_remote_prefixes(tmp_path: Path) -> None
         "FF_CLAUDE_MEMORY_S3_PREFIX": "claude-memory/test-repo",
         "FF_CODEX_MEMORY_S3_PREFIX": "codex-memory/test-repo",
         "FF_GEMINI_MEMORY_S3_PREFIX": "gemini-memory/test-repo",
-        "FF_MEMORY_S3_BUCKET": "test-bucket",
+        "GEMINI_MEMORY_DIR": str(tmp_path / "gemini-memory"),
         "HOME": str(tmp_path / "home"),
         "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
     }
 
+
+@pytest.mark.parametrize("command", ["pull", "push", "status"])
+@pytest.mark.parametrize("bucket", [None, "", " "])
+def test_sync_needs_explicit_memory_bucket(
+    sync_env: dict[str, str], command: str, bucket: str | None
+) -> None:
+    sync_env.pop("FF_MEMORY_S3_BUCKET", None)
+    if bucket is not None:
+        sync_env["FF_MEMORY_S3_BUCKET"] = bucket
+    sync_env["FF_MODEL_S3_BUCKET"] = sync_env["S3_BUCKET"] = "training-bucket"
+    (Path(sync_env["CODEX_HOME"]) / "memories").mkdir(parents=True)
+    result = subprocess.run(
+        ["bash", "scripts/agent-memory-sync.sh", "all", command],
+        cwd=PROJECT_ROOT,
+        env=sync_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "FF_MEMORY_S3_BUCKET" in result.stderr
+    assert not Path(sync_env["AWS_CALL_LOG"]).exists()
+
+
+def test_agent_memory_sync_uses_separate_remote_prefixes(sync_env: dict[str, str]) -> None:
+    sync_env["FF_MEMORY_S3_BUCKET"] = "test-bucket"
     subprocess.run(
         ["bash", "scripts/agent-memory-sync.sh", "all", "status"],
         cwd=PROJECT_ROOT,
-        env=env,
+        env=sync_env,
         check=True,
         capture_output=True,
         text=True,
     )
 
-    calls = call_log.read_text(encoding="utf-8").splitlines()
+    calls = Path(sync_env["AWS_CALL_LOG"]).read_text(encoding="utf-8").splitlines()
     joined = "\n".join(calls)
 
     assert "s3://test-bucket/claude-memory/test-repo/memory" in joined

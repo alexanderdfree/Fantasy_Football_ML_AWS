@@ -176,6 +176,94 @@ def workflow(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
 
 
+def test_actions_use_private_deployment_configuration():
+    for path in (ROOT / ".github/workflows").glob("*.yml"):
+        doc = workflow(path.name)
+        env = doc.get("env", {})
+        for job in doc["jobs"].values():
+            for step in job.get("steps", []):
+                if "configure-aws-credentials" in step.get("uses", ""):
+                    assert step["with"]["mask-aws-account-id"] is True, path
+        for key in ("S3_BUCKET", "FF_MODEL_S3_BUCKET"):
+            if key in env:
+                assert env[key] == "${{ secrets.S3_BUCKET }}", (path, key)
+
+
+@pytest.mark.parametrize(
+    ("name", "job"),
+    [
+        ("ablate-rb-gate.yml", "ablate"),
+        ("retune-lgbm.yml", "retune"),
+        ("batch-image.yml", "build-and-push"),
+        ("train-batch.yml", "train"),
+        ("maintenance-image.yml", "build"),
+    ],
+)
+def test_validate_bucket_before_aws_access(name, job):
+    steps = workflow(name)["jobs"][job]["steps"]
+    guard = next(step for step in steps if "Require S3_BUCKET" in step.get("name", ""))
+    credentials = next(
+        step for step in steps if "configure-aws-credentials" in step.get("uses", "")
+    )
+    assert steps.index(guard) < steps.index(credentials)
+    validate = guard["run"]
+    for value in (
+        "",
+        "s3://wrong-format",
+        "artifacts/data",
+        "two words",
+        "unsafe;exit 0",
+        "example-bucket",
+    ):
+        result = subprocess.run(
+            ["bash", "-e", "-c", validate],
+            env={"S3_BUCKET": value},
+            capture_output=True,
+            text=True,
+        )
+        assert (result.returncode == 0) == (value == "example-bucket")
+    if job in ("ablate", "retune"):
+        assert any("-e S3_BUCKET=$S3_BUCKET" in step.get("run", "") for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("name", "job"),
+    [("ablate-rb-gate.yml", "ablate"), ("retune-lgbm.yml", "retune"), ("train-ec2.yml", "train")],
+)
+def test_ec2_host_comes_from_a_validated_secret(name, job, tmp_path):
+    steps = workflow(name)["jobs"][job]["steps"]
+    step = next(s for s in steps if s.get("id") == "inst")
+    assert step["env"]["ID"] == "${{ secrets.EC2_TRAINER_INSTANCE_ID }}"
+    outputs = tmp_path / "outputs"
+    for instance in ("", "not-an-instance", "i-12345678", "i-" + "a" * 17):
+        result = subprocess.run(
+            ["bash", "-e", "-c", step["run"]],
+            env={"ID": instance, "GITHUB_OUTPUT": str(outputs)},
+            capture_output=True,
+            text=True,
+        )
+        assert (result.returncode == 0) == instance.startswith("i-")
+    assert outputs.read_text().splitlines() == ["id=i-12345678", "id=i-" + "a" * 17]
+
+
+@pytest.mark.parametrize(
+    ("name", "job"), [("ablate-rb-gate.yml", "ablate"), ("retune-lgbm.yml", "retune")]
+)
+def test_ec2_diagnostics_pin_the_selected_image_release_before_starting_the_host(name, job):
+    steps = workflow(name)["jobs"][job]["steps"]
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    image = next(step for step in steps if step.get("id") == "img")
+    gate = next(step for step in steps if "src.scripts.wait_data_release" in step.get("run", ""))
+    start = next(step for step in steps if "aws ec2 start-instances" in step.get("run", ""))
+    assert steps.index(checkout) < steps.index(image) < steps.index(gate) < steps.index(start)
+    assert checkout["with"]["fetch-depth"] == 0
+    assert "src.scripts.resolve_training_image ec2" in image["run"]
+    assert gate["env"]["IMAGE_SHA"] == "${{ steps.img.outputs.image_sha }}"
+    assert '--revision "$IMAGE_SHA"' in gate["run"]
+    assert '--bucket "$S3_BUCKET"' in gate["run"] and "--pin-training" in gate["run"]
+    assert "if" not in gate and not gate.get("continue-on-error")
+
+
 def test_deploy_gate_precedes_all_running_service_changes():
     steps = workflow("deploy.yml")["jobs"]["deploy"]["steps"]
     gate_index = next(
@@ -258,7 +346,9 @@ def test_snapshot_publishers_forward_the_verified_release(name, producer, output
     shared = workflow("_rollout.yml")
     assert shared["env"]["S3_BUCKET"] == caller["env"]["S3_BUCKET"]
     assert caller["concurrency"]["group"] != shared["jobs"]["rollout"]["concurrency"]["group"]
-    assert set(job["secrets"]) == {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
+    assert set(job["secrets"]) == {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "S3_BUCKET"}
+    assert job["secrets"]["S3_BUCKET"] == "${{ secrets.S3_BUCKET }}"
+    assert shared[True]["workflow_call"]["secrets"]["S3_BUCKET"]["required"] is True
 
 
 def test_release_rollout_serializes_with_deploy_and_restores_on_interruption():

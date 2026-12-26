@@ -83,6 +83,7 @@ jobs:
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
+          mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
@@ -117,15 +118,15 @@ jobs:
           # Misses and fallback restores still populate a new primary key.
           CACHE_EXPORT_ARGS=()
           if [ "$CACHE_HIT" != "true" ]; then
-            CACHE_EXPORT_ARGS=(--cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max)
+            CACHE_EXPORT_ARGS=(--cache-to "type=local,dest=/tmp/.buildx-cache-new,mode=max")
           fi
           docker buildx build \
             --platform linux/arm64 \
             --provenance=false \
             --cache-from type=local,src=/tmp/.buildx-cache \
             "${CACHE_EXPORT_ARGS[@]}" \
-            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
-            -t $ECR_REGISTRY/$ECR_REPOSITORY:latest \
+            -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            -t "$ECR_REGISTRY/$ECR_REPOSITORY:latest" \
             --push .
 
       # Swap caches so actions/cache stores the freshly-written one on

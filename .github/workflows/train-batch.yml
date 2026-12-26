@@ -49,7 +49,7 @@ concurrency:
 
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: __S3_BUCKET__
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   FF_BENCHMARK_RUN_ID: train-${{ github.run_id }}-${{ github.run_attempt }}
   # Required for `uv pip install -r requirements-dev.txt` to resolve transitive
   # deps that exist on multiple indexes (e.g. `requests`, found on PyTorch CPU
@@ -121,11 +121,15 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Require S3_BUCKET to be a bucket name without a prefix
+        run: |
+          [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
       - name: Configure AWS credentials
         if: github.event_name == 'workflow_run'
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
+          mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
@@ -192,10 +196,14 @@ jobs:
       # both starvation timeouts went unnoticed until the rows were missed).
       issues: write
     steps:
+      - name: Require S3_BUCKET to be a bucket name without a prefix
+        run: |
+          [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
+          mask-aws-account-id: true
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
@@ -697,6 +705,7 @@ jobs:
     with:
       release_id: ${{ needs.train.outputs.data_release }}
     secrets:
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 

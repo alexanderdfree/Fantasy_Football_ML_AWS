@@ -241,11 +241,12 @@ cat <<'DONE'
 [bootstrap] Done. Machine-local Claude Code config is in place.
 
   Next, for actually RUNNING this project on WSL (separate from Claude config):
-    source scripts/wsl-env.sh     # BLAS thread caps + LightGBM cores + S3 sync
+    source scripts/wsl-env.sh     # BLAS thread caps + LightGBM cores
 
   Verify Claude picked up the settings: open Claude Code and run  /status
   (effort should read "max"; agent-teams tooling should be available).
 
-  To also sync Claude auto-memory across machines via S3 (owner only), re-run:
+  To sync Claude auto-memory across machines (owner only), export
+  FF_MEMORY_S3_BUCKET for the session and re-run:
     bash scripts/bootstrap-claude-wsl.sh --with-memory-sync
 DONE

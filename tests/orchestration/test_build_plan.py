@@ -109,7 +109,7 @@ def test_launcher_pins_plan_definition_and_provenance(published, monkeypatch, br
     monkeypatch.setenv("FF_DATASET_ID", dataset_id)
     monkeypatch.setenv("FF_DATA_RELEASE", dataset_id)
     monkeypatch.setenv("FF_TRAIN_GIT_SHA", CODE_SHA)
-    monkeypatch.setattr(launch, "S3_BUCKET", "bucket")
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", "cpu")
     monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu-queue")
     monkeypatch.setattr(launch.boto3, "client", lambda *_, **__: s3)

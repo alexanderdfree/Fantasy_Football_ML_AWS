@@ -291,6 +291,7 @@ def test_build_confirm_spec():
     assert rd == {"baseline": frozenset(), "drop_confirmed": frozenset({"confirmed_drop"})}
 
 
+@pytest.mark.usefixtures("launch_bucket")
 def test_collect_effects_reuses_collector(monkeypatch):
     spec, gc, rd = fs2.build_subscreen_spec("RB", "matchup", [42, 43])
     cells = [

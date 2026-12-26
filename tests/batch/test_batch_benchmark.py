@@ -19,6 +19,12 @@ import pytest
 
 from src.batch import launch
 
+
+@pytest.fixture(autouse=True)
+def configured_bucket(monkeypatch):
+    monkeypatch.setenv("FF_S3_BUCKET", "test-bucket")
+
+
 # --------------------------------------------------------------------------
 # download_metrics exercises the same resolver as local model installation.
 # --------------------------------------------------------------------------

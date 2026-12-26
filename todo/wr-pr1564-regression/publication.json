@@ -1,12 +1,16 @@
 {
-  "bucket": "__S3_BUCKET__",
+  "bucket": "${S3_BUCKET}",
   "files": {
     "README.md": {
       "bytes": 5332,
+      "redacted_bytes": 6078,
+      "redacted_sha256": "223f4b46665825767b6794d0d014c0ee9a76c879f5c20cd11610a9d85336215e",
       "sha256": "96e6a97d175a81765b802cacc3b83302b25235ac90b8225218cb80aaed2f0252"
     },
     "execution.json": {
       "bytes": 14221,
+      "redacted_bytes": 14128,
+      "redacted_sha256": "24b75e1b79b86cf885a9337bdb2d15ad803ea8dba06e3b1d8cf98948afb00431",
       "sha256": "53a1cb6e89c604c27877cb8f11fde83b43c5a4aeddf83f7f4f2d1529c7779f02"
     },
     "findings.md": {
@@ -15,10 +19,14 @@
     },
     "input-manifest.json": {
       "bytes": 82137,
+      "redacted_bytes": 82235,
+      "redacted_sha256": "bca4cd820c9400af23945a0148735f2aad032c1648b334688dc3d9a11d89e01d",
       "sha256": "2fae99fea6ac4054cb7bf6323f27533cdc92b10f6c65aaf27257a7b1ae69ccdd"
     },
     "recovery.json": {
       "bytes": 29250,
+      "redacted_bytes": 28425,
+      "redacted_sha256": "82e104d5ec3aab9c92ba2ab375c85186c1e637e45605c3304ae3887e6b661798",
       "sha256": "6b6384b19cade23f820d5be2358d26614439c61ff6d898291aed2a40bc7ebea8"
     },
     "results.json": {

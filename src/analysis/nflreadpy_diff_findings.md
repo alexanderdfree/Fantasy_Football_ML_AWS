@@ -1,6 +1,6 @@
 # `nflreadpy` vs `nfl_data_py`: historical-data diff (validation of #383)
 
-Findings from the [migration comparison at #385](https://github.com/owner/Fantasy_Football_ML_AWS/blob/a186d0ab/src/analysis/analysis_nflreadpy_diff.py), run over the
+Findings from the migration comparison at #385 (`a186d0ab:src/analysis/analysis_nflreadpy_diff.py`), run over the
 full project range (`nfl_data_py 0.3.3` vs `nflreadpy 0.1.5`).
 
 > **Status note.** This started as a "should we migrate?" investigation. While it

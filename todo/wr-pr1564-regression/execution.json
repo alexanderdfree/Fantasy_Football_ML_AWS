@@ -234,8 +234,9 @@
   "input_archive": {
     "bytes": 216571446,
     "manifest_sha256": "2fae99fea6ac4054cb7bf6323f27533cdc92b10f6c65aaf27257a7b1ae69ccdd",
+    "redacted_manifest_sha256": "bca4cd820c9400af23945a0148735f2aad032c1648b334688dc3d9a11d89e01d",
     "sha256": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-    "uri": "s3://__S3_BUCKET__/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+    "uri": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
     "worker_source": "9f4dae30ca55d79985176ab7e7f767d2c592cc43"
   },
   "jobs": [
@@ -257,7 +258,7 @@
         "FF_TRAIN_GIT_SHA": "9f4dae30ca55d79985176ab7e7f767d2c592cc43",
         "FF_TUNE_AB_SPEC": "src.tuning.ab_wr_pr1564",
         "FF_WR1564_INPUT_SHA": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-        "FF_WR1564_INPUT_URI": "s3://__S3_BUCKET__/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+        "FF_WR1564_INPUT_URI": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
         "S3_DATA_PREFIX": "data"
       },
       "started_at": 1789700037134,
@@ -282,7 +283,7 @@
         "FF_TRAIN_GIT_SHA": "9f4dae30ca55d79985176ab7e7f767d2c592cc43",
         "FF_TUNE_AB_SPEC": "src.tuning.ab_wr_pr1564",
         "FF_WR1564_INPUT_SHA": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-        "FF_WR1564_INPUT_URI": "s3://__S3_BUCKET__/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+        "FF_WR1564_INPUT_URI": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
         "S3_DATA_PREFIX": "data"
       },
       "started_at": 1789700007732,
@@ -307,7 +308,7 @@
         "FF_TRAIN_GIT_SHA": "9f4dae30ca55d79985176ab7e7f767d2c592cc43",
         "FF_TUNE_AB_SPEC": "src.tuning.ab_wr_pr1564",
         "FF_WR1564_INPUT_SHA": "4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa",
-        "FF_WR1564_INPUT_URI": "s3://__S3_BUCKET__/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
+        "FF_WR1564_INPUT_URI": "s3://${S3_BUCKET}/ab_runs/wr-pr1564-20260918/inputs/4a914ff282b47472661abe063d8fd35720650cdd4b99fe4d2279c989eddaa2aa.tar.gz",
         "S3_DATA_PREFIX": "data"
       },
       "started_at": 1789700011901,

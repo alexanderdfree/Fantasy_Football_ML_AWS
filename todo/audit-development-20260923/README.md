@@ -29,7 +29,7 @@ confirmation and its two protected cohorts are not established.
 [publication.json](publication.json) records verified SHA-256/size/URI receipts
 for compact summaries, complete reports, source-object proofs, smoke summaries
 and the frozen proposal. All published objects live under the isolated
-`s3://__S3_BUCKET__/ab_runs/audit-isolated-development-20260923/reports/`
+`s3://${S3_BUCKET}/ab_runs/audit-isolated-development-20260923/reports/`
 prefix. Original per-cell rows, raw count parameters, validation predictions and
 checkpoint artifacts remain at their original immutable experiment locations.
 Large per-cell proof documents and fitted artifacts are not copied into Git.
@@ -66,8 +66,12 @@ repairs. The failed September 17 campaign remains separate historical evidence.
 
 ## Read-only reproduction
 
+Set `S3_BUCKET` to the original artifact bucket, including for offline receipt
+verification. The public index uses a placeholder for that bucket.
+
 ```sh
 python -m src.analysis.audit_development_report \
+  --bucket "$S3_BUCKET" \
   --plan todo/audit-development-20260923/count-plan.json \
   --cache-dir /tmp/audit-development-verification \
   --output /tmp/audit-development-verification/count.json

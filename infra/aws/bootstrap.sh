@@ -4,7 +4,7 @@
 #
 # Prereqs (run before this script):
 #   1. Project Python environment installed (PYTHON may select its interpreter).
-#   2. S3 has approved manifests for all 6 positions (training or seeding).
+#   2. Export S3_BUCKET naming the bucket with approved manifests for all 6 positions (training or seeding).
 #   3. One seed ARM64 image pushed to ECR:
 #        aws ecr get-login-password --region us-east-1 \
 #          | docker login --username AWS --password-stdin \
@@ -30,12 +30,12 @@ ALB_NAME="fantasy-alb"
 TG_NAME="fantasy-tg"
 ALB_SG_NAME="fantasy-alb-sg"
 ECS_SG_NAME="fantasy-ecs-sg"
-S3_BUCKET="__S3_BUCKET__"
 DOMAIN="${DOMAIN:-fantasy.example.com}"
 DNS_ZONE="${DNS_ZONE:-example.com}"
 IMAGE_TAG="${IMAGE_TAG:-bootstrap}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../artifact-bucket.sh"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PYTHON="${PYTHON:-python}"
 OUT_FILE="$SCRIPT_DIR/.env.out"
@@ -110,10 +110,7 @@ if ! aws iam get-role --role-name "$TASK_ROLE" >/dev/null 2>&1; then
     --role-name "$TASK_ROLE" \
     --assume-role-policy-document "file://$SCRIPT_DIR/task-trust-policy.json" >/dev/null
 fi
-aws iam put-role-policy \
-  --role-name "$TASK_ROLE" \
-  --policy-name "fantasy-s3-read" \
-  --policy-document "file://$SCRIPT_DIR/task-role-policy.json"
+put_artifact_policy "$SCRIPT_DIR/task-role-policy.json" "$TASK_ROLE" "fantasy-s3-read"
 TASK_ROLE_ARN="arn:aws:iam::$ACCOUNT_ID:role/$TASK_ROLE"
 out TASK_ROLE_ARN "$TASK_ROLE_ARN"
 

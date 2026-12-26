@@ -104,7 +104,7 @@ def _render(tmp_path):
     target = tmp_path / "ff-train"
     update = render_update(
         "us-east-1",
-        "__S3_BUCKET__",
+        "example-artifacts",
         target=target,
         cache_dir=tmp_path / "cache",
         cache_owner=None,
@@ -254,6 +254,7 @@ def test_wrapper_passes_exact_image_and_intent_and_checks_source_before_gpu(
             "FF_DATA_FORMAT=data-release-v1",
             "FF_TRAIN_GIT_SHA=" + "a" * 40,
             "FF_MODEL_S3_PREFIX=sandbox-models",
+            "S3_BUCKET=example-artifacts",
         ):
             assert value in gpu[0]
         assert gpu[0][-4:] == ["--position", "QB", "--seed", "42"]

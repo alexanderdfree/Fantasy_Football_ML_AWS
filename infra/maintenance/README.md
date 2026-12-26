@@ -84,7 +84,7 @@ Required installation parameters:
 |---|---|
 | `WorkerImage` | Full ECR URI with the immutable source SHA tag |
 | `LambdaCodeKey` | Matching `maintenance/images/<sha>/control.zip` |
-| `ArtifactBucket` | Existing artifact bucket (default `__S3_BUCKET__`) |
+| `ArtifactBucket` | Existing artifact bucket matching the `S3_BUCKET` repository secret |
 | `ClusterName`, `ServiceName`, `ServiceUrl` | Existing serving deployment. Replace the example URL with the public HTTPS origin. |
 | `Subnets`, `SecurityGroups` | Existing outbound-capable worker network; no load balancer or inbound listener |
 | `ServingTaskRoleArn`, `ServingExecutionRoleArn` | Roles already present in the serving task definition; only active control may pass them |
