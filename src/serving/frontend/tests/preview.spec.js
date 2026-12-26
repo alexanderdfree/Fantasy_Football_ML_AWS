@@ -1,0 +1,84 @@
+import { test, expect } from "@playwright/test";
+import { writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { buildPreview } from "../preview/build.mjs";
+
+const template = new URL("../../templates/index.html", import.meta.url);
+
+async function watchOffline(page) {
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route(/^https?:/, route => {
+        errors.push(route.request().url());
+        return route.abort();
+    });
+    return errors;
+}
+
+test("opening the template from disk loads the guide and preserves deep links on mobile", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 812 });
+    const errors = await watchOffline(page);
+    await page.goto(template.href);
+    await expect(page.getByText(/Offline preview/i).first()).toBeVisible();
+    await expect(page.locator(".model-card")).toHaveCount(4);
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    await expect(page.getByRole("dialog", { name: "Dashboard pages" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.goto(new URL("#predictions", template).href);
+    await expect(page).toHaveURL(new URL("../preview/index.html#predictions", import.meta.url).href);
+    await expect(page.locator("#predictions-body tr[data-player-id]").first()).toBeVisible();
+    expect(errors).toEqual([]);
+});
+
+test("the standalone file works away from the checkout without sibling assets or a server", async ({ page }, testInfo) => {
+    const output = testInfo.outputPath("Dashboard-Preview.html");
+    await writeFile(output, await buildPreview());
+    const errors = await watchOffline(page);
+    page.on("request", request => {
+        if (request.url().startsWith("file:") && !request.isNavigationRequest()) errors.push(request.url());
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(pathToFileURL(output).href);
+    await expect(page.getByText(/Offline preview/i).first()).toBeVisible();
+    await page.getByRole("slider", { name: "Catches" }).press("ArrowRight");
+    await expect(page.locator(".scoring-example dd").last()).toContainText("12.0");
+
+    const nav = page.getByRole("navigation", { name: "Main navigation" });
+    for (const [name, ready] of [
+        ["Upcoming projections", "#homepage-body tr[data-player-id]"],
+        ["Past results", "#predictions-body tr[data-player-id]"],
+        ["Model accuracy", "#pos-model-detail .pos-model-card"],
+        ["Models vs experts", "#comparison-all-body tr"],
+        ["Weekly accuracy", "#timeline-table tbody tr"],
+        ["Model architecture", "#arch-config-table tbody tr"],
+        ["Training runs", "#history-body tr"],
+        ["Release notes", ".release-card"],
+        ["Project wiki", "#wiki-content h1"],
+        ["Model guide", ".model-card"],
+    ]) {
+        await nav.getByRole("link", { name, exact: true }).click();
+        await expect(page.locator(ready).first()).toBeVisible();
+        if (name === "Upcoming projections") {
+            await page.reload();
+            await expect(page.locator(ready).first()).toBeVisible();
+        }
+        if (name === "Past results") {
+            await page.locator("#predictions-body .col-player").first().click();
+            await expect(page.locator("#player-chart")).toBeVisible();
+            await page.locator("#modal-close").click();
+        }
+    }
+    expect(errors).toEqual([]);
+});
+
+test("the HTTP dashboard reads the upcoming week API without preview mode", async ({ page }) => {
+    await page.route("**/api/snapshot", route => route.fulfill({
+        json: { weeks: [], scoring: { ppr: [], half_ppr: [], standard: [] } },
+    }));
+    await page.route("**/api/upcoming_week", route => route.fulfill({
+        json: { available: false, reason: "offseason" },
+    }));
+    await page.goto("/");
+    await expect(page.locator("#homepage-body")).toContainText("No upcoming games scheduled");
+    await expect(page.getByText(/Offline preview/i)).toHaveCount(0);
+});
