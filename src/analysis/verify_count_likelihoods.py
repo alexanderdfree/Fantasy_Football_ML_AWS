@@ -98,7 +98,8 @@ def verify_count_likelihoods(seed=42):
         raise RuntimeError("Count likelihood graph acceptance requires sm_80 or newer")
     cases, max_scaled_error = 0, 0.0
     with torch.random.fork_rng(devices=[device.index]):
-        torch.manual_seed(seed)
+        # Seed only the CUDA generator restored by this context.
+        torch.cuda.manual_seed(seed)
         for family in ("nb", "poisson"):
             for dtype in (torch.float32, torch.float16, torch.bfloat16):
                 counts = [1, 2, 30]

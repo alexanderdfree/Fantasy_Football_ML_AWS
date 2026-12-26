@@ -126,14 +126,18 @@ def _nb2_log_positive_ratio(
 def _nb2_log_prob(
     y: torch.Tensor, mu: torch.Tensor, log_alpha: torch.Tensor, *, truncated: bool
 ) -> torch.Tensor:
-    mu, log_alpha, r, z = _nb2_zero_mass_terms(mu, log_alpha)
+    mu, log_alpha, r, z = _nb2_zero_mass_terms(mu, log_alpha, alpha_already_clamped=not truncated)
     safe_y = torch.where(y > 0, y, torch.ones_like(y))
     # P1 | Y>0 = exprel(-r) / exprel(z). This avoids both
     # subtraction of P0 from one and cancellation of 1/mu gradients.
     log_p1 = _log_exprel(-r) - _log_exprel(z) if truncated else mu.log() - r - z
     positive = log_p1 + _nb2_log_positive_ratio(safe_y, mu, log_alpha, r)
-    log_p0 = torch.full_like(positive, float("-inf")) if truncated else -z
-    return torch.where(y > 0, positive, log_p0)
+    # Missing counts stay missing. Negative counts have no probability mass,
+    # and only an actual zero in the ordinary NB distribution contributes P0.
+    nonpositive = torch.where(y.isnan(), y, -torch.inf)
+    if not truncated:
+        nonpositive = torch.where(y == 0, -z, nonpositive)
+    return torch.where(y > 0, positive, nonpositive)
 
 
 def negbin2_log_prob(y: torch.Tensor, mu: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
