@@ -37,3 +37,13 @@
   should consume these shared stable primitives instead of duplicating count
   arithmetic; its corrected expectation and version/migration behavior require
   their own integration checks.
+
+## Acceptance probe review — PR #1613
+
+At `046c4bda`, the CUDA probe checked eager log probabilities alongside
+vmapped gradients and replayed identical graph inputs twice. It could miss a
+wrong vmapped value or a replay using stale inputs. Both paths now check their
+own values and gradients against the Decimal reference in two different row
+orders. The second replay changes the contents of all three input buffers in
+place. A CPU test covers both vmap members. The replay check requires native
+CUDA on sm_80 or newer.
