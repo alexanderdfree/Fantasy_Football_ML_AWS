@@ -3,16 +3,15 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const read = (file) => readFileSync(new URL(file, import.meta.url), "utf8");
-
 export function buildPreview() {
-    // Inline from the checked-in shell so the two forms share script order.
-    // Replacement callbacks keep "$&" etc. in the bundled JavaScript literal.
-    return read("index.html")
-        .replace(/<link rel="stylesheet" href="([^"]+)">/g, (_, file) =>
-            `<style>${read(file)}</style>`)
-        .replace(/<script src="([^"]+)"><\/script>/g, (_, file) =>
-            `<script>\n${read(file).replace(/<\/script/gi, "<\\/script")}\n</script>`);
+    // Replace only the local asset URLs in the checked-in shell. Encoding the
+    // original bytes keeps JS and CSS out of the HTML parser entirely.
+    const shell = readFileSync(new URL("index.html", import.meta.url), "utf8");
+    return shell.replace(/\b(src|href)="([^"]+\.(js|css))"/g, (_, attr, file, ext) => {
+        const mime = ext === "js" ? "text/javascript" : "text/css";
+        const bytes = readFileSync(new URL(file, import.meta.url));
+        return `${attr}="data:${mime};base64,${bytes.toString("base64")}"`;
+    });
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
