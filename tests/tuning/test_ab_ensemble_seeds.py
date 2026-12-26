@@ -65,11 +65,21 @@ def test_stacked_validation_pools_rows_then_roots_each_member():
 _TARGETS = ["a", "b"]
 _LOSS_PARITY_CASES = [
     ({}, {}),  # plain heads
-    (
-        {"attn_gated": True, "gated_targets": ["a"]},
-        {"head_losses": {"a": "hurdle_poisson", "b": "huber"}, "gated_targets": ["a"]},
-    ),
+    *[
+        (
+            {"attn_gated": True},
+            {"head_losses": {"a": loss, "b": "huber"}, "gated_targets": ["a"]},
+        )
+        for loss in ("hurdle_poisson", "hurdle_negbin")
+    ],
 ]
+
+
+def _parity_lr(cfg):
+    # Use the TE attention rate for the gated count paths. At 1e-2 (10x TE),
+    # FP32 Adam amplifies sub-ULP reduction noise into divergent gate logits
+    # on Apple Silicon. Keep the existing strict gradient and output tolerances.
+    return 1e-3 if cfg.get("attn_gated") else 1e-2
 
 
 def _tiny_cfg(**overrides) -> dict:
@@ -221,11 +231,11 @@ def test_stacked_matches_sequential(cfg_overrides, criterion_kwargs, monkeypatch
     # Match apply_ensemble_env before constructing either arm. The eager
     # BatchNorm default adds running statistics that stacked fits never use.
     monkeypatch.setenv("FF_NN_NORM", "layer")
-    cfg = _tiny_cfg(**cfg_overrides)
+    cfg = _tiny_cfg(**cfg_overrides, **criterion_kwargs)
     feats, y, loader = _synthetic(count_targets=criterion_kwargs.get("gated_targets", ()))
     models = _build_models(cfg, n_members=2)
     criterion = _criterion(cfg, **criterion_kwargs)
-    captures = _captures_for(models, criterion, loader)
+    captures = _captures_for(models, criterion, loader, lr=_parity_lr(cfg))
     device = torch.device("cpu")
 
     # Tier (a): untrained forward parity, tight.
@@ -275,7 +285,7 @@ def test_single_batch_grad_parity(cfg_overrides, criterion_kwargs):
     test_adam_step_parity_with_injected_grads (noise-free grads)."""
     import torch.func as tf
 
-    cfg = _tiny_cfg(**cfg_overrides)
+    cfg = _tiny_cfg(**cfg_overrides, **criterion_kwargs)
     feats, y, loader = _synthetic(count_targets=criterion_kwargs.get("gated_targets", ()))
     models = _build_models(cfg, n_members=2)
     criterion = _criterion(cfg, **criterion_kwargs)
@@ -313,7 +323,7 @@ def test_single_batch_grad_parity(cfg_overrides, criterion_kwargs):
             )
 
     # Masked post-Adam-step param parity (the restored real-path check).
-    hp = {"lr": 1e-2, "weight_decay": 1e-4, "betas": (0.9, 0.999), "eps": 1e-8}
+    hp = {"lr": _parity_lr(cfg), "weight_decay": 1e-4, "betas": (0.9, 0.999), "eps": 1e-8}
     torch.optim.AdamW(list(params.values()), foreach=True, **hp).step()
     checked = 0
     for i, m in enumerate(models):
@@ -344,7 +354,7 @@ def test_adam_step_parity_with_injected_grads(cfg_overrides, criterion_kwargs):
     for Adam's sign-like step-1 ill-conditioning near g=0) could not."""
     import torch.func as tf
 
-    cfg = _tiny_cfg(**{**cfg_overrides, **criterion_kwargs})
+    cfg = _tiny_cfg(**cfg_overrides, **criterion_kwargs)
     models = _build_models(cfg, n_members=3)
     seq_models = [copy.deepcopy(m) for m in models]
     seq_named = [dict(m.named_parameters()) for m in seq_models]
