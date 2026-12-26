@@ -2,8 +2,8 @@
 
 **File(s)**  [Experiment worker](../../src/tuning/ab_batch.py),
 [attention grid](../../src/tuning/ablate_attn_arch.py) and
-[A/B dispatch](../../src/tuning/ab_harness.py) in `653fa6b1`.
-[Benchmark launch](../../src/batch/benchmark.py) in `3f3062ef`.
+[A/B dispatch](../../src/tuning/ab_harness.py) in `4c02cdf3`.
+[Benchmark launch](../../src/batch/benchmark.py) in `38bf33b9`.
 
 **What**  Checking names alone let a local two-grid batch-size sweep pass
 the single-position Batch preflight. The eager entropy and self-attention

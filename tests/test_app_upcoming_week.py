@@ -595,7 +595,7 @@ def test_slow_refresh_observes_inactives_published_during_roster_fetch(monkeypat
         upcoming_week.practice_reports, "fetch_practice_report", check_remaining_roster
     )
     with pytest.raises(ReachedPractice):
-        upcoming_week.refresh_upcoming_week_cache(force=True)
+        upcoming_week.refresh_upcoming_week_cache()
 
 
 @pytest.mark.unit
