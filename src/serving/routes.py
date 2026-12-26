@@ -4,6 +4,7 @@ import hashlib
 import os
 import time
 import traceback
+import weakref
 from contextlib import suppress
 
 import numpy as np
@@ -114,6 +115,29 @@ def api_predictions():
     if search:
         df = df[df["player_display_name"].str.lower().str.contains(search, na=False, regex=False)]
 
+    # The full default list is expensive to sort and encode on every read.
+    # Keep just one body per application, never entries keyed by arbitrary
+    # query strings. The weak reference cannot pin a retired data frame.
+    snapshot = current_snapshot()
+    reuse = (
+        not current_app.config["ALLOW_RUNTIME_INFERENCE"]
+        and position == "ALL"
+        and week == "ALL"
+        and not search
+        and scoring == "ppr"
+        and sort_by == "fantasy_points"
+        and order == "desc"
+        and snapshot is not None
+        and snapshot.cache.get("snapshot_generation")
+        and snapshot.cache["results"] is df
+    )
+    if reuse:
+        entry = current_app.extensions.get("ffp_default_predictions")
+        if entry is not None and entry[0]() is snapshot:
+            # Construct a new response so contract headers and the revocation
+            # check still run for this request, including on cache hits.
+            return current_app.response_class(entry[1], mimetype=current_app.json.mimetype)
+
     rows = _records_to_player_rows(df, scoring=scoring)
 
     reverse = order == "desc"
@@ -122,7 +146,7 @@ def api_predictions():
         sort_by = "actual"
     rows.sort(key=lambda x: x.get(sort_by) or 0, reverse=reverse)
 
-    return jsonify(
+    response = jsonify(
         {
             "players": rows,
             "total": len(rows),
@@ -132,6 +156,12 @@ def api_predictions():
             "degraded_positions": snapshot_runtime._degraded_positions(),
         }
     )
+    if reuse:
+        current_app.extensions["ffp_default_predictions"] = (
+            weakref.ref(snapshot),
+            response.get_data(),
+        )
+    return response
 
 
 @app.route("/api/snapshot")

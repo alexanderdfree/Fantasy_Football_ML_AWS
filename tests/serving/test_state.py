@@ -606,6 +606,58 @@ def test_snapshot_etag_hashes_once_and_conditional_requests_still_verify(tmp_pat
     assert client.get("/api/snapshot", headers=headers).status_code == 404
 
 
+def test_default_prediction_body_is_private_to_the_captured_generation(tmp_path, monkeypatch):
+    from src.serving import routes
+
+    first = _write_generation(tmp_path, _cache(1))
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    app = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+    client = app.test_client()
+    calls = []
+    serialize = routes._records_to_player_rows
+
+    def count(*args, **kwargs):
+        calls.append(len(args[0]))
+        return serialize(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "_records_to_player_rows", count)
+    url = "/api/predictions"
+    original = client.get(url)
+    assert original.status_code == 200 and original.get_json()["total"] == 2
+    again = client.get(url + "?position=ALL")
+    assert again.data == original.data and again.content_type == original.content_type
+    assert again.headers["X-FFP-Snapshot-Generation"] == first
+    assert again.headers["X-FFP-Contract-Version"] == "1.0"
+    assert calls == [2]
+    for query in (
+        "position=QB",
+        "search=tight",
+        "week=4",
+        "order=asc",
+        "sort=week",
+        "scoring=standard",
+    ):
+        assert client.get(url + "?" + query).status_code == 200
+    assert calls == [2, 1, 1, 0, 2, 2, 2]
+    assert client.get(url).data == original.data
+    assert len(calls) == 7
+    other = create_app(config={"ALLOW_RUNTIME_INFERENCE": False})
+    assert other.test_client().get(url).data == original.data
+    assert len(calls) == 8
+    second = _write_generation(tmp_path, _cache(9, degraded=True))
+    with app.app_context():
+        core._ensure_metrics()
+    refreshed = client.get(url)
+    assert refreshed.headers["X-FFP-Snapshot-Generation"] == second
+    assert refreshed.get_json()["players"][0]["actual"] == 9
+    assert refreshed.get_json()["degraded_positions"] == ["TE"]
+    assert len(calls) == 9
+    serving_snapshot.invalidate_generation(tmp_path, second)
+    revoked = client.get(url)
+    assert revoked.status_code == 503
+    assert "players" not in revoked.get_json()
+
+
 def test_mid_request_revocation_rejects_body_and_retains_contract_headers(tmp_path, monkeypatch):
     generation = _write_generation(tmp_path, _cache(1))
     monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
