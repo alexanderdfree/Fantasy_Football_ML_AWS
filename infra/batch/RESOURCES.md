@@ -41,16 +41,23 @@ artifacts, per-model results and paired cohorts before rollout.
 | `FF_BATCH_COMPACT_MERGE=1` | Request 2 vCPU and 3,584 MiB for merge only, preserving model loading and prediction smoke checks | Unset before the next submission |
 | `FF_BATCH_SHARED_PREPARED=1` | Offer QB/RB/WR/TE prepared frames from CPU to NN in the same verified split run | Unset before the next submission |
 
-**CPU image.** Provision the separate `ff-training-cpu` ECR repository in the
-training region before enabling either build switch. On a new installation
-the setup script recognizes `BATCH_CPU_IMAGE_ACTIVE=true` in its shell.
-For existing installations verify repository presence and permissions for
-the CI push identity and the ECS pull roles. Use the manual
+**CPU image.** On a new installation, run setup with `BATCH_CPU_IMAGE_ACTIVE=true`
+in its shell to provision `ff-training-cpu` in the training region. Setup
+and publishing verify [ECR tag immutability](https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-tag-mutability.html)
+with the sole exclusion `latest`. If an existing repository fails that check,
+review its consumers before changing its policy. With owner approval use
+`aws ecr put-image-tag-mutability --repository-name ff-training-cpu --region "$AWS_REGION" --image-tag-mutability IMMUTABLE_WITH_EXCLUSION --image-tag-mutability-exclusion-filters filterType=WILDCARD,filter=latest`.
+Verify CI can describe repositories and images, read manifests and push
+images, and that ECS can pull both repositories. Use the manual
 `build_cpu_image=true` input on a non-main ref to create a candidate by SHA.
 That dispatch does not advance production job definitions. Test a CPU fit
 and merge with the exact CPU image, including the smoke load of GPU-trained
 artifacts. After validation, the GitHub variable enables the new variant on
-the next main build. Already pinned plans keep their original revisions.
+the next main build. Retries check imports, device and baked source against
+the existing digest and reuse it. Only a successful main build of every
+selected image can advance `latest`, after any required Batch registrations.
+The GPU tag still advances in EC2 mode. Only the CPU rollout switch enables
+promotion of the CPU tag. Already pinned plans keep their original revisions.
 Both variants install the generated PyTorch requirements in a separate
 layer ahead of common dependencies. Check the [warm AMI recipe](WARM_AMI.md)
 again after a dependency or base layer change.

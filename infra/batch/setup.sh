@@ -3,7 +3,7 @@
 # Idempotent — reruns skip anything that already exists.
 #
 # Prereqs:
-#   - AWS CLI v2 with credentials for the target account and Python 3.
+#   - AWS CLI v2 with credentials for the target account with Python 3 and jq for CPU ECR.
 #   - "All G and VT Spot Instance Requests" vCPU quota >= 64 (sixteen 4-vCPU
 #     GPU Spot hosts: two concurrent six-position fan-outs plus tune-fleet
 #     headroom). Script refuses to proceed otherwise.
@@ -178,14 +178,9 @@ log "Standard Spot quota OK: $CPU_QUOTA vCPUs"
 # Keep the two full-SHA tags in distinct repositories. Never reinterpret
 # missing permissions or network failures as a missing CPU repository.
 if [[ "$CPU_ECR_REPO" != "$ECR_REPO" ]]; then
-  if ! response=$(aws ecr describe-repositories --repository-names "$CPU_ECR_REPO" \
-      --region "$REGION" 2>&1); then
-    if [[ "$response" != *RepositoryNotFoundException* ]]; then
-      printf '%s\n' "$response" >&2
-      exit 1
-    fi
-    aws ecr create-repository --repository-name "$CPU_ECR_REPO" --region "$REGION"
-  fi
+  # shellcheck source=infra/batch/training-ecr.sh
+  source "$SCRIPT_DIR/training-ecr.sh"
+  check_training_cpu_repository "$REGION" "$CPU_ECR_REPO" provision
 fi
 
 # --- 3. BatchTrainingRole (container/job role) --------------------------

@@ -17,6 +17,8 @@ def build_repo(tmp_path):
     scripts = repo / "src/batch"
     scripts.mkdir(parents=True)
     shutil.copyfile(ROOT / "src/batch/build_and_push.sh", scripts / "build_and_push.sh")
+    (repo / "infra/batch").mkdir(parents=True)
+    shutil.copyfile(ROOT / "infra/batch/training-ecr.sh", repo / "infra/batch/training-ecr.sh")
     (repo / "src/model.py").write_text("MODEL = 1\n")
     for args in (
         ["init", "--initial-branch=main"],
@@ -28,7 +30,13 @@ def build_repo(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     aws = bin_dir / "aws"
-    aws.write_text('#!/bin/sh\nif [ "$1" = sts ]; then echo 123; else echo test-password; fi\n')
+    aws.write_text(
+        '#!/bin/sh\ncase "$2" in\n'
+        "get-caller-identity) echo 123 ;;\n"
+        "describe-images) echo ImageNotFoundException >&2; exit 1 ;;\n"
+        "get-login-password) echo test-password ;;\n"
+        "*) exit 1 ;; esac\n"
+    )
     docker = bin_dir / "docker"
     docker.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$@" >> "$CAPTURE_DOCKER"\n'

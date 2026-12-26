@@ -19,6 +19,8 @@ def test_local_build_stamps_full_source_sha_before_aws_calls(tmp_path, dirty, de
     source.mkdir(parents=True)
     script = Path(__file__).resolve().parents[2] / "src/batch/build_and_push.sh"
     shutil.copy2(script, source / script.name)
+    (repo / "infra/batch").mkdir(parents=True)
+    shutil.copy2(script.parents[2] / "infra/batch/training-ecr.sh", repo / "infra/batch")
     (source / "Dockerfile.train").write_text("FROM scratch\n")
 
     def git(*args):
@@ -36,7 +38,16 @@ def test_local_build_stamps_full_source_sha_before_aws_calls(tmp_path, dirty, de
     bin_path = tmp_path / "bin"
     bin_path.mkdir()
     (bin_path / "aws").write_text(
-        '#!/bin/sh\ncase "$1" in sts) echo 123456789012;; ecr) echo placeholder;; esac\n'
+        """#!/bin/sh
+case "$2" in
+  get-caller-identity) echo 123456789012 ;;
+  describe-repositories)
+    echo '{"repositories":[{"imageTagMutability":"IMMUTABLE_WITH_EXCLUSION","imageTagMutabilityExclusionFilters":[{"filterType":"WILDCARD","filter":"latest"}]}]}' ;;
+  describe-images) echo ImageNotFoundException >&2; exit 1 ;;
+  get-login-password) echo placeholder ;;
+  *) exit 1 ;;
+esac
+"""
     )
     (bin_path / "docker").write_text(
         "#!/usr/bin/env python3\nimport json, os, sys\n"

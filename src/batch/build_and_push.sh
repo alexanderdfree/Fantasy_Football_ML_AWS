@@ -11,7 +11,7 @@
 #
 # Prereqs:
 #   - AWS CLI authenticated:            aws sts get-caller-identity
-#   - Docker running
+#   - Docker running and jq installed for CPU builds
 #   - ECR repo exists:                  aws ecr describe-repositories --repository-names "$ECR_REPO"
 #   - (optional, for 2c) ECR pull-through cache rule for Docker Hub, ecrPrefix=dockerhub
 #
@@ -27,6 +27,7 @@ set -euo pipefail
 
 BUILD_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$BUILD_ROOT"
+source infra/batch/training-ecr.sh
 TRAIN_GIT_SHA=$(git rev-parse --verify HEAD)
 if [[ -n "$(git status --porcelain --untracked-files=normal -- src .dockerignore)" ]]; then
   echo "ERROR: commit source changes before building an identified training image" >&2
@@ -49,8 +50,16 @@ case "$TRAIN_DEVICE" in
   *) echo "ERROR: TRAIN_DEVICE must be gpu or cpu" >&2; exit 1 ;;
 esac
 IMAGE_TAG="${IMAGE_TAG:-$TRAIN_GIT_SHA}"
+if [[ "$IMAGE_TAG" == latest || ( "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ && "$IMAGE_TAG" != "$TRAIN_GIT_SHA" ) ]]; then
+  echo "ERROR: latest is promoted only by CI and SHA tags must match the checkout" >&2
+  exit 1
+fi
 USE_PULL_THROUGH="${USE_PULL_THROUGH:-1}"
 
+if [[ "$TRAIN_DEVICE" == cpu ]]; then
+  check_training_cpu_repository "$AWS_REGION" "$ECR_REPO"
+fi
+existing=$(training_image_digest "$AWS_REGION" "$ECR_REPO" "$IMAGE_TAG")
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 IMAGE_URI="${REGISTRY}/${ECR_REPO}:${IMAGE_TAG}"
@@ -68,6 +77,12 @@ echo "==> Base prefix: ${PULL_THROUGH_PREFIX:-<Docker Hub>}"
 echo "==> docker login to ECR"
 aws ecr get-login-password --region "$AWS_REGION" \
   | docker login --username AWS --password-stdin "$REGISTRY"
+
+if [[ -n "$existing" ]]; then
+  verify_existing_training_image "$REGISTRY/$ECR_REPO@$existing" "$TRAIN_GIT_SHA" "$TRAIN_DEVICE"
+  echo "==> Reusing $IMAGE_URI at $existing"
+  exit 0
+fi
 
 echo "==> docker build"
 docker build \
