@@ -238,7 +238,9 @@ def main():
             if entry.get("search_protocol") is not None or recorded != version:
                 raise ValueError("Result does not match the requested historical namespace")
             continue
-        release = verify_search_result(entry, origin=origin, release=release, version=expected[pos])
+        release = verify_search_result(
+            entry, position=pos, origin=origin, release=release, version=expected[pos]
+        )
 
     # Atomic write so a crash mid-render can't leave a half-written file
     # consumed by downstream tooling.

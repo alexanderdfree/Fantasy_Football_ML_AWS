@@ -266,7 +266,30 @@ def _ztnb2_log_conditional_mean(mu: torch.Tensor, log_alpha: torch.Tensor) -> to
         -torch.log1p(_log1p_div_minus_one(product)),
         log_product - r.log(),
     )
-    return log_mu_over_z - _log_exprel(-z)
+    # For P(0) <= 1/2, differentiating two log(z) terms would cancel
+    # almost the entire dispersion gradient. Differentiate log(1-P(0))
+    # directly there. Bound the unused branch away from log(0) as well.
+    direct = z >= math.log(2)
+    safe_z = torch.where(direct, z, torch.ones_like(z))
+    log_survival = torch.log1p(-torch.exp(-safe_z))
+    return torch.where(direct, mu.log() - log_survival, log_mu_over_z - _log_exprel(-z))
+
+
+def history_predictions_numpy(preds: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
+    """Convert one eager or stacked history prediction to CPU reporting arrays."""
+    result = {k: v.cpu().numpy() for k, v in preds.items()}
+    suffix = "_value_conditional_mean"
+    for key, values in result.items():
+        if key.endswith(suffix) and not np.isfinite(values).all():
+            # A tiny gate can keep the forecast finite even when the
+            # positive mean overflows FP32. Only retry this diagnostic
+            # on the CPU, where FP64 is available even for MPS callers.
+            name = key.removesuffix(suffix)
+            result[key] = ztnb2_conditional_mean(
+                torch.from_numpy(result[f"{name}_value_mu"]).double(),
+                torch.from_numpy(result[f"{name}_value_log_alpha"]).double(),
+            ).numpy()
+    return result
 
 
 class GatedHead(nn.Module):
@@ -1039,18 +1062,7 @@ class MultiHeadNetWithHistory(nn.Module):
                 opp_h = torch.FloatTensor(X_opp_history).to(device)
                 opp_m = torch.BoolTensor(opp_history_mask).to(device)
             preds = self.forward(s, h, m, opp_h, opp_m)
-            result = {k: v.cpu().numpy() for k, v in preds.items()}
-            for name in self.gated_targets:
-                key = f"{name}_value_conditional_mean"
-                if key in result and not np.isfinite(result[key]).all():
-                    # A tiny gate can keep the forecast finite even when the
-                    # positive mean overflows FP32. Only retry this diagnostic
-                    # on the CPU, where FP64 is available even for MPS callers.
-                    result[key] = ztnb2_conditional_mean(
-                        torch.from_numpy(result[f"{name}_value_mu"]).double(),
-                        torch.from_numpy(result[f"{name}_value_log_alpha"]).double(),
-                    ).numpy()
-            return result
+            return history_predictions_numpy(preds)
 
 
 class MultiHeadNetWithNestedHistory(nn.Module):
