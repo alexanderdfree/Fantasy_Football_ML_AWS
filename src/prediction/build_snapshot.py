@@ -77,7 +77,10 @@ def stage_cache(directory, build, destination, *, generation):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage-directory", help="Export a candidate; do not publish it")
+    parser.add_argument("--stage-model-pins", help="Verified maintenance request model pins")
     args = parser.parse_args(argv)
+    if args.stage_model_pins and not args.stage_directory:
+        parser.error("--stage-model-pins requires --stage-directory")
     bucket = os.environ.get("FF_MODEL_S3_BUCKET", "").strip()
     if not bucket:
         print("FF_MODEL_S3_BUCKET unset — refusing to build a cache with no S3 source/target")
@@ -126,15 +129,28 @@ def main(argv=None) -> int:
         )
     else:
         model_sync.sync_data_from_s3()  # explicitly supported legacy operator/EC2 path
-    synced = model_sync.sync_models_from_s3()
-    actual = {entry["pos"]: entry["key"] for entry in synced["positions"]}
-    desired = {pos: key for pos, _, key in token.model_generations}
-    if actual != desired:
-        raise RuntimeError("Serving model download did not match the captured approved generations")
+    if args.stage_model_pins:
+        from src.maintenance.worker import hydrate_staged_models
+
+        hydrate_staged_models(
+            s3,
+            bucket,
+            json.loads(Path(args.stage_model_pins).read_text()),
+            model_sync._repo_root(),
+            token,
+        )
+    else:
+        synced = model_sync.sync_models_from_s3()
+        actual = {entry["pos"]: entry["key"] for entry in synced["positions"]}
+        desired = {pos: key for pos, _, key in token.model_generations}
+        if actual != desired:
+            raise RuntimeError(
+                "Serving model download did not match the captured approved generations"
+            )
     # The builder owns its state and effects. It never constructs a Flask app or
     # changes global S3 environment variables to suppress implicit publication.
     shutil.rmtree(snapshot_runtime._PREDICTIONS_CACHE_DIR, ignore_errors=True)
-    owner = state.ServingState()
+    owner = state.ServingState(defer_snapshot_publication=True)
     with state.use_state(owner):
         core._ensure_metrics()
         assert_snapshot_sources_complete()
@@ -160,9 +176,8 @@ def main(argv=None) -> int:
         from src.prediction.comparison_snapshot import build_comparison_snapshot
 
         owner.cache["comparison_snapshot"] = build_comparison_snapshot(results, reference=reference)
-        # The first persistence occurred during prediction construction, before
-        # comparison assembly. Seal the matching comparison into metrics.json
-        # before publishing this generation's immutable files.
+        # Seal the only generation after comparison assembly. Earlier metrics
+        # are private to this builder and cannot be published on their own.
         completed = core._persist_cache_to_disk(required=True)
         if args.stage_directory:
             stage_cache(

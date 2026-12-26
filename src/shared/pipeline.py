@@ -36,7 +36,7 @@ from src.features.engineer import (
     build_opp_defense_history_arrays,
     get_attn_static_columns,
 )
-from src.shared import feature_cache
+from src.shared import feature_cache, shared_prepared
 from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.backtest import run_weekly_simulation
 from src.shared.comparison_scoring import comparison_model_totals, scoring_components
@@ -563,7 +563,6 @@ def _prepare_position_data_uncached(position, cfg, train_df, val_df, test_df=Non
     # RB/WR compute per-game share/HHI/career features over that full frame and
     # select the filtered rows back, so the dropped low-volume players don't
     # undercount those denominators/sums (#574/#531).
-    targets = cfg["targets"]
     pos_train = cfg["compute_targets_fn"](pos_train)
     pos_val = cfg["compute_targets_fn"](pos_val)
     if pos_test is not None:
@@ -596,6 +595,13 @@ def _prepare_position_data_uncached(position, cfg, train_df, val_df, test_df=Non
         pos_train, pos_val, pos_test, cfg, feature_cols, full_train=full_train
     )
 
+    return _assemble_prepared_data(
+        pos_train, pos_val, pos_test, feature_cols, cfg["targets"], data_id
+    )
+
+
+def _assemble_prepared_data(pos_train, pos_val, pos_test, feature_cols, targets, data_id):
+    """Project either freshly computed or verified split frames into model arrays."""
     X_train = pos_train[feature_cols].values.astype(np.float32)
     X_val = pos_val[feature_cols].values.astype(np.float32)
     X_test = pos_test[feature_cols].values.astype(np.float32) if pos_test is not None else None
@@ -637,8 +643,19 @@ def _prepare_position_data(position, cfg, train_df, val_df, test_df=None) -> Pre
     iteration) — but the disk cache means the second pipeline run on the same
     data skips feature engineering entirely.
 
-    Bypass with ``FF_FEATURE_CACHE_DISABLE=1``.
+    Bypass local caches with ``FF_FEATURE_CACHE_DISABLE=1``. A separately
+    enabled split-job handoff checks the same inputs before and after transfer.
     """
+    handoff = shared_prepared.take_handoff(position, cfg.get("_artifact_branch"))
+    if handoff and handoff.branch == "nn" and test_df is not None:
+        prepared = handoff.receive(
+            lambda: feature_cache.cache_key(position, train_df, val_df, test_df, cfg),
+            cfg,
+            _assemble_prepared_data,
+        )
+        if prepared is not None:
+            return prepared
+
     for _attempt in range(3):
         prepared = feature_cache.load_or_compute(
             position,
@@ -649,6 +666,8 @@ def _prepare_position_data(position, cfg, train_df, val_df, test_df=None) -> Pre
             lambda: _prepare_position_data_uncached(position, cfg, train_df, val_df, test_df),
         )
         if prepared.data_id == feature_cache.cache_key(position, train_df, val_df, test_df, cfg):
+            if handoff and handoff.branch == "cpu" and test_df is not None:
+                handoff.publish(prepared)
             return prepared
         # A cold loader may have materialized a side artifact, or an update
         # landed during the split merges. Repeat with the actual new snapshot.

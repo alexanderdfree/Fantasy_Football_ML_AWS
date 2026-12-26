@@ -1,5 +1,6 @@
 """Raw and split releases stay coherent across stale caches and failed S3 writes."""
 
+import errno
 import io
 import json
 import os
@@ -200,6 +201,70 @@ def test_warm_cache_is_checked_and_failed_download_installs_nothing(producer, tm
     assert (splits / "train.parquet").read_bytes() == (
         producer["splits_dir"] / "train.parquet"
     ).read_bytes()
+
+
+def test_same_filesystem_download_moves_verified_files_without_copying(
+    producer, tmp_path, monkeypatch
+):
+    s3 = FakeS3()
+    selected = release.publish_release(s3, "bucket", **producer)
+    raw, splits = tmp_path / "consumer-raw", tmp_path / "consumer-splits"
+    # Keep staging and both destination roots on the same filesystem.
+    monkeypatch.setattr(release.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(shutil, "copyfile", lambda *args: pytest.fail("unexpected second copy"))
+    release.download_release(s3, "bucket", raw_dir=raw, splits_dir=splits)
+    assert json.loads((raw / ".release.json").read_text())["release_id"] == selected
+    for name, record in json.loads((splits / release.SEAL_NAME).read_text())["files"].items():
+        part, leaf = name.split("/", 1)
+        destination = (raw if part == "raw" else splits) / leaf
+        assert release._record(destination) == record
+        if os.name == "posix":
+            assert destination.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("copy_fails", [False, True])
+def test_cross_mount_install_copies_privately_before_replacement(tmp_path, monkeypatch, copy_fails):
+    staged, directory = tmp_path / "staged", tmp_path / "mount"
+    directory.mkdir()
+    destination = directory / "train.parquet"
+    destination.write_bytes(b"existing")
+    staged.write_bytes(b"verified")
+    replace = os.replace
+
+    def cross_mount(source, target):
+        if source == staged:
+            raise OSError(errno.EXDEV, "different mounts")
+        assert Path(source).parent == directory
+        assert destination.read_bytes() == b"existing"
+        return replace(source, target)
+
+    monkeypatch.setattr(os, "replace", cross_mount)
+    if copy_fails:
+
+        def fail_copy(source, temporary):
+            Path(temporary).write_bytes(b"partial")
+            raise OSError("disk full")
+
+        monkeypatch.setattr(shutil, "copyfile", fail_copy)
+        with pytest.raises(OSError, match="disk full"):
+            release._install_verified_file(staged, destination)
+        assert destination.read_bytes() == b"existing"
+    else:
+        release._install_verified_file(staged, destination)
+        assert destination.read_bytes() == b"verified"
+        assert not staged.exists()
+    assert list(directory.iterdir()) == [destination]
+
+
+def test_install_does_not_retry_a_permission_error_as_a_copy(tmp_path, monkeypatch):
+    staged = tmp_path / "staged"
+    staged.write_bytes(b"verified")
+    monkeypatch.setattr(
+        os, "replace", mock.Mock(side_effect=PermissionError(errno.EACCES, "denied"))
+    )
+    monkeypatch.setattr(shutil, "copyfile", lambda *args: pytest.fail("unexpected copy"))
+    with pytest.raises(PermissionError):
+        release._install_verified_file(staged, tmp_path / "protected")
 
 
 def test_pinned_release_survives_concurrent_promotion(producer, tmp_path):

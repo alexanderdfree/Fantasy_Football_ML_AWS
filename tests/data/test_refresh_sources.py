@@ -47,7 +47,7 @@ def test_one_pbp_download_per_season_preserves_independent_captures(tmp_path, mo
         return pl.DataFrame([play])
 
     monkeypatch.setattr(nfl_source._nflreadpy, "load_pbp", download)
-    with snapshot.capture_provider_sources(directory), nfl_source._share_training_pbp():
+    with snapshot.capture_provider_sources(directory), nfl_source.reuse_refresh_pbp(seasons):
         redzone = redzone_pbp.reconstruct_redzone_from_pbp(seasons, cache_dir=str(tmp_path))
         scoring = dst_scoring.load_dst_scoring_events(seasons, tmp_path)
         for year in seasons:
@@ -82,7 +82,7 @@ def test_pbp_reuse_is_local_to_one_build_and_only_for_known_projections(monkeypa
         return pl.DataFrame({"season": years, "extra": [len(calls)] * len(years)})
 
     monkeypatch.setattr(nfl_source._nflreadpy, "load_pbp", download)
-    with nfl_source._share_training_pbp():
+    with nfl_source.reuse_refresh_pbp([2024]):
         nfl_source.pbp_data([2024], nfl_source.PBP_REDZONE_COLS)
         nfl_source.pbp_data([2024], nfl_source.PBP_KICKER_COLS)
         assert nfl_source.pbp_data([2024], ("extra",))["extra"].tolist() == [2]

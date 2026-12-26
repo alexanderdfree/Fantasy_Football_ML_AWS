@@ -14,8 +14,69 @@ from src.shared.feature_build import (
     apply_bounded_flag_scaling,
     build_position_features,
     fill_nans_with_train_means,
+    rolling_agg,
     scale_and_clip,
+    team_game_hhi,
 )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("agg", "minimum"), [("sum", 1), ("mean", 1), ("count", 1), ("std", 2)])
+@pytest.mark.parametrize("keys", ["player_id", ["player_id", "season", "stint_id"]])
+@pytest.mark.parametrize(("shift", "fill"), [(1, None), (2, 0), (0, None)])
+def test_grouped_windows_exact_even_with_interleaved_keys_and_duplicate_index(
+    agg, minimum, keys, shift, fill
+):
+    rng = np.random.default_rng(12)
+    df = pd.DataFrame(
+        {
+            "player_id": pd.Categorical(
+                (["B", "A", "C", "A"] * 10) + [None], categories=list("ABCD")
+            ),
+            "season": np.repeat([2024, 2025], [32, 9]),
+            "stint_id": np.repeat([1, 2, 1], [20, 12, 9]),
+            "signal": rng.normal(size=41),
+        },
+        index=pd.Index(rng.permutation(41) % 17, name="game"),
+    )
+    df.iloc[[2, 9], -1] = np.nan
+    expected = df.groupby(keys, observed=True)["signal"].transform(
+        lambda x: getattr(x.shift(shift).rolling(3, min_periods=minimum), agg)()
+    )
+    if fill is not None:
+        expected = expected.fillna(fill)
+    actual = rolling_agg(
+        df, "signal", keys, 3, agg=agg, shift=shift, min_periods=minimum, fill=fill
+    )
+    pd.testing.assert_series_equal(actual, expected, check_exact=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("keys", [[], [None, None]])
+def test_grouped_windows_with_no_group(keys):
+    df = pd.DataFrame({"team": keys, "stat": np.ones(len(keys))})
+    expected = df.groupby("team")["stat"].transform(lambda x: x.shift().rolling(3, 1).sum())
+    pd.testing.assert_series_equal(rolling_agg(df, "stat", "team", 3), expected)
+
+
+@pytest.mark.unit
+def test_team_game_hhi_preserves_per_roster_float_summation_and_missing_keys():
+    rng = np.random.default_rng(125)
+    df = pd.DataFrame(
+        {
+            "recent_team": np.repeat(["A", "B", "C", "D", "E", None], [4, 11, 10, 3, 1, 1]),
+            "season": 2025,
+            "week": 2,
+            "share": rng.random(30),
+        }
+    )
+    df.loc[[0, 28], "share"] = np.nan
+    df = df.sample(frac=1, random_state=42)
+    df.index = df.index % 8
+    keys = ["recent_team", "season", "week"]
+    expected = df.groupby(keys)["share"].transform(lambda x: (x**2).sum())
+    pd.testing.assert_series_equal(team_game_hhi(df, "share"), expected, check_exact=True)
+
 
 # ---------------------------------------------------------------------------
 # scale_and_clip

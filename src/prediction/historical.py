@@ -1020,8 +1020,10 @@ def _compute_metrics_locked():
         metrics_by_format[fmt] = per_format
     cache["metrics_by_format"] = metrics_by_format
     cache["metrics"] = metrics_by_format.get("ppr", {})
-    _persist_cache_to_disk()
-    app_pkg.current_state().publish()
+    owner = app_pkg.current_state()
+    if not owner.defer_snapshot_publication:
+        _persist_cache_to_disk()
+        owner.publish()
     print("Ready!")
 
 
