@@ -787,6 +787,54 @@ def test_eager_worker_rejects_fixed_epochs_before_sqlite(monkeypatch):
         tune_nn._mps_worker_entry("QB", 0, 2, 42, "test", 60, None, {"FF_NN_FIXED_EPOCHS": "9"})
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_mps_worker_bounds_divergence_without_counting_hyperband(monkeypatch, recover):
+    monkeypatch.setattr(os, "environ", dict(os.environ, FF_NN_FIXED_EPOCHS="0"))
+    monkeypatch.setattr(tune_nn, "_MAX_DIVERGENT_TRIALS", 2)
+    monkeypatch.setattr(tune_nn, "_study_db_path", lambda *_: "unused")
+    monkeypatch.setattr(tune_nn, "_configure_sqlite_for_parallel", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    study = optuna.create_study(pruner=optuna.pruners.NopPruner())
+    monkeypatch.setattr(tune_nn, "_create_or_load_study", lambda *a, **kw: study)
+    attempts = iter([None, "prune", "prune", 0.75 if recover else None, None, 0.5])
+
+    def fake_runner(seed, config):
+        score = next(attempts)
+        if score == "prune":
+            raise optuna.TrialPruned()
+        selected = {"metric": tune_nn.OBJECTIVE_METRIC, "score": score}
+        return {"attn_history": {"checkpoint_selection": selected}}
+
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
+    monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *_: _base_valid_overrides())
+    args = ("QB", 0, 2, 42, "test", 60, None, {})
+    if recover:
+        tune_nn._mps_worker_entry(*args)
+        assert study.best_value == 0.5
+        assert len(study.trials) == 6
+    else:
+        with pytest.raises(RuntimeError, match="2 numerically divergent trials"):
+            tune_nn._mps_worker_entry(*args)
+        assert len(study.trials) == 4
+
+
+def test_thread_study_fails_clearly_without_a_valid_trial(monkeypatch):
+    study = optuna.create_study()
+    monkeypatch.setattr(tune_nn, "_create_or_load_study", lambda *a, **kw: study)
+    monkeypatch.setattr(tune_nn, "ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr(tune_nn.search_protocol, "dataset_identity", lambda: "a" * 64)
+    monkeypatch.setattr("src.tuning.resource_probe.ResourceProbe", MagicMock())
+    monkeypatch.setattr(
+        tune_nn,
+        "_search_runner",
+        lambda *_: lambda **kw: {"attn_history": {"val_fantasy_rmse_ppr": [float("inf")]}},
+    )
+    monkeypatch.setattr(tune_nn, "_sample_overrides", lambda *_: _base_valid_overrides())
+    with pytest.raises(RuntimeError, match="no completed trial with finite validation RMSE"):
+        tune_nn.main(["QB", "--stacked-seeds", "0", "--n-trials", "2", "--n-jobs", "1"])
+    assert len(study.trials) == 2
+
+
 @pytest.mark.parametrize("bad_score", [None, float("inf"), float("nan")])
 def test_divergent_checkpoint_prunes_only_that_trial(monkeypatch, bad_score):
     scores = iter([bad_score, 0.75])

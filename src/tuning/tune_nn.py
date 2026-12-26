@@ -169,6 +169,9 @@ _PARALLEL_BACKENDS = (_THREAD_BACKEND, _MPS_BACKEND, _AUTO_BACKEND)
 # rather than the configured epoch ceiling.
 _HYPERBAND_MIN_RESOURCE = 8
 _HYPERBAND_REDUCTION_FACTOR = 3
+# MPS budgets count completed trials. Bound repeated numerical failures even
+# without a wall-clock deadline, without limiting ordinary Hyperband pruning.
+_MAX_DIVERGENT_TRIALS = 5
 # Per-process trial-data memo, injected into each trial's cfg AFTER the
 # per-trial deepcopy (never put it in base_cfg — entries hold large numpy
 # arrays/frames that must not be deepcopied). The pipeline consults it via
@@ -822,6 +825,10 @@ def _search_runner(pos, base_cfg, origin):
     return run
 
 
+class _DivergentTrial(optuna.TrialPruned):
+    """No finite validation score was available for this configuration."""
+
+
 def _require_eager_early_stopping(stacked_n: int) -> None:
     """Eager studies share an early-stopping policy. Stacks key their epoch budget separately."""
     fixed = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()
@@ -865,6 +872,10 @@ def _make_objective(
 
         def epoch_callback(epoch: int, validation_rmse: float) -> None:
             captured.append(float(validation_rmse))
+            if not math.isfinite(validation_rmse):
+                # Do not let Hyperband classify an all-invalid trajectory as
+                # an ordinary prune before we can diagnose the divergence.
+                return
             trial.report(float(validation_rmse), epoch)
             if trial.should_prune():
                 raise optuna.TrialPruned()
@@ -902,7 +913,7 @@ def _make_objective(
                     # this trial, including under thread and MPS optimization.
                     score = selection["score"]
                     if score is None or not math.isfinite(score):
-                        raise optuna.TrialPruned(f"{pos}: no finite checkpoint RMSE")
+                        raise _DivergentTrial(f"{pos}: no finite checkpoint RMSE")
                     return float(score)
                 if not captured:
                     captured.extend(history.get("val_fantasy_rmse_ppr") or [])
@@ -912,7 +923,7 @@ def _make_objective(
             )
         finite = [score for score in captured if score is not None and math.isfinite(score)]
         if not finite:
-            raise optuna.TrialPruned(f"{pos}: no finite validation RMSE")
+            raise _DivergentTrial(f"{pos}: no finite validation RMSE")
         return float(min(finite))
 
     return objective
@@ -1218,6 +1229,17 @@ def _mps_worker_entry(
         origin=origin,
     )
 
+    divergent = 0
+    completed = 0
+
+    def worker_objective(trial):
+        nonlocal divergent
+        try:
+            return objective(trial)
+        except _DivergentTrial:
+            divergent += 1
+            raise
+
     for iteration in itertools.count():
         study = _create_or_load_study(
             pos,
@@ -1227,14 +1249,24 @@ def _mps_worker_entry(
             sampler_seed=_worker_sampler_seed(worker_idx, iteration),
             max_resource=stacked_epochs if stacked_n >= 2 else None,
         )
-        if _completed_trials(study) >= target_completed_trials:
+        observed = _completed_trials(study)
+        if observed >= target_completed_trials:
             return
+        if observed > completed:
+            # Any worker making progress on this shared study breaks the streak.
+            completed = observed
+            divergent = 0
+        if divergent >= _MAX_DIVERGENT_TRIALS:
+            raise RuntimeError(
+                f"{pos}: {divergent} numerically divergent trials on worker {worker_idx} "
+                "without a completed trial"
+            )
         timeout = None
         if deadline_epoch is not None:
             timeout = max(0.0, deadline_epoch - time.time())
             if timeout <= 0:
                 return
-        study.optimize(objective, n_trials=1, timeout=timeout, show_progress_bar=False)
+        study.optimize(worker_objective, n_trials=1, timeout=timeout, show_progress_bar=False)
         # Release the finished trial's CUDA-graph private pools + allocator
         # slack between trials — graph captures otherwise ratchet
         # reserved memory across a worker's sequential trials (gate-v
@@ -1762,8 +1794,12 @@ def main(argv=None):
 
         resources = probe.stop()
         elapsed = time.time() - t0
-        best = _trial_to_params(study.best_trial, scope, pos)
         state_counts = _study_state_counts(study)
+        if not state_counts["complete"] or not math.isfinite(study.best_value):
+            raise RuntimeError(
+                f"{pos}: no completed trial with finite validation RMSE: {state_counts}"
+            )
+        best = _trial_to_params(study.best_trial, scope, pos)
         print(f"\n{pos} tuning complete in {elapsed:.0f}s")
         print(
             f"  Best trial #{study.best_trial.number}: validation PPR RMSE = {study.best_value:.4f}"

@@ -614,9 +614,9 @@ class LightGBMMultiTarget:
         )
         if selection_metric is None:
             selection_metric = (
-                DEFAULT_SELECTION_METRIC if self._select_when_validated else "per_target"
+                DEFAULT_SELECTION_METRIC if self._select_when_validated else "raw_rmse"
             )
-        if selection_metric not in ("per_target", "fantasy_rmse_ppr"):
+        if selection_metric not in ("per_target", "raw_rmse", "fantasy_rmse_ppr"):
             raise ValueError(f"Unknown LightGBM selection metric: {selection_metric}")
         self.selection_metric = selection_metric
         self.selected_iterations = {}
@@ -648,7 +648,7 @@ class LightGBMMultiTarget:
         )
         # A partial raw-stat recipe has no joint PPR score. Monitor each
         # head's RMSE without changing the underlying regression objective.
-        if selection_metric == "per_target" and infer_position(target_names) is None:
+        if selection_metric == "raw_rmse":
             self._params["metric"] = "rmse"
         self._models = {name: lgb.LGBMRegressor(**self._params) for name in target_names}
         self._feature_names = None

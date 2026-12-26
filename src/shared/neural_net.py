@@ -26,7 +26,9 @@ def apply_non_negative(val: torch.Tensor, name: str, non_negative: set) -> torch
     "Softplus floor inflated low-scoring predictions".
     """
     if name in non_negative:
-        return torch.clamp(val, min=0.0)
+        # Keep divergence visible to the validation guard. Clamp already
+        # preserves NaN and positive infinity, but maps negative infinity to 0.
+        return torch.where(torch.isneginf(val), val, torch.clamp(val, min=0.0))
     return val
 
 

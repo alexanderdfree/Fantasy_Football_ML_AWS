@@ -67,7 +67,7 @@ def selection_metric_for(family: str, targets, requested: str | None, *, positio
         return requested
     if complete:
         return DEFAULT_SELECTION_METRIC
-    return {"ridge": "raw_rmse", "nn": "weighted_rmse", "lgbm": "per_target"}[family]
+    return {"ridge": "raw_rmse", "nn": "weighted_rmse", "lgbm": "raw_rmse"}[family]
 
 
 # Default INCLUDE_FEATURES category whitelist for the attention NN's static
