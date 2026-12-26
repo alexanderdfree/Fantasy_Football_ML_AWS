@@ -166,7 +166,7 @@ systemctl enable --now ff-auto-shutdown.timer
 
 # --- 7. GPU driver + warm image pull ------------------------------------
 nvidia-smi --query-gpu=driver_version --format=csv,noheader | awk -F. '{
-  if (int($1) < 525) { print "Driver too old: " $0; exit 1 }
+  if (int($1) < 580) { print "CUDA 13 requires driver 580 or later, found " $0; exit 1 }
   else { print "Driver OK: " $0 }
 }'
 

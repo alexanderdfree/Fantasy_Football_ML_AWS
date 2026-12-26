@@ -24,10 +24,10 @@ def test_dependency_manifests_are_generated_from_one_source():
     cpu = render_manifests(project)["requirements-dev.txt"]
     gpu = render_manifests(project)["requirements-gpu.txt"]
     assert "--extra-index-url https://download.pytorch.org/whl/cpu" in cpu
-    assert "--extra-index-url https://download.pytorch.org/whl/cu130" in gpu
+    assert "--extra-index-url https://download.pytorch.org/whl/cu132" in gpu
     version = project["tool"]["ffp"]["dependencies"]["torch-version"]
     assert f"torch=={version}\n" in cpu
-    assert f"torch=={version}+cu130\n" in gpu
+    assert f"torch=={version}+cu132\n" in gpu
 
 
 def test_separated_packages_do_not_import_execution_or_transport_layers():

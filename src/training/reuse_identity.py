@@ -110,6 +110,9 @@ def stable(value):
         }
     if isinstance(value, bytes):
         return {"bytes": value.hex()}
+    if isinstance(value, slice):
+        # CPython can fold literal slices into co_consts. Every bound affects the fit.
+        return {"slice": [stable(value.start), stable(value.stop), stable(value.step)]}
     if value is Ellipsis:
         return {"ellipsis": True}
     if isinstance(value, (pd.DataFrame, pd.Series, np.ndarray)):

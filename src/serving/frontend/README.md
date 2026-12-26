@@ -25,7 +25,7 @@ aggregate report built from versioned publications. Its URL is `#season-accuracy
 
 ## Build and test
 
-From the repository root with Node.js 22 (the version used in
+From the repository root with Node.js 26 (the version used in
 [client CI](../../../.github/workflows/client-contracts.yml)), run
 
 ```bash

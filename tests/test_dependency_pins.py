@@ -40,6 +40,7 @@ import os
 import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,21 @@ def _parse_requirements(path: Path) -> dict[str, str]:
         name, spec = m.group(1).lower(), m.group(2).strip()
         out[name] = spec
     return out
+
+
+def test_python_version_matches_ci_and_container_runtimes():
+    """Catch an old training runner even if the main test job is up to date."""
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    version = project["project"]["requires-python"].removeprefix(">=")
+    for workflow in TEST_WORKFLOW.parent.glob("*.yml"):
+        for job in yaml.safe_load(workflow.read_text())["jobs"].values():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/setup-python@"):
+                    assert step["with"]["python-version"] == version, workflow.name
+
+    for image in ("Dockerfile", "infra/maintenance/Dockerfile"):
+        assert f"FROM python:{version}-slim" in (REPO_ROOT / image).read_text()
+    assert f"uv python install {version}" in DOCKERFILE_TRAIN.read_text()
 
 
 def test_shared_packages_have_identical_pins():

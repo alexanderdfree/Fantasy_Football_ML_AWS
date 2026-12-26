@@ -75,13 +75,25 @@ def test_cold_and_warm_remote_bootstrap_exports_the_target_environment(tmp_path)
             check=False,
         )
         assert shell.returncode == 0, shell.stderr
-    assert sum(call[0] == "venv" for call in calls) == 1
+    assert [call for call in calls if call[0] == "venv"] == [
+        ["venv", "--python", "3.15", "--seed", str(project / ".venv")]
+    ]
     installs = [call for call in calls if call[:2] == ["pip", "install"]]
     assert len(installs) == 2
     assert all(
         call[2:] == ["--python", str(project / ".venv/bin/python"), "-r", "requirements-dev.txt"]
         for call in installs
     )
+
+
+def test_remote_bootstrap_replaces_a_cached_older_interpreter(tmp_path):
+    result, project, _, _ = _bootstrap(tmp_path)
+    assert result.returncode == 0, result.stderr
+    python = project / ".venv/bin/python"
+    python.write_text('#!/bin/bash\nif [[ "$1" == "-c" ]]; then exit 1; fi\n')
+    result, _, _, calls = _bootstrap(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert sum(call[0] == "venv" for call in calls) == 2
 
 
 def test_failed_install_does_not_publish_session_exports(tmp_path):

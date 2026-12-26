@@ -10,7 +10,7 @@ season-suffixed cache convention in :mod:`src.data.loader` and
 All raw fetches go through :mod:`src.data.nfl_source` (the nflreadpy→pandas
 boundary): ``nfl_source.ff_opportunity`` / ``nfl_source.contracts`` /
 ``nfl_source.player_ids`` wrap nflreadpy loaders, and ``nfl_source.qbr_weekly``
-reads the maintained nflverse ESPN release (nflreadpy has no QBR loader).
+reads the maintained nflverse ESPN release directly.
 
 Three sources, three shapes:
 

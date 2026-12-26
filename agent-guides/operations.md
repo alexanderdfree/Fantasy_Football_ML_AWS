@@ -17,6 +17,9 @@ test, local benchmark and retraining scopes. Keep its
   detection and lint jobs still run. Recognized agent configuration and
   provider hooks select `shared`. Any unclassified non-documentation path
   selects every shard, even in a mixed diff. Keep this allowlist narrow.
+- PRs changing the Batch Dockerfile, its ignore file or its requirements
+  also build the training image on native Linux AMD64. This checks imports
+  without publishing an image. Actual GPU execution still requires Batch.
 - If **no checks** appear after a push, inspect
   `gh pr view <N> --json mergeStateStatus`. GitHub skips pull-request runs
   while a PR is `DIRTY`. Resolve conflicts and follow the

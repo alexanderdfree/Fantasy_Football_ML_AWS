@@ -82,6 +82,11 @@ Check these implementations before stating defaults.
 
 ## Wheel selection
 
+The GPU manifests select Torch 2.16 with CUDA 13.2. NVIDIA's
+[minor version compatibility table](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)
+requires at least driver branch 580 for CUDA 13.x. Use a driver with native
+13.2 support when compiling PTX. Pre-Turing GPUs need a legacy Torch release.
+
 CUDA architecture coverage depends on the selected wheel build. Check its
 index and supported architectures before inferring GPU support from a PyTorch
 version. Change pins in [pyproject.toml](../pyproject.toml) and regenerate

@@ -1,5 +1,9 @@
 # Fixed archive — index
 
+### [FIXED] Python 3.15 slice constants disabled exact experiment reuse
+[Read the incident record](fixed-archive/python-slice-reuse-2026-12.md).
+
+
 ### [FIXED] Experiment launch accepted incompatible grids and rejected two attention variants
 [Read the incident record](fixed-archive/experiment-dispatch-2026-12.md).
 

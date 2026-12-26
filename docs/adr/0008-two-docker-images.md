@@ -4,14 +4,14 @@
 
 **Decision.** Build the dashboard and training runtime as separate images.
 
-- The [Flask image](../../Dockerfile) uses `python:3.12-slim` and
+- The [Flask image](../../Dockerfile) uses `python:3.15-slim` and
   [serving dependencies](../../requirements-serving.txt). In production,
   `FF_ALLOW_RUNTIME_INFERENCE=0` makes workers serve verified predictions
   built outside ECS. The build runs an [artifact-backed API probe](../../scripts/check-serving-runtime.py)
   that also checks for unwanted ML dependencies.
 - The [training image](../../src/batch/Dockerfile.train) serves Batch and the
   EC2 rollback host. It installs the [GPU requirements](../../src/batch/requirements.txt)
-  on a CUDA base, records the full source SHA and runs `src.batch.train`.
+  in a Python 3.15 environment on a CUDA base, records the full source SHA and runs `src.batch.train`.
   Batch and EC2 select specific image revisions for each run.
 
 **Context.** Fitting and offline prediction need numerical libraries,
@@ -40,6 +40,11 @@ Dockerfiles over shared build stages to simplify reproducing a Batch failure
 locally using the exact training image.
 
 ## Changelog
+
+- 2026-12-26 · Move serving, maintenance and training to Python 3.15 and
+  uv 0.14.0. The CUDA base ships an older system Python, so uv installs
+  CPython and its headers under `/opt/python` and creates the training
+  environment at `/opt/venv`. Serving still excludes the ML dependencies.
 
 - **2026-09-10** — Align serving, local CPU/GPU, and Batch on Torch 2.14.0;
   retain CUDA 13.0 for GPU wheels and update both images to uv 0.12.12.

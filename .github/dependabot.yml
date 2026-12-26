@@ -22,7 +22,7 @@ updates:
     labels:
       - "dependencies"
     # torch is intentionally NOT auto-bumped: its pins carry per-platform local
-    # version labels (+cpu / +cu130 in requirements-dev.txt / requirements-gpu.txt
+    # version labels (+cpu / +cu132 in requirements-dev.txt / requirements-gpu.txt
     # / the Dockerfiles) that Dependabot rewrites incorrectly — it broke the GPU
     # wheel twice (#880 flipped +cu128 -> +cpu; #964 flipped the CPU pin to
     # +cu130, uninstallable from the CPU index). torch upgrades are done by hand
