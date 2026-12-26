@@ -8,7 +8,7 @@
  * (older artifacts degrade to the classic bar). */
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { contract } from "../api-contract.js";
-import { upcomingWeekStore, projectionFreshnessNotice, projectionCoverageNotice } from "../lib/upcomingWeek.js";
+import { upcomingWeekStore, projectionFreshnessNotice, projectionCoverageNotice, projectionNotes } from "../lib/upcomingWeek.js";
 import { DEFAULT_FILTERS, PLAYER_COLUMNS, SOURCE_LABELS, UPCOMING_FORECASTS, filterPredictions } from "../lib/predictionFilters.js";
 import { predictionCell, PredictionHeader, nextSort, rowComparator } from "../components/common.jsx";
 import { FilterBar } from "../components/FilterBar.jsx";
@@ -47,6 +47,36 @@ function sortValue(p, key) {
         case "matchup": return p.opponent || null;
         default: return p[key];
     }
+}
+
+function NoteSource({ url }) {
+    if (!url) return null;
+    let link;
+    try { link = new URL(url); } catch { return null; }
+    if (link.protocol !== "https:" || link.username || link.password) return null;
+    return <> <a href={link.href} target="_blank" rel="noreferrer">{link.hostname.replace(/^www\./, "")}</a></>;
+}
+
+function ProjectionNotes({ notes }) {
+    if (!notes.length) return null;
+    const contracts = notes.filter(note => note.source === "contracts");
+    return (
+        <div className="projection-notes">
+            {notes.filter(note => note.source !== "contracts").map((note, i) => (
+                <p key={i}>
+                    {note.source === "weather" && <strong>Roof pending</strong>}
+                    {note.source === "kicker_role" && <strong>Kicker roles</strong>}
+                    {" "}{note.message}<NoteSource url={note.source_url} />
+                </p>
+            ))}
+            {contracts.length > 0 && (
+                <details>
+                    <summary>Contract cutoff at publication</summary>
+                    {contracts.map(note => note.message).join(" ")}
+                </details>
+            )}
+        </div>
+    );
 }
 
 function ExpertCoverage({ experts, scoring }) {
@@ -99,9 +129,7 @@ export function NextWeekView({ scoring, search, onPlayer }) {
             return { ...previous, team: "ALL" };
         });
     }, [state, allRows]);
-    const weatherIncomplete = (data?.source_status?.weather || []).some(
-        (game) => !["forecast", "indoor"].includes(game.weather),
-    );
+    const { notes, weatherIncomplete } = projectionNotes(data);
 
     // Publication schedules vary. Keep each expert column available only
     // when this update carries at least one forecast for it.
@@ -139,6 +167,7 @@ export function NextWeekView({ scoring, search, onPlayer }) {
                     {weatherIncomplete && " · Some kicker projections use estimated weather or roof conditions."}
                     {data.source_status?.missing_kicker_teams?.length > 0 && ` · No active kicker available for ${data.source_status.missing_kicker_teams.join(", ")}.`}
                     {data.source_status?.weather?.length > 0 && <> · Weather by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a></>}
+                    <ProjectionNotes notes={notes} />
                 </div>
             )}
 

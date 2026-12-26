@@ -1,0 +1,215 @@
+"""Read the NFL clubs' unofficial depth charts for live projections only."""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.request
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
+
+# Club directory links on NFL.com. Only contact known club sites using the
+# standard NFL template. An unsupported page must leave the role unresolved.
+_CLUBS = {
+    "ARI": ("azcardinals", "Arizona Cardinals"),
+    "ATL": ("atlantafalcons", "Atlanta Falcons"),
+    "BAL": ("baltimoreravens", "Baltimore Ravens"),
+    "BUF": ("buffalobills", "Buffalo Bills"),
+    "CAR": ("panthers", "Carolina Panthers"),
+    "CHI": ("chicagobears", "Chicago Bears"),
+    "CIN": ("bengals", "Cincinnati Bengals"),
+    "CLE": ("clevelandbrowns", "Cleveland Browns"),
+    "DAL": ("dallascowboys", "Dallas Cowboys"),
+    "DEN": ("denverbroncos", "Denver Broncos"),
+    "DET": ("detroitlions", "Detroit Lions"),
+    "GB": ("packers", "Green Bay Packers"),
+    "HOU": ("houstontexans", "Houston Texans"),
+    "IND": ("colts", "Indianapolis Colts"),
+    "JAX": ("jaguars", "Jacksonville Jaguars"),
+    "KC": ("chiefs", "Kansas City Chiefs"),
+    "LA": ("therams", "Los Angeles Rams"),
+    "LAC": ("chargers", "Los Angeles Chargers"),
+    "LV": ("raiders", "Las Vegas Raiders"),
+    "MIA": ("miamidolphins", "Miami Dolphins"),
+    "MIN": ("vikings", "Minnesota Vikings"),
+    "NE": ("patriots", "New England Patriots"),
+    "NO": ("neworleanssaints", "New Orleans Saints"),
+    "NYG": ("giants", "New York Giants"),
+    "NYJ": ("newyorkjets", "New York Jets"),
+    "PHI": ("philadelphiaeagles", "Philadelphia Eagles"),
+    "PIT": ("steelers", "Pittsburgh Steelers"),
+    "SEA": ("seahawks", "Seattle Seahawks"),
+    "SF": ("49ers", "San Francisco 49ers"),
+    "TB": ("buccaneers", "Tampa Bay Buccaneers"),
+    "TEN": ("tennesseetitans", "Tennessee Titans"),
+    "WAS": ("commanders", "Washington Commanders"),
+}
+_MAX_BYTES = 2_000_000
+_POSITIONS = {"offense": {"QB", "RB", "WR", "TE"}, "special teams": {"K", "PK"}}
+_HEADERS = ["position", "first", "second", "third", "fourth", "fifth", "sixth"]
+
+
+@dataclass(frozen=True)
+class TeamDepthChart:
+    """One-based (column, name) pairs. Multiple WR slots can share a rank.
+
+    Only an explicit season on the chart sets chart_season. An upcoming game
+    embedded elsewhere on the page establishes retrieval context only.
+    """
+
+    source_url: str
+    retrieved_at: str
+    ranks: dict[str, list[tuple[int, str]]]
+    evidence: str
+    chart_season: int | None = None
+
+
+class _DepthParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.heading = []
+        self.canonical = []
+        self.in_main = False
+        self.intro_tag = None
+        self.intro = []
+        self.section = None
+        self.tables = {}
+        self.cell = None
+        self.row = []
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "link" and attrs.get("rel") == "canonical":
+            self.canonical.append(attrs.get("href", "").rstrip("/"))
+        if tag == "main":
+            self.in_main = True
+        if not self.in_main:
+            return
+        # Only direct, visible introductory text above the chart may date it.
+        # Ignore scripts, metadata, linked headlines and articles below it.
+        self.intro_tag = tag if tag in {"p", "h1", "h2", "h3"} and not self.tables else None
+        if tag == "table" and "d3-o-depthchart" in attrs.get("class", "").split():
+            section = attrs.get("summary", "").lower()
+            if section in _POSITIONS:
+                if section in self.tables or self.section:
+                    raise ValueError("ambiguous club depth table")
+                self.section = section
+                self.tables[section] = []
+        if not self.section:
+            return
+        if tag == "tr":
+            self.row = []
+        if tag in ("td", "th"):
+            if "colspan" in attrs or "rowspan" in attrs:
+                raise ValueError("ambiguous club depth columns")
+            self.cell = []
+            self.links = []
+        if tag == "a" and self.cell is not None:
+            self.links.append(attrs.get("href", ""))
+
+    def handle_data(self, data):
+        if self.intro_tag:
+            self.intro.append(data)
+        if self.intro_tag == "h1":
+            self.heading.append(data)
+        if self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        self.intro_tag = None
+        if tag == "main":
+            self.in_main = False
+        if not self.section:
+            return
+        if tag in ("td", "th") and self.cell is not None:
+            self.row.append((" ".join(" ".join(self.cell).split()), self.links))
+            self.cell = None
+        if tag == "tr":
+            self.tables[self.section].append(self.row)
+        if tag == "table":
+            self.section = None
+
+    def ranks(self):
+        ranks = {}
+        for section, rows in self.tables.items():
+            headers = [name.lower() for name, _ in rows[0]]
+            if not 2 <= len(headers) <= len(_HEADERS) or headers != _HEADERS[: len(headers)]:
+                raise ValueError("unexpected depth chart headers")
+            for row in rows[1:]:
+                pos = row[0][0].upper()
+                if pos not in _POSITIONS[section]:
+                    continue
+                if len(row) != len(headers):
+                    raise ValueError("misaligned depth columns")
+                for rank, (name, links) in enumerate(row[1:], 1):
+                    if not name and not links:
+                        continue
+                    if (
+                        len(links) != 1
+                        or not links[0].startswith("/team/players-roster/")
+                        or not name
+                    ):
+                        raise ValueError("ambiguous club player")
+                    ranks.setdefault("K" if pos == "PK" else pos, []).append((rank, name))
+        return ranks
+
+
+def _upcoming_game(html: str, club: str, season: int, week: int, now: datetime) -> bool:
+    # NFL club templates embed national and regional broadcast schedules. These
+    # can confirm current page context even when the chart itself is undated.
+    for match in re.finditer(r"\bvar\s+(?:regional|national)Games\s*=\s*", html):
+        games, _ = json.JSONDecoder().raw_decode(html, match.end())
+        for game in games:
+            if (
+                club in game.get("Title", "").split(" at ")
+                and str(game.get("NflSeason")) == str(season)
+                and str(game.get("Week")) == str(week)
+                and now < datetime.fromisoformat(game["StartTime"]) <= now + timedelta(days=8)
+            ):
+                return True
+    return False
+
+
+def fetch_team_depth(team: str, *, season: int, week: int) -> TeamDepthChart | None:
+    """Load a club chart for a live, eligible roster. Fail closed on any source drift."""
+    if team not in _CLUBS:
+        return None
+    domain, club = _CLUBS[team]
+    url = f"https://www.{domain}.com/team/depth-chart"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            if response.url.rstrip("/") != url:
+                return None
+            body = response.read(_MAX_BYTES + 1)
+        if len(body) > _MAX_BYTES:
+            return None
+        now = datetime.now(UTC)
+        html = body.decode("utf-8")
+        parser = _DepthParser()
+        parser.feed(html)
+        parser.close()
+        heading = " ".join(" ".join(parser.heading).split()).lower()
+        if parser.canonical != [url] or club.lower() not in heading or "depth chart" not in heading:
+            return None
+        ranks = parser.ranks()
+        if parser.section or not ranks:
+            return None
+        intro = " ".join(part for part in parser.intro if "depth chart" in part.lower())
+        years = set(re.findall(r"\b20\d\d\b", intro))
+        weeks = set(re.findall(r"\bweek\s+(\d+)\b", intro, re.I))
+        if weeks and weeks != {str(week)}:
+            return None
+        if years:
+            if years != {str(season)}:
+                return None
+            evidence = f"{season} depth chart"
+        elif _upcoming_game(html, club, season, week, now):
+            evidence = f"Undated chart on a page listing {club} in {season} Week {week}"
+        else:
+            return None
+        return TeamDepthChart(url, now.isoformat(), ranks, evidence, season if years else None)
+    except Exception as exc:  # Network and schema failures preserve the original coverage gap.
+        print(f"[team_depth] {team} chart unavailable: {exc!r}")
+        return None

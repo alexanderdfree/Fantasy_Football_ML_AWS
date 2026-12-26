@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createUpcomingWeekStore, projectionFreshnessNotice, projectionCoverageNotice } from "../src/lib/upcomingWeek.js";
+import { createUpcomingWeekStore, projectionFreshnessNotice, projectionCoverageNotice, projectionNotes } from "../src/lib/upcomingWeek.js";
 
 const NOW = Date.parse("2026-09-10T12:00:00Z");
 const good = (extra = {}) => ({
@@ -283,6 +283,29 @@ test("coverage distinguishes complete, degraded and unverified legacy artifacts"
     assert.match(projectionCoverageNotice(good({ data_quality: { status: "degraded", issues: [
         { source: "injuries", message: "Injury reports are unavailable." },
     ] } })), /Injury reports are unavailable/);
+});
+
+test("pending roof decisions stay visible once and do not mask other source gaps", () => {
+    const roof = { source: "weather", kind: "pending", team: "DAL", game_id: "dal", message: "DAL roof pending." };
+    const kicker = { source: "kicker_role", team: "KC", message: "Two eligible kickers." };
+    const data = good({
+        source_status: { weather: [{ game_id: "dal", weather: "unavailable" }] },
+        games: [{ game_id: "dal", away_team: "JAX", home_team: "DAL" }],
+        data_quality: { status: "degraded", issues: [roof], notes: [kicker] },
+    });
+    assert.equal(projectionCoverageNotice(data), null);
+    assert.deepEqual(projectionNotes(data), { notes: [roof, kicker], weatherIncomplete: false });
+    data.source_status.weather.push({ game_id: "other", weather: "unavailable" });
+    assert.equal(projectionNotes(data).weatherIncomplete, true);
+    data.data_quality.issues.push({ source: "weather", message: "Another forecast is missing." });
+    assert.match(projectionCoverageNotice(data), /Another forecast/);
+    assert.doesNotMatch(projectionCoverageNotice(data), /DAL roof/);
+    assert.equal(projectionNotes(data).weatherIncomplete, false);
+    data.data_quality = { status: "degraded", issues: [{ ...roof, message: " " }], notes: [null] };
+    assert.match(projectionCoverageNotice(data), /missing or incomplete/);
+    assert.deepEqual(projectionNotes(data), { notes: [], weatherIncomplete: true });
+    delete data.data_quality;
+    assert.deepEqual(projectionNotes(data), { notes: [], weatherIncomplete: true });
 });
 
 test("a current verified offseason is not an unverifiable projection, but old or invalid confirmations warn", () => {

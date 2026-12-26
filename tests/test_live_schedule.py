@@ -234,7 +234,7 @@ def test_verified_game_roof_reaches_weather_and_feature_calendar(
     }
     seen = []
 
-    def verified(game):
+    def verified(game, *, metadata):
         assert snapshot.provider_replay_mode() is None
         seen.append((game["season"], game["week"], game["home_team"], game["away_team"]))
         return evidence
@@ -260,9 +260,64 @@ def test_missing_game_roof_announcement_keeps_unknown_retractable_weather(monkey
     schedules["roof"] = float("nan")
     slate["neutral_site"] = False
     slate.at[0, "venue"] = {"fullName": "Mercedes-Benz Stadium"}
-    monkeypatch.setattr(live.roof_reports, "fetch_verified_roof", lambda game: None)
+    monkeypatch.setattr(live.roof_reports, "fetch_verified_roof", lambda game, *, metadata: None)
     monkeypatch.setattr(live, "_venue_forecast", lambda *args: pytest.fail("unknown roof"))
     enriched, meta = live.enrich_schedule_rows(slate, schedules)
     assert enriched[["temp", "wind"]].isna().all().all()
     assert meta["coverage"] == {"unknown_roof": 1}
     assert meta["by_game"][0]["roof_announcement"] is None
+
+
+@pytest.mark.parametrize("decision", ["Closed", "Open"])
+def test_dallas_awaiting_decision_then_refreshed_weather(monkeypatch, decision):
+    slate, schedules = sample()
+    for frame in (slate, schedules):
+        frame["home_team"], frame["away_team"], frame["week"] = "DAL", "JAX", 16
+    schedules["game_id"] = "2026_16_JAX_DAL"
+    schedules["roof"] = float("nan")
+    slate["kickoff"] = "2026-12-28T01:20Z"
+    slate["neutral_site"] = False
+    slate.at[0, "venue"] = {"id": "3687", "fullName": "AT&T Stadium"}
+    monkeypatch.setattr(live.espn_live, "_get_json", lambda url: {"indoor": True})
+    monkeypatch.setattr(
+        live.nfl_source,
+        "teams",
+        lambda: pd.DataFrame({"team_abbr": ["JAX"], "team_name": ["Jacksonville Jaguars"]}),
+    )
+    index = "https://attstadium.com/events/"
+    url = index + "jacksonville-jaguars-vs-dallas-cowboys/"
+    pages = {
+        index: f'<a href="{url}">Game details</a>',
+        url: """<article><h1>Jacksonville Jaguars vs. Dallas Cowboys</h1>
+        <span class="dateline">December 27, 2026</span>
+        <p>The Dallas Cowboys will take on the Jacksonville Jaguars on Sunday, December 27
+        at 7:20 PM at AT&amp;T Stadium.</p></article>""",
+    }
+    monkeypatch.setattr(live.roof_reports, "_read_html", pages.__getitem__)
+    monkeypatch.setattr(live, "_venue_forecast", lambda *args: pytest.fail("unknown roof"))
+    pending, meta = live.enrich_schedule_rows(slate, schedules)
+    assert pending[["roof", "temp", "wind"]].isna().all().all()
+    game = meta["by_game"][0]
+    assert game["roof_check"]["status"] == "pending"
+    assert game["roof_check"]["url"] == url
+    assert game["roof_check"]["effective_event"]["kickoff"] == "2026-12-28T01:20:00+00:00"
+    assert pd.Timestamp(game["roof_check"]["retrieved_at"]).tzinfo is not None
+    assert game["roof_announcement"] is None
+    assert game["weather"] == "unavailable"
+    assert game["value_origin"] == "missing_for_imputation"
+    assert meta["source_result"]["status"] == "unavailable"
+    json.dumps(meta, allow_nan=False)
+
+    pages[url] = pages[url].replace("</article>", f"<p>Roof: {decision}</p></article>")
+    if decision == "Open":
+        monkeypatch.setattr(live, "_venue_forecast", lambda *args: {"temp": 51.0, "wind": 7.0})
+    refreshed, meta = live.enrich_schedule_rows(slate, schedules)
+    game = meta["by_game"][0]
+    assert "roof_check" not in game
+    assert game["roof_announcement"]["roof"] == decision.lower()
+    assert game["roof_announcement"]["url"] == url
+    assert refreshed.roof.iloc[0] == decision.lower()
+    assert (refreshed.temp.iloc[0], refreshed.wind.iloc[0]) == (
+        (51.0, 7.0) if decision == "Open" else (65.0, 0.0)
+    )
+    assert meta["source_result"]["status"] == "available"

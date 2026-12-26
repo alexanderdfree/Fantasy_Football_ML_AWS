@@ -236,13 +236,20 @@ def test_stale_home_game_link_and_source_outage_remain_unknown(monkeypatch):
         "_read_html",
         {index: f'<a href="{detail}">Next Home Game</a>', detail: indianapolis_page()}.__getitem__,
     )
-    assert reports.fetch_verified_roof(game("IND", week=7)) is None
+    check = {}
+    assert reports.fetch_verified_roof(game("IND", week=7), metadata=check) is None
+    assert check["status"] == "unavailable"
+    assert "url" not in check
 
     def unavailable(url):
         raise OSError("upstream unavailable")
 
     monkeypatch.setattr(reports, "_read_html", unavailable)
-    assert reports.fetch_verified_roof(game("IND")) is None
+    check = {}
+    assert reports.fetch_verified_roof(game("IND"), metadata=check) is None
+    assert check["status"] == "unavailable"
+    assert pd.Timestamp(check["checked_at"]).tzinfo is not None
+    assert "url" not in check
 
 
 def test_no_request_for_unverified_venue(monkeypatch):
@@ -254,18 +261,19 @@ def test_no_request_for_unverified_venue(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "decision, expected",
+    "decision, expected, status",
     [
-        ("<p>Retractable Roof – Closed</p>", "closed"),
-        ("<p>Roof Status: <strong>Open</strong></p>", "open"),
-        ("<p>Gates open at 4 pm.</p>", None),
-        ("<p>Roof: Open if weather permits</p>", None),
-        ("<p>Roof: Closed</p><p>Roof: TBD</p>", None),
-        ("<p>Roof: Open</p><p>Roof: Closed</p>", None),
+        ("<p>Retractable Roof – Closed</p>", "closed", None),
+        ("<p>Roof Status: <strong>Open</strong></p>", "open", None),
+        ("<p>Gates open at 4 pm.</p>", None, "pending"),
+        ("<p>The roof is expected to be open.</p>", None, "unavailable"),
+        ("<p>Roof: Open if weather permits</p>", None, "unavailable"),
+        ("<p>Roof: Closed</p><p>Roof: TBD</p>", None, "unavailable"),
+        ("<p>Roof: Open</p><p>Roof: Closed</p>", None, "unavailable"),
     ],
 )
 def test_dallas_announcement_is_specific_to_opponent_date_and_local_start(
-    monkeypatch, decision, expected
+    monkeypatch, decision, expected, status
 ):
     matchup = game(
         "DAL",
@@ -302,14 +310,22 @@ def test_dallas_announcement_is_specific_to_opponent_date_and_local_start(
         return html
 
     monkeypatch.setattr(reports, "_read_html", read)
-    report = reports.fetch_verified_roof(matchup)
+    check = {}
+    report = reports.fetch_verified_roof(matchup, metadata=check)
     assert visited == [base, base + path]
     if expected:
+        assert check == {}
         assert report["roof"] == expected
         assert report["provider"] == "AT&T Stadium"
         assert report["url"] == base + path
     else:
         assert report is None
+        assert check["status"] == status
+        if status == "unavailable":
+            assert "url" not in check
+        else:
+            assert check["url"] == base + path
+            assert check["source_html_sha256"] == hashlib.sha256(html.encode()).hexdigest()
 
 
 @pytest.mark.parametrize("status", [200, 302, 403])

@@ -95,19 +95,29 @@ slate. If the entire weekly reference is missing, the builder discloses the gap
 and can still use the primary ESPN mapping. Unresolved identities remain visible
 in the publication metadata.
 
-Verified exclusions require an official NFL team listing and profile. The
+Verified exclusions normally require an official NFL team listing and profile. The
 weekly reference can confirm development squad, cut, reserve, inactive and
 exempt listings. The limited date-of-birth exception requires an unambiguous
 two-way weekly ESPN ID match and corroborating NFL sources. It applies only to
 development squad, cut, reserve and inactive exclusions. A cut player already
 missing from the weekly feed needs a dated crosswalk identity and independent
-NFL and ESPN evidence. Exclusions never populate recovered active IDs.
+NFL and ESPN evidence. For a player absent from the weekly and NFL team
+rosters, a prior-season retirement requires a unique ESPN and GSIS identity,
+matching NFL name, team, position and birth date, retired status, and a unique
+latest Reserve/Retired transaction matching both GSIS and ESB IDs. Check each
+subsequent season for a return. Missing position peers or competing identities
+leave eligibility unresolved. Exclusions never populate recovered active IDs.
 
 A player in ESPN's injured-reserve-or-out group can rejoin the projected
 population only with matching birth dates, an unambiguous weekly ESPN identity
 and matching active status on the weekly and official rosters. The same injury
 and gameday filters still apply. Official Out and inactive players remain in the
-vacancy calculations. Multiple eligible kickers generate a role warning.
+vacancy calculations. Multiple eligible kickers generate a role warning unless
+the club chart and current-season ESPN PK1 agree on one eligible player. The
+website identifies that first listing as guidance. Both forecasts remain
+visible. An undated club chart requires the current matchup on the same page.
+Stale, ambiguous or absent evidence (including pinned rosters without role
+evidence) retains the warning. Never fetch new charts during pinned replay.
 
 The builder checks gameday inactive coverage for each scheduled team once
 its kickoff is 90 minutes away. A club needs a listed player with a recognized
@@ -136,10 +146,17 @@ records. A missing start time leaves a warning, and a finished slate is distinct
 from the offseason. The web and iOS clients refresh while active, show live
 affiliations and label historical player statistics with their season.
 
-The live builder uses ranks from the current team and season only. Missing ranks
-receive the existing unknown encoding. Malformed participation tables cannot
-establish full practice. Contracts report how many projected players lack current
-values. Red-zone coverage counts prior games with actual play-by-play aggregates
+The live builder uses ranks from the current team and season only. For a gap
+in a current ESPN chart, the club's season-labelled table may supply a rank
+only for the same position with a unique current weekly and active roster
+identity. Record the original rank alongside the capped model value. Unresolved
+ranks receive the existing unknown encoding. Malformed participation tables
+cannot establish full practice. Contract coverage separates missing players
+from verified first-year signings excluded by the pre-season cutoff. Every
+OTC record for the exact GSIS ID must have the current draft and signing year,
+with a complete active deal and no eligible derived row. The model never uses
+that deal's terms in its signing year.
+Red-zone coverage counts prior games with actual play-by-play aggregates
 for both teams before model defaults. The builder reuses the verified special
 teams play-by-play when complete, with a separate fetch available for recovery.
 
@@ -167,7 +184,10 @@ Atlanta and Dallas stadium event pages and Indianapolis's current gameday page.
 Dallas requires the named opponent, local date and start time in the same event
 article and an explicit, unconditional roof statement. Open roofs use the existing venue forecast;
 closed roofs use the existing indoor encoding. A missing, conditional, conflicting
-or mismatched announcement retains normal unknown-roof handling. Source URLs,
+or mismatched announcement retains normal unknown-roof handling. If the
+official event matches but has no decision, the API keeps the weather issue
+and marks it pending. The website links the event and explains the default
+inputs. Failed or ambiguous lookups retain the generic warning. Source URLs,
 retrieval times, effective identities and content hashes accompany accepted
 resolutions. A source captured after kickoff is retrospective evidence and cannot
 establish that its bytes were available to an earlier forecast.
@@ -281,6 +301,10 @@ Grading also requires the recorded code revision, data release and every
 source observation time.
 
 ## Changelog
+
+- **2026-12-26** — Verify retired roster entries and missing depth ranks,
+  identify deferred contract records and distinguish pending roof and
+  kicker decisions from feed failures. (PR pending)
 
 - **2026-12-26** — Reconcile active eligibility, recheck kickoff deadlines
   in the API and cached clients, verify publication independently and report

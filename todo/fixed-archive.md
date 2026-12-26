@@ -1,5 +1,8 @@
 # Fixed archive — index
 
+### [FIXED] Upcoming projections conflated verified exceptions and game-day decisions with source failures
+[Read the incident record](fixed-archive/upcoming-source-quality-2026-12.md).
+
 ### [FIXED] Synthetic feature tests could fetch team statistics
 [Read the incident record](fixed-archive/local-feature-test-inputs.md).
 

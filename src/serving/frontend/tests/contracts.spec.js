@@ -212,6 +212,40 @@ test("live player cards preserve the current team and identify backtest stats", 
     await expect(page.locator(".modal-stats")).toContainText("2025 Total");
 });
 
+test("game-day notes show pending conditions, eligibility and safe sources on mobile", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await localAPI(page);
+    const weather = {
+        source: "weather", kind: "pending", team: "DAL", game_id: "dal",
+        message: "JAX at DAL has no roof decision yet. Projections use weather defaults.",
+        source_url: "https://attstadium.com/events/game/",
+    };
+    const kicker = {
+        source: "kicker_role", team: "KC", message: "KC lists Tucker first. Both kickers remain eligible.",
+        source_url: "https://www.chiefs.com/team/depth-chart",
+    };
+    await page.route("**/api/upcoming_week", route => route.fulfill({ json: {
+        available: true, week_label: "Week 16 · 2026", generated_at: new Date().toISOString(),
+        scoring: fixtures.snapshot.scoring, source_status: { weather: [{ game_id: "dal", weather: "unavailable" }] },
+        data_quality: { status: "degraded", issues: [weather], notes: [
+            kicker, { source: "contracts", message: "First-year signings are deferred." },
+            { source: "kicker_role", team: "NYG", message: "NYG lineup pending.", source_url: "javascript:alert(1)" },
+        ] },
+    } }));
+    await page.goto("/");
+    const banner = page.locator("#homepage-banner");
+    await expect(banner).toContainText(weather.message);
+    await expect(banner).toContainText(kicker.message);
+    await expect(banner).not.toContainText("estimated weather");
+    await expect(page.locator(".degraded-banner")).toHaveCount(0);
+    await expect(banner.getByRole("link", { name: "attstadium.com" })).toHaveAttribute("href", weather.source_url);
+    await expect(banner.getByRole("link", { name: "chiefs.com" })).toHaveAttribute("href", kicker.source_url);
+    await expect(banner.locator("p").filter({ hasText: "NYG lineup" }).locator("a")).toHaveCount(0);
+    await banner.getByText("Contract cutoff at publication").click();
+    await expect(banner.getByText("First-year signings are deferred.")).toBeVisible();
+    expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
 test("a slate past kickoff is explained while awaiting the next refresh", async ({ page }) => {
     await localAPI(page);
     await page.route("**/api/upcoming_week", route => route.fulfill({ json: {
@@ -251,6 +285,9 @@ test("offline kickoff clears the last kicker filter and expires the slate withou
     await page.route("**/api/upcoming_week", route => offline ? route.abort() : route.fulfill({ json: {
         available: true, week_label: "Week 16 · 2026", generated_at: generated,
         positions: ["K", "QB"], scoring: { ppr: [player("K", "CIN"), player("QB", "DAL")] },
+        data_quality: { status: "complete", issues: [], notes: [
+            { source: "kicker_role", team: "CIN", message: "CIN has two eligible kickers." },
+        ] },
         games: [
             { home_team: "CIN", away_team: "IND", kickoff: "2026-12-26T21:30Z" },
             { home_team: "DAL", away_team: "NYG", kickoff: "2026-12-26T21:30:10Z" },
@@ -262,9 +299,11 @@ test("offline kickoff clears the last kicker filter and expires the slate withou
     offline = true;
     await page.getByRole("button", { name: "Refresh" }).click();
     await expect(page.locator(".degraded-banner")).toContainText("Showing the last available projections");
+    await expect(page.locator("#homepage-banner")).toContainText("CIN has two eligible kickers.");
     await expect(page.locator('#homepage-body [data-player-id="fixture-K"]')).toBeVisible();
     await page.clock.fastForward(15000);
     await expect(kicker).toBeDisabled();
+    await expect(page.locator("#homepage-banner")).not.toContainText("CIN has two eligible kickers.");
     await expect(page.locator('#homepage-body [data-player-id="fixture-K"]')).toHaveCount(0);
     await expect(page.locator('#homepage-body [data-player-id="fixture-QB"]')).toBeVisible();
     await page.clock.fastForward(10000);

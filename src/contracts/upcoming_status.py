@@ -65,6 +65,40 @@ def _weather_matchup(game: dict) -> str:
     return game.get("venue") or ""
 
 
+def _pending_roof(game: dict) -> dict | None:
+    """Only a verified event without a decision warrants the specific advisory."""
+    check = game.get("roof_check") or {}
+    event = check.get("effective_event") or {}
+    if (
+        game.get("roof") != "unknown"
+        or check.get("status") != "pending"
+        or not str(check.get("url")).startswith("https://")
+        or not check.get("source_html_sha256")
+        or not check.get("retrieved_at")
+    ):
+        return None
+    try:
+        home = event["home_team"]
+        game_id = f"{event['season']}_{event['week']:02d}_{event['away_team']}_{home}"
+        kickoff = datetime.fromisoformat(event["kickoff"])
+        if (
+            game_id != game.get("game_id")
+            or kickoff.tzinfo is None
+            or kickoff != datetime.fromisoformat(game["kickoff"])
+        ):
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {
+        "source": "weather",
+        "kind": "pending",
+        "team": home,
+        "game_id": game_id,
+        "source_url": check["url"],
+        "message": f"The event page for {_weather_matchup(game)} has no roof decision yet. Projections use weather defaults.",
+    }
+
+
 def data_quality(sources: dict) -> dict:
     """User-facing disclosure, separate from artifact age and model availability."""
     if not sources:
@@ -78,6 +112,7 @@ def data_quality(sources: dict) -> dict:
             ],
         }
     issues = []
+    notes = []
     roster = sources.get("roster") or {}
     if roster.get("weekly_reference_available") is False:
         issues.append(
@@ -132,7 +167,15 @@ def data_quality(sources: dict) -> dict:
             }
         )
     contracts = sources.get("contracts") or {}
-    missing = (contracts.get("coverage") or {}).get("missing_players")
+    contract_coverage = contracts.get("coverage") or {}
+    missing = contract_coverage.get("missing_players")
+    if deferred := contract_coverage.get("deferred_players"):
+        notes.append(
+            {
+                "source": "contracts",
+                "message": f"{deferred} {'rookie contract was' if deferred == 1 else 'rookie contracts were'} verified. The model uses only contracts signed before this season.",
+            }
+        )
     if missing or contracts.get("status") in {"unavailable", "empty"}:
         issues.append(
             {
@@ -192,11 +235,18 @@ def data_quality(sources: dict) -> dict:
         if name not in ("forecast", "covered_venue")
     )
     if missing_weather:
-        matchups = [
-            _weather_matchup(game)
-            for game in weather.get("by_game", [])
-            if game.get("weather") == "unavailable"
+        affected_games = [
+            game for game in weather.get("by_game", []) if game.get("weather") == "unavailable"
         ]
+        matchups = []
+        if len(affected_games) == missing_weather:
+            for game in affected_games:
+                if pending := _pending_roof(game):
+                    issues.append(pending)
+                    missing_weather -= 1
+                else:
+                    matchups.append(_weather_matchup(game))
+    if missing_weather:
         affected = (
             ", ".join(matchups)
             if len(matchups) == missing_weather and all(matchups)
@@ -235,7 +285,10 @@ def data_quality(sources: dict) -> dict:
             issues.append(
                 {"source": name, "message": f"{label} projections are unavailable{positions}."}
             )
-    return {"status": "degraded" if issues else "complete", "issues": issues}
+    result = {"status": "degraded" if issues else "complete", "issues": issues}
+    if notes:
+        result["notes"] = notes
+    return result
 
 
 def team_kickoffs(payload: dict) -> dict[str, datetime]:
@@ -282,6 +335,37 @@ def due_inactive_teams(kickoffs: dict[str, datetime], now: datetime) -> set[str]
     """Teams whose official lists are due for a game that has yet to start."""
     deadline = now + timedelta(minutes=90)
     return {team for team, kickoff in kickoffs.items() if now < kickoff <= deadline}
+
+
+def _kicker_note(payload: dict, team: str, now: datetime) -> dict | None:
+    """Tie corroborated chart guidance to the eligible players still on this board."""
+    roles = (payload.get("sources") or {}).get("kicker_roles")
+    role = roles.get(team) if isinstance(roles, dict) else None
+    if not isinstance(role, dict) or role.get("status") != "listed_first":
+        return None
+    if (
+        role.get("season") != payload.get("season")
+        or role.get("week") != payload.get("week")
+        or not str(role.get("source_url")).startswith("https://")
+        or not role.get("evidence")
+        or not role.get("espn_id")
+        or not role.get("player_id")
+        or not role.get("name")
+        or freshness({"generated_at": role.get("retrieved_at")}, now=now)["status"] != "fresh"
+    ):
+        return None
+    for rows in payload["scoring"].values():
+        kickers = [r for r in rows if r.get("team") == team and r.get("position") == "K"]
+        matches = [r for r in kickers if r.get("player_id") == role["player_id"]]
+        if len(kickers) < 2 or len(matches) != 1 or matches[0].get("name") != role["name"]:
+            return None
+    return {
+        "source": "kicker_role",
+        "team": team,
+        "source_url": role["source_url"],
+        "player_id": role["player_id"],
+        "message": f"{team} lists {role['name']} first at kicker. Multiple kickers remain eligible until game-day roles are confirmed.",
+    }
 
 
 def apply_gameday_status(payload: dict, *, now: datetime | None = None) -> None:
@@ -334,7 +418,11 @@ def apply_gameday_status(payload: dict, *, now: datetime | None = None) -> None:
             payload["positions"] = [pos for pos in payload["positions"] if pos in available]
 
     original = quality.get("issues", [])
-    issues = list(original)
+    issues = [
+        issue
+        for issue in original
+        if not (issue.get("kind") == "pending" and issue.get("team") in started)
+    ]
     # A list that was missing at publication is no longer due once its
     # game starts. Keep warnings that cannot be attributed to a known game.
     recorded_missing = inactives.get("missing_teams")
@@ -365,20 +453,26 @@ def apply_gameday_status(payload: dict, *, now: datetime | None = None) -> None:
             if isinstance(status.get(key), list):
                 status[key] = [team for team in status[key] if team not in started]
     multiple = status.get("multiple_kicker_teams")
-    if not isinstance(multiple, list):
-        # The original board already contains active K rows, even before the
-        # builder began recording an explicit role warning.
-        counts = Counter(
-            row.get("team") for row in scoring.get("ppr", []) if row.get("position") == "K"
-        )
-        multiple = [team for team, count in counts.items() if count > 1]
-    multiple = sorted(team for team in remaining if team in multiple)
-    if multiple:
+    counts = Counter(
+        row.get("team") for row in scoring.get("ppr", []) if row.get("position") == "K"
+    )
+    recorded = set(multiple) if isinstance(multiple, list) else set()
+    unresolved = []
+    for team in sorted(remaining):
+        if team not in recorded and counts[team] < 2:
+            continue
+        note = _kicker_note(payload, team, now) if team in kickoffs else None
+        if note:
+            quality.setdefault("notes", []).append(note)
+        else:
+            unresolved.append(team)
+    if unresolved:
         issues.append(
             {
                 "source": "kicker_role",
-                "message": f"Multiple kickers are eligible for {', '.join(multiple)}. The starting role is uncertain.",
+                "message": f"Multiple kickers are eligible for {', '.join(unresolved)}. The starting role is uncertain.",
             }
         )
     if issues != original:
-        payload["data_quality"] = {"status": "degraded" if issues else "complete", "issues": issues}
+        quality.update(status="degraded" if issues else "complete", issues=issues)
+        payload["data_quality"] = quality

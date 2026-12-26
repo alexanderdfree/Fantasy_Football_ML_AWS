@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from src.artifacts import roster_release
-from src.data import espn_live, nfl_source
+from src.data import espn_live, nfl_source, team_depth
 from src.data.providers.snapshot import provider_replay_mode
 from src.prediction import publish_rosters, roster_sources
 from tests.artifacts.storage import MemoryS3
@@ -118,6 +118,7 @@ def league(monkeypatch):
     monkeypatch.setenv("FF_DATA_RELEASE", "f" * 64)
     monkeypatch.setattr(espn_live, "fetch_slate", lambda *args: (slate, schedule))
     monkeypatch.setattr(espn_live, "_get_json", fetch)
+    monkeypatch.setattr(team_depth, "fetch_team_depth", lambda *args, **kwargs: None)
     monkeypatch.setattr(espn_live, "espn_to_gsis_map", lambda: pytest.fail("reused process cache"))
     monkeypatch.setattr(nfl_source, "rosters_weekly", lambda *args: pd.DataFrame(weekly))
     monkeypatch.setattr(nfl_source, "rosters", lambda *args: pd.DataFrame(weekly))
@@ -360,6 +361,36 @@ def test_inactive_starter_remains_in_evidence_only(league, monkeypatch):
     assert loaded.observed_depth == {("ARI", "QB", "p10"): 1.0, ("ATL", "QB", "p20"): 1.0}
     assert not loaded.ranks
     assert loaded.depth_metadata["missing_players"] == loaded.depth_metadata["mapped_players"] == 0
+
+
+def test_team_depth_capture_replays_without_live_fetch(league, monkeypatch):
+    def fetch(url):
+        if url.endswith("/2026/teams/2/depthcharts"):
+            starter = {"rank": 1, "athlete": {"$ref": "/athletes/999"}}
+            return {"items": [{"positions": {"qb": {"athletes": [starter]}}}]}
+        return league.fetch(url)
+
+    monkeypatch.setattr(espn_live, "_get_json", fetch)
+    club_fetch = Mock(
+        return_value=team_depth.TeamDepthChart(
+            "https://www.atlantafalcons.com/team/depth-chart",
+            league.now.isoformat(),
+            {"QB": [(4, "Name 20")]},
+            "2026 depth chart",
+            2026,
+        )
+    )
+    monkeypatch.setattr(team_depth, "fetch_team_depth", club_fetch)
+    tables, metadata = roster_sources.collect(2026, 1)
+    assert tables["rosters"].set_index("espn_id").at["20", "depth_rank"] == 3.0
+    raw = metadata["raw"]["depth_charts"]["2"]["items"][0]["positions"]
+    assert len(raw["qb"]["athletes"]) == 1
+    loaded = _read_forecast(league, monkeypatch, tables, metadata)
+    club_fetch.assert_called_once_with("ATL", season=2026, week=1)
+    assert loaded.ranks == {"p20": 3.0}
+    assert loaded.observed_depth["ATL", "QB", "p20"] == 3.0
+    assert loaded.depth_metadata["team_chart_ranks"][0]["rank"] == 4
+    assert loaded.depth_metadata["missing_players"] == 0
 
 
 def test_missing_chart_does_not_use_prior_season_for_model_or_archive(league, monkeypatch):

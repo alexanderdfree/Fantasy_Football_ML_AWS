@@ -180,12 +180,38 @@ export function projectionFreshnessNotice(data, receivedAt, now = Date.now()) {
     return null;
 }
 
+const hasMessage = note => typeof note?.message === "string" && note.message.trim().length > 0;
+const pendingRoof = issue => issue?.source === "weather" && issue.kind === "pending" && hasMessage(issue);
+
+export function projectionNotes(data) {
+    const quality = data?.data_quality;
+    const started = data?.gameday?.started_teams || [];
+    const issues = Array.isArray(quality?.issues) ? quality.issues : [];
+    // The API keeps pending roof decisions in issues for older clients. Show
+    // each one in full alongside lineup notes, including during offline refresh.
+    const notes = [
+        ...issues.filter(pendingRoof),
+        ...(Array.isArray(quality?.notes) ? quality.notes : []),
+    ].filter(note => hasMessage(note) && !started.includes(note.team));
+    // Older publications have per-game weather but no explanatory messages.
+    const weatherIncomplete = (data?.source_status?.weather || []).some(game => {
+        if (["forecast", "indoor"].includes(game.weather)) return false;
+        const matchup = game.game_id && Array.isArray(data.games) && data.games.find(g => g?.game_id === game.game_id);
+        if (matchup && (started.includes(matchup.home_team) || started.includes(matchup.away_team))) return false;
+        return !issues.some(issue => issue?.source === "weather" && hasMessage(issue)
+            && (!issue.game_id || issue.game_id === game.game_id));
+    });
+    return { notes, weatherIncomplete };
+}
+
 export function projectionCoverageNotice(data) {
     if (!data?.available) return null;
     const quality = data.data_quality;
     if (quality?.status === "complete") return null;
     if (quality?.status === "degraded") {
-        const messages = [...new Set((quality.issues || []).map((issue) => issue.message).filter(Boolean))];
+        const issues = Array.isArray(quality.issues) ? quality.issues : [];
+        if (issues.length && issues.every(pendingRoof)) return null;
+        const messages = [...new Set(issues.filter(issue => hasMessage(issue) && !pendingRoof(issue)).map(issue => issue.message))];
         return `Some source data is missing or incomplete.${messages.length ? ` ${messages.join(" ")}` : ""}`;
     }
     return "Source coverage has not been verified for this update.";
