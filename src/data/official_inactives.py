@@ -36,6 +36,14 @@ INACTIVES_INDEX_URL = "https://www.nfl.com/inactives/"
 INACTIVE_COLUMNS = ["player_id", "position", "team", "season", "week", "status"]
 MODELED_POSITIONS = frozenset({"QB", "RB", "WR", "TE", "K"})
 _POS_NORMALIZATION = {"PK": "K", "HB": "RB", "FB": "RB"}
+# Only actual position labels establish coverage. Official lists can consist
+# entirely of unmodeled players, including linemen or special teams.
+_LIST_POSITIONS = (
+    MODELED_POSITIONS
+    | {"C", "G", "LG", "RG", "T", "LT", "RT", "OG", "OT", "OL", "IOL"}
+    | {"DL", "DT", "NT", "DE", "EDGE", "LB", "ILB", "OLB", "MLB"}
+    | {"DB", "CB", "S", "SS", "FS", "SAF", "P", "LS", "KR", "PR"}
+)
 _PRE_KICKOFF_WINDOW = pd.Timedelta(hours=6)
 _POST_KICKOFF_WINDOW = pd.Timedelta(hours=-12)
 
@@ -209,11 +217,11 @@ def parse_inactives_article(
         if not match:
             continue
         raw_pos, player_name = match.group(1), match.group(2).strip()
-        # A club may have only linemen or defenders on its inactive list.
-        # Require an actual entry, not just a heading for a pending list.
-        listed_teams.add(current_team)
         norm_pos = _POS_NORMALIZATION.get(raw_pos, raw_pos)
-        if norm_pos not in MODELED_POSITIONS or not player_name:
+        if norm_pos not in _LIST_POSITIONS or not player_name:
+            continue
+        listed_teams.add(current_team)
+        if norm_pos not in MODELED_POSITIONS:
             continue
         records.append(
             {
@@ -292,12 +300,9 @@ def fetch_official_inactives(
     kickoff timestamps are provided). Any network or schema error degrades to
     an empty result with explicit error metadata rather than failing the build.
     """
+    live = now is None
     now = now or datetime.now(UTC)
-    now_ts = pd.Timestamp(now)
-    if now_ts.tzinfo is None:
-        now_ts = now_ts.tz_localize("UTC")
-    else:
-        now_ts = now_ts.tz_convert("UTC")
+    now_ts = pd.to_datetime(now, utc=True)
 
     if schedule_rows is None or schedule_rows.empty or "kickoff" not in schedule_rows.columns:
         return _empty_report(
@@ -325,17 +330,6 @@ def fetch_official_inactives(
         kickoffs.min() - pd.Timedelta(days=7),
         kickoffs.max() + pd.Timedelta(days=2),
     )
-    # Poll early, but do not flag Sunday or Monday teams as missing before
-    # they reach their respective 90-minute reporting windows.
-    due = until_kickoff.between(_POST_KICKOFF_WINDOW, pd.Timedelta(minutes=90))
-    expected_teams = {
-        team
-        for side in ("home_team", "away_team")
-        if side in schedule_rows
-        for team in schedule_rows.loc[due, side]
-        if team in scheduled_teams
-    }
-
     errors: list[str] = []
     articles_meta: list[dict] = []
     covered_teams: set[str] = set()
@@ -358,9 +352,9 @@ def fetch_official_inactives(
                     season=season,
                     week=week,
                     team_nicks=team_nicks,
-                    # Validate against this build's observation window while
-                    # preserving the actual retrieval time in the receipt.
-                    retrieved_at=now_ts,
+                    # Live lists can be published while requests are in flight.
+                    # Explicit observation times stay fixed for replay.
+                    retrieved_at=retrieved_at if live else now_ts,
                     valid_date_window=valid_date_window,
                 )
             except Exception as exc:  # noqa: BLE001 - optional gameday boundary
@@ -420,7 +414,19 @@ def fetch_official_inactives(
         if matched_rows
         else pd.DataFrame(columns=INACTIVE_COLUMNS)
     )
-    fetched_at = datetime.now(UTC).isoformat()
+    finished = datetime.now(UTC)
+    fetched_at = finished.isoformat()
+    # A slow fetch can cross a team's reporting deadline. Only require
+    # coverage for games in their own window at the time of observation.
+    observed = finished if live else now_ts
+    due = (kickoffs - observed).between(_POST_KICKOFF_WINDOW, pd.Timedelta(minutes=90))
+    expected_teams = {
+        team
+        for side in ("home_team", "away_team")
+        if side in schedule_rows
+        for team in schedule_rows.loc[due, side]
+        if team in scheduled_teams
+    }
     missing_teams = sorted(expected_teams - covered_teams)
     if articles_meta:
         incomplete = errors or unmatched_names or missing_teams

@@ -228,6 +228,13 @@ def test_fetch_official_inactives_resolves_scheduled_players_and_ignores_off_sla
         ("TEXANS\nWR Tank Dell", "2026-12-25T23:45:00Z", "not_posted", [], ["LA", "SEA"]),
         ("RAMS\nLB Omar Speights", "2026-12-25T23:45:00Z", "partial", ["LA"], ["SEA"]),
         (
+            "RAMS\nOT Joel Smith\nSEAHAWKS\nNOT YET ANNOUNCED\nTBD BY KICKOFF",
+            "2026-12-25T23:45:00Z",
+            "partial",
+            ["LA"],
+            ["SEA"],
+        ),
+        (
             "RAMS\nLB Omar Speights\nSEAHAWKS\nCB Alex Smith",
             "2026-12-25T23:45:00Z",
             "available",
@@ -273,6 +280,46 @@ def test_only_on_slate_teams_due_by_the_observation_time_count_toward_coverage(
     assert report.metadata["status"] == status
     assert report.metadata["covered_teams"] == covered
     assert report.metadata["missing_teams"] == missing
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_publication_during_a_slow_fetch_respects_the_observation_cutoff(monkeypatch, replay):
+    start = datetime(2026, 12, 26, 16, 24, tzinfo=UTC)
+    finish = datetime(2026, 12, 26, 16, 31, tzinfo=UTC)
+    clock = SimpleNamespace(now=lambda tz: start)
+    monkeypatch.setattr(inactives, "datetime", clock)
+    monkeypatch.setattr(inactives.nfl_source, "teams", _teams_df)
+
+    def read(url):
+        if url == inactives.INACTIVES_INDEX_URL:
+            return '<a href="/news/week-16-sunday-inactives">Inactives</a>', "0" * 64
+        clock.now = lambda tz: finish
+        return _article_html(
+            "SEAHAWKS\nRB Zach Charbonnet", published="2026-12-26T16:30:00Z"
+        ), "a" * 64
+
+    monkeypatch.setattr(inactives, "_read_html", read)
+    roster = pd.DataFrame(
+        {
+            "player_id": ["00-zc"],
+            "espn_name": ["Zach Charbonnet"],
+            "position": ["RB"],
+            "recent_team": ["SEA"],
+        }
+    )
+    report = inactives.fetch_official_inactives(
+        2026,
+        16,
+        roster,
+        scheduled_teams={"SEA", "LA"},
+        schedule_rows=pd.DataFrame(
+            [{"home_team": "SEA", "away_team": "LA", "kickoff": "2026-12-26T18:00:00Z"}]
+        ),
+        now=start if replay else None,
+    )
+    assert report.inactive_ids == (set() if replay else {"00-zc"})
+    assert report.metadata["missing_teams"] == ([] if replay else ["LA"])
+    assert report.metadata["status"] == ("not_posted" if replay else "partial")
 
 
 def test_fetch_official_inactives_degrades_gracefully_on_network_failure(monkeypatch):

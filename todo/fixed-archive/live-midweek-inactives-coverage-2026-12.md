@@ -50,6 +50,14 @@ lists after each team's 90-minute deadline through
 `src/contracts/upcoming_status.py`. Only a successful refresh on main can
 close the stale-splits alert.
 
+**Follow-up review (#1674)** At `73d762fe` a birthday filter could hide a
+weekly ESPN ID belonging to a namesake. Preserve those bindings when checking
+for conflicts. A slow refresh could also use an observation time from before
+publication of a scratch. Use the retrieval time for live articles and the
+completion time for team coverage, retaining an explicit cutoff for replay.
+Require a recognized position before counting an entry so a pending-list
+message cannot establish coverage.
+
 **Lesson:** Multi-day NFL weeks expose the cadence mismatch between 5-minute
 `schedules` score updates and nightly `player_stats`/`team_stats` releases:
 pre-week history gates must enforce `week < target_week`. Fixture tests for HTML

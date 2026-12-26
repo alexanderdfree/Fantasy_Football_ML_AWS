@@ -526,6 +526,79 @@ def test_refresh_propagates_unreachable_and_keeps_artifact(monkeypatch, tmp_path
 
 
 @pytest.mark.unit
+def test_slow_refresh_observes_inactives_published_during_roster_fetch(monkeypatch, tmp_path):
+    """The first inputs predate the 90-minute window but the scratch is now public."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    source = upcoming_week.official_inactives
+    observed = datetime(2026, 12, 27, 16, 24, tzinfo=UTC)
+    clock = SimpleNamespace(now=lambda tz: observed)
+    monkeypatch.setattr(upcoming_week, "datetime", clock)
+    monkeypatch.setattr(source, "datetime", clock)
+    monkeypatch.setattr(upcoming_week, "CACHE_DIR", str(tmp_path))
+    slate = pd.DataFrame({"team_id": ["26", "14"], "recent_team": ["SEA", "LA"]})
+    schedule = pd.DataFrame(
+        {"home_team": ["SEA"], "away_team": ["LA"], "kickoff": ["2026-12-27T18:00:00Z"]}
+    )
+    monkeypatch.setattr(espn_live, "next_unplayed_week", lambda *a: (2026, 16))
+    monkeypatch.setattr(espn_live, "fetch_slate", lambda *a: (slate, schedule))
+    monkeypatch.setattr(
+        upcoming_week.live_schedule, "fetch_schedule_context", lambda *a: (schedule, {})
+    )
+    monkeypatch.setattr(source.nfl_source, "rosters_weekly", lambda *a: pd.DataFrame())
+    monkeypatch.setattr(espn_live, "espn_to_gsis_map", lambda: {})
+
+    def fetch_roster(*args, **kwargs):
+        nonlocal observed
+        observed = datetime(2026, 12, 27, 16, 31, tzinfo=UTC)
+        return pd.DataFrame(
+            {
+                "player_id": ["00-scratch", "00-active"],
+                "recent_team": ["SEA", "LA"],
+                "position": ["RB", "RB"],
+                "espn_name": ["Late Scratch", "Still Active"],
+            }
+        )
+
+    monkeypatch.setattr(espn_live, "fetch_active_rosters", fetch_roster)
+    report = SimpleNamespace(
+        injuries=pd.DataFrame(columns=["report_status", "gsis_id"]), statuses={}
+    )
+    monkeypatch.setattr(espn_live, "fetch_injury_report", lambda *a, **kw: report)
+    teams = pd.DataFrame({"team_abbr": ["SEA", "LA"], "team_nick": ["Seahawks", "Rams"]})
+    monkeypatch.setattr(source.nfl_source, "teams", lambda: teams)
+    url = "https://www.nfl.com/news/week-16-sunday-inactives"
+    article = json.dumps(
+        {
+            "@type": "NewsArticle",
+            "headline": "Week 16 Sunday inactives",
+            "datePublished": "2026-12-27T16:30:00Z",
+            "articleBody": "SEAHAWKS\nRB Late Scratch\nRAMS\nCB Test Defender",
+        }
+    )
+    pages = {
+        source.INACTIVES_INDEX_URL: (f'<a href="{url}">Inactives</a>', "a" * 64),
+        url: (f'<script type="application/ld+json">{article}</script>', "b" * 64),
+    }
+    monkeypatch.setattr(source, "_read_html", pages.__getitem__)
+    monkeypatch.setattr(espn_live, "fetch_depth_chart_ranks", lambda *a, **kw: {})
+
+    class ReachedPractice(Exception):
+        pass
+
+    def check_remaining_roster(season, week, roster, **kwargs):
+        assert roster["player_id"].tolist() == ["00-active"]
+        raise ReachedPractice
+
+    monkeypatch.setattr(
+        upcoming_week.practice_reports, "fetch_practice_report", check_remaining_roster
+    )
+    with pytest.raises(ReachedPractice):
+        upcoming_week.refresh_upcoming_week_cache(force=True)
+
+
+@pytest.mark.unit
 def test_publish_artifact_raises_when_configured_upload_fails(monkeypatch, tmp_path):
     """A configured bucket + failed upload = builder failure (red CI), and the
     signature stays uncommitted so the next run re-publishes."""
