@@ -97,17 +97,9 @@ final class DecodingTests: XCTestCase {
         XCTAssertFalse(arch.positions["QB"]?.features.isEmpty ?? true)
     }
 
-    func testComparison() throws {
-        let comparison = try decode(Comparison.self, "comparison")
-        XCTAssertNotNil(comparison.cell(subset: "all", position: "QB", source: "ridge"))
-        XCTAssertNotNil(comparison.cell(subset: "all", position: "QB", source: "nflcom"))
-        XCTAssertNotNil(comparison.cell(subset: "top30", position: "RB", source: "lgbm"))
-        XCTAssertNotNil(comparison.modelReliability(position: "QB", model: "ridge")?.sigma)
-        XCTAssertNotNil(comparison.intervals)
-        let expert = comparison.expertReliability?.positions["QB"]?["nflcom"] ?? nil
-        XCTAssertNotNil(expert?.perSeason?["2025"]?.sigma)
-        let unavailableExpert = comparison.expertReliability?.positions["DST"]?["nflcom"] ?? nil
-        XCTAssertNil(unavailableExpert)
+    func testMissingComparisonMetadataDoesNotImplyCurrentBasis() throws {
+        let data = Data(#"{"scoring":"ppr","model_source":"cached","subsets":{"all":{}}}"#.utf8)
+        let comparison = try JSONDecoder().decode(Comparison.self, from: data)
         XCTAssertNil(comparison.sampleBasis)
         XCTAssertNil(comparison.coverage)
         XCTAssertTrue(comparison.sampleBasisDescription.contains("does not specify"))
@@ -126,8 +118,6 @@ final class DecodingTests: XCTestCase {
         )
         XCTAssertEqual(comparison.subsetTitle("weekly_depth_starters"), "Expected starters · pregame depth chart")
         XCTAssertEqual(comparison.subsetTitle("elite_top24"), "Prior-season elite · top 24")
-        XCTAssertNil(comparison.intervals)
-        XCTAssertNil(comparison.expertReliability)
         for position in Position.displayOrder {
             XCTAssertFalse(comparison.scoringComponents?[position.rawValue]?.isEmpty ?? true)
             for subset in comparison.displayedSubsets {
@@ -241,11 +231,5 @@ final class DecodingTests: XCTestCase {
         // Offseason / not-yet-built returns the warming sentinel.
         let upcoming = try decode(UpcomingWeek.self, "upcoming_week")
         XCTAssertEqual(upcoming.status, "warming")
-    }
-
-    func testHealthTeamsWeeks() throws {
-        XCTAssertEqual(try decode(Health.self, "health").status, "ok")
-        XCTAssertFalse(try decode(TeamsResponse.self, "teams").teams.isEmpty)
-        XCTAssertFalse(try decode(WeeksResponse.self, "weeks").weeks.isEmpty)
     }
 }

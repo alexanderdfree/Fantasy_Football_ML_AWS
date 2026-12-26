@@ -69,7 +69,7 @@ struct HistoryPill: View {
 
 struct HistoryView: View {
     @Environment(AppState.self) private var app
-    @State private var store = HistoryStore()
+    @State private var store = EndpointStore<BenchmarkHistory>(.benchmarkHistory)
     @State private var groupByModel = false
     @State private var detailed = false
     @State private var metric: MetricKind = .mae
@@ -98,8 +98,8 @@ struct HistoryView: View {
         }
         .navigationTitle("History")
         .navigationBarTitleDisplayMode(.inline)
-        .task { if store.state.value == nil { await store.load() } }
-        .refreshable { await store.load() }
+        .task { await store.load() }
+        .refreshable { await store.load(refresh: true) }
     }
 
     private var controls: some View {

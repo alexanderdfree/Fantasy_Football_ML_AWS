@@ -347,8 +347,9 @@ npm run build --prefix src/serving/frontend
 For development, `npm run watch --prefix src/serving/frontend` rebuilds on
 save. Commit the generated `src/serving/static/js/app.js` with the source
 change. Never edit the bundle directly. CI verifies it by rebuilding.
-See the [frontend guide](src/serving/frontend/README.md) and
-[design system](src/serving/frontend/src/ds/README.md). Chart.js stays
+See the [frontend guide](src/serving/frontend/README.md) for development commands.
+[Shared controls](src/serving/frontend/src/components/) use the
+[prediction filters and ordering](src/serving/frontend/src/lib/predictionFilters.js). Chart.js stays
 vendored separately. Serving and Python tests use the committed bundle.
 
 ## Run tests

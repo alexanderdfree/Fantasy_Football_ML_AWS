@@ -207,7 +207,7 @@ function WeeklyChart({ weekly, theme }) {
     return <canvas ref={canvasRef} id="weekly-mae-chart" />;
 }
 
-export function ModelPerformanceView({ scoring, search, theme, onPlayer, activateView }) {
+export function ModelPerformanceView({ scoring, theme }) {
     const [position, setPosition] = useState("QB");
     const [{ state, metrics, weekly, posDetails }, setData] = useState({
         state: "loading", metrics: null, weekly: null, posDetails: null,

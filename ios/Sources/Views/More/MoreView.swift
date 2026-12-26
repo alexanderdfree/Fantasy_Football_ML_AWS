@@ -2,8 +2,6 @@ import SwiftUI
 
 /// "More" hub — the lower-frequency, desktop-dense sections plus an about/legend.
 struct MoreView: View {
-    @Environment(AppState.self) private var app
-
     var body: some View {
         List {
             Section("Explore") {

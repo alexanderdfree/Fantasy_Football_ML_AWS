@@ -49,7 +49,7 @@ final class ClientStoreTests: XCTestCase {
 
     func testComparisonRetryAfterFailureAndReuseAfterSuccess() async throws {
         let api = ScriptedAPI([.failure(.http(500)), .success(try fixture("comparison_current"))])
-        let store = ComparisonStore(api: api)
+        let store = EndpointStore<Comparison>(.comparison, api: api)
         await store.load()
         XCTAssertNotNil(store.state.errorMessage)
         await store.load()
@@ -57,6 +57,37 @@ final class ClientStoreTests: XCTestCase {
         await store.load()
         let paths = await api.paths
         XCTAssertEqual(paths, ["api/comparison", "api/comparison"])
+    }
+
+    func testEndpointRetryWinsOverOlderSuccessOrFailure() async {
+        let older = Data(#"[{"slug":"doc","name":"old","group":"Audit"}]"#.utf8)
+        let newer = Data(#"[{"slug":"doc","name":"new","group":"Audit"}]"#.utf8)
+        for result in [Result<Data, APIError>.success(older), .failure(.http(500))] {
+            let api = ControlledAPI()
+            let store = EndpointStore<[WikiIndexEntry]>(.wikiIndex, api: api)
+            let earlier = Task { await store.load() }
+            await api.waitForRequests(1)
+            let retry = Task { await store.load() }
+            await api.waitForRequests(2)
+            await api.complete(1, .success(newer))
+            await retry.value
+            await api.complete(0, result)
+            await earlier.value
+            XCTAssertEqual(store.state.value?.first?.name, "new")
+        }
+    }
+
+    func testExplicitHistoryRefreshReplacesCachedResponse() async {
+        let api = ScriptedAPI(["old", "new"].map { revision in
+            .success(Data("""
+            {"repo_slug":"\(revision)","rows":[],"target_labels":{},"target_units":{}}
+            """.utf8))
+        })
+        let store = EndpointStore<BenchmarkHistory>(.benchmarkHistory, api: api)
+        await store.load()
+        XCTAssertEqual(store.state.value?.repoSlug, "old")
+        await store.load(refresh: true)
+        XCTAssertEqual(store.state.value?.repoSlug, "new")
     }
 
     func testFailedRefreshRetainsSavedSnapshotAndMarksItStale() async throws {

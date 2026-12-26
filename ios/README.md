@@ -40,13 +40,15 @@ Keep local overrides out of commits.
 ## Architecture
 
 - [RootView](Sources/App/RootView.swift) gives each tab its own navigation
-  stack with player and wiki destinations. The [theme](Sources/DesignSystem/Theme.swift)
+  stack with a player detail route. The [Wiki index](Sources/Views/Wiki/WikiIndexView.swift)
+  opens documents directly. The [theme](Sources/DesignSystem/Theme.swift)
   maps dashboard colors and radii to Swift in dark mode.
 - [Models](Sources/Models/) decode API responses. [Shared enums](Sources/Models/Enums.swift)
   map positions, scoring formats and prediction models to API keys.
 - [APIClient](Sources/Networking/APIClient.swift) uses typed endpoints,
   `URLSession` and `URLCache`. Stores accept `APIProviding` for transport tests.
-- [Observable stores](Sources/Stores/) manage screen data.
+- Single-response screens use [EndpointStore](Sources/Stores/LoadState.swift).
+  [Dedicated stores](Sources/Stores/) manage scoring, offline data and upcoming weeks.
   [AppState](Sources/Stores/AppState.swift) persists scoring and model choices
   in `UserDefaults`.
 
@@ -84,7 +86,9 @@ python -m ios.scripts.generate_client_fixtures --check
 
 The comparison screen presents the API's sample basis, scoring components,
 cohort definitions, and coverage. Older cached responses without those fields
-show that the metadata is unavailable.
+show that the metadata is unavailable. The current comparison uses paired
+intervals to identify a winner. The API no longer publishes historical
+residual grids or forecast bands.
 The client accepts the API's v1 version header and legacy responses without a
 header, and rejects unknown major versions before decoding.
 

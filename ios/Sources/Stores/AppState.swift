@@ -3,8 +3,7 @@ import SwiftUI
 
 /// Global, observable app state injected via `.environment`. Holds the two
 /// cross-screen toggles (scoring format + model display) — persisted to
-/// UserDefaults under the same keys the web frontend uses in localStorage —
-/// plus the last-seen degraded positions and a `/health` probe.
+/// UserDefaults under the same keys the web frontend uses in localStorage.
 @MainActor
 @Observable
 final class AppState {
@@ -17,9 +16,6 @@ final class AppState {
         didSet { UserDefaults.standard.set(selectedModel?.rawValue ?? "", forKey: Keys.model) }
     }
 
-    var degradedPositions: [String] = []
-    var health: LoadState<Health> = .idle
-
     private enum Keys {
         static let scoring = "scoringFormat"
         static let model = "modelDisplay"
@@ -30,14 +26,5 @@ final class AppState {
         scoring = ScoringFormat(rawValue: s) ?? .ppr
         let m = UserDefaults.standard.string(forKey: Keys.model) ?? ""
         selectedModel = PredictionModel(rawValue: m)
-    }
-
-    func checkHealth() async {
-        health = .loading
-        do {
-            health = .loaded(try await APIClient.shared.get(.health, as: Health.self))
-        } catch {
-            health = .failed((error as? APIError)?.errorDescription ?? error.localizedDescription)
-        }
     }
 }

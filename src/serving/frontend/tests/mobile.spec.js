@@ -47,8 +47,6 @@ async function localAPI(page, { longWiki = false } = {}) {
         let body = {};
         if (url.pathname === "/api/snapshot") body = snapshot;
         else if (url.pathname === "/api/predictions") body = { ...fixtures.predictions[scoring], players: snapshot.scoring[scoring] };
-        else if (url.pathname === "/api/weeks") body = { weeks: [1] };
-        else if (url.pathname === "/api/teams") body = { teams: ["BUF", "KC"] };
         else if (url.pathname === "/api/upcoming_week") body = {
             available: true, week_label: "2026 Week 7", positions: ["QB", "RB", "WR", "TE", "K", "DST"],
             scoring: snapshot.scoring, generated_at: new Date().toISOString(),

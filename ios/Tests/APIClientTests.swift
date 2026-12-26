@@ -17,7 +17,7 @@ private final class StubHTTP: URLProtocol {
         Self.lock.unlock()
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.0, httpVersion: "HTTP/1.1", headerFields: reply.1)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("{\"status\":\"ok\"}".utf8))
+        client?.urlProtocol(self, didLoad: Data(#"{"status":"warming"}"#.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -34,14 +34,14 @@ final class APIClientTests: XCTestCase {
 
     func testCurrentAndLegacyVersionHeadersDecode() async throws {
         for version in [nil, "1.0", "1.2"] as [String?] {
-            let health = try await client(version: version).get(.health, as: Health.self)
-            XCTAssertEqual(health.status, "ok")
+            let week = try await client(version: version).get(.upcomingWeek, as: UpcomingWeek.self)
+            XCTAssertEqual(week.status, "warming")
         }
     }
 
     func testUnknownMajorVersionIsNotDecoded() async {
         do {
-            _ = try await client(version: "2.0").rawData(.health)
+            _ = try await client(version: "2.0").rawData(.upcomingWeek)
             XCTFail("Unsupported contract should fail")
         } catch let error as APIError {
             guard case .decoding = error else { return XCTFail("Expected contract decoding error") }
