@@ -1,8 +1,8 @@
 ### [FIXED] Split promotion could write through a symlink in the parent checkout
 
 **File(s)** `scripts/agent-hooks-lib.sh` and
-`tests/scripts/test_provider_guard_integrity.py` in PR #1668, reproduced
-after rebasing `3e8f8d65` onto `3b670f04`.
+`tests/scripts/test_provider_guard_integrity.py`. Reproduced on the
+implementation merged in #1668 (`cb81e675`). The follow-up fix is `dfc3b108`.
 
 **What** The post-merge hooks skipped a linked source split directory but
 followed links in the destination and individual files. In temporary Git
