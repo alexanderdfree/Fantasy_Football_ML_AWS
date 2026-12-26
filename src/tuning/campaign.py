@@ -380,7 +380,9 @@ def run_batch_entry(position):
 
     campaign_id = safe_id(os.environ["FF_CAMPAIGN_ID"])
     unit_id = safe_id(os.environ["FF_CAMPAIGN_UNIT"])
-    bucket = os.environ["S3_BUCKET"]
+    bucket = os.environ.get("S3_BUCKET", "").strip()
+    if not bucket:
+        raise RuntimeError("Set S3_BUCKET before running a campaign worker")
     import boto3
 
     root = Path("/opt/ml/campaign") / campaign_id
@@ -419,7 +421,12 @@ def main(argv=None):
     parser.add_argument("--backend", choices=("local", "batch"), default="local")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--output-dir", type=Path, default=ROOT / ".cache/campaigns")
-    parser.add_argument("--bucket", default="__S3_BUCKET__")
+    parser.add_argument(
+        "--bucket",
+        type=str.strip,
+        default=os.environ.get("FF_S3_BUCKET", "").strip() or os.environ.get("S3_BUCKET"),
+        help="Batch artifact bucket (defaults to FF_S3_BUCKET, then S3_BUCKET)",
+    )
     parser.add_argument("--region", default="us-east-1")
     parser.add_argument("--image-sha")
     parser.add_argument("--fresh", action="store_true")
@@ -451,6 +458,8 @@ def main(argv=None):
             )
         )
         return 0
+    if args.backend == "batch" and not args.bucket:
+        parser.error("Batch campaigns require --bucket, FF_S3_BUCKET or S3_BUCKET")
     clients = _clients(args.region) if args.backend == "batch" else None
     journal = Journal(
         root, s3=clients["s3"] if clients else None, bucket=args.bucket, campaign_id=spec["id"]

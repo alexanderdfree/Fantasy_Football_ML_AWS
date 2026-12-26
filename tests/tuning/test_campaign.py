@@ -185,6 +185,7 @@ def test_batch_cannot_overwrite_a_local_campaign_directory(tmp_path, monkeypatch
     local = Journal(tmp_path / "example")
     local.write("manifest.json", {"backend": "local"})
     s3 = Mock()
+    monkeypatch.setenv("FF_S3_BUCKET", "campaign-bucket")
     s3.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
     monkeypatch.setattr(campaign, "_clients", lambda region: {"s3": s3})
     with pytest.raises(ValueError, match="Controller directory"):
@@ -263,7 +264,54 @@ def test_uncertain_submission_is_not_blindly_duplicated(tmp_path, monkeypatch):
     batch.submit_job.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", [[], ["--resume"], ["--status"]])
+def test_batch_requires_storage_before_any_aws_access(tmp_path, monkeypatch, capsys, mode):
+    path = tmp_path / "campaign.json"
+    path.write_text(json.dumps(spec()))
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.setenv("S3_BUCKET", "  ")
+    monkeypatch.setattr(campaign, "_clients", lambda _: pytest.fail("AWS called"))
+    with pytest.raises(SystemExit) as exc:
+        campaign.main(["--file", str(path), "--backend", "batch", *mode])
+    assert exc.value.code == 2
+    assert "S3_BUCKET" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("override", "args", "expected"),
+    [
+        ("  ", [], "from-ci"),
+        (" from-env ", [], "from-env"),
+        ("from-env", ["--bucket", " from-cli "], "from-cli"),
+    ],
+)
+def test_batch_status_uses_configured_bucket(tmp_path, monkeypatch, override, args, expected):
+    from botocore.exceptions import ClientError
+
+    path = tmp_path / "campaign.json"
+    path.write_text(json.dumps(spec()))
+    monkeypatch.setenv("S3_BUCKET", "from-ci")
+    monkeypatch.setenv("FF_S3_BUCKET", override)
+    s3 = Mock()
+    s3.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+    monkeypatch.setattr(campaign, "_clients", lambda _: {"s3": s3})
+    with pytest.raises(ValueError, match="does not exist"):
+        campaign.main(["--file", str(path), "--backend", "batch", "--status", *args])
+    assert s3.get_object.call_args.kwargs["Bucket"] == expected
+
+
+def test_campaign_worker_requires_the_injected_bucket(monkeypatch):
+    monkeypatch.setenv("FF_CAMPAIGN_ID", "example")
+    monkeypatch.setenv("FF_CAMPAIGN_UNIT", "RB-gpu")
+    monkeypatch.setenv("S3_BUCKET", " ")
+    monkeypatch.setattr("boto3.client", lambda *_: pytest.fail("AWS called"))
+    with pytest.raises(RuntimeError, match="S3_BUCKET"):
+        campaign.run_batch_entry("RB")
+
+
 def test_dry_run_does_not_create_aws_clients(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
     path = tmp_path / "campaign.json"
     path.write_text(json.dumps(spec()))
     monkeypatch.setattr(campaign, "resolve_workloads", lambda value, backend: value)
@@ -274,14 +322,39 @@ def test_dry_run_does_not_create_aws_clients(tmp_path, monkeypatch, capsys):
     client.assert_not_called()
 
 
-def test_campaign_workflow_is_dispatch_only_and_uses_the_shared_runner():
+def test_campaign_workflow_is_dispatch_only_and_uses_the_shared_runner(tmp_path):
     import yaml
 
     path = Path(__file__).resolve().parents[2] / ".github/workflows/experiment-campaign.yml"
     workflow = yaml.safe_load(path.read_text())
     assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
     assert workflow["permissions"] == {"contents": "read"}
-    commands = [step["run"] for step in workflow["jobs"]["campaign"]["steps"] if "run" in step]
+    job = workflow["jobs"]["campaign"]
+    assert job["env"]["S3_BUCKET"] == "${{ secrets.S3_BUCKET }}"
+    steps = {step.get("name"): step for step in job["steps"]}
+    assert list(steps).index("Require artifact bucket") < list(steps).index(
+        "Configure AWS credentials"
+    )
+    check = steps["Require artifact bucket"]["run"]
+    for bucket in ("", "  ", "campaign-bucket"):
+        result = subprocess.run(
+            ["bash", "-ec", check], env={"S3_BUCKET": bucket}, capture_output=True
+        )
+        assert (result.returncode == 0) == bool(bucket.strip())
+    source = tmp_path / ".cache/campaigns/example/manifest.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps(manifest()))
+    subprocess.run(
+        ["bash", "-ec", steps["Prepare controller evidence"]["run"]], cwd=tmp_path, check=True
+    )
+    summary = json.loads(source.with_name("manifest-summary.json").read_text())
+    assert "bucket" not in summary
+    assert summary["manifest_id"] == manifest()["manifest_id"]
+    assert json.loads(source.read_text()) == manifest()
+    uploaded = steps["Save controller evidence"]["with"]["path"]
+    assert "manifest-summary.json" in uploaded
+    assert "manifest.json" not in uploaded
+    commands = [step["run"] for step in job["steps"] if "run" in step]
     assert any(
         "python -m src.tuning.campaign" in command and "--wait" in command for command in commands
     )

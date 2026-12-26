@@ -34,6 +34,7 @@ jobs:
     timeout-minutes: 210
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
       CAMPAIGN_FILE: ${{ inputs.campaign_file }}
       CAMPAIGN_ID: ${{ inputs.campaign_id }}
       IMAGE_SHA: ${{ inputs.image_sha || github.sha }}
@@ -74,6 +75,12 @@ jobs:
           target.write_text(json.dumps(validate(spec), indent=2))
           PY
           python -m src.tuning.campaign --file "$RUNNER_TEMP/campaign.json" --backend batch --dry-run
+      - name: Require artifact bucket
+        run: |
+          if [[ -z "${S3_BUCKET//[[:space:]]/}" ]]; then
+            echo "::error::Configure the S3_BUCKET repository secret"
+            exit 1
+          fi
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -88,6 +95,17 @@ jobs:
           python -m src.tuning.campaign --file "$RUNNER_TEMP/campaign.json" \
             --backend batch --region "$AWS_REGION" --image-sha "$IMAGE_SHA" \
             --wait "${flags[@]}"
+      - name: Prepare controller evidence
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          for source in Path(".cache/campaigns").glob("*/manifest.json"):
+              summary = json.loads(source.read_text())
+              del summary["bucket"]
+              source.with_name("manifest-summary.json").write_text(json.dumps(summary, indent=2))
+          PY
       - name: Save controller evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -95,6 +113,6 @@ jobs:
           name: campaign-controller-${{ github.run_id }}
           include-hidden-files: true
           path: |
-            .cache/campaigns/**/manifest.json
+            .cache/campaigns/**/manifest-summary.json
             .cache/campaigns/**/submission.json
           if-no-files-found: ignore

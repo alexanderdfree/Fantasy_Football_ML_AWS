@@ -6,6 +6,13 @@ benchmarks through the existing workload implementations. Copy
 The example deliberately uses one trial and two NN epochs to validate execution;
 remove those limits for production comparisons.
 
+For Batch launches, resumes and status checks, specify the artifact bucket
+with `--bucket`, `FF_S3_BUCKET` or `S3_BUCKET`, in that order of precedence.
+Local campaigns and dry runs need no bucket. The dispatch workflow reads
+the `S3_BUCKET` repository secret. Its downloadable manifest summary omits
+the bucket name. The complete manifest stays in the campaign's S3 prefix
+for verification and resume.
+
 ```sh
 # Validate and inspect the resolved work without allocating anything.
 python -m src.tuning.campaign --file my-campaign.json --backend batch --dry-run
