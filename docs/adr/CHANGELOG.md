@@ -1,5 +1,7 @@
 # ADR Changelog
 
+- 2026-12-26 · Isolate RB, WR and TE tuning studies after correcting reception expectations. · (PR #1608) · → ADR-0015
+
 - 2026-12-26 · Pin league-wide roster releases for forecasts, grading and the player directory. · (PR pending) · → ADR-0031
 
 - 2026-12-26 · Share seasonal play-by-play downloads within one data refresh. · (PR #1687) · → ADR-0026

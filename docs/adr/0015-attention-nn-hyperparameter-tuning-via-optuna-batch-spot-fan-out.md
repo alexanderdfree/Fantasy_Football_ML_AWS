@@ -53,8 +53,12 @@ and eager trials for K/DST. Validate candidate settings against an eager
 production baseline before adopting them.
 
 **Study identity and restart.** [Storage naming](../../src/tuning/tune_nn_storage.py)
-separates the full and history objectives (`scheduler_v4_fp_rmse_ppr_v1` and
-`history_v4_fp_rmse_ppr_v1`), execution profile and stacked-seed regime.
+separates full and history objectives, reception expectation, execution
+profile and stacked-seed regime. RB, WR and TE use `scheduler_v5_fp_rmse_ppr_v1`
+and `history_v5_fp_rmse_ppr_v1`. QB, K and DST retain the applicable v4
+namespaces. Keep legacy RB, WR and TE studies available for explicit historical
+reads. Their completed trials used the previous reception expectation and
+cannot count toward a corrected study's budget.
 A Batch job checkpoints SQLite to
 `s3://{bucket}/tune_nn/{version}/{pos}/study.db`. Thread mode uploads after
 each trial. In MPS mode the parent uploads periodically and at completion.
@@ -97,6 +101,11 @@ PR #272 added Batch fan-out, checkpointing and the workflow. Extending
 `run(config=...)` to K/DST completed full-scope support.
 
 ## Changelog
+
+- **2026-12-26** — Start separate full and history studies for the corrected
+  reception expectation in RB, WR and TE (#1608). The selection objective
+  remains validation PPR RMSE. Local and Batch runs resolve study names by
+  position, as does result collection.
 
 - **2026-12-26** — Bump both NN study roots to v4 for Torch 2.16 and CUDA
   13.2. Preserve v3 databases and results. Completed trials on the previous

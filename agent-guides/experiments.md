@@ -64,11 +64,13 @@ stat targets. Keep studies separate by objective and execution regime.
   from `attn_history_stats` for QB/RB/WR/TE. Keep learning rate, attention
   sizing, batch, scheduler and static backbone fixed at `POSITION_CONFIG`.
   Joint tuning previously masked the smaller history effects (#1239).
-  [Study storage](../src/tuning/tune_nn_storage.py) uses separate roots
-  `history_v4_fp_rmse_ppr_v1` and `scheduler_v4_fp_rmse_ppr_v1` for history
-  and full scope. Torch 2.16 starts fresh studies. The Batch launcher checks
-  the selected image revision for the matching study root before submission.
-  For older results, pass the complete v3 version to
+  [Study storage](../src/tuning/tune_nn_storage.py) separates history and full
+  scope. RB, WR and TE use `history_v5_fp_rmse_ppr_v1` and
+  `scheduler_v5_fp_rmse_ppr_v1` because corrected reception expectations
+  change validation scores. Unaffected positions keep the Torch 2.16 v4
+  roots. The Batch launcher checks the selected image revision for matching
+  study roots before submission. For older results, pass the complete
+  historical version to
   `python -m src.tuning.aggregate_results --search-space-version`.
 - Preview Batch tuning without submitting a job with
   `python -m src.tuning.launch_tune --positions RB --scope history --dry-run`.

@@ -54,7 +54,10 @@ def test_probability_arithmetic_uses_fp32_under_autocast_dtypes(dtype):
     torch.testing.assert_close(result, torch.tensor([1.00001, 2.0]), atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("mu,log_alpha", [(1e-6, -8), (1, 90), (1e-6, 70), (1e-6, 90)])
+_EXTREME_MEAN_CASES = [(1e-6, -8), (1, 90), (1e-6, 70), (1e-6, 90), (16, -7), (20, -4)]
+
+
+@pytest.mark.parametrize("mu,log_alpha", _EXTREME_MEAN_CASES)
 def test_extreme_mean_and_gradients_match_decimal_reference(mu, log_alpha):
     expected, d_rate, d_dispersion = _decimal_mean_and_gradients(mu, log_alpha)
     rate_tensor = torch.tensor([mu], dtype=torch.float32, requires_grad=True)
@@ -389,15 +392,12 @@ def test_corrected_head_supports_stacked_forward_and_gradients():
     not torch.cuda.is_available(), reason="Requires actual CUDA mean/head execution"
 )
 def test_native_cuda_corrected_mean_head_capture_replay_and_vmap():
-    rates = torch.tensor([1e-6, 1, 1e-6, 1e-6], device="cuda", requires_grad=True)
-    dispersions = torch.tensor([-8.0, 90.0, 70.0, 90.0], device="cuda", requires_grad=True)
+    cases = torch.tensor(_EXTREME_MEAN_CASES, device="cuda", dtype=torch.float32)
+    rates, dispersions = (column.requires_grad_() for column in cases.T)
     means = ztnb2_conditional_mean(rates, dispersions)
     derivatives = torch.autograd.grad(means.sum(), (rates, dispersions))
     references = torch.tensor(
-        [
-            _decimal_mean_and_gradients(m, a)
-            for m, a in [(1e-6, -8), (1, 90), (1e-6, 70), (1e-6, 90)]
-        ],
+        [_decimal_mean_and_gradients(m, a) for m, a in _EXTREME_MEAN_CASES],
         dtype=torch.float64,
     )
     for actual, expected in zip((means, *derivatives), references.T, strict=True):
