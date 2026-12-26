@@ -182,6 +182,10 @@ def _try_hydrate_from_disk(*, fingerprint=None, mtimes=None):
     # Local inference must retry positions omitted from a degraded generation.
     if fingerprint is None or len(cache["positions_loaded"]) == len(_ALL_POSITIONS):
         app_pkg.current_state().publish()
+    else:
+        # A local retry replaces forecasts without a sentinel change. Its new
+        # results cannot reuse the comparison computed before that retry.
+        cache.pop("comparison_snapshot", None)
     return True
 
 

@@ -72,13 +72,17 @@ def test_published_comparison_never_reads_raw_references_or_recomputes(monkeypat
     assert response.headers["X-FFP-Snapshot-Generation"] == owner.snapshots.current().generation
 
 
-def test_comparison_persists_and_hydrates_without_raw_reference_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("errors", [{}, {"RB_nn": "unavailable"}])
+def test_comparison_persists_and_hydrates_without_raw_reference_files(
+    tmp_path, monkeypatch, errors
+):
     frame = records()
     block = build_comparison_snapshot(frame, reference=_reference(frame))
     monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("f" * 64, []))
     owner = _owner(frame, block)
     owner.cache["prediction_inputs_fingerprint"] = "f" * 64
+    owner.cache["position_load_errors"] = errors
     with state.use_state(owner):
         core._persist_cache_to_disk()
     assert (
@@ -101,6 +105,41 @@ def test_comparison_persists_and_hydrates_without_raw_reference_files(tmp_path, 
     assert response.status_code == 200
     assert response.get_json() == block
     assert app.extensions["ffp_state"].cache["comparison_snapshot"] == block
+
+
+def test_local_retry_drops_degraded_comparison_without_a_sentinel_change(tmp_path, monkeypatch):
+    frame = records(n=8)
+    frame["ridge_pred_ppr"] = np.nan
+    reference = _reference(frame)
+    monkeypatch.setattr(comparison, "load_reference", lambda: reference)
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("f" * 64, []))
+    monkeypatch.setattr(core, "refresh_sentinel_mtime", lambda pos: 1.0)
+    previous = build_comparison_snapshot(frame, reference=reference)
+    assert previous["subsets"]["all"]["WR"]["ridge"] is None
+    producer = _owner(frame, previous)
+    producer.cache["prediction_inputs_fingerprint"] = "f" * 64
+    producer.cache["position_load_errors"] = {"WR_ridge": "unavailable"}
+    with state.use_state(producer):
+        original = core._persist_cache_to_disk(required=True)
+
+    def load_splits(results):
+        state.current_cache()["splits"] = {"WR": (None, None, None)}
+
+    def replace(train, val, test, pos, results):
+        assert pos == "WR"
+        results["ridge_pred_ppr"] = results["fantasy_points"]
+        state.current_cache()["position_load_errors"].pop("WR_ridge")
+
+    monkeypatch.setattr(core, "_load_splits_locked", load_splits)
+    monkeypatch.setattr(core, "_apply_position_models", replace)
+    client = create_app(config={"ALLOW_RUNTIME_INFERENCE": True}).test_client()
+    response = client.get("/api/comparison")
+    assert response.status_code == 200
+    assert response.get_json()["subsets"]["all"]["WR"]["ridge"]["mae"] == 0
+    current, files = serving_snapshot.read_generation(tmp_path)
+    assert current != original
+    assert json.loads(files["metrics.json"])["comparison_snapshot"] is None
 
 
 def test_missing_reference_is_serialized_as_unavailable(monkeypatch):
