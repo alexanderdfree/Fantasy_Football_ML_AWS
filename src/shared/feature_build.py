@@ -320,9 +320,6 @@ def rolling_agg(
     which already maps NaN to 0.
     """
     history = GroupedHistory(df, groupby, [col], shift=shift)
-    if not history.codes.size:
-        # Preserve the previous transform result for all-null group keys.
-        return pd.Series(dtype=float, name=col)
     result = history.rolling(window, agg, min_periods=min_periods)[col]
     if fill is not None:
         result = result.fillna(fill)

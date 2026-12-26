@@ -54,10 +54,13 @@ def test_grouped_windows_exact_even_with_interleaved_keys_and_duplicate_index(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("keys", [[], [None, None]])
-def test_grouped_windows_with_no_group(keys):
-    df = pd.DataFrame({"team": keys, "stat": np.ones(len(keys))})
-    expected = df.groupby("team")["stat"].transform(lambda x: x.shift().rolling(3, 1).sum())
-    pd.testing.assert_series_equal(rolling_agg(df, "stat", "team", 3), expected)
+@pytest.mark.parametrize("fill", [None, 0])
+def test_grouped_windows_preserve_rows_when_every_key_is_missing(keys, fill):
+    df = pd.DataFrame(
+        {"team": keys, "stat": np.ones(len(keys))}, index=pd.Index([7] * len(keys), name="game")
+    )
+    expected = pd.Series(np.nan if fill is None else float(fill), index=df.index, name="stat")
+    pd.testing.assert_series_equal(rolling_agg(df, "stat", "team", 3, fill=fill), expected)
 
 
 @pytest.mark.unit
@@ -104,6 +107,11 @@ def test_receiver_hhi_tracks_current_game_but_rolling_share_uses_prior_targets(p
         "redzone_target_share",
     ):
         frame[column] = 0.0
+
+    unknown = frame.assign(player_id=None)
+    compute_receiver_features(unknown, position)
+    assert len(unknown) == len(frame)
+    assert unknown[f"team_{position.lower()}_target_share_L3"].eq(0).all()
 
     compute_receiver_features(frame, position)
 
