@@ -443,7 +443,11 @@ def main():
     actuals = load_actuals(SEASON, schedule, roster_frames=roster_frames, include_experts=True)
     as_of = datetime.now(UTC)
     played = schedule.loc[schedule.completed & schedule.kickoff.lt(as_of)]
-    espn = load_espn_results(SEASON, played.week.unique())
+    espn = load_espn_results(
+        SEASON,
+        played.week.unique(),
+        crosswalk=roster_frames["crosswalk"] if roster_frames is not None else None,
+    )
     publications = load_publications(
         s3, args.bucket, upcoming._s3_artifact_key(), played.kickoff.unique()
     )

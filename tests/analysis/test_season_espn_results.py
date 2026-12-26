@@ -98,6 +98,14 @@ def test_only_unambiguous_offensive_identities(source):
     assert load_espn_results(2026, [3]).empty
 
 
+def test_pinned_roster_crosswalk_is_used_for_grading(source, monkeypatch):
+    players, _ = source
+    players.append(_entry(_split()))
+    monkeypatch.setattr(nfl_source, "player_ids", lambda: pytest.fail("live crosswalk fetched"))
+    pinned = pd.DataFrame({"espn_id": ["123"], "gsis_id": ["pinned"]})
+    assert load_espn_results(2026, [3], crosswalk=pinned).player_id.tolist() == ["pinned"]
+
+
 def test_missing_or_malformed_results_stay_unavailable(source):
     players, _ = source
     players.append(

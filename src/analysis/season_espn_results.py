@@ -29,10 +29,12 @@ _COLUMNS = [
 ]
 
 
-def _player_ids() -> dict[str, str]:
+def _player_ids(crosswalk: pd.DataFrame | None) -> dict[str, str]:
     """Keep only one-to-one mappings, including after ESPN ID normalization."""
-    with live_provider_sources():
-        pairs = nfl_source.player_ids()[["espn_id", "gsis_id"]].copy()
+    if crosswalk is None:
+        with live_provider_sources():
+            crosswalk = nfl_source.player_ids()
+    pairs = crosswalk[["espn_id", "gsis_id"]].copy()
     pairs["espn_id"] = pairs.espn_id.map(espn_live._norm_espn_id)
     pairs["gsis_id"] = pairs.gsis_id.astype("string").str.strip()
     pairs = pairs.loc[valid_player_ids(pairs.espn_id) & valid_player_ids(pairs.gsis_id)]
@@ -45,7 +47,9 @@ def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def load_espn_results(season: int, weeks: Iterable[int]) -> pd.DataFrame:
+def load_espn_results(
+    season: int, weeks: Iterable[int], *, crosswalk: pd.DataFrame | None = None
+) -> pd.DataFrame:
     """Fetch weekly results once for the season. The caller gates on completed games."""
     weeks = set(weeks)
     if not weeks:
@@ -68,7 +72,7 @@ def load_espn_results(season: int, weeks: Iterable[int]) -> pd.DataFrame:
     players = payload.get("players")
     if not isinstance(players, list) or not 0 < len(players) < espn_live._FANTASY_FILTER_LIMIT:
         raise ValueError("Missing or potentially truncated ESPN player results")
-    ids = _player_ids()
+    ids = _player_ids(crosswalk)
     rows = []
     for entry in players:
         player = entry.get("player") or {}
