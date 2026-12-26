@@ -43,6 +43,13 @@ LightGBM sampling (#1606) and receiver history policy (#1607) remain independent
 The two mathematical repairs require technical validation. The two optional
 modeling changes retain their selection and owner gates.
 
+For positive reception counts, keep the conditional-error reporting change
+with #1608 so it uses the fitted truncated mean while the loss retains the
+raw rate. The original audit also changed the conditional mean for gated
+Poisson heads in the rejected RB variants D and E. That experiment remains
+deferred with its implementation preserved at `7af61481`. The log-rate change
+in #1604 concerns ungated Poisson heads.
+
 **Lesson**. Exercise the complete caller handoff. Command-line parsing, cache
 reuse, checkpoint loading and split selection can each change the result even
 when the underlying model function is correct.
