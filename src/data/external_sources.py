@@ -34,16 +34,14 @@ predict itself. ff_opp expected fantasy points are used as a *feature*, never a
 
 from __future__ import annotations
 
-import hashlib
 import os
 from contextlib import suppress
 
 import pandas as pd
-import pyarrow.parquet as pq
 
 from src.config import CACHE_DIR
 from src.data import nfl_source
-from src.data.cache_io import atomic_write_parquet
+from src.data.cache_io import atomic_write_parquet, cache_signature, cached_parquet_has_columns
 from src.data.release import DataReleaseError, assert_source_fetch_allowed
 
 # --- ff_opportunity (ffverse expected points) ------------------------------
@@ -91,40 +89,6 @@ _CONTRACT_TIEBREAK_SENTINEL: str = "_contract_tiebreak_deterministic"
 EXTERNAL_PRIOR_STATS: tuple[str, ...] = (*FF_OPP_FEATURE_COLUMNS, *QBR_FEATURE_COLUMNS)
 
 
-def _seasons_cache_signature(seasons: list[int]) -> str:
-    """Filename-safe signature of a season selection for cache keys.
-
-    A contiguous range renders as ``{min}_{max}`` — byte-identical to the legacy
-    ``seasons[0]_seasons[-1]`` key, so the production full-range cache filename
-    (e.g. ``ff_opportunity_2012_2025.parquet``) is unchanged. A sparse /
-    non-contiguous selection adds ``_{len}_{8-hex}`` so two different selections
-    sharing min/max can't collide on one cache file. Order- and
-    duplicate-insensitive. Mirrors ``nflcom_loader._weeks_cache_signature``.
-    """
-    uniq = sorted(set(int(s) for s in seasons))
-    if not uniq:
-        return "none"
-    lo, hi = uniq[0], uniq[-1]
-    if uniq == list(range(lo, hi + 1)):
-        return f"{lo}_{hi}"
-    digest = hashlib.sha1(",".join(map(str, uniq)).encode()).hexdigest()[:8]
-    return f"{lo}_{hi}_{len(uniq)}_{digest}"
-
-
-def _cached_parquet_has_columns(path: str, required: tuple[str, ...]) -> bool:
-    """False (-> regenerate) if the cached parquet is missing any required
-    column. A column added to a feature tuple after the cache was written would
-    otherwise be left-merged then ``fillna(0)``'d to all-zeros downstream. Reads
-    only the parquet schema (no row data). Mirrors
-    ``redzone_pbp._cached_rz_pbp_is_current``.
-    """
-    missing = set(required) - set(pq.read_schema(path).names)
-    if missing:
-        print(f"  Stale cache at {path} missing {sorted(missing)}; regenerating")
-        return False
-    return True
-
-
 def _coerce_merge_keys(df: pd.DataFrame) -> pd.DataFrame:
     """Coerce ``(player_id, season, week)`` to the canonical nflverse-weekly
     dtypes (player_id str, season/week int) so the loader merges don't fail on
@@ -149,7 +113,7 @@ def _read_external_cache(
     if not os.path.exists(path):
         return None
     try:
-        if not _cached_parquet_has_columns(path, required):
+        if not cached_parquet_has_columns(path, required):
             return None
         cached = _coerce_merge_keys(pd.read_parquet(path))[keep]
     except Exception as e:
@@ -186,7 +150,7 @@ def load_ff_opportunity(seasons: list[int], cache_dir: str = CACHE_DIR) -> pd.Da
     failure (network boundary) returns an empty frame so the cold build still
     succeeds and the loader backfills the columns with 0.
     """
-    path = f"{cache_dir}/ff_opportunity_{_seasons_cache_signature(seasons)}.parquet"
+    path = f"{cache_dir}/ff_opportunity_{cache_signature(seasons)}.parquet"
     keep = ["player_id", "season", "week", *FF_OPP_FEATURE_COLUMNS]
     # Gate on the full merge-ready schema, not just the feature tuple: the loader
     # left-joins this frame on (player_id, season, week), so a cache missing or
@@ -287,7 +251,7 @@ def load_qbr_weekly(seasons: list[int], cache_dir: str = CACHE_DIR) -> pd.DataFr
     from src.data.identity import load_player_id_bridge
 
     # v2 invalidates the old source's schema-valid but 2023-capped cache.
-    path = f"{cache_dir}/qbr_weekly_v2_{_seasons_cache_signature(seasons)}.parquet"
+    path = f"{cache_dir}/qbr_weekly_v2_{cache_signature(seasons)}.parquet"
     keep = ["player_id", "season", "week", *QBR_FEATURE_COLUMNS]
     # Gate on the full merge-ready schema (keys + features), not just the feature
     # tuple, so a cache missing/renaming a (player_id, season, week) merge key
@@ -343,7 +307,7 @@ def derive_active_contracts(contracts: pd.DataFrame, seasons: list[int]) -> pd.D
     # Drop ``year_signed == 0`` rows (OTC uses 0 as a missing-year placeholder for
     # ~1.1k mostly-retired/practice-squad players). Left in, ``contract_age =
     # season - 0 ≈ 2026`` — a wildly out-of-distribution value that the live
-    # serving override (src/serving/live_sources.fetch_contract_features) would
+    # live override (src.data.live_sources.fetch_contract_result) would
     # then feed to inference for any such rostered player. Treating them as
     # missing lets the downstream left-merge + ``fillna(0)`` / carry-forward
     # handle them like any other no-contract player. (Inert for the training
@@ -409,7 +373,7 @@ def derive_active_contracts(contracts: pd.DataFrame, seasons: list[int]) -> pd.D
 
 def load_contracts(seasons: list[int], cache_dir: str = CACHE_DIR) -> pd.DataFrame:
     """Active-as-of-season contract attributes per (player_id, season), cached."""
-    path = f"{cache_dir}/contracts_{_seasons_cache_signature(seasons)}.parquet"
+    path = f"{cache_dir}/contracts_{cache_signature(seasons)}.parquet"
     keep = ["player_id", "season", *CONTRACT_FEATURE_COLUMNS]
     # Gate on the full merge-ready schema — the loader joins on (player_id,
     # season), so a cache missing/renaming a key must bust (#1435) — PLUS the

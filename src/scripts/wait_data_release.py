@@ -63,12 +63,14 @@ def producer_hashes_at_revision(revision: str, *, repo_root=".") -> dict[str, st
     names = subprocess.check_output(
         ["git", "ls-tree", "-r", "--name-only", commit], cwd=repo_root, text=True
     ).splitlines()
+    # Older pinned images included the Sleeper shim in their publication key.
+    # Intersect with that image's tree so current releases never gain a phantom input.
+    paths = (*DATA_PRODUCER_PATHS, "src/analysis/sleeper_loader.py")
     selected = [
         name
         for name in names
         if any(
-            name == path or (name.startswith(path + "/") and name.endswith(".py"))
-            for path in DATA_PRODUCER_PATHS
+            name == path or (name.startswith(path + "/") and name.endswith(".py")) for path in paths
         )
     ]
     return {

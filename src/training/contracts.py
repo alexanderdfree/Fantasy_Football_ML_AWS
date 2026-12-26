@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -42,37 +42,6 @@ def _thaw(value):
     return value
 
 
-@dataclass(frozen=True)
-class FeatureSpec:
-    columns: tuple[str, ...]
-    specific: tuple[str, ...]
-    static: tuple[str, ...]
-    history: tuple[str, ...]
-    opponent_history: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class FlatModelSpec:
-    targets: tuple[str, ...]
-    history_length: int
-    dimensions: tuple[tuple[str, int], ...]
-    structure: Literal["flat"] = "flat"
-
-
-@dataclass(frozen=True)
-class NestedModelSpec:
-    targets: tuple[str, ...]
-    kick_columns: tuple[str, ...]
-    max_games: int
-    max_kicks: int
-    structure: Literal["nested"] = "nested"
-
-
-@dataclass(frozen=True)
-class TrainingOptions:
-    values: Mapping[str, Any]
-
-
 # Current extension controls which are intentionally not PositionConfig fields.
 # New experimental controls belong in experimental_options until promoted.
 _EXTRA_OPTIONS = frozenset(
@@ -99,7 +68,6 @@ _EXTRA_OPTIONS = frozenset(
         "attn_use_alibi_bias",
         "attn_use_swiglu_encoder",
         "experimental_options",
-        "compute_adjustment_fn",
     ]
 )
 
@@ -107,9 +75,6 @@ _EXTRA_OPTIONS = frozenset(
 @dataclass(frozen=True)
 class ResolvedRecipe(Mapping[str, Any]):
     position: str
-    features: FeatureSpec
-    model: FlatModelSpec | NestedModelSpec
-    training: TrainingOptions
     _values: Mapping[str, Any]
 
     def __getitem__(self, key):
@@ -120,9 +85,6 @@ class ResolvedRecipe(Mapping[str, Any]):
 
     def __len__(self) -> int:
         return len(self._values)
-
-    def with_overrides(self, **overrides) -> ResolvedRecipe:
-        return resolve_recipe(self.position, {**dict(self), **overrides})
 
     def __reduce__(self):
         return resolve_recipe, (self.position, dict(self))
@@ -139,7 +101,7 @@ def resolve_recipe(
             raise PipelineConfigError("Resolved recipe belongs to a different position")
         if (
             require_runtime
-            and cfg.model.structure == "nested"
+            and cfg.get("attn_history_structure") == "nested"
             and cfg.get("train_attention_nn")
             and not callable(cfg.get("attn_history_builder_fn"))
         ):
@@ -154,10 +116,6 @@ def resolve_recipe(
             "experimental extensions in experimental_options"
         )
     values = dict(cfg)
-    if values.get("compute_adjustment_fn") is not None:
-        raise PipelineConfigError(
-            "compute_adjustment_fn is obsolete; targets must remain raw stats"
-        )
     values.pop("trial_data_memo", None)
     extensions = values.get("experimental_options", {})
     if not isinstance(extensions, Mapping):
@@ -185,15 +143,12 @@ def resolve_recipe(
         extra = set(values.get(key) or ()) - set(targets)
         if extra:
             raise PipelineConfigError(f"{key} contains unknown targets: {sorted(extra)}")
-    feature = FeatureSpec(
-        columns,
-        tuple(values["specific_features"]),
-        tuple(values.get("attn_static_features") or ()),
-        tuple(values.get("attn_history_stats") or ()),
-        tuple(values.get("opp_attn_history_stats") or ()),
-    )
-    for name in ("static", "history", "opponent_history"):
-        names = getattr(feature, name)
+    for name, key in (
+        ("static", "attn_static_features"),
+        ("history", "attn_history_stats"),
+        ("opponent_history", "opp_attn_history_stats"),
+    ):
+        names = values.get(key) or ()
         if len(names) != len(set(names)):
             raise PipelineConfigError(f"Duplicate ordered {name} input columns")
     structure = values.get("attn_history_structure", "flat")
@@ -204,20 +159,12 @@ def resolve_recipe(
             and not callable(values.get("attn_history_builder_fn"))
         ):
             raise PipelineConfigError("Nested attention requires attn_history_builder_fn")
-        model = NestedModelSpec(
-            targets,
-            tuple(values.get("attn_kick_stats") or ()),
-            values.get("attn_max_games", 17),
-            values.get("attn_max_kicks_per_game", 10),
-        )
-        if model.max_games < 1 or model.max_kicks < 1:
+        if values.get("attn_max_games", 17) < 1 or values.get("attn_max_kicks_per_game", 10) < 1:
             raise PipelineConfigError("Nested history dimensions must be positive")
     elif structure == "flat":
-        dimensions = tuple(
-            (key, values[key]) for key in ("attn_d_model", "attn_n_heads") if key in values
-        )
-        model = FlatModelSpec(targets, values.get("attn_max_seq_len", 17), dimensions)
-        if model.history_length < 1 or any(value < 1 for _, value in dimensions):
+        if any(
+            values.get(key, 1) < 1 for key in ("attn_max_seq_len", "attn_d_model", "attn_n_heads")
+        ):
             raise PipelineConfigError("Attention dimensions must be positive")
         if values.get("attn_self_layers", 0) and values.get("attn_d_model", 1) % values.get(
             "attn_self_heads", 1
@@ -228,14 +175,7 @@ def resolve_recipe(
     # Bind the resolved ordered projection so later global config mutation
     # cannot change which columns this recipe uses midway through a run.
     values["get_feature_columns_fn"] = _ColumnGetter(columns)
-    frozen = _freeze(values)
-    training_keys = {
-        key: value
-        for key, value in values.items()
-        if key.startswith(("nn_", "attn_", "ridge_", "lgbm_", "enet_", "train_", "tabpfn_"))
-        or key in {"loss_weights", "huber_deltas", "head_losses", "scheduler_type"}
-    }
-    return ResolvedRecipe(position, feature, model, TrainingOptions(_freeze(training_keys)), frozen)
+    return ResolvedRecipe(position, _freeze(values))
 
 
 @dataclass(frozen=True)
@@ -263,28 +203,6 @@ class PreparedDataset:
     @property
     def preprocessing(self):
         return self.train.attrs.get("preprocessing_state", {})
-
-    def __iter__(self):
-        return iter(
-            (
-                self.X_train,
-                self.X_val,
-                self.X_test,
-                self.y_train,
-                self.y_val,
-                self.y_test,
-                self.train,
-                self.val,
-                self.test,
-                list(self.feature_columns),
-            )
-        )
-
-    def __len__(self):
-        return 10
-
-    def __getitem__(self, key):
-        return tuple(self)[key]
 
 
 @dataclass(frozen=True)

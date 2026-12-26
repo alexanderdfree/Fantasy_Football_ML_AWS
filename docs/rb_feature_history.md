@@ -2,7 +2,7 @@
 
 Authoritative record of every feature change to the RB model — what was added, removed, or moved between feature pathways, and why. Sources are `git log --follow` on [`src/rb/config.py`](../src/rb/config.py) + [`src/rb/features.py`](../src/rb/features.py) (which transparently includes their pre-rename predecessors), [TODO.md](../TODO.md)'s **Fixed archive**, and inline comments in the configs.
 
-Companion artifact: `analysis_output/rb_feature_audit.json` — a generated, uncommitted artifact produced by the audit script [`src/analysis/analysis_rb_feature_audit.py`](../src/analysis/analysis_rb_feature_audit.py) — for empirical multicollinearity evidence on the current feature set.
+Companion artifact: `analysis_output/rb_feature_audit.json` — a generated, uncommitted artifact produced by the audit script [`src/analysis/analysis_feature_audit.py`](../src/analysis/analysis_feature_audit.py) — for empirical multicollinearity evidence on the current feature set.
 
 ## How to read this doc
 
@@ -17,7 +17,7 @@ Companion artifact: `analysis_output/rb_feature_audit.json` — a generated, unc
 
 ## Current state (post the audit drops shipped in PR #190)
 
-The authoritative current list is whatever [`src/rb/config.py`](../src/rb/config.py) defines at HEAD; the counts below match that file as of the PR-#190 merge. Regenerate the section when feature drops/additions land — don't trust hand-maintained numbers across many changes. The audit script [`src/analysis/analysis_rb_feature_audit.py`](../src/analysis/analysis_rb_feature_audit.py) prints the materialised list to `analysis_output/rb_feature_audit.json` if you need an exact snapshot.
+The authoritative current list is whatever [`src/rb/config.py`](../src/rb/config.py) defines at HEAD; the counts below match that file as of the PR-#190 merge. Regenerate the section when feature drops/additions land — don't trust hand-maintained numbers across many changes. Run [the feature audit](../src/analysis/analysis_feature_audit.py) with `python -m src.analysis.analysis_feature_audit RB` for the current RB diagnostics.
 
 ### Targets (6, raw NFL stats)
 
@@ -124,7 +124,7 @@ Defined in `_SPECIFIC_FEATURES` at [config.py:28-43](../src/rb/config.py):
 ## Change log (reverse chronological)
 
 ### 2026-04 — PR #190 feat(rb): drop 14 redundant features per multicollinearity audit
-**Removed** 14 columns from `INCLUDE_FEATURES` and `SPECIFIC_FEATURES` based on the audit at [`src/analysis/analysis_rb_feature_audit.py`](../src/analysis/analysis_rb_feature_audit.py) (16,604 RB training rows). Drops fell into two buckets:
+**Removed** 14 columns from `INCLUDE_FEATURES` and `SPECIFIC_FEATURES` based on the [original audit](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/71a821d8/src/analysis/analysis_rb_feature_audit.py) (16,604 RB training rows). Drops fell into two buckets:
 
 *By-construction redundancy* — `opp_def_rank_vs_pos` (Spearman -0.937 with `opp_fantasy_pts_allowed_to_pos` — literal `rank()` per [engineer.py:795](../src/features/engineer.py)), `target_share_L5` / `carry_share_L5` (r=0.966 / 0.984 with the L3 versions; same threshold the project applied to all `rolling_*_L5`), `carry_share_L3` (r=0.982 with `team_rb_carry_share_L3` — denominators differ only by QB scrambles), `weighted_opportunities_L3` (r=0.940 with `opportunity_index_L3`), `is_returning_from_absence` (r=0.934 with `days_rest`).
 
@@ -300,9 +300,9 @@ The PR-#190 audit drops are landed (see the change log above). What remains:
 
 **Drop #10** — `rolling_mean_snap_pct_L8` (r=0.957 with the L3 version, just under the documented 0.97 threshold). Deferred pending the impact of PR #190 on benchmark drift; if that ships clean, this is a small follow-up.
 
-**Architectural follow-up — RESOLVED, do not re-add.** RB's parallel opp-defense attention branch was added in #214 (mirroring QB/WR/TE from #123) and then **disabled for all four positions in #1175** (`opp_attn_history_stats=[]`, 2026-06-15). A 24-seed stacked Batch A/B ([`src/tuning/ab_opp_def.py`](../src/tuning/ab_opp_def.py)) found the branch does **not** improve the attention NN, overturning #214's single-seed claim (the canonical "single-seed NN MAE is noise" trap). The infra ([`build_opp_defense_history_arrays`](../src/features/engineer.py)) stays wired but unused for QB/RB/WR/TE; the 6 `opp_def_*_L5` features remain in static for Ridge/LightGBM. See [ADR-0004](adr/0004-attention-over-game-history.md) (2026-06-15 entry). DST keeps its separate opp-**offense** branch.
+**Architectural follow-up — RESOLVED, do not re-add.** RB's parallel opp-defense attention branch was added in #214 (mirroring QB/WR/TE from #123) and then **disabled for all four positions in #1175** (`opp_attn_history_stats=[]`, 2026-06-15). A 24-seed stacked Batch A/B ([`src/tuning/ab_opp_def.py`](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/e7be5987e097cc53171fa5aa22679435a88de813/src/tuning/ab_opp_def.py)) found the branch does **not** improve the attention NN, overturning #214's single-seed claim (the canonical "single-seed NN MAE is noise" trap). The infra ([`build_opp_defense_history_arrays`](../src/features/engineer.py)) stays wired but unused for QB/RB/WR/TE; the 6 `opp_def_*_L5` features remain in static for Ridge/LightGBM. See [ADR-0004](adr/0004-attention-over-game-history.md) (2026-06-15 entry). DST keeps its separate opp-**offense** branch.
 
-**Possible further drops** — `prior_season_max_X` ↔ `prior_season_std_X` for stats not yet trimmed (the PR-#190 set covered receiving_yards and fantasy_points; rushing_yards was caught by the upstream-stats rule). Run a fresh audit (`python -m src.analysis.analysis_rb_feature_audit`) before opening that PR; the JSON output is the source of truth.
+**Possible further drops** — `prior_season_max_X` ↔ `prior_season_std_X` for stats not yet trimmed (the PR-#190 set covered receiving_yards and fantasy_points; rushing_yards was caught by the upstream-stats rule). Run a fresh audit (`python -m src.analysis.analysis_feature_audit RB`) before opening that PR; the JSON output is the source of truth.
 
 ---
 

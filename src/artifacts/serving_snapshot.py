@@ -10,10 +10,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.artifacts.model_sync import load_manifest_snapshot
+from src.artifacts.model_sync import POSITIONS, load_manifest_snapshot
 
 FILES = ("predictions.parquet", "metrics.json", "fingerprint.json", "snapshot.json")
-POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
 CACHE_SCHEMA_VERSION = 12
 
 
@@ -454,10 +453,6 @@ def main():
                 raise RuntimeError(f"Cannot verify serving snapshot: {result.stderr.strip()}")
             return destination.read_bytes()
 
-        def get(key):
-            payload = get_bytes(key)
-            return json.loads(payload) if payload is not None else None
-
         class Reader:
             def get_object(self, *, Bucket, Key):
                 import io
@@ -469,12 +464,8 @@ def main():
 
         while True:
             try:
-                pointer = get(f"{args.prefix}/predictions_cache/current.json")
-                validate_pointer(pointer, args.prefix)
-                manifest = get(pointer["manifest"])
-                generation, base = validate_generation(pointer, manifest, args.prefix)
-                for name, expected in manifest["files"].items():
-                    validate_payload(name, get_bytes(f"{base}/{name}"), expected)
+                pointer, manifest = verify_remote(Reader(), args.bucket, args.prefix)
+                generation = pointer["generation"]
                 if args.bind_data:
                     from src.artifacts.deployment import bind_data_release
                     from src.data.release import data_producer_hashes, producer_fingerprint

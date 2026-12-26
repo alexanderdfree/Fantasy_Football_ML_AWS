@@ -10,7 +10,7 @@ holdout-evaluation metrics consumers (``benchmark.py``,
 
 The same fixture also serves as a regression guard against drift between
 ``run_pipeline`` and ``run_cv_pipeline`` — they share most of the inner
-machinery (``_prepare_train_val``, ``_train_nn``, ``RidgeMultiTarget``) so
+machinery (``_prepare_position_data``, ``_train_nn``, ``RidgeMultiTarget``) so
 config-key renames or new mandatory cfg entries surface here first.
 
 Unlike the QB CV test (which synthesizes data), WR slices the real

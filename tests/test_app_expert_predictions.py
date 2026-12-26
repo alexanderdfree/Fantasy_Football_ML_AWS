@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import src.serving.core as core
 from src.config import TEST_SEASONS
+from src.serving.state import core
 from src.shared.aggregate_targets import DST_TARGETS, predictions_to_fantasy_points
 
 pytestmark = pytest.mark.unit

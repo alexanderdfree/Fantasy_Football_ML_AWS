@@ -235,7 +235,7 @@ function QuartileBiasCell({ cell }) {
     );
 }
 
-export function ComparisonView({ scoring, search, theme, onPlayer, activateView }) {
+export function ComparisonView({ activateView }) {
     const [data, setData] = useState(cachedComparison);
     const [error, setError] = useState(null);
     const [metric, setMetric] = useState("mae");
@@ -413,7 +413,7 @@ export function ComparisonView({ scoring, search, theme, onPlayer, activateView 
             {(!data || hasQuartile) && (
                 <div className="comparison-table-block" id="comparison-quartile-block">
                     <div className="section-header">Bias by scoring quartile (2025)</div>
-                    <div className="comparison-reliability-sub">
+                    <div className="quartile-description">
                         Players are split into quartiles by their <strong>actual</strong> fantasy points for the
                         selected position — Q1 = lowest scorers, Q4 = the highest / boom weeks. Each cell is the
                         source's <strong>signed bias</strong>, mean(prediction − actual), in that quartile:{" "}
@@ -423,7 +423,7 @@ export function ComparisonView({ scoring, search, theme, onPlayer, activateView 
                         produces negative bias, even for sensible forecasts; it is not a target for raising every
                         projection. Hover a cell for its MAE and sample size.
                     </div>
-                    <div className="intervals-examples-controls">
+                    <div className="quartile-controls">
                         <span className="comparison-metric-label">Position</span>
                         <PillGroup
                             id="quartile-pos-toggle"

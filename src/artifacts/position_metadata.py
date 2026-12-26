@@ -3,17 +3,11 @@
 ``POSITION_INFO`` is the single source of truth for each position's display
 label, raw-stat target identity + display order, scoring formulas, and the NN
 architecture summary. It drives ``/api/position_details``,
-``/api/model_architecture`` and the per-target breakdown columns. Extracted from
-``app.py`` during the serving decomposition; ``app.py`` re-exports these names so
-``src.serving.app.POSITION_INFO`` / ``_ALL_TARGETS`` access keeps working.
+``/api/model_architecture`` and the per-target breakdown columns.
 """
 
-import src.dst.config as dst_cfg
-import src.k.config as k_cfg
-import src.qb.config as qb_cfg
-import src.rb.config as rb_cfg
-import src.te.config as te_cfg
-import src.wr.config as wr_cfg
+from src.shared.registry import ALL_POSITIONS as _ALL_POSITIONS
+from src.shared.registry import _position_config
 
 POSITION_INFO = {
     "QB": {
@@ -31,11 +25,6 @@ POSITION_INFO = {
             },
         ],
         "adjustments": "None - penalties are now direct targets (interceptions, fumbles_lost).",
-        "specific_features": qb_cfg.POSITION_CONFIG.specific_features,
-        "architecture": {
-            "backbone": list(qb_cfg.POSITION_CONFIG.nn_backbone_layers),
-            "head_hidden": qb_cfg.POSITION_CONFIG.nn_head_hidden,
-        },
     },
     "RB": {
         "label": "Running Back",
@@ -56,11 +45,6 @@ POSITION_INFO = {
             },
         ],
         "adjustments": "None - fumbles_lost is now a direct target.",
-        "specific_features": list(rb_cfg.POSITION_CONFIG.specific_features),
-        "architecture": {
-            "backbone": list(rb_cfg.POSITION_CONFIG.nn_backbone_layers),
-            "head_hidden": rb_cfg.POSITION_CONFIG.nn_head_hidden,
-        },
     },
     "WR": {
         "label": "Wide Receiver",
@@ -79,11 +63,6 @@ POSITION_INFO = {
             },
         ],
         "adjustments": "None - fumbles_lost is now a direct target.",
-        "specific_features": list(wr_cfg.POSITION_CONFIG.specific_features),
-        "architecture": {
-            "backbone": list(wr_cfg.POSITION_CONFIG.nn_backbone_layers),
-            "head_hidden": wr_cfg.POSITION_CONFIG.nn_head_hidden,
-        },
     },
     "TE": {
         "label": "Tight End",
@@ -98,11 +77,6 @@ POSITION_INFO = {
             },
         ],
         "adjustments": "None - fumbles_lost is now a direct target.",
-        "specific_features": list(te_cfg.POSITION_CONFIG.specific_features),
-        "architecture": {
-            "backbone": list(te_cfg.POSITION_CONFIG.nn_backbone_layers),
-            "head_hidden": te_cfg.POSITION_CONFIG.nn_head_hidden,
-        },
     },
     "K": {
         "label": "Kicker",
@@ -126,11 +100,6 @@ POSITION_INFO = {
         ],
         "adjustments": "None",
         "formula": "fg_yard_points + pat_points − fg_misses − xp_misses",
-        "specific_features": list(k_cfg.POSITION_CONFIG.specific_features),
-        "architecture": {
-            "backbone": list(k_cfg.POSITION_CONFIG.nn_backbone_layers),
-            "head_hidden": k_cfg.POSITION_CONFIG.nn_head_hidden,
-        },
     },
     "DST": {
         "label": "Defense/Special Teams",
@@ -166,11 +135,6 @@ POSITION_INFO = {
             "+ def_safeties*2 + def_tds*6 + def_blocked_kicks*2 + special_teams_tds*6 "
             "+ tier_pa(points_allowed) + tier_ya(yards_allowed)"
         ),
-        "specific_features": list(dst_cfg.POSITION_CONFIG.specific_features),
-        "architecture": {
-            "backbone": list(dst_cfg.POSITION_CONFIG.nn_backbone_layers),
-            "head_hidden": dst_cfg.POSITION_CONFIG.nn_head_hidden,
-        },
     },
 }
 
@@ -182,8 +146,15 @@ POSITION_INFO = {
 _ALL_TARGETS = sorted({t["key"] for info in POSITION_INFO.values() for t in info["targets"]})
 
 
-# Canonical position order for the UI / orchestration loops.
-_ALL_POSITIONS = ["QB", "RB", "WR", "TE", "K", "DST"]
+for _pos in _ALL_POSITIONS:
+    _config = _position_config(_pos)
+    POSITION_INFO[_pos].update(
+        specific_features=list(_config.specific_features),
+        architecture={
+            "backbone": list(_config.nn_backbone_layers),
+            "head_hidden": _config.nn_head_hidden,
+        },
+    )
 
 # Positions sourced from their own dedicated splits (``_load_k_splits`` /
 # ``_load_dst_splits``) and appended to ``results`` separately in

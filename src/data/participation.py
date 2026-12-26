@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from src.data.nflcom_loader import schedule_team_code_normalization
+from src.data.identity import schedule_team_code_normalization
 
 _KEYS = ["player_id", "season", "week"]
 _OFFENSIVE_POSITIONS = {"QB", "RB", "WR", "TE"}

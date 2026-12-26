@@ -53,10 +53,13 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.tuning.ab_harness import (  # noqa: E402
-    _cell_failed,
+    DEFAULT_STACKED_EPOCHS,
+    Cell,
+    Group,
     build_cells,
+    build_stacked_units,
     resolve_spec,
-    run_cell,
+    run_unit,
 )
 
 ENV_SPEC = "FF_TUNE_AB_SPEC"
@@ -122,7 +125,7 @@ def _provenance() -> dict:
 def run_batch_entry(position: str) -> None:
     """Run one position's A/B cells and checkpoint each result JSON to S3.
 
-    Cell failures are recorded (the harness's ``_cell_failed`` shape) and
+    Cell failures are recorded and
     uploaded like successes so the launcher's aggregation can surface them;
     the job still exits non-zero at the end so the Batch console shows red.
     RETRY_STRATEGY exits (no retry) on task failures, so a deterministic
@@ -137,9 +140,7 @@ def run_batch_entry(position: str) -> None:
     seeds = _split_env_csv(ENV_SEEDS)
     only = _split_env_csv(ENV_ONLY)
 
-    # Same default as the harness's local worker path: the feature cache keys
-    # on data, not code, so a sibling variant's features could be silently
-    # reused -> false Δ=0. launch_ab --feature-cache forwards "0" to re-enable.
+    # Match the default local A/B cache policy unless explicitly overridden.
     os.environ.setdefault("FF_FEATURE_CACHE_DISABLE", "1")
 
     from src.tuning.tune_nn import _ensure_data_from_s3
@@ -153,101 +154,51 @@ def run_batch_entry(position: str) -> None:
     data_dir = os.path.abspath("data")
 
     stacked = os.environ.get(ENV_STACKED, "").strip() == "1"
-    stacked_epochs = int(os.environ.get(ENV_STACKED_EPOCHS, "30") or 30)
-    failures = 0
+    stacked_epochs = int(os.environ.get(ENV_STACKED_EPOCHS) or DEFAULT_STACKED_EPOCHS)
     if stacked:
-        # Stacked-seeds mode (owner-sanctioned opt-in; see ab_harness): this
-        # position's (variant) groups train all seeds as ONE vmap ensemble;
-        # per-seed result JSONs land under the SAME cell keys, so the
-        # launcher's collector is unchanged. Resume granularity is the group
-        # (rerun unless every seed's JSON already landed — the stacked arms
-        # are one training run, so partial resume can't splice). A K/DST
-        # position submitted with --stacked falls through to eager cells.
-        from src.tuning.ab_harness import (
-            _group_failed,
-            build_stacked_units,
-            run_group_stacked,
-        )
-
         groups, cells = build_stacked_units(spec)
-        print(
-            f"[ab-batch] {position}: spec={spec_dotted} run_id={run_id} STACKED "
-            f"(epochs={stacked_epochs}) variants={list(spec.variants)} seeds={spec.seeds} "
-            f"-> {len(groups)} groups + {len(cells)} eager cells",
-            flush=True,
-        )
-        for gi, group in enumerate(groups, 1):
-            group_cell_keys = {f"{group.position}-{group.variant}-{s}" for s in group.seeds}
-            if group_cell_keys <= done:
-                print(f"[ab-batch] group {gi}/{len(groups)} {group.key}: resume-skip", flush=True)
-                continue
-            variant = spec.variants[group.variant]
-            print(f"[ab-batch] group {gi}/{len(groups)} {group.key}: running", flush=True)
-            t0 = time.time()
-            try:
-                results = run_group_stacked(
-                    group,
-                    variant,
-                    spec.metric_fn,
-                    data_dir=data_dir,
-                    stacked_epochs=stacked_epochs,
-                )
-            except Exception as exc:  # noqa: BLE001 — one group must not sink the job
-                print(f"[ab-batch] group {group.key} FAILED: {exc}", file=sys.stderr, flush=True)
-                results = _group_failed(group, variant, exc)
-            elapsed = round(time.time() - t0, 1)
-            for r in results:
-                r["elapsed_sec"] = elapsed
-                r["provenance"] = provenance
-                if not r["ok"]:
-                    failures += 1
-                key = cell_result_key(
-                    s3_prefix, run_id, f"{r['position']}-{r['variant']}-{r['seed']}"
-                )
-                s3.put_object(
-                    Bucket=bucket,
-                    Key=key,
-                    Body=json.dumps(r).encode(),
-                    ContentType="application/json",
-                )
-            tag = "ok" if all(r["ok"] for r in results) else "FAILED"
-            print(f"[ab-batch] group {group.key} {tag} in {elapsed}s", flush=True)
+        units = [*groups, *cells]
     else:
-        cells = build_cells(spec)
-        print(
-            f"[ab-batch] {position}: spec={spec_dotted} run_id={run_id} "
-            f"variants={list(spec.variants)} seeds={spec.seeds} -> {len(cells)} cells "
-            f"({len(done & {c.key for c in cells})} already complete)",
-            flush=True,
+        units = build_cells(spec)
+    print(
+        f"[ab-batch] {position}: spec={spec_dotted} run_id={run_id} "
+        f"variants={list(spec.variants)} seeds={spec.seeds} stacked={stacked} "
+        f"epochs={stacked_epochs} -> {len(units)} units",
+        flush=True,
+    )
+
+    failures = 0
+    for i, work in enumerate(units, 1):
+        # Partial groups cannot be spliced. Resume only if every member landed.
+        keys = (
+            {Cell(work.position, work.variant, seed).key for seed in work.seeds}
+            if isinstance(work, Group)
+            else {work.key}
         )
-    for i, cell in enumerate(cells, 1):
-        if cell.key in done:
-            print(f"[ab-batch] cell {i}/{len(cells)} {cell.key}: resume-skip", flush=True)
+        prefix = f"[ab-batch] {i}/{len(units)} {work.key}"
+        if keys <= done:
+            print(f"{prefix}: resume-skip", flush=True)
             continue
-        variant = spec.variants[cell.variant]
-        print(f"[ab-batch] cell {i}/{len(cells)} {cell.key}: running", flush=True)
+        print(f"{prefix}: running", flush=True)
         t0 = time.time()
-        try:
-            result = run_cell(cell, variant, spec.metric_fn, data_dir=data_dir)
-        except Exception as exc:  # noqa: BLE001 — one cell's failure must not sink the job
-            print(f"[ab-batch] cell {cell.key} FAILED: {exc}", file=sys.stderr, flush=True)
-            result = _cell_failed(cell, variant, exc)
-        result["elapsed_sec"] = round(time.time() - t0, 1)
-        result["provenance"] = provenance
-        if not result["ok"]:
-            failures += 1
-        key = cell_result_key(s3_prefix, run_id, cell.key)
-        s3.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=json.dumps(result).encode(),
-            ContentType="application/json",
-        )
-        tag = "ok" if result["ok"] else "FAILED"
-        print(
-            f"[ab-batch] cell {cell.key} {tag} in {result['elapsed_sec']}s -> s3://{bucket}/{key}",
-            flush=True,
-        )
+        results = run_unit(spec, work, data_dir, stacked_epochs)
+        elapsed = round(time.time() - t0, 1)
+        for row in results:
+            row["elapsed_sec"] = elapsed
+            row["provenance"] = provenance
+            if not row["ok"]:
+                failures += 1
+            key = cell_result_key(
+                s3_prefix, run_id, Cell(work.position, work.variant, row["seed"]).key
+            )
+            s3.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=json.dumps(row).encode(),
+                ContentType="application/json",
+            )
+            tag = "ok" if row["ok"] else "FAILED"
+            print(f"{prefix} {tag} in {elapsed}s -> s3://{bucket}/{key}", flush=True)
 
     print(f"[ab-batch] {position}: done, {failures} cell failure(s)", flush=True)
     if failures:

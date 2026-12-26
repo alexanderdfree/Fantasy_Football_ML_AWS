@@ -52,7 +52,6 @@ DATA_PRODUCER_PATHS = (
     "requirements.txt",
     "src/scripts/build_evaluation_reference.py",
     "src/analysis/analysis_expert_comparison.py",
-    "src/analysis/sleeper_loader.py",
     ".github/workflows/refresh-splits.yml",
 )
 
@@ -345,14 +344,9 @@ def publish_release(
     splits_dir="data/splits",
     repo_root=".",
     prefix="data",
-    force=False,
     promote=True,
 ) -> str:
-    """Upload immutable inputs, then atomically publish their manifest pointer.
-
-    ``force`` is accepted for old callers; every publication uploads and verifies
-    the complete snapshot. No unversioned compatibility mirror is written.
-    """
+    """Upload and verify the complete snapshot before optionally advancing its pointer."""
     splits = Path(splits_dir)
     seal = splits / SEAL_NAME
     if not seal.is_file():
@@ -646,8 +640,8 @@ def download_release(
 def prewarm_training_dependencies() -> None:
     """Materialize K/DST inputs and the shared evaluation reference before sealing."""
     from src.config import CACHE_DIR, SEASONS, TEST_SEASONS
+    from src.data.cache_io import cache_signature
     from src.data.dst_scoring import load_dst_scoring_events
-    from src.data.external_sources import _seasons_cache_signature
     from src.data.identity import load_player_id_bridge
     from src.data.loader import load_team_week_stats
     from src.k.config import POSITION_CONFIG
@@ -684,7 +678,7 @@ def prewarm_training_dependencies() -> None:
             f"Evaluation reference unavailable for {sorted(expected - available)}; refusing partial release"
         )
     historical = [s for s in kicker_seasons if s <= 2024]
-    signature = _seasons_cache_signature(SEASONS)
+    signature = cache_signature(SEASONS)
     required = [
         "player_id_bridge_v2.parquet",
         REFERENCE_FILENAME,

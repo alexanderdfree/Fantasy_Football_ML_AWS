@@ -13,16 +13,19 @@ from urllib.error import HTTPError
 import pandas as pd
 import pytest
 
+from src.data.identity import (
+    normalize_player_name,
+    normalize_team_code,
+    schedule_team_code_normalization,
+)
 from src.data.nflcom_loader import (
     _CACHE_VERSION,
     _FUM_LOST_RATIO,
     NFLCOM_DEFAULT_WEEKS,
     NFLCOM_POSITIONS,
     _build_roster_lookup,
-    _team_abbr_normalize,
     load_nflcom_projections,
     load_nflcom_with_gsis_id,
-    normalize_player_name,
 )
 
 FIXTURE_QB = Path(__file__).parent / "fixtures" / "nflcom_QB_projected_sample.csv"
@@ -42,6 +45,7 @@ pytestmark = pytest.mark.unit
         ("Robert Griffin III", "robert griffin"),
         ("Ja'Marr Chase", "jamarr chase"),
         ("A.J. Brown", "aj brown"),
+        ("A.J. Brown Jr.", "aj brown"),
         ("D.J. Moore", "dj moore"),
         ("DK Metcalf", "dk metcalf"),
         ("Foo  Bar", "foo bar"),  # double-space collapsed
@@ -64,6 +68,7 @@ def test_normalize_player_name_handles_nan():
         ("OAK", "LV"),
         ("SD", "LAC"),
         ("STL", "LAR"),
+        ("@STL", "LAR"),
         ("WSH", "WAS"),
         ("WAS", "WAS"),
         ("JAX", "JAX"),
@@ -76,15 +81,13 @@ def test_normalize_player_name_handles_nan():
     ],
 )
 def test_team_abbr_normalize(raw, expected):
-    assert _team_abbr_normalize(raw) == expected
+    assert normalize_team_code(raw) == expected
 
 
 def test_schedule_team_code_normalization_is_nflverse_variant():
     """F104: the schedule-join variant is derived from the canonical base map
     but uses the Rams' nflverse code (STL -> LA, not LAR), and leaves the
     modern ``LA`` untouched (no LA -> LAR rewrite that would break the join)."""
-    from src.data.nflcom_loader import schedule_team_code_normalization
-
     sched_map = schedule_team_code_normalization()
     # Exactly the three relocated franchises, with the nflverse Rams code.
     assert sched_map == {"OAK": "LV", "SD": "LAC", "STL": "LA"}

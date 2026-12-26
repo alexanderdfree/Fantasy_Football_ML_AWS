@@ -174,22 +174,6 @@ def test_queued_older_refresh_cannot_replace_a_newer_snapshot(snapshots):
     assert ecs.calls == []
 
 
-def test_deploy_pins_gate_outputs_and_refresh_has_a_service_scoped_lock():
-    root = Path(__file__).resolve().parents[2] / ".github/workflows"
-    deploy = yaml.safe_load((root / "deploy.yml").read_text())
-    refresh = yaml.safe_load((root / "refresh-splits.yml").read_text())
-    step = next(
-        s
-        for s in deploy["jobs"]["deploy"]["steps"]
-        if s.get("name") == "Require a compatible published serving snapshot"
-    )
-    assert "--bind-data" in step["run"]
-    assert "--task-definition" in step["run"]
-    assert refresh["jobs"]["rollout"]["concurrency"]["group"] == deploy["concurrency"]["group"]
-    assert "github.ref" not in deploy["concurrency"]["group"]
-    assert refresh["concurrency"]["group"] != deploy["concurrency"]["group"]
-
-
 def test_offline_builders_preserve_their_selected_snapshot_across_steps():
     root = Path(__file__).resolve().parents[2] / ".github/workflows"
     refresh = yaml.safe_load((root / "refresh-splits.yml").read_text())

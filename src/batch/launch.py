@@ -6,7 +6,6 @@ Usage:
     python src/batch/launch.py --wait false            # fire and forget
     python src/batch/launch.py --dry-run               # print plan, touch nothing
     python src/batch/launch.py --wait-timeout 1800     # override 3h default
-    python src/batch/launch.py --force-upload          # skip ETag dedup
     python src/batch/launch.py --skip-upload           # assume S3 current (CI)
 
 Publishing requires FF_BUILD_PLAN_ID or an explicit FF_LEGACY_RUN_ID, together
@@ -27,22 +26,20 @@ Config (other environment variables are optional):
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import boto3
-from botocore.exceptions import ClientError
 
-from src.batch.run_history import create_run
+from src.batch import run_history
 
 # --- Configuration (env-var overridable) ---------------------------------
 S3_BUCKET = os.environ.get("FF_S3_BUCKET", "ff-predictor-training")
@@ -148,28 +145,7 @@ def _cloudwatch_url(log_stream_name: str) -> str:
     )
 
 
-def _file_md5(path: str, chunk_size: int = 1024 * 1024) -> str:
-    """Stream-hash a file; returns hex digest (matches S3 ETag for single-part)."""
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_size), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _s3_object_etag(s3_client, bucket: str, key: str):
-    """Return the S3 object's ETag (minus quotes) or None if the object doesn't exist."""
-    try:
-        resp = s3_client.head_object(Bucket=bucket, Key=key)
-    except ClientError as e:
-        code = e.response.get("Error", {}).get("Code")
-        if code in ("404", "NoSuchKey", "NotFound"):
-            return None
-        raise
-    return resp.get("ETag", "").strip('"')
-
-
-def upload_data(s3_bucket, s3_client=None, force: bool = False):
+def upload_data(s3_bucket, s3_client=None):
     """Publish sealed raw dependencies and splits as one verified release.
 
     Existing unversioned S3 objects are retained for explicitly selected legacy
@@ -178,7 +154,7 @@ def upload_data(s3_bucket, s3_client=None, force: bool = False):
     from src.data.release import publish_release
 
     s3 = s3_client or boto3.client("s3", region_name=AWS_REGION)
-    release_id = publish_release(s3, s3_bucket, force=force)
+    release_id = publish_release(s3, s3_bucket)
     from src.orchestration.datasets import bind_data_release
 
     return bind_data_release(release_id)
@@ -186,8 +162,6 @@ def upload_data(s3_bucket, s3_client=None, force: bool = False):
 
 def pin_data_release(s3_client=None, *, prefix="data", source_ref=None):
     """Pin this checkout's recipe, or honor an explicitly selected remote image pin."""
-    from pathlib import Path
-
     from src.data.release import (
         DataReleaseError,
         data_producer_hashes,
@@ -267,8 +241,6 @@ def resolve_launch_binding(batch, s3, positions, *, split=False, gpu_only=False)
 
 def validate_local_publish(source_ref):
     """Reject local recipe B before any publication for remotely selected image A."""
-    from pathlib import Path
-
     from src.data.release import DataReleaseError, data_producer_hashes
     from src.scripts.wait_data_release import producer_hashes_at_revision
 
@@ -303,57 +275,31 @@ def data_release_environment() -> list[dict[str, str]]:
     return [{"name": name, "value": os.environ[name]} for name in names]
 
 
-def _job_definition_for(position: str, branch: str = "full") -> str:
-    """Pick the right job definition for a position.
+def _use_cpu(position: str, branch: str) -> bool:
+    """Split CPU/merge always use CPU. Full jobs need a complete CPU queue/definition pair."""
+    return branch in {"cpu", "merge"} or (
+        branch == "full"
+        and position in CPU_ONLY_POSITIONS
+        and bool(JOB_DEFINITION_CPU and JOB_QUEUE_CPU)
+    )
 
-    Full mode keeps the legacy default. Split ``nn`` always uses the GPU
-    definition; split ``cpu``/``merge`` require the CPU definition and pin it
-    with FF_JOB_DEFINITION_CPU_REVISION, never the GPU revision.
-    """
-    if branch in {"cpu", "merge"}:
+
+def _job_definition_for(position: str, branch: str = "full") -> str:
+    if _use_cpu(position, branch):
         if not JOB_DEFINITION_CPU:
             raise RuntimeError("FF_JOB_DEFINITION_CPU is required for split CPU/merge jobs")
-        return (
-            f"{JOB_DEFINITION_CPU}:{JOB_DEFINITION_CPU_REVISION}"
-            if JOB_DEFINITION_CPU_REVISION
-            else JOB_DEFINITION_CPU
-        )
-    if branch == "nn":
-        return (
-            f"{JOB_DEFINITION}:{JOB_DEFINITION_REVISION}"
-            if JOB_DEFINITION_REVISION
-            else JOB_DEFINITION
-        )
-
-    # Full-mode CPU routing requires BOTH the CPU job-def AND the CPU queue, so
-    # it stays symmetric with _job_queue_for (line ~231) and the --split guard.
-    # A def/queue pair must agree for a valid Batch submission; routing a CPU
-    # job-def to the default GPU queue is invalid/wasteful, so a partial config
-    # (only one of the two vars set) falls back to the GPU def+queue pair.
-    use_cpu = position in CPU_ONLY_POSITIONS and JOB_DEFINITION_CPU and JOB_QUEUE_CPU
-    base = JOB_DEFINITION_CPU if use_cpu else JOB_DEFINITION
-    if use_cpu and JOB_DEFINITION_CPU_REVISION:
-        return f"{base}:{JOB_DEFINITION_CPU_REVISION}"
-    if JOB_DEFINITION_REVISION and not use_cpu:
-        return f"{base}:{JOB_DEFINITION_REVISION}"
-    return base
+        name, revision = JOB_DEFINITION_CPU, JOB_DEFINITION_CPU_REVISION
+    else:
+        name, revision = JOB_DEFINITION, JOB_DEFINITION_REVISION
+    return f"{name}:{revision}" if revision else name
 
 
 def _job_queue_for(position: str, branch: str = "full") -> str:
-    """Pick the right Batch queue for a position.
-
-    Split CPU/merge branches require the CPU queue. Full mode preserves the
-    legacy CPU-only route only when both CPU env vars are explicitly configured.
-    """
-    if branch in {"cpu", "merge"}:
-        if not JOB_QUEUE_CPU:
-            raise RuntimeError("FF_JOB_QUEUE_CPU is required for split CPU/merge jobs")
-        return JOB_QUEUE_CPU
-    if branch == "nn":
+    if not _use_cpu(position, branch):
         return JOB_QUEUE
-    if position in CPU_ONLY_POSITIONS and JOB_DEFINITION_CPU and JOB_QUEUE_CPU:
-        return JOB_QUEUE_CPU
-    return JOB_QUEUE
+    if not JOB_QUEUE_CPU:
+        raise RuntimeError("FF_JOB_QUEUE_CPU is required for split CPU/merge jobs")
+    return JOB_QUEUE_CPU
 
 
 def require_training_identity(*, allow_unresolved_source=False):
@@ -436,7 +382,6 @@ def prepare_submission(
     *,
     split=False,
     skip_upload=True,
-    force=False,
     expected_source=None,
 ):
     """Bind actual image and one data release before registration/submission."""
@@ -452,14 +397,12 @@ def prepare_submission(
         raise RuntimeError("Requested history SHA differs from the selected image")
     os.environ["FF_TRAIN_GIT_SHA"] = binding["image_sha"]
     validate_submission_source(positions, split=split, binding=binding)
-    if skip_upload:
-        pin_data_release(s3_client, source_ref=binding["image_sha"])
-    else:
+    if not skip_upload:
         if os.environ.get("FF_DATA_RELEASE"):
             raise RuntimeError("An explicit release is already pinned; use --skip-upload")
         validate_local_publish(binding["image_sha"])
-        upload_data(S3_BUCKET, s3_client=s3_client, force=force)
-        pin_data_release(s3_client, source_ref=binding["image_sha"])
+        upload_data(S3_BUCKET, s3_client=s3_client)
+    pin_data_release(s3_client, source_ref=binding["image_sha"])
     return binding
 
 
@@ -509,13 +452,7 @@ def submit_job(
             or position not in plan["positions"]
         ):
             raise RuntimeError("Submission code, seed or position does not match build plan")
-        use_cpu = branch in {"cpu", "merge"} or (
-            branch == "full"
-            and position in CPU_ONLY_POSITIONS
-            and JOB_DEFINITION_CPU
-            and JOB_QUEUE_CPU
-        )
-        definition = plan["job_definitions"]["cpu" if use_cpu else "gpu"]
+        definition = plan["job_definitions"]["cpu" if _use_cpu(position, branch) else "gpu"]
         job_definition = definition["arn"]
         if plan_data_format(plan) == "data-release-v1":
             environment.extend(
@@ -619,23 +556,18 @@ def _submit_split_for_position(
     binding=None,
 ):
     """Submit NN, CPU, and merge jobs for one split position."""
-    _, nn_job_id = submit_job(
-        position,
-        seed,
-        batch_client,
-        branch="nn",
-        split_run_id=split_run_id,
-        binding=binding,
+    jobs = dict(
+        submit_job(
+            position,
+            seed,
+            batch_client,
+            branch=branch,
+            split_run_id=split_run_id,
+            binding=binding,
+        )
+        for branch in ("nn", "cpu")
     )
-    _, cpu_job_id = submit_job(
-        position,
-        seed,
-        batch_client,
-        branch="cpu",
-        split_run_id=split_run_id,
-        binding=binding,
-    )
-    merge_key, merge_job_id = submit_job(
+    key, job_id = submit_job(
         position,
         seed,
         batch_client,
@@ -643,13 +575,48 @@ def _submit_split_for_position(
         split_run_id=split_run_id,
         binding=binding,
         history_run_id=history_run_id,
-        depends_on=[{"jobId": nn_job_id}, {"jobId": cpu_job_id}],
+        depends_on=[{"jobId": value} for value in jobs.values()],
     )
-    return {
-        (position, "nn"): nn_job_id,
-        (position, "cpu"): cpu_job_id,
-        merge_key: merge_job_id,
-    }
+    jobs[key] = job_id
+    return jobs
+
+
+def submit_positions(positions, submit, *args, **kwargs):
+    """Submit one job or one split graph per position, retaining all submit failures."""
+    job_ids, failures = {}, []
+    with ThreadPoolExecutor(max_workers=len(positions)) as pool:
+        futures = {pool.submit(submit, pos, *args, **kwargs): pos for pos in positions}
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+                if isinstance(result, dict):
+                    job_ids.update(result)
+                else:
+                    key, job_id = result
+                    job_ids[key] = job_id
+            except Exception as error:
+                pos = futures[future]
+                print(f"[{pos}] FAILED to submit: {error}")
+                failures.append(pos)
+    return job_ids, failures
+
+
+def register_history(s3, positions, *, run_id, pr_number, seed, note="AWS Batch training run"):
+    """Snapshot the resolved training identity before workers can finish."""
+    return run_history.create_run(
+        s3,
+        S3_BUCKET,
+        positions,
+        run_id=run_id,
+        git_sha=os.environ["FF_TRAIN_GIT_SHA"],
+        pr_number=pr_number,
+        seed=seed,
+        note=note,
+        build_plan_id=os.environ.get("FF_BUILD_PLAN_ID"),
+        dataset_id=os.environ.get("FF_DATASET_ID"),
+        legacy_run_id=os.environ.get("FF_LEGACY_RUN_ID"),
+        data_release=os.environ.get("FF_DATA_RELEASE"),
+    )
 
 
 def _job_lifecycle(label, status, created_at, started_at, stopped_at):
@@ -824,126 +791,54 @@ def wait_for_jobs(job_ids, timeout_seconds=None, batch_client=None):
     return results
 
 
-def download_artifacts(positions, stopped_at_by_pos=None, s3_client=None):
-    """Download model artifacts from S3 back to local position dirs.
+def download_position(s3, bucket, position, *, model_dir=None):
+    """Resolve one model for local install or benchmark collection.
 
-    Identified plan/legacy runs require their own checksum-verified receipts;
-    missing or invalid receipts raise without falling back to a mutable head.
-    Calling this retrieval helper without a run identity explicitly retrieves
-    the latest available ``stable → current → previous`` manifest artifact.
-
-    If stopped_at_by_pos is provided (position -> ms-epoch stoppedAt), warn
-    loudly when the resolved entry's S3 LastModified is older than the job
-    finish — that means we're pulling a stale artifact from a prior run.
-
-    In latest-retrieval mode, a missing manifest or "all entries failed"
-    surfaces a per-position skip rather than raising.
+    An identified request must use its own verified receipt. With no run selected,
+    use the same approved pointers and isolated extraction as model consumers.
+    Rejected candidates remain visible in their explicitly identified run history.
     """
-    from pathlib import Path
+    from src.artifacts.model_sync import _extract_tarball, _resolve_manifest_extract
+    from src.artifacts.receipts import download_receipt_artifact, download_run_artifact
 
-    from src.shared.model_sync import _extract_tarball, load_manifest
-
-    s3 = s3_client or boto3.client("s3", region_name=AWS_REGION)
-    stopped_at_by_pos = stopped_at_by_pos or {}
-    s3_prefix = os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/")
-
-    for pos in positions:
-        local_model_dir = os.path.join(pos.lower(), "outputs", "models")
-        os.makedirs(local_model_dir, exist_ok=True)
-        plan_id = os.environ.get("FF_BUILD_PLAN_ID")
-        run_id = os.environ.get("FF_LEGACY_RUN_ID")
-        if plan_id or run_id:
-            from src.artifacts.receipts import download_receipt_artifact, download_run_artifact
-
-            if plan_id and run_id:
-                raise RuntimeError("Select FF_BUILD_PLAN_ID or FF_LEGACY_RUN_ID, not both")
-            source_sha = require_training_identity()[2] if run_id else None
-            with tempfile.TemporaryDirectory(prefix="launch-receipt-") as temp:
-                archive_path = Path(temp) / "model.tar.gz"
-                if plan_id:
-                    download_receipt_artifact(s3, S3_BUCKET, plan_id, pos, archive_path)
-                else:
-                    download_run_artifact(
-                        s3,
-                        S3_BUCKET,
-                        s3_prefix,
-                        source_sha,
-                        pos,
-                        run_id,
-                        archive_path,
-                        expected_dataset_id=(
-                            os.environ.get("FF_DATA_RELEASE")
-                            if os.environ.get("FF_DATA_RELEASE") != "legacy"
-                            else None
-                        ),
-                    )
-                with tarfile.open(archive_path, "r:gz") as archive:
-                    archive.extractall(local_model_dir, filter="data")
-            continue
-
+    prefix = os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/") or "models"
+    plan = os.environ.get("FF_BUILD_PLAN_ID")
+    run = os.environ.get("FF_LEGACY_RUN_ID")
+    if not plan and not run:
         try:
-            manifest = load_manifest(s3, S3_BUCKET, s3_prefix, pos)
-        except ClientError as e:
-            print(f"[{pos}] manifest fetch failed: {e!r} — skipping")
-            continue
-        if manifest is None:
-            print(
-                f"[{pos}] No manifest at s3://{S3_BUCKET}/{s3_prefix}/{pos}/manifest.json, skipping"
+            result = _resolve_manifest_extract(s3, bucket, prefix, position, model_dir)
+            return result.get("metrics")
+        except (RuntimeError, FileNotFoundError) as error:
+            print(f"[{position}] WARNING: approved artifact unavailable: {error}")
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="batch-output-") as temp:
+        archive = Path(temp) / "model.tar.gz"
+        if run:
+            _, _, source = require_training_identity()
+            release = os.environ.get("FF_DATA_RELEASE")
+            metrics = download_run_artifact(
+                s3,
+                bucket,
+                prefix,
+                source,
+                position,
+                run,
+                archive,
+                expected_dataset_id=None if release == "legacy" else release,
             )
-            continue
+        else:
+            metrics = download_receipt_artifact(s3, bucket, plan, position, archive)
+        if model_dir is not None:
+            _extract_tarball(archive.read_bytes(), model_dir)
+        return metrics
 
-        # Resolve in priority order — same chain as benchmark.download_metrics
-        # so the artifact a post-train launch.py pulls matches what CI just
-        # benchmarked. Skip entries with no resolvable key.
-        tried: list[tuple[str, str, str]] = []
-        extracted = False
-        for label in ("stable", "current", "previous"):
-            entry = manifest.get(label)
-            if not entry or not entry.get("key"):
-                continue
-            s3_key = entry["key"]
 
-            # Stale-artifact guard: compare remote LastModified to job stoppedAt.
-            try:
-                head = s3.head_object(Bucket=S3_BUCKET, Key=s3_key)
-            except ClientError as e:
-                code = e.response.get("Error", {}).get("Code")
-                if code in ("404", "NoSuchKey", "NotFound"):
-                    tried.append((label, s3_key, "missing"))
-                    print(
-                        f"[{pos}] {label} key s3://{S3_BUCKET}/{s3_key} missing — falling through"
-                    )
-                    continue
-                raise
-            remote_modified = head.get("LastModified")  # datetime, tz-aware
-            stopped_at_ms = stopped_at_by_pos.get(pos)
-            if remote_modified is not None and stopped_at_ms:
-                stopped_at_s = stopped_at_ms / 1000.0
-                # +5s fudge for clock skew. LastModified is in UTC.
-                if remote_modified.timestamp() + 5 < stopped_at_s:
-                    print(
-                        f"[{pos}] WARNING: s3://{S3_BUCKET}/{s3_key} LastModified "
-                        f"({remote_modified.isoformat()}) is older than job "
-                        f"stoppedAt ({stopped_at_s}). Artifact may be stale."
-                    )
-
-            with tempfile.NamedTemporaryFile(suffix=".tar.gz") as tmp:
-                print(f"[{pos}] Downloading s3://{S3_BUCKET}/{s3_key} (source={label}) ...")
-                try:
-                    s3.download_file(S3_BUCKET, s3_key, tmp.name)
-                    # Replace a complete generation only after safe extraction.
-                    # Removed sidecars must not survive from a previous model.
-                    _extract_tarball(Path(tmp.name).read_bytes(), Path(local_model_dir))
-                except (ClientError, tarfile.TarError, OSError, RuntimeError, EOFError) as e:
-                    tried.append((label, s3_key, repr(e)))
-                    print(f"[{pos}] {label} download/extract failed: {e!r} — falling through")
-                    continue
-            print(f"[{pos}] Extracted to {local_model_dir}/ (source={label})")
-            extracted = True
-            break
-
-        if not extracted:
-            print(f"[{pos}] WARNING: all manifest entries failed; tried={tried!r}")
+def download_artifacts(positions, s3_client=None):
+    """Install complete model generations without retaining old sidecars."""
+    s3 = s3_client or boto3.client("s3", region_name=AWS_REGION)
+    for pos in positions:
+        download_position(s3, S3_BUCKET, pos, model_dir=Path(pos.lower()) / "outputs/models")
 
 
 def _print_plan(positions, seed, *, split: bool = False, split_run_id: str | None = None):
@@ -973,28 +868,17 @@ def _print_plan(positions, seed, *, split: bool = False, split_run_id: str | Non
         print(f"  split run id: {split_run_id}")
     print("  jobs:")
     for pos in positions:
-        if split:
-            print(
-                f"    - {pos:<4} nn    -> queue {_job_queue_for(pos, branch='nn')}, "
-                f"definition {_job_definition_for(pos, branch='nn')}, "
-                f"command --position {pos} --seed {seed} --branch nn "
-                f"--split-run-id {split_run_id}"
-            )
-            print(
-                f"    - {pos:<4} cpu   -> queue {_job_queue_for(pos, branch='cpu')}, "
-                f"definition {_job_definition_for(pos, branch='cpu')}, "
-                f"command --position {pos} --seed {seed} --branch cpu "
-                f"--split-run-id {split_run_id}"
-            )
-            print(
-                f"    - {pos:<4} merge -> queue {_job_queue_for(pos, branch='merge')}, "
-                f"definition {_job_definition_for(pos, branch='merge')}, "
-                "dependsOn nn+cpu, "
-                f"command --position {pos} --seed {seed} --branch merge "
-                f"--split-run-id {split_run_id}"
-            )
-        else:
+        if not split:
             print(f"    - {pos:<4} -> definition {_job_definition_for(pos)}")
+            continue
+        for branch in ("nn", "cpu", "merge"):
+            dependencies = "dependsOn nn+cpu, " if branch == "merge" else ""
+            print(
+                f"    - {pos:<4} {branch:<5} -> queue {_job_queue_for(pos, branch)}, "
+                f"definition {_job_definition_for(pos, branch)}, {dependencies}"
+                f"command --position {pos} --seed {seed} --branch {branch} "
+                f"--split-run-id {split_run_id}"
+            )
 
 
 def _write_job_ids_file(path, expected_positions, job_ids):
@@ -1083,11 +967,6 @@ def main():
         help=f"Override wait timeout in seconds (default: {WAIT_TIMEOUT_SECONDS})",
     )
     parser.add_argument(
-        "--force-upload",
-        action="store_true",
-        help="Upload data splits even if S3 ETag matches the local file",
-    )
-    parser.add_argument(
         "--skip-upload",
         action="store_true",
         help=(
@@ -1140,7 +1019,7 @@ def main():
         return
 
     try:
-        _, _, source_sha = require_training_identity(allow_unresolved_source=True)
+        require_training_identity(allow_unresolved_source=True)
     except RuntimeError as error:
         parser.error(str(error))
 
@@ -1153,25 +1032,16 @@ def main():
         batch_client,
         split=args.split,
         skip_upload=args.skip_upload,
-        force=args.force_upload,
     )
     register_submission_source(s3_client)
-    source_sha = os.environ["FF_TRAIN_GIT_SHA"]
-
     history_run_id = None
     if append_history:
-        history_run_id = create_run(
+        history_run_id = register_history(
             s3_client,
-            S3_BUCKET,
             args.positions,
             run_id=args.history_run_id,
-            git_sha=source_sha,
             pr_number=args.pr_number,
             seed=args.seed,
-            build_plan_id=os.environ.get("FF_BUILD_PLAN_ID"),
-            dataset_id=os.environ.get("FF_DATASET_ID"),
-            legacy_run_id=os.environ.get("FF_LEGACY_RUN_ID"),
-            data_release=os.environ.get("FF_DATA_RELEASE"),
         )
         print(f"Training history run: {history_run_id}")
 
@@ -1183,46 +1053,15 @@ def main():
         )
     else:
         print(f"Submitting {len(args.positions)} Batch jobs: {args.positions}")
-    job_ids = {}  # position -> job_id
-    submit_failures = []  # positions whose submit_job raised — never enter job_ids
-    with ThreadPoolExecutor(max_workers=len(args.positions)) as pool:
-        if args.split:
-            futures = {
-                pool.submit(
-                    _submit_split_for_position,
-                    pos,
-                    args.seed,
-                    split_run_id,
-                    batch_client,
-                    history_run_id=history_run_id,
-                    binding=binding,
-                ): pos
-                for pos in args.positions
-            }
-        else:
-            futures = {
-                pool.submit(
-                    submit_job,
-                    pos,
-                    args.seed,
-                    batch_client,
-                    history_run_id=history_run_id,
-                    binding=binding,
-                ): pos
-                for pos in args.positions
-            }
-        for future in as_completed(futures):
-            pos = futures[future]
-            try:
-                submitted = future.result()
-                if args.split:
-                    job_ids.update(submitted)
-                else:
-                    pos, job_id = submitted
-                    job_ids[pos] = job_id
-            except Exception as e:
-                print(f"[{pos}] FAILED to submit: {e}")
-                submit_failures.append(pos)
+    job_ids, submit_failures = submit_positions(
+        args.positions,
+        _submit_split_for_position if args.split else submit_job,
+        args.seed,
+        batch_client=batch_client,
+        history_run_id=history_run_id,
+        binding=binding,
+        **({"split_run_id": split_run_id} if args.split else {}),
+    )
 
     if JOB_IDS_FILE:
         _write_job_ids_file(JOB_IDS_FILE, args.positions, job_ids)
@@ -1242,24 +1081,15 @@ def main():
     )
     results = wait_for_jobs(job_ids, timeout_seconds=wait_timeout, batch_client=batch_client)
 
-    if args.split:
-        succeeded = [
-            key[0]
-            for key, (status, _) in results.items()
-            if isinstance(key, tuple) and key[1] == "merge" and status == "SUCCEEDED"
-        ]
-    else:
-        succeeded = [pos for pos, (status, _) in results.items() if status == "SUCCEEDED"]
+    # Only full and merge jobs publish artifacts. A failed branch still fails the run.
+    outputs = (
+        {key[0]: value for key, value in results.items() if key[1] == "merge"}
+        if args.split
+        else results
+    )
+    succeeded = [pos for pos, (status, _) in outputs.items() if status == "SUCCEEDED"]
     failed = [key for key, (status, _) in results.items() if status == "FAILED"]
     timed_out = [key for key, (status, _) in results.items() if status == "TIMED_OUT"]
-    if args.split:
-        stopped_at_by_pos = {
-            key[0]: stopped_at
-            for key, (_, stopped_at) in results.items()
-            if isinstance(key, tuple) and key[1] == "merge"
-        }
-    else:
-        stopped_at_by_pos = {pos: stopped_at for pos, (_, stopped_at) in results.items()}
 
     if failed:
         print(f"\nFailed positions: {failed}")
@@ -1273,7 +1103,7 @@ def main():
     if succeeded:
         print(f"\nSucceeded: {succeeded}")
         print("Downloading model artifacts...")
-        download_artifacts(succeeded, stopped_at_by_pos=stopped_at_by_pos, s3_client=s3_client)
+        download_artifacts(succeeded, s3_client=s3_client)
         if append_history and args.collect_history.lower() == "true":
             _append_benchmark_history(
                 args.positions, note="Standalone Batch run", run_id=history_run_id
@@ -1281,17 +1111,7 @@ def main():
 
     print("\nAll done.")
 
-    # train-batch.yml's step comment claims "launch.py blocks on
-    # wait_for_jobs(); returns 0 only if all positions reach SUCCEEDED" —
-    # but the previous code always exited 0, so a position that FAILED or
-    # TIMED_OUT was reported on stdout and then silently lost. The "Verify
-    # model artifact freshness" step that follows catches MISSING
-    # manifests but not the case where a stale prior-run artifact happens
-    # to satisfy the freshness window. Exit non-zero so the workflow's
-    # post-step actually surfaces failed positions; succeeded artifacts
-    # have already been downloaded above for forensics. ``submit_failures``
-    # covers positions that never reached the wait loop (submit_job raised),
-    # which are otherwise absent from ``results`` and silently ignored.
+    # Missing submissions never entered the wait loop. Fail them explicitly.
     if failed or timed_out or submit_failures:
         sys.exit(1)
 

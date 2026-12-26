@@ -39,11 +39,12 @@ from src.analysis.synthetic_history import (
 )
 from src.analysis.synthetic_history_schema import POSITION_HISTORY_SCHEMAS
 from src.config import CACHE_DIR, SEASONS, SPLITS_DIR, TRAIN_SEASONS, VAL_SEASONS
-from src.data.external_sources import _seasons_cache_signature
+from src.data.cache_io import cache_signature
 from src.data.release import require_cached_sources
+from src.data.split import read_split
 from src.features.engineer import build_opp_offense_per_game_df
 from src.prediction.bundle import file_digest
-from src.shared.pipeline import _prepare_position_data, _read_split
+from src.shared.pipeline import _prepare_position_data
 from src.shared.registry import get_config
 from src.shared.weather_features import TEAM_CODE_NORMALIZATION
 from src.training.context import raw_data_dir
@@ -95,8 +96,8 @@ def export_skill_source(position: str, *, splits_dir: Path = Path(SPLITS_DIR)):
     """
     if position not in SKILL_POSITIONS:
         raise ValueError(f"{position} is not a skill position; DST exports from its raw caches")
-    train = _read_split(Path(splits_dir) / "train.parquet")
-    val = _read_split(Path(splits_dir) / "val.parquet")
+    train = read_split(Path(splits_dir) / "train.parquet")
+    val = read_split(Path(splits_dir) / "val.parquet")
     prepared = _prepare_position_data(position, get_config(position), train, val)
     return _check_prepared(prepared, position)
 
@@ -104,7 +105,7 @@ def export_skill_source(position: str, *, splits_dir: Path = Path(SPLITS_DIR)):
 def dst_raw_cache_files() -> dict[str, Path]:
     """The raw caches the DST build and the opponent stream read, named as the loaders name them."""
     root = Path(raw_data_dir(CACHE_DIR))
-    signature = _seasons_cache_signature(list(SEASONS))
+    signature = cache_signature(list(SEASONS))
     return {name: root / f"{name}_{signature}.parquet" for name in DST_RAW_CACHES}
 
 

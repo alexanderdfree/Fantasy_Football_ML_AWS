@@ -2,8 +2,7 @@
 
 No training: exercises spec resolution, the team-week aggregation math, the
 W-1 leakage lag, injector row/order preservation, whitelist mutator branch
-placement, and the rank-metric fn — the conventions of
-test_ab_boom_signals_wr.py / test_ab_games_gap.py.
+placement, and the rank-metric fn.
 """
 
 from __future__ import annotations

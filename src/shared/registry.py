@@ -149,16 +149,6 @@ def _nested_attn_kwargs_static(pc: PositionConfig) -> dict:
     return kwargs
 
 
-def _position_modules(pos: str):
-    """Lazy-import the per-position data/features/targets modules."""
-    pos_lower = pos.lower()
-    return (
-        importlib.import_module(f"src.{pos_lower}.data"),
-        importlib.import_module(f"src.{pos_lower}.features"),
-        importlib.import_module(f"src.{pos_lower}.targets"),
-    )
-
-
 def _flat_nn_kwargs(pc: PositionConfig) -> dict:
     """Per-position ``MultiHeadNet`` kwargs (no attention).
 
@@ -188,9 +178,10 @@ def get_inference_spec(pos: str) -> dict:
     All field values flow from ``POSITION_CONFIG``; K's nested attention path
     and its ``target_signs`` aggregator are the only branches.
     """
+    from src.shared.position_pipeline import build_position_callables
+
     pc = _position_config(pos)
     pos_lower = pos.lower()
-    data_mod, features_mod, targets_mod = _position_modules(pos)
 
     spec = {
         # === Targets and per-position callables ===
@@ -205,11 +196,7 @@ def get_inference_spec(pos: str) -> dict:
         # applied by the caller). Serving must replicate training's train-frame
         # filter or fill_nans means + the StandardScaler drift from the models.
         "min_games_per_season": pc.min_games_per_season,
-        "filter_fn": data_mod.filter_to_position,
-        "compute_targets_fn": targets_mod.compute_targets,
-        "add_features_fn": features_mod.add_specific_features,
-        "fill_nans_fn": features_mod.fill_nans,
-        "get_feature_columns_fn": features_mod.get_feature_columns,
+        **build_position_callables(pos),
         # === Model artifact paths ===
         "model_dir": f"src/{pos_lower}/outputs/models",
         "nn_file": f"{pos_lower}_multihead_nn.pt",
@@ -226,7 +213,6 @@ def get_inference_spec(pos: str) -> dict:
         # K is the only nested-attention position. Its serving aggregator uses
         # ``target_signs`` (positive scoring heads, negative miss penalties)
         # instead of the shared ``predictions_to_fantasy_points``.
-        spec["compute_adjustment_fn"] = None
         spec["target_signs"] = dict(pc.target_signs) if pc.target_signs else None
         spec["attn_history_structure"] = "nested"
         spec["attn_static_from_df"] = True
@@ -238,22 +224,12 @@ def get_inference_spec(pos: str) -> dict:
     else:
         # Flat-attention positions share the same shape — including DST, whose
         # offense-side opp-attn branch is selected by ``opp_attn_kind``.
-        # ``aggregate_fn`` stays present as a None-valued compatibility slot for
-        # older serving mocks and any external code still reading the key.
-        # app.py no longer invokes it; scoring goes through
-        # predictions_to_fantasy_points unless K's target_signs branch applies.
-        spec["aggregate_fn"] = None
         spec["attn_history_stats"] = list(pc.attn_history_stats)
         spec["attn_max_seq_len"] = pc.attn_max_seq_len or 17
         spec["opp_attn_history_stats"] = list(pc.opp_attn_history_stats)
         spec["opp_attn_max_seq_len"] = pc.opp_attn_max_seq_len or 17
         spec["opp_attn_kind"] = pc.opp_attn_kind
         spec["attn_nn_kwargs_static"] = _flat_attn_kwargs_static(pc)
-        if pos == "DST":
-            # DST adds an explicit None for the adjustment-fn slot (mirrors
-            # the K branch above so app.py's degraded-mode path can read the
-            # key without a KeyError).
-            spec["compute_adjustment_fn"] = None
     return spec
 
 

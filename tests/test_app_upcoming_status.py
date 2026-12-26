@@ -6,7 +6,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from src.serving import upcoming_status, upcoming_week
+from src.artifacts import upcoming
+from src.contracts import upcoming_status
+from src.prediction import upcoming as upcoming_week
 
 pytestmark = pytest.mark.unit
 NOW = datetime(2026, 9, 10, 12, tzinfo=UTC)
@@ -105,7 +107,7 @@ def test_redownloaded_old_artifact_stays_stale_and_preserves_predictions(client,
         "scoring": {"ppr": [{"player_id": "00-1", "name": "Last good player", "nn_pred": 15.5}]},
     }
     upcoming_week._write_artifact(payload)
-    path = upcoming_week._artifact_path()
+    path = upcoming._artifact_path()
     os.utime(path, None)  # Equivalent to just downloading the same old S3 object.
     monkeypatch.setattr(
         upcoming_week.core,
@@ -127,7 +129,7 @@ def test_redownloaded_old_artifact_stays_stale_and_preserves_predictions(client,
 
 @pytest.mark.parametrize("contents", ["not json", "null", "[]"])
 def test_unreadable_or_nonobject_artifact_returns_warming(client, contents):
-    path = upcoming_week._artifact_path()
+    path = upcoming._artifact_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as stream:
         stream.write(contents)

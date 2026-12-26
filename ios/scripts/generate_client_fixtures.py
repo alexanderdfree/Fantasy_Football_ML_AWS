@@ -8,10 +8,13 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+from src.artifacts import snapshot_runtime
+from src.artifacts import snapshot_state as state
 from src.contracts.api import POSITIONS, SCORING_FORMATS, validate_response
+from src.contracts.serialization import _ROW_PRED_PREFIXES, _actual_col
 from src.serving import app as app_module
-from src.serving import core, routes, state
-from src.serving.serialization import _ROW_PRED_PREFIXES, _actual_col
+from src.serving import routes
+from src.serving.state import core
 
 OUTPUT = Path(__file__).resolve().parents[1] / "Tests/Fixtures/client_contract.json"
 
@@ -56,7 +59,7 @@ def client_fixtures():
     app = app_module.create_app(serving_state=owner)
     with (
         state.use_state(owner),
-        patch.object(core, "_degraded_positions", return_value=["TE"]),
+        patch.object(snapshot_runtime, "_degraded_positions", return_value=["TE"]),
         patch.object(core, "_ensure_base_data", return_value=None),
         patch.object(core, "_ensure_position_loaded", return_value=None),
         patch.object(routes, "_results_for_position", return_value=frame),

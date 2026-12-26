@@ -143,7 +143,7 @@ def test_walkforward_pairs_only_shared_origins_for_each_seed():
 def main_inputs(monkeypatch, tmp_path):
     state = {"failures": set(), "calls": []}
     monkeypatch.setattr(W, "_configure_runtime_env", lambda: None)
-    monkeypatch.setattr(W, "_load_full_featured_frame", lambda: None)
+    monkeypatch.setattr(W, "read_featured_frame", lambda: None)
     monkeypatch.setattr(W, "rolling_origin_folds", lambda *args, **kwargs: [])
     monkeypatch.setattr(W, "get_config", lambda position: {"targets": ["passing_yards"]})
     monkeypatch.setattr(W, "_git_sha", lambda: "test")

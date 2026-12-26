@@ -79,9 +79,7 @@ _FD = {
 def _extend(cfg, families):
     """Append the position-relevant raw tokens to ``attn_history_stats`` (history → Attn-NN only).
 
-    Position is inferred from the existing tokens; tokens already present are skipped;
-    order is preserved and duplicates dropped. Mirrors the in-place ``cfg[...] = [...]``
-    pattern of ``ab_boom_signals_wr._extend_history`` (the harness deep-copies cfg per cell).
+    Use existing tokens to identify the position. Preserve order and skip duplicate tokens.
     """
     hist = cfg.get("attn_history_stats")
     if not hist:

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.tuning import launch_ablate
-from src.tuning.ablate_batch import cell_result_key
+from src.tuning.ablate_batch import cell_result_key, selected_variants
 
 pytestmark = pytest.mark.unit
 
@@ -37,16 +37,16 @@ def _fake_module(record=None):
 
 def test_selected_variants_keeps_baseline_first():
     module = _fake_module()
-    assert launch_ablate._selected_variants(module, None) == ["baseline", "selfattn", "alibi"]
-    assert launch_ablate._selected_variants(module, ["selfattn"]) == ["baseline", "selfattn"]
+    assert selected_variants(module, None) == ["baseline", "selfattn", "alibi"]
+    assert selected_variants(module, ["selfattn"]) == ["baseline", "selfattn"]
     # Baseline is not duplicated when explicitly named.
-    assert launch_ablate._selected_variants(module, ["baseline", "alibi"]) == ["baseline", "alibi"]
+    assert selected_variants(module, ["baseline", "alibi"]) == ["baseline", "alibi"]
 
 
 def test_selected_variants_rejects_unknown():
     module = _fake_module()
     with pytest.raises(SystemExit, match="unknown variant"):
-        launch_ablate._selected_variants(module, ["nope"])
+        selected_variants(module, ["nope"])
 
 
 def test_submit_ablate_job_command_and_env():

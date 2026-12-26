@@ -110,8 +110,6 @@ def test_worker_environment_precedes_entry_module_import_and_restores_parent(tmp
         "src/tuning/ab_harness.py",
         "src/tuning/ablate_batch.py",
         "src/analysis/analysis_feature_audit.py",
-        "src/analysis/analysis_rb_feature_audit.py",
-        "src/analysis/analysis_k_feature_audit.py",
     ],
 )
 def test_operator_files_bootstrap_without_pythonpath(relative, tmp_path):
@@ -218,7 +216,7 @@ def test_spec_worker_preserves_mode_metrics_and_failure_labels(kind, tmp_path, m
         else harness.Group("RB", "alternate", (7, 9))
     )
     log = tmp_path / "cell.log"
-    task = (kind, work, "example.spec", str(tmp_path), 13, str(log))
+    task = (work, "example.spec", str(tmp_path), 13, str(log))
     called = []
 
     def execute(work, variant, metric_fn, **kwargs):

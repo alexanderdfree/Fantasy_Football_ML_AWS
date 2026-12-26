@@ -1,7 +1,7 @@
 """Ablation: do the injury / return features actually help, or are they
 benchmark-flat? (operator-only CLI).
 
-Companion to :mod:`src.analysis.injury_subgroup_error`. That script slices the
+Companion to :mod:`src.analysis.cohort_analysis`. That script slices the
 *current* model's error by injury/return subgroup; this one trains each position
 twice — **with** and **without** the injury/return features — and reports the MAE
 delta both overall and *within the returning subgroup*. The subgroup delta is the
@@ -43,11 +43,8 @@ import copy
 import sys
 from typing import Any
 
-from src.analysis.analysis_rb_lgbm_disagreement import (  # reuse pure helpers
-    available_models,
-    per_model_metrics,
-)
-from src.analysis.injury_subgroup_error import SMALL_N, SUBGROUP_SPECS
+from src.analysis.cohort_analysis import SMALL_N, SUBGROUP_SPECS
+from src.evaluation.metrics import available_models, per_model_metrics
 from src.shared.registry import get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
@@ -410,14 +407,6 @@ def _print_cross_summary(
 # ---------------------------------------------------------------------------
 
 
-def _parse_positions(raw: list[str]) -> list[str]:
-    positions = [p.upper() for p in raw]
-    unknown = [p for p in positions if p not in DEFAULT_POSITIONS]
-    if unknown:
-        raise ValueError(f"unknown position(s): {unknown}; choose from {list(DEFAULT_POSITIONS)}")
-    return positions
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -425,6 +414,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--positions",
         nargs="+",
+        type=str.upper,
+        choices=DEFAULT_POSITIONS,
         default=list(DEFAULT_POSITIONS),
         help="Positions to run (default: QB RB WR TE)",
     )
@@ -460,7 +451,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     try:
-        positions = _parse_positions(args.positions)
+        positions = args.positions
         seeds = parse_seed_list(args.seeds)
         variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
     except ValueError as exc:

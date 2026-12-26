@@ -16,16 +16,19 @@ This file fills in:
 from __future__ import annotations
 
 import os
-from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
-import src.serving.core as core
 import src.serving.routes as routes
+from src.artifacts import snapshot_runtime
+from src.artifacts.snapshot_state import current_cache
 from src.prediction import frames as prediction_frames
 from src.prediction import predictor
+from src.serving import wiki
+from src.serving.state import core
+from src.shared.registry import ALL_POSITIONS
 
 pytestmark = pytest.mark.integration
 
@@ -72,72 +75,12 @@ def _make_k_df(n: int = 6) -> pd.DataFrame:
 
 
 @pytest.fixture()
-def _stub_app(monkeypatch, tmp_path):
-    """Stub predictor model IO while retaining real schema/scaler/history checks."""
-    import src.serving.app as app_mod
-    from src.shared.artifact_integrity import wrap_state_dict
-
-    monkeypatch.chdir(tmp_path)
-
-    class _FakeMultiTarget:
-        def __init__(self, target_names, **kwargs):
-            self.target_names = target_names
-
-        def load(self, model_dir):
-            pass
-
-        def predict(self, X):
-            return {t: np.zeros(len(X), dtype=np.float32) for t in self.target_names}
-
-    from sklearn.preprocessing import StandardScaler
-
-    dummy_scaler = StandardScaler()
-    dummy_scaler.fit(np.zeros((2, 1), dtype=np.float32))
-
-    monkeypatch.setattr(predictor, "RidgeMultiTarget", _FakeMultiTarget)
-    monkeypatch.setattr(predictor, "LightGBMMultiTarget", _FakeMultiTarget)
-    monkeypatch.setattr(predictor.joblib, "load", lambda path: dummy_scaler)
-
-    def checkpoint(path, *args, **kwargs):
-        reg = core.POSITION_REGISTRY["QB"]  # Single-position registry fixture.
-        family = "attn_nn" if os.path.basename(path) == reg.get("attn_nn_file") else "nn"
-        schema = predictor.legacy_schema(reg, family)
-        return wrap_state_dict({}, schema.features, schema.targets)
-
-    monkeypatch.setattr(predictor.torch, "load", checkpoint)
-
-    class _FakeNN:
-        def __init__(self, *args, **kwargs):
-            self.target_names = kwargs.get("target_names", [])
-            self.kick_dim = kwargs.get("kick_dim")
-
-        def to(self, device):
-            return self
-
-        def load_state_dict(self, sd):
-            pass
-
-        def predict_numpy(self, *args, **kwargs):
-            X = args[0]
-            n = len(X)
-            if self.kick_dim is not None:
-                history, outer, inner = args[1:4]
-                assert history.shape[-1] == self.kick_dim
-                assert outer.shape == history.shape[:2]
-                assert inner.shape == history.shape[:3]
-                assert outer.dtype == inner.dtype == bool
-            return {t: np.zeros(n, dtype=np.float32) for t in self.target_names}
-
-    monkeypatch.setattr(predictor, "MultiHeadNet", _FakeNN)
-    monkeypatch.setattr(predictor, "MultiHeadNetWithHistory", _FakeNN)
-    monkeypatch.setattr(predictor, "MultiHeadNetWithNestedHistory", _FakeNN)
-
+def _stub_app(monkeypatch, stub_prediction_models):
     monkeypatch.setattr(
         prediction_frames,
         "build_position_features",
         lambda tr, va, te, reg, fc, full_train=None: (tr, va, te),
     )
-    return app_mod
 
 
 @pytest.mark.integration
@@ -184,21 +127,14 @@ def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch)
         "train_lightgbm": False,
     }
 
-    class _Stub:
-        def __getitem__(self, pos):
-            return reg
-
-        def __contains__(self, pos):
-            return True
-
-    monkeypatch.setattr(core, "POSITION_REGISTRY", _Stub())
-    _stub_app._cache.clear()
+    monkeypatch.setattr(core, "POSITION_REGISTRY", {"K": reg})
+    current_cache().clear()
 
     results = _make_results_frame(n=6)
     df = _make_k_df(n=6)
     df["player_id"] = "K0"
     results["player_id"] = "K0"
-    _stub_app._cache["k_kicks_df"] = df[["player_id", "season", "week"]].assign(
+    current_cache()["k_kicks_df"] = df[["player_id", "season", "week"]].assign(
         kick_distance=np.linspace(30.0, 45.0, len(df)), play_id=np.arange(len(df))
     )
     core._apply_position_models(df, df, df, "K", results)
@@ -237,15 +173,8 @@ def test_apply_position_models_k_nested_attention_missing_kicks_df_raises(_stub_
         "train_lightgbm": False,
     }
 
-    class _Stub:
-        def __getitem__(self, pos):
-            return reg
-
-        def __contains__(self, pos):
-            return True
-
-    monkeypatch.setattr(core, "POSITION_REGISTRY", _Stub())
-    _stub_app._cache.clear()
+    monkeypatch.setattr(core, "POSITION_REGISTRY", {"K": reg})
+    current_cache().clear()
     # Intentionally NOT setting k_kicks_df.
 
     results = _make_results_frame(n=4)
@@ -255,13 +184,12 @@ def test_apply_position_models_k_nested_attention_missing_kicks_df_raises(_stub_
     # Ridge + NN still populated (their paths succeeded); attn NaN'd.
     assert results["attn_nn_pred"].isna().all()
     assert results["ridge_pred"].notna().all() and results["nn_pred"].notna().all()
-    assert "kick history" in _stub_app._cache["position_load_errors"]["K_attn_nn"]
+    assert "kick history" in current_cache()["position_load_errors"]["K_attn_nn"]
 
 
 @pytest.mark.integration
 def test_apply_position_models_lgbm_load_failure_leaves_lgbm_pred_nan(monkeypatch, _stub_app):
     """LGBM load exception → ``lgbm_pred`` stays NaN, ridge/nn unaffected."""
-    import src.serving.app as app_mod
 
     class _BadLGBM:
         def __init__(self, **kwargs):
@@ -288,14 +216,7 @@ def test_apply_position_models_lgbm_load_failure_leaves_lgbm_pred_nan(monkeypatc
         "train_lightgbm": True,
     }
 
-    class _Stub:
-        def __getitem__(self, pos):
-            return reg
-
-        def __contains__(self, pos):
-            return True
-
-    monkeypatch.setattr(core, "POSITION_REGISTRY", _Stub())
+    monkeypatch.setattr(core, "POSITION_REGISTRY", {"QB": reg})
 
     results = pd.DataFrame(
         {
@@ -321,7 +242,7 @@ def test_apply_position_models_lgbm_load_failure_leaves_lgbm_pred_nan(monkeypatc
             "f0": [1.0] * 4,
         }
     )
-    app_mod._cache.clear()
+    current_cache().clear()
     core._apply_position_models(df, df, df, "QB", results)
     # Ridge + NN succeeded (fake returns zeros); lgbm NaN due to load failure.
     assert results["ridge_pred"].notna().all()
@@ -337,11 +258,10 @@ def test_apply_position_models_lgbm_load_failure_leaves_lgbm_pred_nan(monkeypatc
 @pytest.mark.integration
 def test_ensure_position_loaded_noop_if_already_loaded(monkeypatch):
     """When pos is already in ``positions_loaded``, function returns immediately."""
-    import src.serving.app as app_mod
 
-    app_mod._cache.clear()
-    app_mod._cache["base_loaded"] = True
-    app_mod._cache["positions_loaded"] = {"QB"}
+    current_cache().clear()
+    current_cache()["base_loaded"] = True
+    current_cache()["positions_loaded"] = {"QB"}
 
     # apply would raise if called — assert it isn't.
     monkeypatch.setattr(
@@ -355,12 +275,11 @@ def test_ensure_position_loaded_noop_if_already_loaded(monkeypatch):
 @pytest.mark.integration
 def test_ensure_position_loaded_noop_if_in_failed_set(monkeypatch):
     """Positions in ``positions_failed`` do not get retried."""
-    import src.serving.app as app_mod
 
-    app_mod._cache.clear()
-    app_mod._cache["base_loaded"] = True
-    app_mod._cache["positions_loaded"] = set()
-    app_mod._cache["positions_failed"] = {"QB"}
+    current_cache().clear()
+    current_cache()["base_loaded"] = True
+    current_cache()["positions_loaded"] = set()
+    current_cache()["positions_failed"] = {"QB"}
 
     monkeypatch.setattr(
         core,
@@ -402,7 +321,6 @@ def _arch_pc(scheduler_type: str = "plateau", **overrides):
 
 @pytest.mark.integration
 def test_position_arch_payload_cosine_warm_restarts_scheduler():
-    import src.serving.app as app_mod
 
     pc = _arch_pc(
         scheduler_type="cosine_warm_restarts",
@@ -416,7 +334,6 @@ def test_position_arch_payload_cosine_warm_restarts_scheduler():
 
 @pytest.mark.integration
 def test_position_arch_payload_onecycle_scheduler():
-    import src.serving.app as app_mod
 
     pc = _arch_pc(scheduler_type="onecycle", onecycle_max_lr=0.01, onecycle_pct_start=0.3)
     payload = routes._position_arch_payload(pc, include_features=["a"])
@@ -425,7 +342,6 @@ def test_position_arch_payload_onecycle_scheduler():
 
 @pytest.mark.integration
 def test_position_arch_payload_plateau_scheduler():
-    import src.serving.app as app_mod
 
     pc = _arch_pc(scheduler_type="plateau")
     payload = routes._position_arch_payload(pc, include_features=["a"])
@@ -436,7 +352,6 @@ def test_position_arch_payload_plateau_scheduler():
 def test_position_arch_payload_include_features_as_dict():
     """When include_features is a {category: [...]} dict, the grouped layout
     is preserved + 'specific' is injected if missing."""
-    import src.serving.app as app_mod
 
     pc = _arch_pc(specific_features=["pos_specific"])
     payload = routes._position_arch_payload(
@@ -460,13 +375,12 @@ def test_ensure_position_loaded_records_hard_failure(monkeypatch):
     """When _apply_position_models raises outside the inner try/excepts
     (e.g. feature-build blows up), the position is added to ``positions_failed``
     and position_load_errors carries the repr."""
-    import src.serving.app as app_mod
 
-    app_mod._cache.clear()
-    app_mod._cache["base_loaded"] = True
-    app_mod._cache["splits"] = {"QB": (pd.DataFrame(), pd.DataFrame(), pd.DataFrame())}
-    app_mod._cache["positions_loaded"] = set()
-    app_mod._cache["results"] = pd.DataFrame()
+    current_cache().clear()
+    current_cache()["base_loaded"] = True
+    current_cache()["splits"] = {"QB": (pd.DataFrame(), pd.DataFrame(), pd.DataFrame())}
+    current_cache()["positions_loaded"] = set()
+    current_cache()["results"] = pd.DataFrame()
 
     def _boom(*a, **k):
         raise RuntimeError("feature build exploded")
@@ -474,19 +388,18 @@ def test_ensure_position_loaded_records_hard_failure(monkeypatch):
     monkeypatch.setattr(core, "_apply_position_models", _boom)
 
     core._ensure_position_loaded("QB")
-    assert "QB" in app_mod._cache["positions_failed"]
-    assert "feature build exploded" in app_mod._cache["position_load_errors"]["QB"]
+    assert "QB" in current_cache()["positions_failed"]
+    assert "feature build exploded" in current_cache()["position_load_errors"]["QB"]
 
 
 @pytest.mark.integration
 def test_ensure_position_loaded_returns_when_splits_missing(monkeypatch):
     """When base-load ran but ``splits`` was never populated, the function
     returns without calling _apply_position_models."""
-    import src.serving.app as app_mod
 
-    app_mod._cache.clear()
-    app_mod._cache["base_loaded"] = True
-    app_mod._cache["positions_loaded"] = set()
+    current_cache().clear()
+    current_cache()["base_loaded"] = True
+    current_cache()["positions_loaded"] = set()
     # No 'splits' key.
     monkeypatch.setattr(
         core,
@@ -505,15 +418,14 @@ def test_ensure_position_loaded_returns_when_splits_missing(monkeypatch):
 def test_ensure_all_positions_raises_when_every_position_fails(monkeypatch):
     """If every position ends up in ``positions_failed``, the wrapper raises
     (gunicorn --preload contract)."""
-    import src.serving.app as app_mod
 
-    app_mod._cache.clear()
-    app_mod._cache["base_loaded"] = True
-    app_mod._cache["splits"] = {
-        p: (pd.DataFrame(), pd.DataFrame(), pd.DataFrame()) for p in app_mod._ALL_POSITIONS
+    current_cache().clear()
+    current_cache()["base_loaded"] = True
+    current_cache()["splits"] = {
+        p: (pd.DataFrame(), pd.DataFrame(), pd.DataFrame()) for p in ALL_POSITIONS
     }
-    app_mod._cache["positions_loaded"] = set()
-    app_mod._cache["results"] = pd.DataFrame()
+    current_cache()["positions_loaded"] = set()
+    current_cache()["results"] = pd.DataFrame()
 
     def _boom(*a, **k):
         raise RuntimeError("everything broken")
@@ -527,15 +439,14 @@ def test_ensure_all_positions_raises_when_every_position_fails(monkeypatch):
 @pytest.mark.integration
 def test_ensure_all_positions_tolerates_partial_failure(monkeypatch):
     """If only one position fails, the rest still get loaded and no exception."""
-    import src.serving.app as app_mod
 
-    app_mod._cache.clear()
-    app_mod._cache["base_loaded"] = True
-    app_mod._cache["splits"] = {
-        p: (pd.DataFrame(), pd.DataFrame(), pd.DataFrame()) for p in app_mod._ALL_POSITIONS
+    current_cache().clear()
+    current_cache()["base_loaded"] = True
+    current_cache()["splits"] = {
+        p: (pd.DataFrame(), pd.DataFrame(), pd.DataFrame()) for p in ALL_POSITIONS
     }
-    app_mod._cache["positions_loaded"] = set()
-    app_mod._cache["results"] = pd.DataFrame()
+    current_cache()["positions_loaded"] = set()
+    current_cache()["results"] = pd.DataFrame()
 
     def _only_qb_fails(train, val, test, pos, results):
         if pos == "QB":
@@ -547,35 +458,11 @@ def test_ensure_all_positions_tolerates_partial_failure(monkeypatch):
     # recorded and the wrapper still returns so /health can flag degradation
     # without taking the request down.
     core._ensure_all_positions_loaded()
-    assert app_mod._cache["positions_failed"] == {"QB"}
-    assert "QB only" in app_mod._cache["position_load_errors"]["QB"]
-    expected_loaded = set(app_mod._ALL_POSITIONS) - {"QB"}
-    assert app_mod._cache["positions_loaded"] == expected_loaded
-    assert "QB" in core._degraded_positions()
-
-
-@pytest.mark.integration
-def test_degraded_positions_empty_when_no_errors():
-    import src.serving.app as app_mod
-
-    app_mod._cache.clear()
-    assert core._degraded_positions() == []
-
-
-@pytest.mark.integration
-def test_degraded_positions_dedupes_across_per_model_and_pos_keys():
-    """Errors keyed as ``{pos}_{model}`` AND bare ``{pos}`` both feed into the
-    set; result is sorted unique positions."""
-    import src.serving.app as app_mod
-
-    app_mod._cache.clear()
-    app_mod._cache["position_load_errors"] = {
-        "QB_ridge": "missing",
-        "QB_nn": "missing",
-        "RB": "all broken",
-        "WR_attn_nn": "missing",
-    }
-    assert core._degraded_positions() == ["QB", "RB", "WR"]
+    assert current_cache()["positions_failed"] == {"QB"}
+    assert "QB only" in current_cache()["position_load_errors"]["QB"]
+    expected_loaded = set(ALL_POSITIONS) - {"QB"}
+    assert current_cache()["positions_loaded"] == expected_loaded
+    assert "QB" in snapshot_runtime._degraded_positions()
 
 
 # --------------------------------------------------------------------------
@@ -585,13 +472,10 @@ def test_degraded_positions_dedupes_across_per_model_and_pos_keys():
 
 @pytest.mark.integration
 def test_load_k_splits_delegates_to_k_data_helpers(monkeypatch):
-    import src.serving.app as app_mod
 
     k_df = pd.DataFrame({"player_id": ["K1"], "season": [2024], "week": [1]})
     kicks_df = pd.DataFrame({"player_id": ["K1"], "kick_distance": [40.0]})
 
-    # K data + features live on the module aliases after the PR2 collision
-    # cleanup (load_data is no longer a bare attribute on app_mod).
     monkeypatch.setattr(core.k_data, "load_data", lambda: k_df)
     monkeypatch.setattr(core.k_data, "load_kicks", lambda df: kicks_df)
     monkeypatch.setattr(
@@ -602,11 +486,7 @@ def test_load_k_splits_delegates_to_k_data_helpers(monkeypatch):
     monkeypatch.setattr(core.k_features, "compute_features", lambda df: None)
 
     # POSITION_REGISTRY['K']['compute_targets_fn'] — stub to pass-through.
-    class _StubReg:
-        def __getitem__(self, k):
-            return {"compute_targets_fn": lambda df: df}
-
-    monkeypatch.setattr(core, "POSITION_REGISTRY", _StubReg())
+    monkeypatch.setattr(core, "POSITION_REGISTRY", {"K": {"compute_targets_fn": lambda df: df}})
 
     train, val, test, out_kicks = core._load_k_splits()
     assert out_kicks is kicks_df
@@ -615,7 +495,6 @@ def test_load_k_splits_delegates_to_k_data_helpers(monkeypatch):
 
 @pytest.mark.integration
 def test_load_dst_splits_filters_by_season(monkeypatch):
-    import src.serving.app as app_mod
 
     dst_df = pd.DataFrame(
         {
@@ -633,11 +512,7 @@ def test_load_dst_splits_filters_by_season(monkeypatch):
     monkeypatch.setattr(core.dst_data, "build_data", build_data)
     monkeypatch.setattr(core.dst_features, "compute_features", lambda df: None)
 
-    class _StubReg:
-        def __getitem__(self, k):
-            return {"compute_targets_fn": lambda df: df}
-
-    monkeypatch.setattr(core, "POSITION_REGISTRY", _StubReg())
+    monkeypatch.setattr(core, "POSITION_REGISTRY", {"DST": {"compute_targets_fn": lambda df: df}})
 
     train, val, test = core._load_dst_splits()
     # 2025 is TEST_SEASONS
@@ -651,80 +526,14 @@ def test_load_dst_splits_filters_by_season(monkeypatch):
 
 
 @pytest.mark.integration
-def test_wiki_index_lists_every_doc(client):
-    """``/api/wiki/index`` enumerates every WIKI_DOCS entry with slug/name/group."""
-    import src.serving.app as app_mod
-
-    resp = client.get("/api/wiki/index")
-    # Why: this endpoint never depends on _cache so a 200 is the only acceptable
-    # status — anything else means WIKI_DOCS got into an inconsistent state.
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert isinstance(body, list)
-    assert len(body) == len(app_mod.WIKI_DOCS)
-    for entry in body:
-        assert set(entry) == {"slug", "name", "group"}
-        assert entry["slug"] in app_mod.WIKI_DOCS
-
-
-@pytest.mark.integration
-def test_wiki_page_unknown_slug_returns_404(client):
-    """Unknown slug → 404 JSON. Why: slug typos in the SPA must not surface as 5xx."""
-    resp = client.get("/api/wiki/does-not-exist")
-    assert resp.status_code == 404
-    assert resp.get_json() == {"error": "Unknown doc"}
-
-
-@pytest.mark.integration
-def test_wiki_page_returns_rendered_html(client):
-    """Known slug → JSON {slug, name, group, html} with markdown rendered to HTML."""
-    import src.serving.app as app_mod
-
-    slug = next(iter(app_mod.WIKI_DOCS))
-    resp = client.get(f"/api/wiki/{slug}")
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert set(body) == {"slug", "name", "group", "html"}
-    assert body["slug"] == slug
-    # markdown.markdown emits HTML tags — the rendered string must contain at
-    # least one. Why: a regression in _render_wiki_doc that returns raw markdown
-    # would silently break the wiki UI without breaking any other test.
-    assert "<" in body["html"] and ">" in body["html"]
-
-
-@pytest.mark.integration
-def test_wiki_render_doc_caches_html(app_module, monkeypatch):
-    """Second call hits the cached HTML rather than re-rendering markdown."""
-    import src.serving.wiki as wiki
-
-    slug = next(iter(app_module.WIKI_DOCS))
-
-    calls = {"count": 0}
-    real_md = wiki.markdown.markdown
-
-    def _counting_md(text, **kwargs):
-        calls["count"] += 1
-        return real_md(text, **kwargs)
-
-    monkeypatch.setattr(wiki.markdown, "markdown", _counting_md)
-
-    app_module._render_wiki_doc(slug)
-    app_module._render_wiki_doc(slug)
-    # Why: the second call must reuse the cached HTML — repeated markdown
-    # parsing on every wiki page request would dominate p95 latency.
-    assert calls["count"] == 1
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize(
     "href",
     ["", "#section", "https://example.com/page", "http://x", "mailto:a@b"],
 )
 def test_wiki_rewrite_href_passes_through_external_and_anchor(href):
     """External URLs, mailto, anchor-only, and empty hrefs must NOT be rewritten."""
-    import src.serving.app as app_mod
 
-    assert app_mod._wiki_rewrite_href(href, "docs/ARCHITECTURE.md") == href
+    assert wiki._wiki_rewrite_href(href, "docs/ARCHITECTURE.md") == href
 
 
 @pytest.mark.integration
@@ -732,10 +541,9 @@ def test_wiki_rewrite_href_unknown_target_rewrites_to_github_blob():
     """A relative path that doesn't resolve to a registered wiki doc but is a
     plausible repo file → GitHub blob URL so the link still works (opens
     externally via the JS click handler) instead of returning a Flask 404."""
-    import src.serving.app as app_mod
 
-    assert app_mod._wiki_rewrite_href("nonexistent.md", "docs/ARCHITECTURE.md") == (
-        f"{app_mod._WIKI_GITHUB_BLOB_BASE}docs/nonexistent.md"
+    assert wiki._wiki_rewrite_href("nonexistent.md", "docs/ARCHITECTURE.md") == (
+        f"{wiki._WIKI_GITHUB_BLOB_BASE}docs/nonexistent.md"
     )
 
 
@@ -746,37 +554,34 @@ def test_wiki_rewrite_href_unknown_target_rewrites_to_github_blob():
 def test_wiki_rewrite_href_neutralizes_dangerous_schemes(href):
     """Dangerous URL schemes are neutralized to '#' so a careless `[link](javascript:...)`
     in committed markdown can't survive into the rendered HTML."""
-    import src.serving.app as app_mod
 
-    assert app_mod._wiki_rewrite_href(href, "docs/ARCHITECTURE.md") == "#"
+    assert wiki._wiki_rewrite_href(href, "docs/ARCHITECTURE.md") == "#"
 
 
 @pytest.mark.integration
 def test_wiki_rewrite_href_refuses_parent_directory_escape():
     """A relative path that resolves outside the repo root (e.g. ../../etc/passwd)
     is refused to '#' rather than rewritten into a GitHub blob URL."""
-    import src.serving.app as app_mod
 
-    assert app_mod._wiki_rewrite_href("../../etc/passwd", "docs/ARCHITECTURE.md") == "#"
+    assert wiki._wiki_rewrite_href("../../etc/passwd", "docs/ARCHITECTURE.md") == "#"
 
 
 @pytest.mark.integration
 def test_wiki_rewrite_href_resolves_known_target_with_anchor():
     """A relative path pointing to a registered doc → ``#wiki:slug:anchor``."""
-    import src.serving.app as app_mod
 
-    slugs = list(app_mod.WIKI_DOCS)
+    slugs = list(wiki.WIKI_DOCS)
     # Why: this test depends on the cross-doc rewrite path which only fires
     # when WIKI_DOCS holds at least two entries. A future regression that
     # collapses the registry should fail loudly here, not silently skip.
     assert len(slugs) >= 2
     src_slug, target_slug = slugs[0], slugs[1]
-    src_path = app_mod.WIKI_DOCS[src_slug]["path"]
-    target_path = app_mod.WIKI_DOCS[target_slug]["path"]
+    src_path = wiki.WIKI_DOCS[src_slug]["path"]
+    target_path = wiki.WIKI_DOCS[target_slug]["path"]
     rel = os.path.relpath(target_path, os.path.dirname(src_path) or ".")
-    rewritten = app_mod._wiki_rewrite_href(rel + "#section", src_path)
+    rewritten = wiki._wiki_rewrite_href(rel + "#section", src_path)
     assert rewritten == f"#wiki:{target_slug}:section"
-    rewritten_no_anchor = app_mod._wiki_rewrite_href(rel, src_path)
+    rewritten_no_anchor = wiki._wiki_rewrite_href(rel, src_path)
     assert rewritten_no_anchor == f"#wiki:{target_slug}"
 
 
@@ -788,7 +593,6 @@ def test_wiki_rewrite_href_resolves_known_target_with_anchor():
 @pytest.mark.integration
 def test_model_architecture_error_handler_returns_json_500(client, monkeypatch):
     """If _position_arch_payload raises, the route returns a JSON 500 (not HTML)."""
-    import src.serving.app as app_mod
 
     def _boom(*a, **k):
         raise RuntimeError("arch payload exploded")
@@ -809,7 +613,6 @@ def test_model_architecture_error_handler_returns_json_500(client, monkeypatch):
 @pytest.mark.integration
 def test_position_arch_payload_unknown_scheduler_falls_back_to_str():
     """Unknown scheduler_type → str(value) so the UI shows whatever was set."""
-    import src.serving.app as app_mod
 
     pc = _arch_pc(scheduler_type="constant")
     payload = routes._position_arch_payload(pc, include_features=["a"])
@@ -819,7 +622,6 @@ def test_position_arch_payload_unknown_scheduler_falls_back_to_str():
 @pytest.mark.integration
 def test_position_arch_payload_attn_history_appended_when_provided():
     """`attn_history` arg surfaces under features.attention_history for the UI."""
-    import src.serving.app as app_mod
 
     pc = _arch_pc(scheduler_type="plateau")
     payload = routes._position_arch_payload(

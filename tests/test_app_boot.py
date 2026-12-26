@@ -32,19 +32,16 @@ covered by ``tests/k/`` and ``tests/dst/``.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-import src.serving.core as core
+from src.artifacts import snapshot_runtime
+from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
+from src.serving.app import app
+from src.serving.state import core
 
 pytestmark = pytest.mark.integration
 
@@ -225,11 +222,10 @@ def _make_k_kicks(n: int = 10) -> pd.DataFrame:
 def boot_env(tmp_path, monkeypatch):
     """Write synthetic parquets under ``tmp_path/data/splits/`` + stub K/DST loaders.
 
-    Yields ``(app_mod, tmp_path)`` so each test can assert on the cache and
+    Return the temporary inputs so each test can assert on the cache and
     the temp dir. ``os.chdir`` is restored in teardown so a failing assertion
     doesn't poison neighbouring tests' working directory.
     """
-    import src.serving.app as app_mod
 
     splits_dir = tmp_path / "data" / "splits"
     splits_dir.mkdir(parents=True)
@@ -286,7 +282,7 @@ def boot_env(tmp_path, monkeypatch):
 
     # Reset the module cache so _load_base_data_locked actually runs (the
     # early-return on _cache["base_loaded"] would otherwise skip everything).
-    monkeypatch.setattr(app_mod._default_state, "cache", {})
+    monkeypatch.setattr(DEFAULT_STATE, "cache", {})
 
     # Hardcoded "data/splits/*.parquet" literals in _load_base_data_locked
     # mean we have to point the process's cwd at tmp_path. monkeypatch.chdir
@@ -294,7 +290,6 @@ def boot_env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     return {
-        "app": app_mod,
         "tmp_path": tmp_path,
         "n_test_rows_raw": n_test_rows_raw,
         "n_test_post": n_test_post,
@@ -318,8 +313,9 @@ class TestSharedInitializationHealth:
         Only external K/DST inputs and model inference are stubbed. The missing
         split case fails the real parquet read, then retries the restored file.
         """
-        app_mod = boot_env["app"]
-        monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(boot_env["tmp_path"] / "cache"))
+        monkeypatch.setattr(
+            snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(boot_env["tmp_path"] / "cache")
+        )
         monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("fixture", []))
         monkeypatch.setattr(core, "_persist_cache_to_disk", lambda: None)
         monkeypatch.setattr(core, "refresh_sentinel_mtime", lambda pos: 0.0)
@@ -338,7 +334,7 @@ class TestSharedInitializationHealth:
 
             monkeypatch.setattr(core, loader_name, fail_load)
 
-        with app_mod.app.test_client() as client:
+        with app.test_client() as client:
             cold_health = client.get("/health")
             assert cold_health.status_code == 200
             assert cold_health.get_json() == {"status": "ok"}
@@ -350,7 +346,7 @@ class TestSharedInitializationHealth:
                 "base_load_error": "Shared data initialization failed",
                 "position_load_errors": {},
             }
-            assert not app_mod._cache.get("base_loaded")
+            assert not current_cache().get("base_loaded")
 
             if failure == "missing_split":
                 split.write_bytes(split_bytes)
@@ -362,8 +358,8 @@ class TestSharedInitializationHealth:
             assert {row["position"] for row in predictions.get_json()["players"]} == set(
                 core._ALL_POSITIONS
             )
-            assert app_mod._cache["base_loaded"] is True
-            assert "base_load_error" not in app_mod._cache
+            assert current_cache()["base_loaded"] is True
+            assert "base_load_error" not in current_cache()
             recovered_health = client.get("/health")
             assert recovered_health.status_code == 200
             assert recovered_health.get_json() == {"status": "ok"}
@@ -375,21 +371,19 @@ class TestLoadBaseDataLocked:
     def test_base_loaded_flag_flips_true(self, boot_env):
         """After the loader runs the cache must announce it is done so
         ``_ensure_base_data`` short-circuits subsequent threads."""
-        app_mod = boot_env["app"]
-        assert app_mod._cache.get("base_loaded") is not True
+        assert current_cache().get("base_loaded") is not True
 
         core._load_base_data_locked()
 
-        assert app_mod._cache["base_loaded"] is True
+        assert current_cache()["base_loaded"] is True
 
     def test_results_frame_non_empty_and_has_expected_columns(self, boot_env):
         """The cached ``results`` frame must carry the identifier columns
         ``_records_to_player_rows`` reads plus every per-model per-format
         pred column the API endpoints touch."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         assert isinstance(results, pd.DataFrame)
         assert len(results) > 0
 
@@ -434,10 +428,9 @@ class TestLoadBaseDataLocked:
         serve 0.0 as if it were a real prediction (and skew overall MAE). NaN is
         now the uniform "no result" sentinel; a row only carries a real value
         after _apply_position_models successfully overwrites it."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         for fmt in ("ppr", "half_ppr", "standard"):
             assert results[f"ridge_pred_{fmt}"].isna().all()
             assert results[f"nn_pred_{fmt}"].isna().all()
@@ -456,10 +449,9 @@ class TestLoadBaseDataLocked:
         """``_cache["splits"]`` is keyed by every position; each value is a
         ``(train, val, test)`` 3-tuple. ``_apply_position_models`` reads
         ``_cache["splits"][pos]`` so a missing key would crash inference."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        splits = app_mod._cache["splits"]
+        splits = current_cache()["splits"]
         assert set(splits.keys()) == {"QB", "RB", "WR", "TE", "K", "DST"}
 
         for pos, val in splits.items():
@@ -476,10 +468,9 @@ class TestLoadBaseDataLocked:
         K/DST concat. The TODO archive's ``kicker_week_split`` bug would
         manifest as K rows missing entirely (the import crashed before any K
         data landed in results)."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         positions_seen = set(results["position"].dropna().unique())
         assert positions_seen == {"QB", "RB", "WR", "TE", "K", "DST"}, (
             f"missing positions in results: {positions_seen}"
@@ -490,10 +481,9 @@ class TestLoadBaseDataLocked:
         (minus POST-filtered rows, minus the K/DST rows the skill parquet also
         carries — those are dropped by the base copy because K/DST are appended
         from their own splits) plus the K/DST test row counts."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         expected = (
             boot_env["n_test_rows_raw"]
             - boot_env["n_test_post"]
@@ -516,17 +506,16 @@ class TestLoadBaseDataLocked:
         predictions — so half the kicker leaderboard rendered blank. Assert each
         kicker (player_id, week) appears exactly once and the K-row count equals
         the appended K split (the phantom rows are filtered out)."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         k_rows = results[results["position"] == "K"]
         dup_mask = k_rows.duplicated(subset=["player_id", "week"], keep=False)
         assert not dup_mask.any(), (
             f"{int(dup_mask.sum())} duplicate kicker (player_id, week) rows in "
             "results — the skill-frame kicker phantoms were not filtered out"
         )
-        _, _, k_test = app_mod._cache["splits"]["K"]
+        _, _, k_test = current_cache()["splits"]["K"]
         assert len(k_rows) == len(k_test), (
             f"results has {len(k_rows)} K rows, expected {len(k_test)} "
             "(only the appended K split, no skill-frame phantoms)"
@@ -536,11 +525,10 @@ class TestLoadBaseDataLocked:
         """``_load_reg`` strips out playoff rows before concat. The fixture
         plants exactly one POST row in the skill-position test split; assert
         no row with the matching player_id + week survives."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
         # Fixture plants POST at: position=QB, player_id=QB000, week=3
-        post_match = app_mod._cache["results"].query(
+        post_match = current_cache()["results"].query(
             "position == 'QB' and player_id == 'QB000' and week == 3"
         )
         assert post_match.empty, "POST row leaked into results - season_type filter regressed"
@@ -549,10 +537,9 @@ class TestLoadBaseDataLocked:
         """``k_kicks_df`` is cached so the K attention NN can build nested
         kick history at inference. Required by the runtime guard in
         ``_apply_position_models`` line 706-708."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        kicks_df = app_mod._cache.get("k_kicks_df")
+        kicks_df = current_cache().get("k_kicks_df")
         assert kicks_df is not None
         assert isinstance(kicks_df, pd.DataFrame)
         assert len(kicks_df) == boot_env["n_k_kicks"]
@@ -562,10 +549,9 @@ class TestLoadBaseDataLocked:
         per-position models. ``_load_base_data_locked`` only fills the base
         DataFrame, not models, so the set must start empty - otherwise
         ``_ensure_position_loaded`` would skip the model load."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        assert app_mod._cache["positions_loaded"] == set()
+        assert current_cache()["positions_loaded"] == set()
 
     def test_k_dst_index_offset_no_collision_with_skill_rows(self, boot_env):
         """K and DST rows are appended with ``offset = results.index.max() + 1``
@@ -573,15 +559,14 @@ class TestLoadBaseDataLocked:
         one in the offset calculation would mean duplicate index values, which
         breaks ``results.loc[pos_index, col] = ...`` writes in
         ``_apply_position_models``."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         assert results.index.is_unique, "results.index has duplicate values"
 
         # Specifically: the K split's index should match indices in results
         # where position == "K".
-        k_train, k_val, k_test = app_mod._cache["splits"]["K"]
+        k_train, k_val, k_test = current_cache()["splits"]["K"]
         k_indices_in_results = set(results.index[results["position"] == "K"])
         assert set(k_test.index) == k_indices_in_results, (
             "K test-split index does not align with results K-row indices"
@@ -593,10 +578,9 @@ class TestLoadBaseDataLocked:
         are lifted into ``results``. K/DST rows fall back to ``fantasy_points``
         (their scoring is format-invariant), so the value should still be
         finite for every skill-position row."""
-        app_mod = boot_env["app"]
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         skill_mask = results["position"].isin(["QB", "RB", "WR", "TE"])
         assert skill_mask.any()
         assert results.loc[skill_mask, "fantasy_points_half_ppr"].notna().all()
@@ -631,7 +615,6 @@ class TestLoadBaseDataLocked:
         and ``NaN`` for any other missing column. Exercise both fallback
         branches so a future column-rename doesn't accidentally NaN headshots
         (would surface as blank avatars in the UI)."""
-        import src.serving.app as app_mod
 
         splits_dir = tmp_path / "data" / "splits"
         splits_dir.mkdir(parents=True)
@@ -665,12 +648,12 @@ class TestLoadBaseDataLocked:
                 _make_dst_split(seed=6, season=2025),
             ),
         )
-        monkeypatch.setattr(app_mod._default_state, "cache", {})
+        monkeypatch.setattr(DEFAULT_STATE, "cache", {})
         monkeypatch.chdir(tmp_path)
 
         core._load_base_data_locked()
 
-        results = app_mod._cache["results"]
+        results = current_cache()["results"]
         k_rows = results[results["position"] == "K"]
         assert len(k_rows) == 2
         # headshot_url falls back to empty string for K (line 931)
@@ -692,28 +675,28 @@ class TestRoundOrNoneEdgeCases:
     were not covered by any existing test."""
 
     def test_none_returns_none(self):
-        from src.serving.app import _round_or_none
+        from src.contracts.serialization import _round_or_none
 
         assert _round_or_none(None) is None
 
     def test_string_returns_none(self):
         """``float("foo")`` raises ValueError; the except returns None."""
-        from src.serving.app import _round_or_none
+        from src.contracts.serialization import _round_or_none
 
         assert _round_or_none("not a number") is None
 
     def test_nan_returns_none(self):
         """``np.isfinite(NaN)`` is False; the guard returns None."""
-        from src.serving.app import _round_or_none
+        from src.contracts.serialization import _round_or_none
 
         assert _round_or_none(float("nan")) is None
 
     def test_inf_returns_none(self):
-        from src.serving.app import _round_or_none
+        from src.contracts.serialization import _round_or_none
 
         assert _round_or_none(float("inf")) is None
 
     def test_finite_rounds_to_two_dp(self):
-        from src.serving.app import _round_or_none
+        from src.contracts.serialization import _round_or_none
 
         assert _round_or_none(1.23456) == 1.23

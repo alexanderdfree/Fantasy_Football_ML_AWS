@@ -2,11 +2,7 @@
 as sanitized HTML pages served under ``/api/wiki``.
 
 Slug is the only public identifier; raw paths are never accepted from the client.
-Rendered HTML is mtime-cached in the shared serving cache — ``_render_wiki_doc``
-lazily imports ``src.serving.app`` and uses ``app._cache`` / ``app._wiki_cache_lock``
-(the lazy import breaks the app<->wiki cycle). Extracted from ``app.py`` during the
-serving decomposition; ``app.py`` re-exports ``WIKI_DOCS`` / ``_render_wiki_doc`` /
-``_wiki_rewrite_href`` / ``_WIKI_GITHUB_BLOB_BASE``.
+Each application caches rendered HTML by source modification time.
 """
 
 import glob
@@ -16,6 +12,7 @@ import re
 import bleach
 import markdown
 
+from src.artifacts.snapshot_state import current_state
 from src.serving import benchmark_history
 
 # ---------------------------------------------------------------------------
@@ -238,15 +235,9 @@ def _wiki_rewrite_href(href: str, doc_path: str) -> str:
 def _render_wiki_doc(slug: str) -> str:
     """Return cached, rendered HTML for the doc at WIKI_DOCS[slug].
 
-    Uses ``_wiki_cache_lock`` (separate from ``_cache_lock``) so a wiki GET
-    can never serialize behind a slow ``_ensure_metrics`` model-load. Cache
-    entries still live in the shared ``_cache`` dict, but writes go through
-    a dedicated lock — safe because no other code path mutates the
-    ``("wiki", slug)`` keys, and Python dict insert/get for distinct keys
-    is atomic at the bytecode level.
+    A dedicated cache and lock keep wiki traffic independent of model refreshes.
     """
-    from src.serving import state as app_pkg
-
+    owner = current_state()
     cache_key = ("wiki", slug)
     meta = WIKI_DOCS[slug]
     # WIKI_DOCS paths are relative to repo root (e.g. "docs/ARCHITECTURE.md").
@@ -268,8 +259,8 @@ def _render_wiki_doc(slug: str) -> str:
         # File vanished (shouldn't happen for a registered doc) — fall through to
         # ``open`` below, which raises a clear error the route turns into a 500.
         current_mtime = None
-    with app_pkg._wiki_cache_lock:
-        cached = app_pkg._wiki_cache.get(cache_key)
+    with owner.wiki_cache_lock:
+        cached = owner.wiki_cache.get(cache_key)
         if cached is not None and current_mtime is not None and cached[0] == current_mtime:
             return cached[1]
     with open(abs_path, encoding="utf-8") as f:
@@ -296,6 +287,6 @@ def _render_wiki_doc(slug: str) -> str:
     )
     # A source edit during rendering must invalidate these older bytes on the
     # next request, rather than label them with the newer file's timestamp.
-    with app_pkg._wiki_cache_lock:
-        app_pkg._wiki_cache[cache_key] = (current_mtime, html)
+    with owner.wiki_cache_lock:
+        owner.wiki_cache[cache_key] = (current_mtime, html)
     return html

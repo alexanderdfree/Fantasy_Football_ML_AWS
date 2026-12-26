@@ -1,4 +1,4 @@
-"""Unit tests for the ESPN live-data parsers (src/serving/espn_live.py).
+"""Unit tests for the ESPN live-data parsers (src/data/espn_live.py).
 
 Pure-parser tests over fixture payloads shaped like the real ESPN responses —
 no network. The key invariants: the spread-sign flip to nflverse convention,
@@ -9,7 +9,7 @@ filtering.
 import pandas as pd
 import pytest
 
-from src.serving import espn_live
+from src.data import espn_live
 
 
 @pytest.mark.unit
@@ -244,16 +244,6 @@ def test_parse_injuries_extracts_id_position_team():
 
 
 @pytest.mark.unit
-def test_injury_status_map_only_out_doubtful():
-    m = espn_live._INJURY_STATUS_MAP
-    assert m["out"] == "Out"
-    assert m["injured reserve"] == "Out"
-    assert m["doubtful"] == "Doubtful"
-    assert "questionable" not in m
-    assert "active" not in m
-
-
-@pytest.mark.unit
 def test_parse_depthchart_reranks_legacy_single_slot_entries():
     # ESPN's raw `rank` is grid-numbered (WRs 1, 4, 7); we re-rank by sorted
     # order when slot metadata is absent. Defense + fullback are dropped.
@@ -286,7 +276,7 @@ def test_live_depth_slots_match_training_through_current_week_context(
     monkeypatch, shape, missing_identity
 ):
     from src.data.loader import _normalize_espn_depth
-    from src.serving.upcoming_week import _fill_current_week_context
+    from src.prediction.upcoming import _fill_current_week_context
 
     # Actual ESPN core shape: one WR key, three athlete.slot values, and grid
     # ranks 1/4, 2/5, 3/6. Older payloads expose the slots as separate keys.
@@ -440,40 +430,34 @@ def test_fetch_depth_chart_ranks_falls_back_to_prior_season(monkeypatch):
 
 
 @pytest.mark.unit
-def test_fetch_injury_status_map_encodes_and_omits_active(monkeypatch):
-    payload = {
-        "injuries": [
-            {
-                "injuries": [
-                    {"status": "Questionable", "athlete": _inj_ath("200")},
-                    {"status": "Out", "athlete": _inj_ath("201")},
-                    {"status": "Active", "athlete": _inj_ath("202")},
-                ]
-            }
+def test_injury_features_use_one_crosswalk_for_vacancies_and_worst_status():
+    records = [
+        {"espn_id": key, "status": status, "team": "BAL", "position": "WR"}
+        for key, status in [
+            ("A", "Questionable"),
+            ("B", "Out"),
+            ("B", "Questionable"),
+            ("C", "Active"),
+            ("D", "Doubtful"),
+            ("E", "Injured Reserve"),
+            ("F", "Suspension"),
+            ("unmapped", "Out"),
         ]
+    ]
+    crosswalk = {key: f"00-{key}" for key in "ABCDEF"}
+    injuries, statuses = espn_live._injury_features(records, 2026, 1, crosswalk)
+    assert statuses == {"00-A": 0.5, "00-B": 0.0, "00-D": 0.1, "00-E": 0.0}
+    assert injuries.set_index("gsis_id").report_status.to_dict() == {
+        "00-B": "Out",
+        "00-D": "Doubtful",
+        "00-E": "Out",
+        "00-F": "Out",
     }
-    monkeypatch.setattr(espn_live, "_get_json", lambda url: payload)
-    monkeypatch.setattr(
-        espn_live, "espn_to_gsis_map", lambda: {"200": "00-Q", "201": "00-O", "202": "00-ACT"}
-    )
-    m = espn_live.fetch_injury_status_map(2026, 1)
-    # Questionable->0.5, Out->0.0 (matching loader.py's status_map); Active omitted
-    # so that row keeps build_features' healthy default.
-    assert m == {"00-Q": 0.5, "00-O": 0.0}
 
 
 def _dc(rank, athlete_id):
     """A depthchart athlete entry (rank + an athlete $ref carrying the id)."""
     return {"rank": rank, "athlete": {"$ref": f"http://core/athletes/{athlete_id}?lang=en"}}
-
-
-def _inj_ath(espn_id):
-    """An injury athlete object (id is pulled from the headshot href)."""
-    return {
-        "position": {"abbreviation": "WR"},
-        "team": {"abbreviation": "BAL"},
-        "headshot": {"href": f"https://a.espncdn.com/i/headshots/nfl/players/full/{espn_id}.png"},
-    }
 
 
 @pytest.mark.unit

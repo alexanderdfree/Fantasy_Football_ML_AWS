@@ -45,7 +45,7 @@ _DEFAULT_BENCHMARK_SYNC_INTERVAL_S = 30
 
 
 def on_starting(server):
-    from src.shared.model_sync import (
+    from src.artifacts.model_sync import (
         start_benchmark_history_poller,
         start_refresh_poller,
         sync_benchmark_history_from_s3,
@@ -100,7 +100,7 @@ def on_starting(server):
     # periodically (a cheap S3 GET) so a fresh CI build appears without a redeploy.
     # Wrapped so a startup hiccup never blocks the model path or worker boot.
     try:
-        from src.serving.upcoming_week import (
+        from src.artifacts.upcoming import (
             start_artifact_download_poller,
             sync_artifact_from_s3,
         )
@@ -131,8 +131,8 @@ def post_fork(server, worker):
     worker.snapshot_stop = stop
 
     def _warm():
-        from src.serving import core as serving_core
         from src.serving.app import app
+        from src.serving.state import core as serving_core
 
         while not stop.is_set():
             try:

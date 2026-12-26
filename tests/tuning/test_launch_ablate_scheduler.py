@@ -105,7 +105,7 @@ def test_scheduler_launcher_requires_complete_success(remote, monkeypatch, wait,
     statuses = {"QB": ("SUCCEEDED", "")}
     if case != "submit":
         statuses["RB"] = ({"failed": "FAILED", "timed_out": "TIMED_OUT"}.get(case, "SUCCEEDED"), "")
-    monkeypatch.setattr(las, "wait_for_jobs", lambda *a, **k: statuses)
+    monkeypatch.setattr("src.tuning.launch_tune.wait_for_jobs", lambda *a, **k: statuses)
     if case == "success":
         las.main()
     else:

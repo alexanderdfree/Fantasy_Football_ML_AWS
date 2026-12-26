@@ -49,18 +49,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import TOP_K_RANKING  # noqa: E402
-from src.evaluation.metrics import CANONICAL_PRED_COLUMNS as CANONICAL_PRED_COLUMNS
-from src.evaluation.metrics import pred_columns_from_test_df as pred_columns_from_test_df
+from src.evaluation.metrics import pred_columns_from_test_df
 from src.shared.position import Position  # noqa: E402
 from src.shared.utils import seed_everything  # noqa: E402
 
 OUT_DIR = PROJECT_ROOT / "analysis_output"
 
-# Canonical model-name -> prediction-column map written onto ``pos_test`` by
-# ``src/shared/pipeline.py`` (see ``backtest_pred_columns`` there). Only the
-# subset whose column is actually present is used — ElasticNet / Attention NN /
-# LightGBM are conditional on the position's config. Only ``Season Avg`` is
-# wired in as a baseline.
 DEFAULT_BASELINES: tuple[str, ...] = ("Season Avg",)
 
 

@@ -1,6 +1,6 @@
 """Tests for the in-flight refresh branch in core._ensure_position_loaded.
 
-When src.shared.model_sync's refresh poller swaps in a new model and touches
+When src.artifacts.model_sync's refresh poller swaps in a new model and touches
 the sentinel, _ensure_position_loaded must detect the advance, drop cached
 state for that position, and re-run _apply_position_models. When the sentinel
 hasn't advanced (or is absent — dev/CI), behavior must match the pre-refresh
@@ -12,21 +12,27 @@ exercise the cache-invalidation logic without real model artifacts.
 
 from __future__ import annotations
 
+import json
+
+import pandas as pd
 import pytest
 
-import src.serving.core as core
-from src.serving import app
+from src.artifacts import serving_snapshot, snapshot_runtime
+from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
+from src.serving.app import create_app
+from src.serving.state import core
 
 
 @pytest.fixture(autouse=True)
 def _reset_cache(monkeypatch):
-    """Each test gets a fresh _cache and a no-op _ensure_base_data."""
-    monkeypatch.setattr(app._default_state, "cache", {})
-    monkeypatch.setattr(core, "_ensure_base_data", lambda: None)
+    """Keep the real invalidation check but skip cold-start data loading."""
+    monkeypatch.setattr(DEFAULT_STATE, "cache", {"base_loaded": True})
     # Pre-populate the minimum cache shape _ensure_position_loaded expects.
-    app._cache["splits"] = {pos: (None, None, None) for pos in ("QB", "RB", "WR", "TE", "K", "DST")}
-    app._cache["results"] = None  # _apply is stubbed so the value is irrelevant.
-    app._cache["positions_loaded"] = set()
+    current_cache()["splits"] = {
+        pos: (None, None, None) for pos in ("QB", "RB", "WR", "TE", "K", "DST")
+    }
+    current_cache()["results"] = None  # _apply is stubbed so the value is irrelevant.
+    current_cache()["positions_loaded"] = set()
     yield
 
 
@@ -131,12 +137,12 @@ def test_refresh_invalidates_metrics_by_format(monkeypatch):
     _stub_sentinel(monkeypatch, mtimes)
 
     core._ensure_position_loaded("TE")
-    app._cache["metrics_by_format"] = {"ppr": "stale-cached-value"}
+    current_cache()["metrics_by_format"] = {"ppr": "stale-cached-value"}
 
     mtimes["TE"] = 200.0
     core._ensure_position_loaded("TE")
 
-    assert "metrics_by_format" not in app._cache
+    assert "metrics_by_format" not in current_cache()
 
 
 @pytest.mark.unit
@@ -157,8 +163,8 @@ def test_refresh_clears_failed_state_and_retries(monkeypatch):
     _stub_sentinel(monkeypatch, mtimes)
 
     core._ensure_position_loaded("DST")
-    assert "DST" in app._cache["positions_failed"]
-    assert app._cache.get("position_load_errors", {}).get("DST") is not None
+    assert "DST" in current_cache()["positions_failed"]
+    assert current_cache().get("position_load_errors", {}).get("DST") is not None
 
     # Without sentinel advance, the failed state persists.
     core._ensure_position_loaded("DST")
@@ -168,8 +174,8 @@ def test_refresh_clears_failed_state_and_retries(monkeypatch):
     mtimes["DST"] = 200.0
     core._ensure_position_loaded("DST")
 
-    assert "DST" not in app._cache["positions_failed"]
-    assert "DST" in app._cache["positions_loaded"]
+    assert "DST" not in current_cache()["positions_failed"]
+    assert "DST" in current_cache()["positions_loaded"]
     assert calls == ["DST", "DST"]
 
 
@@ -187,19 +193,19 @@ def test_ensure_all_positions_loaded_stamps_mtime_per_position(monkeypatch):
     core._ensure_all_positions_loaded()
 
     # Every position is recorded with the mtime captured at load time.
-    recorded = app._cache.get("positions_mtime", {})
+    recorded = current_cache().get("positions_mtime", {})
     for pos, expected in mtimes.items():
         assert recorded.get(pos) == expected, f"{pos} mtime not stamped: {recorded.get(pos)}"
     # And subsequent _ensure_position_loaded takes the fast path (no re-apply).
-    counts_before = dict(app._cache)  # snapshot for sanity
+    counts_before = dict(current_cache())  # snapshot for sanity
     core._ensure_position_loaded("QB")
-    assert "positions_mtime" in app._cache and app._cache["positions_mtime"]["QB"] == 11.0
+    assert "positions_mtime" in current_cache() and current_cache()["positions_mtime"]["QB"] == 11.0
     # _apply was called once per pos by _ensure_all_positions_loaded; no second call here.
     # (The counter from _stub_apply isn't easily reachable; the absence of a
     # log line "Applying QB-specific model" would prove it but is fragile.
     # The positions_mtime equality + positions_loaded membership above
     # together pin the fast-path contract for this test.)
-    assert "QB" in app._cache.get("positions_loaded", set())
+    assert "QB" in current_cache().get("positions_loaded", set())
     del counts_before  # appease lint
 
 
@@ -228,15 +234,17 @@ def test_hydrated_container_loads_splits_on_refresh(monkeypatch):
     counts = _stub_apply(monkeypatch)
     # Simulate hydration: results present, splits ABSENT, position pre-"loaded"
     # at the hydration sentinel value.
-    del app._cache["splits"]
-    app._cache["results"] = object()
-    app._cache["positions_loaded"] = {"WR"}
-    app._cache["positions_mtime"] = {"WR": 100.0}
+    del current_cache()["splits"]
+    current_cache()["results"] = object()
+    current_cache()["positions_loaded"] = {"WR"}
+    current_cache()["positions_mtime"] = {"WR": 100.0}
     derived = {"called": False}
 
     def fake_load_splits(results):
         derived["called"] = True
-        app._cache["splits"] = {p: (None, None, None) for p in ("QB", "RB", "WR", "TE", "K", "DST")}
+        current_cache()["splits"] = {
+            p: (None, None, None) for p in ("QB", "RB", "WR", "TE", "K", "DST")
+        }
 
     monkeypatch.setattr(core, "_load_splits_locked", fake_load_splits)
     mtimes = {"WR": 200.0}  # sentinel advanced past the hydration value
@@ -246,7 +254,7 @@ def test_hydrated_container_loads_splits_on_refresh(monkeypatch):
 
     assert derived["called"], "splits must be derived on demand for hydrated containers"
     assert counts == {"WR": 1}, "WR must be re-applied, not skipped/failed"
-    assert "WR" not in app._cache.get("positions_failed", set())
+    assert "WR" not in current_cache().get("positions_failed", set())
 
 
 @pytest.mark.unit
@@ -256,25 +264,24 @@ def test_ensure_all_positions_loads_splits_when_hydrated(monkeypatch):
     instead of early-returning and leaving stale preds to be re-persisted under a
     new fingerprint."""
     counts = _stub_apply(monkeypatch)
-    del app._cache["splits"]
-    app._cache["results"] = object()
+    del current_cache()["splits"]
+    current_cache()["results"] = object()
     all_pos = ("QB", "RB", "WR", "TE", "K", "DST")
-    app._cache["positions_loaded"] = set(all_pos)
-    app._cache["positions_mtime"] = {p: 100.0 for p in all_pos}
+    current_cache()["positions_loaded"] = set(all_pos)
+    current_cache()["positions_mtime"] = {p: 100.0 for p in all_pos}
 
     def fake_load_splits(results):
-        app._cache["splits"] = {p: (None, None, None) for p in all_pos}
+        current_cache()["splits"] = {p: (None, None, None) for p in all_pos}
 
     monkeypatch.setattr(core, "_load_splits_locked", fake_load_splits)
-    monkeypatch.setattr(core, "_refresh_k_data_locked", lambda: None)
-    monkeypatch.setattr(core, "_refresh_dst_data_locked", lambda: None)
+    monkeypatch.setattr(core, "_refresh_special_teams_locked", lambda pos: None)
     mtimes = {p: 100.0 for p in all_pos}
     mtimes["TE"] = 300.0  # only TE advanced
     _stub_sentinel(monkeypatch, mtimes)
 
     core._ensure_all_positions_loaded()
 
-    assert "splits" in app._cache, "splits must be derived, not early-returned"
+    assert "splits" in current_cache(), "splits must be derived, not early-returned"
     assert counts.get("TE") == 1, "the advanced position must be re-applied"
 
 
@@ -284,25 +291,18 @@ def test_dst_refresh_rederives_dst_data(monkeypatch):
     because DST's split is built from live ``build_data``, not the static
     parquets — so a model swap alone otherwise leaves the cached split stale."""
     _stub_apply(monkeypatch)
-    k_calls = {"n": 0}
-    dst_calls = {"n": 0}
-    monkeypatch.setattr(
-        core, "_refresh_k_data_locked", lambda: k_calls.__setitem__("n", k_calls["n"] + 1)
-    )
-    monkeypatch.setattr(
-        core, "_refresh_dst_data_locked", lambda: dst_calls.__setitem__("n", dst_calls["n"] + 1)
-    )
+    refreshed = []
+    monkeypatch.setattr(core, "_refresh_special_teams_locked", refreshed.append)
     mtimes = {"DST": 100.0}
     _stub_sentinel(monkeypatch, mtimes)
 
     core._ensure_position_loaded("DST")  # first load — no refresh
-    assert dst_calls["n"] == 0 and k_calls["n"] == 0
+    assert refreshed == []
 
     mtimes["DST"] = 200.0  # poller swaps in a new DST model
     core._ensure_position_loaded("DST")
 
-    assert dst_calls["n"] == 1, "DST advance must re-derive DST data"
-    assert k_calls["n"] == 0, "K refresh must not fire for a DST advance"
+    assert refreshed == ["DST"], "a DST advance must refresh only DST data"
 
 
 @pytest.mark.unit
@@ -311,8 +311,8 @@ def test_splits_missing_without_results_marks_failed(monkeypatch):
     (hydrated container). With both splits AND results absent (a genuine
     base-load failure), the position is still marked failed."""
     _stub_apply(monkeypatch)
-    del app._cache["splits"]
-    app._cache.pop("results", None)
+    del current_cache()["splits"]
+    current_cache().pop("results", None)
     derived = {"called": False}
     monkeypatch.setattr(core, "_load_splits_locked", lambda r: derived.__setitem__("called", True))
     _stub_sentinel(monkeypatch, {"QB": 100.0})
@@ -320,4 +320,99 @@ def test_splits_missing_without_results_marks_failed(monkeypatch):
     core._ensure_position_loaded("QB")
 
     assert not derived["called"], "_load_splits_locked must not run without results"
-    assert "QB" in app._cache.get("positions_failed", set())
+    assert "QB" in current_cache().get("positions_failed", set())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pos", ["QB", "K", "DST"])
+def test_hydrated_refresh_failure_revokes_snapshot_until_next_attempt(monkeypatch, tmp_path, pos):
+    """A failed split recovery cannot leave the last good snapshot in /health."""
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", tmp_path)
+    positions = core._ALL_POSITIONS
+    results = pd.DataFrame({"position": positions, "week": 1, "ridge_pred_ppr": 10.0})
+    cache = current_cache()
+    del cache["splits"]
+    cache.update(
+        results=results,
+        positions_loaded=set(positions),
+        positions_mtime=dict.fromkeys(positions, 1.0),
+        position_details={pos: {"stale": True}},
+        prediction_inputs_fingerprint="old",
+        snapshot_generation="a" * 64,
+        metrics={"old": True},
+        metrics_by_format={"ppr": {"old": True}},
+    )
+    DEFAULT_STATE.publish()
+    _stub_sentinel(monkeypatch, {pos: 2.0})
+    counts = _stub_apply(monkeypatch)
+    if pos == "QB":
+        monkeypatch.setattr(core, "_load_splits_locked", lambda results: None)
+    else:
+
+        def frames(position):
+            return None, None, results[results.position == position].iloc[: int(position != pos)]
+
+        monkeypatch.setattr(core, "_load_base_splits", lambda: (None, None, None))
+        monkeypatch.setattr(core, "_load_k_splits", lambda: (*frames("K"), None))
+        monkeypatch.setattr(core, "_load_dst_splits", lambda: frames("DST"))
+    client = create_app(serving_state=DEFAULT_STATE).test_client()
+    response = client.get(f"/api/predictions?position={pos}")
+    assert response.status_code == 200
+    assert response.json["players"][0]["ridge_pred"] is None
+    health = client.get("/health")
+    assert health.json["status"] == "degraded"
+    assert pos in health.json["position_load_errors"]
+    assert pos not in health.json["positions_loaded"]
+    assert pos not in cache["positions_mtime"]
+    assert pos not in cache["position_details"]
+    assert cache["positions_failed_mtime"][pos] == 2.0
+    assert "metrics_by_format" not in cache
+    assert DEFAULT_STATE.snapshots.current() is None
+    assert not counts
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first_request", ["/api/metrics", "/api/predictions?position=QB"])
+def test_hydrated_failure_preserves_other_models_and_drops_old_comparison(
+    monkeypatch, tmp_path, first_request
+):
+    """Refresh a real disk snapshot, then inspect both API and republished bytes."""
+    positions = core._ALL_POSITIONS
+    mtimes = dict.fromkeys(positions, 1.0)
+    _stub_sentinel(monkeypatch, mtimes)
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("b" * 64, []))
+    monkeypatch.setattr(core, "_load_splits_locked", lambda results: None)
+    cache = current_cache()
+    cache.update(
+        results=pd.DataFrame(
+            {"position": positions, "week": 1, "fantasy_points": 9.0, "ridge_pred_ppr": 10.0}
+        ),
+        prediction_inputs_fingerprint="b" * 64,
+        comparison_snapshot={"old": True},
+        metrics_by_format={"ppr": {}},
+    )
+    previous = core._persist_cache_to_disk(required=True)
+    cache.clear()
+    assert core._try_hydrate_from_disk()
+    client = create_app(serving_state=DEFAULT_STATE).test_client()
+    assert client.get("/api/comparison").json == {"old": True}
+
+    mtimes["QB"] = 2.0
+    assert client.get(first_request).status_code == 200
+    assert client.get("/api/metrics").status_code == 200
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json["status"] == "degraded"
+    assert set(health.json["positions_loaded"]) == set(positions) - {"QB"}
+    assert set(health.json["position_load_errors"]) == {"QB"}
+    assert serving_snapshot.is_invalidated(tmp_path, previous.name)
+    current, files = serving_snapshot.read_generation(tmp_path)
+    assert current != previous
+    assert json.loads(files["metrics.json"])["comparison_snapshot"] is None
+
+    monkeypatch.setattr(
+        "src.prediction.comparison_snapshot.build_comparison_snapshot",
+        lambda rows: {"available": int(rows.ridge_pred_ppr.count())},
+    )
+    assert client.get("/api/comparison").json == {"available": len(positions) - 1}

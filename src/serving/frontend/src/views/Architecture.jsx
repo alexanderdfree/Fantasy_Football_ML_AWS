@@ -151,7 +151,7 @@ function ArchFeatureAccordion({ pos, p }) {
  * only a successful load is cached; an error retries on the next visit). */
 let cachedArchPositions = null;
 
-export function ArchitectureView(props) {
+export function ArchitectureView() {
     const [{ state, positions, message }, setArch] = useState(() => (
         cachedArchPositions
             ? { state: "ready", positions: cachedArchPositions, message: null }

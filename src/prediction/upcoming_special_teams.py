@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import CACHE_DIR, SEASONS
-from src.data import forecast_weather, nfl_source
+from src.data import nfl_source
 from src.data.dst_scoring import PBP_COLUMNS, aggregate_dst_scoring_events, load_dst_scoring_events
 from src.data.live_build import historical_cache_dir
 from src.data.loader import load_team_week_stats
@@ -268,7 +268,7 @@ def prepare_special_teams(
     espn_schedule,
     historical_kicks,
     *,
-    schedule_context: pd.DataFrame | None = None,
+    schedule_context: pd.DataFrame,
     weather_status=None,
     live_inputs: LiveInputs | None = None,
 ) -> SpecialTeamsFrames:
@@ -296,19 +296,8 @@ def prepare_special_teams(
             with live_source_cache(CACHE_DIR):
                 live = fetch_live_inputs(season, week, weekly, team_stats)
         refreshed_seasons = live.schedules["season"].unique()
-    if schedule_context is None:
-        if historical_replay:
-            raise ValueError(
-                "Historical replay requires explicit schedule_context; no live forecast"
-            )
-        upcoming = merge_live_schedule(
-            live.schedules, espn_schedule.drop(columns=["venue"], errors="ignore")
-        )
-        upcoming, weather_status = forecast_weather.enrich_forecasts(upcoming)
-    else:
-        # Reuse the same verified venue, surface, odds and kickoff forecast as
-        # the skill positions. Select only the ESPN slate from the full calendar.
-        upcoming = merge_live_schedule(schedule_context, espn_schedule[[*GAME_KEYS, "game_type"]])
+    # Select the ESPN slate from the verified skill-position schedule and forecast.
+    upcoming = merge_live_schedule(schedule_context, espn_schedule[[*GAME_KEYS, "game_type"]])
     # Keep only completed history and the target slate. Later scheduled games
     # must not become zero-outcome rows in the defense builder.
     past_schedule = pd.concat(

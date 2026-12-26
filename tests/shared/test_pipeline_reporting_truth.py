@@ -2,7 +2,7 @@
 
 import copy
 import importlib
-from dataclasses import replace
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -69,12 +69,9 @@ def _config(position):
         train_ridge=True,
         train_base_nn=True,
         train_attention_nn=False,
-        train_elasticnet=False,
         train_lightgbm=False,
         train_tabpfn=False,
     )
-    if position in ("K", "DST"):
-        cfg.setdefault("compute_adjustment_fn", None)
     return cfg
 
 
@@ -133,9 +130,6 @@ class ExactModel:
     def to(self, device):
         return self
 
-    def convergence_report(self):
-        return {}
-
 
 def _fake_training(monkeypatch, tmp_path, position, *, certified=True, missing_rows=()):
     frame, truth, cfg = _case(position, certified=certified, missing_rows=missing_rows)
@@ -177,22 +171,11 @@ def _fake_training(monkeypatch, tmp_path, position, *, certified=True, missing_r
 
     for name, value in {
         "_prepare_position_data": lambda *a, **kw: prepared,
-        "_prepare_train_val": lambda *a, **kw: (
-            prepared.X_train,
-            prepared.X_val,
-            prepared.y_train,
-            prepared.y_val,
-            prepared.train,
-            prepared.val,
-            list(prepared.feature_columns),
-        ),
         "_tune_ridge_alphas_cv": lambda *a, **kw: {},
         "RidgeMultiTarget": Exact,
         "_build_lgbm": lambda *a, **kw: Exact(),
         "_train_nn": nn,
         "_train_attention_holdout": lambda *a, **kw: (*nn(), ["a", "b"]),
-        "_tune_enet_cv": lambda *a, **kw: {},
-        "_train_elasticnet": lambda *a, **kw: (Exact(), copy.deepcopy(truth), nn()[3]),
         "_train_lightgbm": lambda *a, **kw: (Exact(), copy.deepcopy(truth), nn()[3]),
         "_train_tabpfn": lambda *a, **kw: (Exact(), copy.deepcopy(truth), nn()[3]),
         "expanding_window_folds": lambda *a, **kw: [(0, train, val)],
@@ -253,7 +236,9 @@ def test_pipeline_reports_matching_components_without_changing_inputs(
     np.testing.assert_allclose(report["actual_projected_total"], expected)
     pd.testing.assert_series_equal(report["fantasy_points"], before["fantasy_points"])
     pd.testing.assert_frame_equal(case.frame, before)
-    for actual, original in zip(case.prepared, case.pristine, strict=True):
+    for field in fields(PreparedDataset):
+        actual = getattr(case.prepared, field.name)
+        original = getattr(case.pristine, field.name)
         if isinstance(actual, pd.DataFrame):
             pd.testing.assert_frame_equal(actual, original)
         elif isinstance(actual, dict):
@@ -338,7 +323,10 @@ def test_certified_dst_truth_rescores_model_totals_without_points_allowed():
     scored = p._reporting_scored(report, "DST")
     np.testing.assert_allclose(scored["pred_ridge_total"], scored["actual_projected_total"])
     assert not np.allclose(report["pred_ridge_total"], report["actual_projected_total"])
-    assert p._reporting_ranking(report, "DST", "pred_ridge_total")["season_avg_hit_rate"] == 1.0
+    ranking = p.compute_ranking_metrics(
+        scored, pred_col="pred_ridge_total", true_col="actual_projected_total"
+    )
+    assert ranking["season_avg_hit_rate"] == 1.0
 
 
 def test_partial_fixture_without_aggregator_remains_supported(monkeypatch, tmp_path):
@@ -363,7 +351,9 @@ def test_tuned_lgbm_reports_both_models_on_matching_truth(monkeypatch, position,
     monkeypatch.setattr(
         tune_lgbm,
         "_prepare_position_data",
-        lambda *a, **kw: (x, x, x, truth, truth, truth, frame, frame, frame, ["a", "b"]),
+        lambda *a, **kw: PreparedDataset(
+            x, x, x, truth, truth, truth, frame, frame, frame, ("a", "b"), "synthetic"
+        ),
     )
 
     class ExactLGBM(ExactModel):
@@ -388,16 +378,19 @@ def test_optional_model_rankings_use_projected_truth(monkeypatch, tmp_path, mode
         train_ridge=mode != "partial_nn",
         train_attention_nn=True,
         train_lightgbm=True,
-        train_elasticnet=True,
         train_tabpfn=True,
     )
     result = _run(case, "RB", mode)
-    keys = ["elasticnet_ranking", "lgbm_ranking", "attn_nn_ranking"]
+    keys = ["lgbm_ranking", "attn_nn_ranking"]
     if mode != "cv":
         keys.append("tabpfn_ranking")
     for key in keys:
         assert result[key]["season_avg_hit_rate"] == 1.0
     if "sim_results" in result:
+        expected = {"Season Avg", "Ridge", "Neural Net", "Attention NN", "LightGBM"}
+        if mode != "cv":
+            expected.add("TabPFN")
+        assert set(result["sim_results"]["season_summary"]) == expected
         for name, metrics in result["sim_results"]["season_summary"].items():
             if name != "Season Avg":
                 assert metrics["mae"] == 0.0

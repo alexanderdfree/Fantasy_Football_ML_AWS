@@ -15,10 +15,8 @@ import json
 import os
 import subprocess
 import sys
-import tarfile
-import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 
@@ -29,7 +27,10 @@ from src.batch.launch import (
     AWS_REGION,
     S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
+    download_position,
+    register_history,
     submit_job,
+    submit_positions,
     wait_for_jobs,
 )
 from src.scripts.bench_fingerprint import collect_code_fingerprints
@@ -39,7 +40,6 @@ from src.shared.benchmark_utils import (
     summarize_pipeline_result,
     utc_now_iso,
 )
-from src.shared.model_sync import load_manifest
 
 RESULTS_FILE = "benchmark_results.json"
 HISTORY_DIR = "benchmark_history"
@@ -119,113 +119,15 @@ def _derive_instance_label(all_metrics: dict, *, backend: str, fallback: str) ->
     return f"{short_label} ({provisioning}{suffix})"
 
 
-def _model_s3_prefix() -> str:
-    """Return the current model-artifact prefix, normalized for manifest reads."""
-    return os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/") or "models"
-
-
 def download_metrics(positions):
-    """Download benchmark_metrics.json from each position's model artifacts.
-
-    Resolves the per-position artifact via ``models/{POS}/manifest.json`` rather
-    than the legacy ``models/{POS}/model.tar.gz`` mirror. Two parallel
-    train-batch runs writing the same position's legacy key were last-write-
-    wins; the manifest's ``current`` entry is an atomic single-PUT promotion
-    paired with a versioned ``models/{POS}/history/{ts}-{sha7}/model.tar.gz``
-    key, so each consumer reads exactly the artifact the producer's manifest
-    write committed to.
-
-    Falls through ``stable`` -> ``current`` -> ``previous`` (the same chain
-    src/shared/model_sync.py uses on the serving side). Manifest-absent and
-    "all entries failed" both surface a per-position WARNING and skip that
-    position in the aggregated output rather than raising — one bad position
-    shouldn't kill a six-position benchmark roll-up. The crucial thing is
-    that we no longer silently fall back to the legacy ``model.tar.gz`` key,
-    which was the source of the cross-run pollution this layer fixes.
-    """
+    """Read exact-run metrics or, without a run identity, approved generations only."""
     s3 = boto3.client("s3", region_name=AWS_REGION)
-    s3_prefix = _model_s3_prefix()
 
-    def _fetch_one(pos):
-        plan_id = os.environ.get("FF_BUILD_PLAN_ID")
-        if plan_id:
-            from pathlib import Path
+    def fetch(position):
+        return position, download_position(s3, S3_BUCKET, position)
 
-            from src.artifacts.receipts import download_receipt_artifact
-
-            with tempfile.TemporaryDirectory(prefix="benchmark-receipt-") as temp:
-                metrics = download_receipt_artifact(
-                    s3, S3_BUCKET, plan_id, pos, Path(temp) / "model.tar.gz"
-                )
-            return pos, metrics
-        legacy_run_id = os.environ.get("FF_LEGACY_RUN_ID")
-        if legacy_run_id:
-            from pathlib import Path
-
-            from src.artifacts.receipts import download_run_artifact
-
-            source_sha = os.environ.get("FF_TRAIN_GIT_SHA", "")
-            with tempfile.TemporaryDirectory(prefix="benchmark-run-receipt-") as temp:
-                metrics = download_run_artifact(
-                    s3,
-                    S3_BUCKET,
-                    s3_prefix,
-                    source_sha,
-                    pos,
-                    legacy_run_id,
-                    Path(temp) / "model.tar.gz",
-                    expected_dataset_id=(
-                        os.environ.get("FF_DATA_RELEASE")
-                        if os.environ.get("FF_DATA_RELEASE") != "legacy"
-                        else None
-                    ),
-                )
-            return pos, metrics
-        manifest = load_manifest(s3, S3_BUCKET, s3_prefix, pos)
-        if manifest is None:
-            # Treated as soft error here (returns None metrics, lets the rest
-            # of the aggregation proceed) rather than raising — the caller
-            # already prints a per-position WARNING when metrics are missing,
-            # and one stale position shouldn't kill a six-position aggregation.
-            print(
-                f"[{pos}] WARNING: no manifest at s3://{S3_BUCKET}/{s3_prefix}/{pos}/manifest.json"
-            )
-            return pos, None
-
-        # Resolve in priority order; serving uses the same chain in
-        # src/shared/model_sync.py::_sync_one.
-        tried = []
-        for label in ("stable", "current", "previous"):
-            entry = manifest.get(label)
-            if not entry or not entry.get("key"):
-                continue
-            s3_key = entry["key"]
-            tried.append((label, s3_key))
-            with tempfile.NamedTemporaryFile(suffix=".tar.gz") as tmp:
-                print(f"[{pos}] Downloading s3://{S3_BUCKET}/{s3_key} (source={label}) ...")
-                try:
-                    s3.download_file(S3_BUCKET, s3_key, tmp.name)
-                except Exception as e:
-                    print(f"[{pos}] {label} download FAILED: {e!r} — falling through")
-                    continue
-                try:
-                    with tarfile.open(tmp.name, "r:gz") as tar:
-                        member = tar.getmember("benchmark_metrics.json")
-                        f = tar.extractfile(member)
-                        print(f"[{pos}] Metrics loaded (source={label})")
-                        return pos, json.loads(f.read())
-                except (KeyError, tarfile.TarError) as e:
-                    print(f"[{pos}] {label} tarball unreadable: {e!r} — falling through")
-                    continue
-        print(f"[{pos}] WARNING: all manifest entries failed to yield metrics. tried={tried!r}")
-        return pos, None
-
-    all_metrics = {}
     with ThreadPoolExecutor(max_workers=max(1, len(positions))) as pool:
-        for pos, metrics in pool.map(_fetch_one, positions):
-            if metrics is not None:
-                all_metrics[pos] = metrics
-    return all_metrics
+        return {pos: metrics for pos, metrics in pool.map(fetch, positions) if metrics is not None}
 
 
 def find_git_sha_divergence(all_metrics: dict, expected_sha: str | None) -> list[tuple[str, str]]:
@@ -373,7 +275,7 @@ def record_benchmark_run(
     }
     # Stamp per-position code fingerprints ONLY for positions whose downloaded
     # artifact provably trained at THIS checkout's HEAD (per-position git_sha
-    # from the S3 manifest): --download-only and the stable->current->previous
+    # from the S3 manifest): --download-only and the stable->previous_stable
     # manifest fallback can resurrect artifacts from arbitrary prior runs, and
     # fingerprinting those against the local tree would manufacture pre-PR B2
     # gate evidence for code that never trained. In CI the checkout IS the
@@ -404,7 +306,7 @@ def record_benchmark_run(
     # Mirror the new file to S3 so the serving container can pull it at boot
     # via sync_benchmark_history_from_s3 — git auto-commit is preserved for
     # auditability but is not on the inference data path. Env-gated to match
-    # the model/data sync pattern in src/shared/model_sync.py.
+    # the model/data sync pattern in src/artifacts/model_sync.py.
     _maybe_upload_to_s3(written_path)
     return written_path
 
@@ -492,7 +394,6 @@ def main():
             parser.error(str(error))
         if args.git_hash and source_sha and args.git_hash != source_sha:
             parser.error("--git-hash must match FF_TRAIN_GIT_SHA when submitting training")
-        from src.batch.run_history import create_run
 
         s3_client = boto3.client("s3", region_name=AWS_REGION)
         batch_client = boto3.client("batch", region_name=AWS_REGION)
@@ -506,54 +407,28 @@ def main():
         source_sha = os.environ["FF_TRAIN_GIT_SHA"]
         args.git_hash = source_sha
         register_submission_source(s3_client)
-        args.run_id = create_run(
+        args.run_id = register_history(
             s3_client,
-            S3_BUCKET,
             args.positions,
             run_id=args.run_id,
-            git_sha=source_sha,
             pr_number=args.pr_number,
             seed=args.seed,
             note=args.note or "AWS Batch training run",
-            build_plan_id=os.environ.get("FF_BUILD_PLAN_ID"),
-            dataset_id=os.environ.get("FF_DATASET_ID"),
-            legacy_run_id=os.environ.get("FF_LEGACY_RUN_ID"),
-            data_release=os.environ.get("FF_DATA_RELEASE"),
         )
 
-        # Submit all jobs in parallel (mirrors src/batch/launch.py:main)
         total_t0 = time.time()
         print(f"Submitting {len(args.positions)} benchmark jobs: {args.positions}")
-        job_ids = {}
-        with ThreadPoolExecutor(max_workers=len(args.positions)) as pool:
-            futures = {
-                pool.submit(
-                    submit_job,
-                    pos,
-                    args.seed,
-                    batch_client=batch_client,
-                    history_run_id=args.run_id,
-                    binding=binding,
-                ): pos
-                for pos in args.positions
-            }
-            for future in as_completed(futures):
-                pos = futures[future]
-                try:
-                    pos, job_id = future.result()
-                    job_ids[pos] = job_id
-                except Exception as e:
-                    print(f"[{pos}] FAILED to submit: {e}")
-
-        # Wait for completion. wait_for_jobs now returns (status, stopped_at_ms).
-        # Forward ``--wait-timeout`` only when the operator passed an explicit
-        # override — leaving the default-None case as a bare ``wait_for_jobs(
-        # job_ids)`` call preserves the historical signature for tests that
-        # stub the function with a single-arg lambda.
-        if args.wait_timeout is not None:
-            results = wait_for_jobs(job_ids, timeout_seconds=args.wait_timeout)
-        else:
-            results = wait_for_jobs(job_ids)
+        job_ids, _ = submit_positions(
+            args.positions,
+            submit_job,
+            args.seed,
+            batch_client=batch_client,
+            history_run_id=args.run_id,
+            binding=binding,
+        )
+        results = wait_for_jobs(
+            job_ids, timeout_seconds=args.wait_timeout, batch_client=batch_client
+        )
         total_elapsed = time.time() - total_t0
         print(f"\nAll jobs completed in {total_elapsed:.0f}s wall time")
 

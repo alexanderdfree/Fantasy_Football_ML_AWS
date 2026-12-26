@@ -70,11 +70,11 @@ def test_rolling_origin_prepared_inputs_ignore_holdout_scores(native_sources):
     current["schedules"] = perturbed
     changed = _prepared_origin()
     # Neither train nor validation inputs can see the test year's scores.
-    np.testing.assert_array_equal(baseline[0], changed[0])
-    np.testing.assert_array_equal(baseline[1], changed[1])
+    np.testing.assert_array_equal(baseline.X_train, changed.X_train)
+    np.testing.assert_array_equal(baseline.X_val, changed.X_val)
     # The first held-out week has no prior same-season scoring history either.
-    first_week = baseline[8]["week"].eq(1).to_numpy()
-    np.testing.assert_array_equal(baseline[2][first_week], changed[2][first_week])
+    first_week = baseline.test["week"].eq(1).to_numpy()
+    np.testing.assert_array_equal(baseline.X_test[first_week], changed.X_test[first_week])
 
 
 def test_rolling_origin_imputation_responds_to_training_scores(native_sources):
@@ -84,9 +84,9 @@ def test_rolling_origin_imputation_responds_to_training_scores(native_sources):
     perturbed.loc[perturbed["season"].eq(2020), ["home_score", "away_score"]] += 10
     current["schedules"] = perturbed
     changed = _prepared_origin()
-    col = baseline[9].index("opp_scoring_L3")
-    first_week = baseline[7]["week"].eq(1).to_numpy()
-    assert np.all(changed[1][first_week, col] > baseline[1][first_week, col])
+    col = baseline.feature_columns.index("opp_scoring_L3")
+    first_week = baseline.val["week"].eq(1).to_numpy()
+    assert np.all(changed.X_val[first_week, col] > baseline.X_val[first_week, col])
 
 
 def test_native_cv_defers_context_until_each_train_partition(native_sources, monkeypatch):
@@ -103,9 +103,9 @@ def test_native_cv_defers_context_until_each_train_partition(native_sources, mon
         captured["folds"] = []
         for _, train, val in expanding_window_folds(full):
             prepared = _prepare_position_data(position, cfg, train, val)
-            opener = prepared[7]["week"].eq(1)
-            expected = prepared[6]["points_allowed"].mean()
-            assert prepared[7].loc[opener, "opp_scoring_L3"].eq(expected).all()
+            opener = prepared.val["week"].eq(1)
+            expected = prepared.train["points_allowed"].mean()
+            assert prepared.val.loc[opener, "opp_scoring_L3"].eq(expected).all()
             captured["folds"].append(prepared)
         # The shared CV final refit uses the same cfg with the final train split.
         train = full[full["season"].isin(native.TRAIN_SEASONS)]

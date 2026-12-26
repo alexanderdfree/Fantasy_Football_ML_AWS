@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 
+from src.artifacts import model_sync
 from src.scripts import seed_s3_models as seed
-from src.shared import model_sync
 from tests.artifacts.test_publication import Store
 
 pytestmark = pytest.mark.unit

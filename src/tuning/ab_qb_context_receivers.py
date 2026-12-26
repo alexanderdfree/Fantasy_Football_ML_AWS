@@ -5,7 +5,7 @@ features are same-position-only by construction (``engineer._build_inheritance_f
 ranks same-team, SAME-POSITION teammates), so a WR/TE/RB model carries zero signal that its
 QB is Out this week — while experts propagate a QB change onto the whole receiving corps
 instantly. This screen broadcasts the QB situation to the team's pass-catchers, reusing the
-prior-role machinery the QB spot-start work validated (#1102, ab_qb_inheritance.py).
+prior-role machinery the QB spot-start work validated (#1102).
 
 Three team-week columns, computed from the QB rows of the SAME general (position-unfiltered)
 splits the harness injects into, merged onto every row by ``(season, recent_team, week)``:
@@ -75,7 +75,7 @@ _ALL_COLS = _EVENT + _QUALITY
 
 
 # --------------------------------------------------------------------------- #
-# QB prior-role table + team-week context (mirrors ab_qb_inheritance's roles)
+# QB prior-role table + team-week context
 # --------------------------------------------------------------------------- #
 def _qb_role_table(df: pd.DataFrame) -> dict:
     """(player_id, season) -> (weeks, expanding mean of the role proxy INCLUDING that week).

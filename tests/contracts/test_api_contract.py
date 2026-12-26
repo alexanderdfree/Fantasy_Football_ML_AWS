@@ -21,16 +21,13 @@ class APIContractTests(unittest.TestCase):
             self.assertEqual(response.get_json(), API_CONTRACT)
             self.assertEqual(response.headers["X-FFP-Contract-Version"], "1.0")
 
-    def test_current_shared_fixtures_and_legacy_comparison(self):
+    def test_current_shared_fixtures(self):
         fixture = json.loads((FIXTURES / "client_contract.json").read_text())
         validate_response("/api/snapshot", fixture["snapshot"])
         for body in fixture["predictions"].values():
             validate_response("/api/predictions", body)
-        for name in ("comparison", "comparison_current"):
-            validate_response(
-                "/api/comparison", json.loads((FIXTURES / f"{name}.json").read_text())
-            )
         current = json.loads((FIXTURES / "comparison_current.json").read_text())
+        validate_response("/api/comparison", current)
         self.assertEqual(current["actual_basis"], API_CONTRACT["comparison"]["actual_basis"])
         self.assertEqual(current["sample_basis"], API_CONTRACT["comparison"]["sample_basis"])
         self.assertEqual(

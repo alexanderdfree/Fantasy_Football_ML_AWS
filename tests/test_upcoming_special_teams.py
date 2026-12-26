@@ -4,13 +4,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.data import espn_live
 from src.dst import data as dst_data
 from src.dst import features as dst_features
 from src.dst import targets as dst_targets
 from src.dst.config import POSITION_CONFIG as DST_CONFIG
 from src.k.config import POSITION_CONFIG as K_CONFIG
-from src.serving import espn_live
-from src.serving import upcoming_special_teams as special
+from src.prediction import upcoming_special_teams as special
 from tests.dst.test_data_build import (
     _make_schedules,
     _make_scoring_events,
@@ -185,11 +185,6 @@ def test_prepare_reuses_verified_schedule_for_both_special_positions(monkeypatch
         lambda *args: pytest.fail("historical replay fetched live data"),
     )
     monkeypatch.setattr(special.k_data, "load_data", lambda: weekly.iloc[:0])
-    monkeypatch.setattr(
-        special.forecast_weather,
-        "enrich_forecasts",
-        lambda *args: pytest.fail("forecast fetched twice"),
-    )
     seen = []
 
     def capture(schedules):

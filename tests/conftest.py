@@ -1,22 +1,7 @@
-"""Shared pytest config for tests/.
-
-Provides the session-scoped Flask/API fixtures used by the API contract suite
-(Unit 8) and cross-position pipeline E2E/reproducibility suites (Unit 10).
-
-The strategy doc (swift-roaming-bumblebee) describes a `/predict_json` endpoint
-as an aspirational API surface. The current app.py exposes a set of read-only
-`/api/*` GET endpoints that lazily build cached predictions from on-disk
-parquet + trained model artifacts. These fixtures codify the *current* contract
-while keeping the `tiny_qb_model` scaffold ready for when `/predict_json`
-lands — new tests can consume it without touching conftest.
-
-Project-root sys.path wiring and pytest-marker registration live in the root
-``conftest.py`` so this file doesn't duplicate them.
-"""
+"""Shared API, data and pipeline fixtures. Root conftest owns path and marker setup."""
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
@@ -34,7 +19,6 @@ def isolated_data_selection_environment(monkeypatch):
         "FF_DATA_FORMAT",
         "FF_BUILD_PLAN_ID",
         "FF_REQUIRE_BUILD_PLAN",
-        "FF_CAPTURE_PROVIDER_SOURCES",
     ):
         # Register even initially absent keys before removing them. A plain
         # delenv(..., raising=False) cannot undo later direct os.environ writes.
@@ -47,7 +31,7 @@ def isolated_default_snapshot(monkeypatch):
     """Legacy default-app tests still get an independent snapshot repository."""
     import sys
 
-    state = sys.modules.get("src.serving.state")
+    state = sys.modules.get("src.artifacts.snapshot_state")
     if state is not None:
         monkeypatch.setattr(state.DEFAULT_STATE, "snapshots", state.SnapshotRepository())
 
@@ -220,7 +204,7 @@ def _no_writes_to_real_raw_cache(request):
 
 
 # ---------------------------------------------------------------------------
-# Synthetic in-memory results — exercised via monkeypatching app._cache so we
+# Synthetic in-memory results — loaded into an isolated snapshot so we
 # don't have to load the real trained models or parquet splits in CI.
 # ---------------------------------------------------------------------------
 def _synthetic_results(seed: int = 42, n_per_position: int = 4) -> pd.DataFrame:
@@ -239,7 +223,8 @@ def _synthetic_results(seed: int = 42, n_per_position: int = 4) -> pd.DataFrame:
     # Per-target raw-stat columns for the breakdown endpoint. Sourced from app so
     # the fixture tracks the real schema (POSITION_INFO targets + the union the
     # results frame pre-declares).
-    from src.serving.app import _ALL_TARGETS, _MODEL_PRED_PREFIXES, POSITION_INFO
+    from src.artifacts.position_metadata import _ALL_TARGETS, POSITION_INFO
+    from src.contracts.serialization import _MODEL_PRED_PREFIXES
 
     pos_target_keys = {p: [t["key"] for t in POSITION_INFO[p]["targets"]] for p in positions}
     rows = []
@@ -374,7 +359,7 @@ def _synthetic_metrics() -> dict:
 
 @pytest.fixture
 def synthetic_cache():
-    """Return the dict that can be spliced into `app._cache` for tests."""
+    """Return an in-memory prediction cache for a test app."""
     metrics = _synthetic_metrics()
     # Per-format metrics: each format scales actuals by a different multiplier
     # so the endpoints can verify they pick up the right cache slot.
@@ -425,24 +410,15 @@ def _scale_metrics(metrics: dict, multiplier: float) -> dict:
 
 @pytest.fixture
 def app_module(monkeypatch, tmp_path):
-    """Import app.py with a clean `_cache` per test.
-
-    monkeypatch restores the original `_cache` attribute at teardown, so
-    cross-test contamination through the module-global cache is prevented.
-
-    Also redirects ``_PREDICTIONS_CACHE_DIR`` to a per-test ``tmp_path``
-    subdir so the serving disk cache (written by ``_compute_metrics_locked``
-    on the production path) can't leak into the repo's ``data/serving_cache/``
-    and accidentally hydrate later tests.
-    """
+    """Reset the default state and isolate disk writes from the serving cache."""
     import src.serving.app as app_mod
-    import src.serving.core as core
-    from src.serving.state import SnapshotRepository
+    from src.artifacts import snapshot_runtime
+    from src.artifacts.snapshot_state import DEFAULT_STATE, SnapshotRepository
 
-    monkeypatch.setattr(app_mod._default_state, "cache", {})
-    monkeypatch.setattr(app_mod._default_state, "snapshots", SnapshotRepository())
-    monkeypatch.setattr(app_mod._default_state, "wiki_cache", {})
-    monkeypatch.setattr(core, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "serving_cache"))
+    monkeypatch.setattr(DEFAULT_STATE, "cache", {})
+    monkeypatch.setattr(DEFAULT_STATE, "snapshots", SnapshotRepository())
+    monkeypatch.setattr(DEFAULT_STATE, "wiki_cache", {})
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "serving_cache"))
     return app_mod
 
 
@@ -462,88 +438,72 @@ def client_with_data(app_module, synthetic_cache):
     loads trained models. Pre-populating the cache short-circuits that load so
     tests don't depend on on-disk artifacts.
     """
-    app_module._cache.update(synthetic_cache)
-    app_module._default_state.publish()
+    owner = app_module.app.extensions["ffp_state"]
+    owner.cache.update(synthetic_cache)
+    owner.publish()
     app_module.app.config["TESTING"] = True
     with app_module.app.test_client() as c:
         yield c
 
 
-# ---------------------------------------------------------------------------
-# Tiny QB model artifact — exercised for future /predict_json tests and for
-# the graceful-degradation test that monkeypatches joblib.load to raise.
-# ---------------------------------------------------------------------------
-@pytest.fixture(scope="session")
-def tiny_qb_model(tmp_path_factory):
-    """Session-scoped: train a tiny Ridge model on 50-row synthetic QB data.
+@pytest.fixture()
+def stub_prediction_models(monkeypatch, tmp_path):
+    """Stub predictor model IO while retaining real schema/scaler/history checks."""
+    from src.prediction import predictor
+    from src.serving.state import core
+    from src.shared.artifact_integrity import wrap_state_dict
 
-    Writes joblib artifacts + scaler + feature-column JSON to a tmp dir shaped
-    the way app.py's `_apply_position_models` expects
-    (`{model_dir}/{target}/ridge_model.pkl`, `{model_dir}/nn_scaler.pkl`,
-    `{model_dir}/qb_multihead_nn.pt`).
+    monkeypatch.chdir(tmp_path)
 
-    The fixture trains deterministically from seed=42. It is session-scoped so
-    the 50-row fit runs once per test session, not per-test.
-    """
-    import joblib
-    from sklearn.linear_model import Ridge
+    class _FakeMultiTarget:
+        def __init__(self, target_names, **kwargs):
+            self.target_names = target_names
+
+        def load(self, model_dir):
+            pass
+
+        def predict(self, X):
+            return {t: np.zeros(len(X), dtype=np.float32) for t in self.target_names}
+
     from sklearn.preprocessing import StandardScaler
 
-    model_dir = tmp_path_factory.mktemp("QB_tiny_models")
-    rng = np.random.default_rng(42)
+    dummy_scaler = StandardScaler()
+    dummy_scaler.fit(np.zeros((2, 1), dtype=np.float32))
 
-    # Synthetic 50-row QB training data (features arbitrary — purpose is shape)
-    n, n_features = 50, 8
-    X = rng.normal(size=(n, n_features)).astype(np.float32)
-    targets = {
-        "passing_yards": rng.uniform(150, 400, size=n),
-        "rushing_yards": rng.uniform(0, 60, size=n),
-        "passing_tds": rng.uniform(0, 4, size=n),
-        "rushing_tds": rng.uniform(0, 2, size=n),
-        "interceptions": rng.uniform(0, 3, size=n),
-        "fumbles_lost": rng.uniform(0, 2, size=n),
-    }
+    monkeypatch.setattr(predictor, "RidgeMultiTarget", _FakeMultiTarget)
+    monkeypatch.setattr(predictor, "LightGBMMultiTarget", _FakeMultiTarget)
+    monkeypatch.setattr(predictor.joblib, "load", lambda path: dummy_scaler)
 
-    # Per-target ridge models (matches RidgeMultiTarget layout)
-    for target, y in targets.items():
-        target_dir = model_dir / target
-        target_dir.mkdir(exist_ok=True)
-        ridge = Ridge(alpha=1.0)
-        ridge.fit(X, y)
-        # Mirror src/shared/models.py RidgeModel save format (scaler + model)
-        scaler = StandardScaler()
-        scaler.fit(X)
-        joblib.dump(scaler, str(target_dir / "scaler.pkl"))
-        joblib.dump(ridge, str(target_dir / "ridge_model.pkl"))
+    def checkpoint(path, *args, **kwargs):
+        (reg,) = core.POSITION_REGISTRY.values()  # These fixtures use one position.
+        family = "attn_nn" if os.path.basename(path) == reg.get("attn_nn_file") else "nn"
+        schema = predictor.legacy_schema(reg, family)
+        return wrap_state_dict({}, schema.features, schema.targets)
 
-    # Scaler for the NN head
-    nn_scaler = StandardScaler()
-    nn_scaler.fit(X)
-    joblib.dump(nn_scaler, str(model_dir / "nn_scaler.pkl"))
+    monkeypatch.setattr(predictor.torch, "load", checkpoint)
 
-    # Feature-column manifest — mirrors get_feature_columns() shape
-    feature_cols = [f"feat_{i}" for i in range(n_features)]
-    (model_dir / "feature_columns.json").write_text(json.dumps(feature_cols))
+    class _FakeNN:
+        def __init__(self, *args, **kwargs):
+            self.target_names = kwargs.get("target_names", [])
+            self.kick_dim = kwargs.get("kick_dim")
 
-    return model_dir
+        def to(self, device):
+            return self
 
+        def load_state_dict(self, sd):
+            pass
 
-@pytest.fixture
-def valid_qb_payload():
-    """Minimal valid POST body for a hypothetical /predict_json QB request.
+        def predict_numpy(self, *args, **kwargs):
+            X = args[0]
+            n = len(X)
+            if self.kick_dim is not None:
+                history, outer, inner = args[1:4]
+                assert history.shape[-1] == self.kick_dim
+                assert outer.shape == history.shape[:2]
+                assert inner.shape == history.shape[:3]
+                assert outer.dtype == inner.dtype == bool
+            return {t: np.zeros(n, dtype=np.float32) for t in self.target_names}
 
-    Shaped per the reference strategy doc (swift-roaming-bumblebee). Retained
-    for forward-compatibility so `/predict_json` tests can consume it directly
-    once the endpoint is implemented.
-    """
-    return {
-        "players": [
-            {
-                "player_id": "00-0034796",
-                "position": "QB",
-                "week": 5,
-                "season": 2024,
-                "scoring_format": "HALF_PPR",
-            }
-        ]
-    }
+    monkeypatch.setattr(predictor, "MultiHeadNet", _FakeNN)
+    monkeypatch.setattr(predictor, "MultiHeadNetWithHistory", _FakeNN)
+    monkeypatch.setattr(predictor, "MultiHeadNetWithNestedHistory", _FakeNN)

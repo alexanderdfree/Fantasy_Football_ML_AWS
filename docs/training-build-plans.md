@@ -162,8 +162,10 @@ and [ADR-0027](adr/0027-versioned-prediction-and-execution-contracts.md).
 
 ## Retention and migration boundaries
 
-Artifact transport lives in `src/artifacts`. The old `src.shared.model_sync` and
-`src.shared.artifact_gc` imports alias the same module objects for compatibility.
+Use [model sync](../src/artifacts/model_sync.py) for approved model downloads
+and [garbage collection](../src/artifacts/gc.py) for coordinated retention.
+An identified run must resolve its own receipts. Unbound downloads may use
+only approved generations.
 Transport/control-plane changes run shared/serving tests as appropriate.
 Numerical changes in `prediction`, `training`, `evaluation`, or shared/data code
 retain six-position retraining and benchmark requirements. HTTP contracts do not

@@ -439,7 +439,6 @@ class TestCaching:
         """Two consecutive GETs over an unchanged dir must hit the cache —
         no re-parse. We assert this by patching json.load to crash on the
         second call; if the cache works, that load never happens."""
-        import src.serving.app as app_mod
 
         client, history_dir = history_client
         _write_run(

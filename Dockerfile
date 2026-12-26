@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # All Python source, Flask templates/static, and per-position assets live
 # under src/. data/ and src/**/outputs/models/ are deliberately NOT copied —
-# src.shared.model_sync fetches them from S3 at container startup, which
+# src.artifacts.model_sync fetches them from S3 at container startup, which
 # shrinks the image and decouples deploys from data/model changes.
 COPY src/ src/
 
@@ -34,7 +34,7 @@ COPY src/ src/
 COPY benchmark_history/ benchmark_history/
 
 # Markdown source files served by the in-app Wiki tab (/api/wiki/<slug>).
-# Only the .md files in src/serving/app.py:WIKI_DOCS — non-MD files in
+# Only the .md files in src/serving/wiki.py:WIKI_DOCS — non-MD files in
 # infra/*/ (shell scripts, JSON policies) are intentionally excluded to keep
 # the slim image lean.
 COPY README.md SETUP.md TODO.md ./

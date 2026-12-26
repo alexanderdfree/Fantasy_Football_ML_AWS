@@ -20,10 +20,39 @@ Concurrent writers each use their own temp (``mkstemp``) and the last
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
+from collections.abc import Iterable
 
 import pandas as pd
+import pyarrow.parquet as pq
+
+
+def cache_signature(values: Iterable[int], *, separator: str = "_") -> str:
+    """Stable season/week range for filenames, distinguishing sparse selections.
+
+    Keep existing names for contiguous sets, including a repeated single value.
+    Sparse sets with identical endpoints need a digest of their full membership.
+    """
+    unique = sorted({int(value) for value in values})
+    if not unique:
+        return "none"
+    low, high = unique[0], unique[-1]
+    parts = [str(low), str(high)]
+    if len(unique) != high - low + 1:
+        digest = hashlib.sha1(",".join(map(str, unique)).encode()).hexdigest()[:8]
+        parts.extend((str(len(unique)), digest))
+    return separator.join(parts)
+
+
+def cached_parquet_has_columns(path: str, required: Iterable[str]) -> bool:
+    """Check the schema before a stale cache can silently zero a new feature."""
+    missing = set(required) - set(pq.read_schema(path).names)
+    if missing:
+        print(f"  Stale cache at {path} missing {sorted(missing)}; regenerating")
+        return False
+    return True
 
 
 def atomic_write_parquet(df: pd.DataFrame, path: str, **kwargs) -> None:

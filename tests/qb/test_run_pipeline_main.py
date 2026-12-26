@@ -56,7 +56,7 @@ def test_main_default_invokes_run_pipeline(monkeypatch):
 
 @pytest.mark.unit
 def test_main_tiny_wires_shrunk_config(monkeypatch):
-    """``--tiny`` builds config via ``tests._pipeline_e2e_utils.build_tiny_config``."""
+    """``--tiny`` builds config via ``src.shared.run_pipeline_factory.build_tiny_config``."""
     calls = _patch_shared_pipeline(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["run.py", "--tiny"])
     runpy.run_path(str(_MODULE_PATH), run_name="__main__")

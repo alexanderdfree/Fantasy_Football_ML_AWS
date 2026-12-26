@@ -66,7 +66,7 @@ ALL_POSITIONS: tuple[str, ...] = ("QB", "RB", "WR", "TE", "K", "DST")
 # change — previously only src/config.py matched, so an edit to src/__init__.py
 # silently scoped to no positions and skipped the retrain.
 _GLOBAL_REGEX = re.compile(
-    r"^src/shared/(?!model_sync\.py$|artifact_gc\.py$)"
+    r"^src/shared/"
     r"|^src/(data|features|prediction|training|evaluation)/"
     r"|^src/contracts/feature_names\.py$"
     r"|^src/batch/(?!.*(?:tune|ablate)|(?:launch|benchmark)\.py$|build_and_push\.sh$)"
@@ -115,7 +115,7 @@ def compute_positions(changed_files: Iterable[str]) -> list[str]:
 # tests/scripts/test_bench_fingerprint.py against
 # src.scripts.bench_fingerprint.GLOBAL_PATHS.
 _BENCH_SHARED_REGEX = re.compile(
-    r"^src/shared/(?!model_sync\.py$|artifact_gc\.py$)"
+    r"^src/shared/"
     r"|^src/(data|features|prediction|training|evaluation)/|^src/(__init__|config)\.py$"
 )
 # Exempt-visibility: report EVERY src/batch/** + requirements.txt path (not
@@ -124,7 +124,7 @@ _BENCH_SHARED_REGEX = re.compile(
 # as un-gated locally, and a silent drop would contradict the "exempt paths
 # are reported, never silent" contract.
 _BENCH_EXEMPT_REGEX = re.compile(
-    r"^src/(batch|artifacts|orchestration|contracts)/|^src/shared/(model_sync|artifact_gc)\.py$|^requirements\.txt$"
+    r"^src/(batch|artifacts|orchestration|contracts)/|^requirements\.txt$"
 )
 
 
@@ -154,12 +154,13 @@ _TEST_DOCS_REGEX = re.compile(
     r"\.md$|^docs/|^benchmark_history/|^\.github/ISSUE_TEMPLATE/|^\.gitignore$|^LICENSE"
 )
 _TEST_GLOBAL_REGEX = re.compile(
-    r"^src/shared/(?!model_sync\.py$|artifact_gc\.py$)"
+    r"^src/shared/"
     r"|^src/(data|features|prediction|training|evaluation)/"
     r"|^src/contracts/feature_names\.py$"
     r"|^src/(__init__|config)\.py$"
     r"|^conftest\.py$"
     r"|^tests/(conftest\.py|_pipeline_e2e_utils\.py|__init__\.py|fixtures/)"
+    r"|^tests/shared/(position_fixtures|test_position_models)\.py$"
     r"|^pyproject\.toml$"
     r"|^requirements.*\.txt$"
     r"|^\.github/workflows/tests\.yml$"
@@ -170,12 +171,11 @@ _TEST_GLOBAL_REGEX = re.compile(
 # look-alike path (tests/sub/test_app_x.py) can't spuriously match.
 # Tests in the serving package directory belong to this same shard.
 _TEST_SERVING_REGEX = re.compile(
-    r"^src/(serving|artifacts|contracts)/|^src/shared/(model_sync|artifact_gc)\.py$"
+    r"^src/(serving|artifacts|contracts)/"
     r"|^tests/serving/|^tests/test_app[^/]*\.py$"
 )
 _TEST_SHARED_REGEX = re.compile(
     r"^src/(batch|scripts|benchmarking|tuning|analysis|artifacts|orchestration|contracts)/"
-    r"|^src/shared/(model_sync|artifact_gc)\.py$"
     r"|^tests/(?!test_app[^/]*\.py$)[^/]+\.py$"
     r"|^tests/(analysis|batch|hooks|scripts|integration|shared|tuning|artifacts|orchestration)/"
 )

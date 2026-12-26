@@ -41,15 +41,13 @@ def _build_e2e_config() -> dict:
     the <20s CPU budget. ``train_attention_nn`` is forced False explicitly —
     ``POSITION_CONFIG`` has it True (production trains nested attention) but
     the e2e fixture doesn't inject the runtime ``attn_history_builder_fn``
-    closure that nested attention requires. ``compute_adjustment_fn`` is
-    forced None matching K/DST convention in ``tests/_pipeline_e2e_utils.py``.
+    closure that nested attention requires.
     """
     return build_pipeline_config(
         "K",
         POSITION_CONFIG,
         **CONFIG_TINY,
         train_attention_nn=False,
-        compute_adjustment_fn=None,
     )
 
 

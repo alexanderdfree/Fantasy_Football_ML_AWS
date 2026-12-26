@@ -144,12 +144,8 @@ def prepare_release(s3, bucket, request, *, root=Path("."), run=subprocess.run):
         raise ValueError("Historical rebuild requires a clean task filesystem")
     env = os.environ.copy()
     env.pop("FF_DATA_RELEASE", None)
-    env.update(
-        GITHUB_SHA=request["source_sha"],
-        NFLREADPY_CACHE="off",
-        FF_CAPTURE_PROVIDER_SOURCES="data/raw/provider_sources",
-    )
-    run([sys.executable, "-m", "src.data.maintenance_build"], env=env, check=True)
+    env.update(GITHUB_SHA=request["source_sha"], NFLREADPY_CACHE="off")
+    run([sys.executable, "-m", "src.data.build"], env=env, check=True)
     # No current/index pointer moves until cache validation and compatible activation.
     selected = publish_release(s3, bucket, promote=False)
     # Install the sealed release markers before cache construction. Historical

@@ -4,7 +4,7 @@ import { fetchJSON } from "../api.js";
 import { fmt } from "../lib/format.js";
 import { modelColors } from "../lib/chartTheme.js";
 import { useChart } from "../hooks/useChart.js";
-import { SortableTh } from "../components/common.jsx";
+import { SortableTh, nextSort, rowComparator } from "../components/common.jsx";
 
 const MODELS = ["ridge", "nn", "attn_nn", "lgbm"];
 const FAMILY_LABELS = { ALL: "All", ridge: "Ridge", nn: "Neural Net", lgbm: "LightGBM", attn_nn: "Attention NN" };
@@ -144,22 +144,10 @@ export function TimelineView({ scoring, theme }) {
         ? `${expertLabels.slice(0, -1).join(", ")} and ${expertLabels[expertLabels.length - 1]}`
         : expertLabels.join("");
 
-    const onSort = (k) => setSort((s) => (
-        s.key === k ? { key: k, order: s.order === "desc" ? "asc" : "desc" } : { key: k, order: "desc" }
-    ));
-    const sortedWeekly = useMemo(() => {
-        const rows = [...weekly];
-        rows.sort((a, b) => {
-            const va = a.mae[sort.key] ?? a[sort.key];
-            const vb = b.mae[sort.key] ?? b[sort.key];
-            if (va == null && vb == null) return 0;
-            if (va == null) return 1;
-            if (vb == null) return -1;
-            const cmp = typeof va === "string" ? String(va).localeCompare(vb) : va - vb;
-            return sort.order === "desc" ? -cmp : cmp;
-        });
-        return rows;
-    }, [weekly, sort]);
+    const onSort = (key) => setSort((s) => nextSort(s, key));
+    const sortedWeekly = useMemo(() => [...weekly].sort(
+        rowComparator(sort, (row, key) => row.mae[key] ?? row[key]),
+    ), [weekly, sort]);
 
     return (
         <section id="view-timeline" className="view active">

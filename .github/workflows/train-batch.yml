@@ -48,24 +48,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  FF_MAINTENANCE_LOCK_TABLE: ${{ vars.FF_MAINTENANCE_LOCK_TABLE }}
   AWS_REGION: ${{ vars.AWS_REGION }}
   S3_BUCKET: ff-predictor-training
   FF_BENCHMARK_RUN_ID: train-${{ github.run_id }}-${{ github.run_attempt }}
-  # Serving ECS service, rolled after a successful train (see the ecs_rollout
-  # job). PR #330 removed the post-train rollover on the theory that the
-  # in-flight manifest poller (FF_MODEL_REFRESH_INTERVAL_S) would hot-swap new
-  # stable artifacts without one. That holds for a weight-only retrain, but an
-  # architecture-changing retrain leaves a long-running task's loaded checkpoint
-  # shape-incompatible with the new serving code: e.g. #1175 dropped the
-  # opp-defense attention branch for QB/RB/WR/TE, so load_state_dict on the old
-  # two-branch artifact failed, attn preds went NaN, and the comparison/metrics
-  # tabs silently dropped those positions until a task happened to recycle —
-  # the live service served that stale state for ~4 days (2026-06-15→06-19,
-  # see TODO.md fixed-archive). A forced rollover guarantees a clean boot-time
-  # sync against the freshly promoted stable artifact. Mirrors train-ec2.yml.
-  ECS_CLUSTER: fantasy-cluster
-  ECS_SERVICE: fantasy-service
   # Required for `uv pip install -r requirements-dev.txt` to resolve transitive
   # deps that exist on multiple indexes (e.g. `requests`, found on PyTorch CPU
   # index but at a different version than the one resolved by other deps —
@@ -82,14 +67,7 @@ env:
   # every line stamped with the exit time, which made live triage and
   # post-hoc forensics needlessly hard.
   PYTHONUNBUFFERED: "1"
-  # Public serving URL for the post-train cache-warm probe. Distinct from the
-  # ECS control-plane vars above (used by ecs_rollout): warming is a plain
-  # HTTPS GET to /warm through the ALB, exactly like a user request. See the
-  # "Warm serving cache" step.
-  # The Flask app is on the `fantasy` subdomain (apex is a separate personal
-  # site — see deploy.yml); the stale apex value here meant every post-train
-  # warm probe silently 404'd and the S3 predictions cache went stale
-  # (caught 2026-06-11: cache stamped Jun-8 despite ~10 retrains).
+  # Probe artifact readiness only after the shared post-train rollout succeeds.
   SERVICE_URL: ${{ vars.SERVICE_URL || 'https://fantasy.example.com' }}
 
 permissions:
@@ -714,45 +692,13 @@ jobs:
           exit 1
 
   ecs_rollout:
-    # A complete cache generation, its data release, and the deployed recipe
-    # are verified together before changing ECS or ALB state.
     needs: train
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency:
-      group: deploy-fantasy-service
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
-      - name: Acquire maintenance publication lease
-        if: vars.FF_MAINTENANCE_LOCK_TABLE != ''
-        run: python3 -m src.maintenance.coordination acquire --owner "${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
-
-      - name: Advance verified serving data release
-        env:
-          DATA_RELEASE: ${{ needs.train.outputs.data_release }}
-        run: |
-          python3 -m src.scripts.advance_data_release --bucket "$S3_BUCKET" \
-            --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --release-id "$DATA_RELEASE" \
-            --state data-release-rollout.json --timeout 1200
-      - name: Restore interrupted serving rollout
-        if: failure() || cancelled()
-        run: |
-          if [ -f data-release-rollout.json ]; then
-            python3 -m src.artifacts.deployment restore --state data-release-rollout.json
-          fi
-
-      - name: Release maintenance publication lease
-        if: always() && vars.FF_MAINTENANCE_LOCK_TABLE != ''
-        run: python3 -m src.maintenance.coordination release --owner "${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
+    uses: ./.github/workflows/_rollout.yml
+    with:
+      release_id: ${{ needs.train.outputs.data_release }}
+    secrets:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   warm_cache:
     # Workers hydrate the verified artifact; serving performs no training-data

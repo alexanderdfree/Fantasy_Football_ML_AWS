@@ -14,8 +14,9 @@ import os
 import re
 import threading
 
-from src.serving.metadata import POSITION_INFO
-from src.serving.serialization import _safe_num
+from src.artifacts.position_metadata import POSITION_INFO
+from src.contracts.api import MODEL_SOURCES, POSITIONS
+from src.contracts.serialization import _safe_num
 
 # Env-overridable so a rename or fork doesn't silently break every History
 # row's GitHub link. Defense-in-depth: validate the format before trusting
@@ -51,13 +52,6 @@ def _resolve_repo_slug(env_value: str | None) -> str:
 _BENCHMARK_REPO_SLUG = _resolve_repo_slug(
     os.environ.get("BENCHMARK_REPO_SLUG") or os.environ.get("GITHUB_REPOSITORY")
 )
-_BENCHMARK_MODELS = ("ridge", "nn", "attn_nn", "lgbm")
-# Canonical position order for History-tab MAE cells. Every cell renders six
-# pills in this sequence; positions absent from a run's ``results`` array
-# produce ``mae=None`` pills that the frontend renders as ``--``. The order
-# mirrors the rest of the UI (POSITION_INFO iteration in /api/position_details).
-_BENCHMARK_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
-
 # Flat {target_key: label} merged across positions, served alongside the History
 # rows so the detailed-mode per-target breakdown can render "Passing Yards" (not
 # the raw "passing_yards" key) without a second /api/position_details round-trip.
@@ -111,7 +105,7 @@ def _extract_per_target(raw, metric: str = "mae") -> dict:
 def _benchmark_row(entry: dict) -> dict:
     """Project one benchmark_history JSON into the row payload the UI consumes.
 
-    Each model's pill list always has six entries in ``_BENCHMARK_POSITIONS``
+    Each model's pill list always has six entries in ``POSITIONS``
     order. A pair (position, model) whose MAE is missing from ``results``
     (untrained position on a partial run, sentinel file for a [docs-only]
     commit, or NaN scrubbed by ``_safe_num``) carries ``mae=None``; the
@@ -122,11 +116,11 @@ def _benchmark_row(entry: dict) -> dict:
     """
     results = entry.get("results") or []
     by_pos = {r.get("position"): r for r in results if r.get("position")}
-    pills = {m: [] for m in _BENCHMARK_MODELS}
+    pills = {m: [] for m in MODEL_SOURCES}
     total_elapsed = 0.0
-    for pos in _BENCHMARK_POSITIONS:
+    for pos in POSITIONS:
         r = by_pos.get(pos, {})
-        for m in _BENCHMARK_MODELS:
+        for m in MODEL_SOURCES:
             mae = _safe_num(r.get(f"{m}_mae"))
             pill = {"position": pos, "mae": round(mae, 3) if mae is not None else None}
             # rmse powers the History tab's MAE/RMSE toggle. Additive and omitted
@@ -166,10 +160,7 @@ def _benchmark_row(entry: dict) -> dict:
         "pr_number": int(pr_number) if isinstance(pr_number, int) else None,
         "training_skipped": bool(entry.get("training_skipped")) or len(by_pos) == 0,
         "positions": [r.get("position") for r in results if r.get("position")],
-        "ridge": pills["ridge"],
-        "nn": pills["nn"],
-        "attn_nn": pills["attn_nn"],
-        "lgbm": pills["lgbm"],
+        **pills,
         "total_elapsed_sec": round(total_elapsed, 1),
     }
 

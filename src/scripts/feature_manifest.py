@@ -145,15 +145,13 @@ IGNORED_FIELDS: frozenset[str] = frozenset(
         "min_games_per_season",
         "min_games",
         "seasons",
-        # ridge / elasticnet search
+        # ridge search
         "ridge_alpha_grids",
         "ridge_pca_components",
         "ridge_cv_folds",
         "ridge_refine_points",
         "ridge_selection_metric",
         "cv_split_column",
-        "train_elasticnet",
-        "enet_l1_ratios",
         # base-NN optimizer / schedule
         "nn_lr",
         "nn_weight_decay",

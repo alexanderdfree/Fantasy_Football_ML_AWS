@@ -8,12 +8,12 @@ import numpy as np
 import pandas as pd
 
 from src.config import MIN_GAMES_PER_SEASON
+from src.contracts.api import MODEL_SOURCES, SCORING_FORMATS
+from src.contracts.serialization import _actual_col
 from src.prediction.bundle import bundled_families, canonical_json
 from src.prediction.predictor import Predictor
 from src.shared.aggregate_targets import TARGET_UNITS
 from src.shared.feature_build import build_position_features
-
-SCORING_FORMATS = ("ppr", "half_ppr", "standard")
 
 
 @dataclass(frozen=True)
@@ -74,7 +74,7 @@ def _details(frame, raw, totals, feature_count, targets):
             }
     total_metrics = {}
     for scoring in SCORING_FORMATS:
-        column = "fantasy_points" if scoring == "ppr" else f"fantasy_points_{scoring}"
+        column = _actual_col(scoring)
         if column not in frame:
             column = "fantasy_points"
         if column in frame:
@@ -99,7 +99,7 @@ def predict_position(
     loaded = {}
     errors = {}
     inventory = bundled_families(spec["model_dir"])
-    for family in inventory if inventory is not None else ("ridge", "nn", "attn_nn", "lgbm"):
+    for family in inventory if inventory is not None else MODEL_SOURCES:
         if (
             family == "attn_nn"
             and not (spec.get("train_attention_nn") and spec.get("attn_nn_file"))
@@ -159,15 +159,9 @@ def predict_position(
                 prepared, kicks=kicks, opponent_weekly=opponent_weekly
             )
             predictions = predictor.predict_raw(inputs)
-            adjustment_fn = spec.get("compute_adjustment_fn") if predictor.bundle is None else None
-            adjustment = adjustment_fn(prepared).to_numpy() if adjustment_fn is not None else None
             signs = spec.get("target_signs") if predictor.bundle is None else None
-            if signs is not None or adjustment is not None:
-                value = sum(
-                    predictions[t] * (signs or {}).get(t, 1.0) for t in predictor.schema.targets
-                )
-                if adjustment is not None:
-                    value = value + adjustment
+            if signs is not None:
+                value = sum(predictions[t] * signs.get(t, 1.0) for t in predictor.schema.targets)
                 scored = {fmt: value for fmt in SCORING_FORMATS}
             else:
                 scored = {fmt: predictor.score(predictions, fmt) for fmt in SCORING_FORMATS}

@@ -13,13 +13,11 @@ from src.config import (
     SEASONS,
 )
 from src.data import nfl_source
-from src.data.cache_io import atomic_write_parquet
+from src.data.cache_io import atomic_write_parquet, cache_signature, cached_parquet_has_columns
 from src.data.external_sources import (
     CONTRACT_FEATURE_COLUMNS,
     FF_OPP_FEATURE_COLUMNS,
     QBR_FEATURE_COLUMNS,
-    _cached_parquet_has_columns,
-    _seasons_cache_signature,
     load_contracts,
     load_ff_opportunity,
     load_qbr_weekly,
@@ -34,10 +32,6 @@ from src.data.identity import (
 from src.data.participation import restore_offensive_appearances
 from src.data.redzone_pbp import RZ_PBP_FEATURE_COLUMNS, reconstruct_redzone_from_pbp
 from src.data.release import DataReleaseError, assert_source_fetch_allowed
-
-# Re-export the redzone_pbp feature list as a list (for ``not in df.columns``
-# loops below). Single source of truth lives in ``redzone_pbp.RZ_PBP_FEATURE_COLUMNS``.
-_REDZONE_COLUMNS = list(RZ_PBP_FEATURE_COLUMNS)
 
 # Legacy (NFL-Data-Exchange) depth-chart schema. The merge in ``load_raw_data``
 # and the audit in ``src/scripts/audit_features.py`` both depend on exactly these
@@ -175,9 +169,9 @@ def load_team_week_stats(
         seasons = SEASONS
 
     os.makedirs(cache_dir, exist_ok=True)
-    path = f"{cache_dir}/team_stats_{_seasons_cache_signature(seasons)}.parquet"
+    path = f"{cache_dir}/team_stats_{cache_signature(seasons)}.parquet"
 
-    if os.path.exists(path) and _cached_parquet_has_columns(path, ("_team_stats_schema_v2",)):
+    if os.path.exists(path) and cached_parquet_has_columns(path, ("_team_stats_schema_v2",)):
         return pd.read_parquet(path)
 
     assert_source_fetch_allowed(path)
@@ -226,127 +220,38 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         seasons = SEASONS
 
     os.makedirs(cache_dir, exist_ok=True)
-    _sig = _seasons_cache_signature(seasons)
-    weekly_path = f"{cache_dir}/weekly_{_sig}.parquet"
-    rosters_path = f"{cache_dir}/rosters_{_sig}.parquet"
-    weekly_rosters_path = f"{cache_dir}/rosters_weekly_{_sig}.parquet"
-    schedules_path = f"{cache_dir}/schedules_{_sig}.parquet"
-    snap_path = f"{cache_dir}/snap_counts_{_sig}.parquet"
-    injury_path = f"{cache_dir}/injuries_{_sig}.parquet"
-    # v3 preserves the legacy week realignment and invalidates the schema-valid
-    # ESPN cache that numbered WRs across slots instead of by depth within slots.
-    depth_path = f"{cache_dir}/depth_charts_v3_{_sig}.parquet"
+    signature = cache_signature(seasons)
 
-    def _fetch_weekly():
-        # Schema-gate: regenerate if the cache predates the current
-        # nfl_source._WEEKLY_RENAME layer — a renamed column absent ⇒ stale schema,
-        # and downstream fillna would silently zero it. These four are guaranteed
-        # present after the rename. (#428)
-        _weekly_required = (
-            "recent_team",
-            "interceptions",
-            "sacks",
-            "sack_yards",
-            "_weekly_modern_schema_v2",
-        )
-        if os.path.exists(weekly_path) and _cached_parquet_has_columns(
-            weekly_path, _weekly_required
-        ):
-            return pd.read_parquet(weekly_path)
-        assert_source_fetch_allowed(weekly_path)
-        # All seasons come from nflreadpy's load_player_stats (the modern nflverse
-        # stats_player release). Harmonisation of that schema to the legacy weekly
-        # column names lives in src.data.nfl_source.weekly_data — one code path for
-        # every season (previously ≤2024 used nfl_data_py and ≥2025 read the
-        # stats_player parquet directly, with the rename inlined here).
-        weekly = nfl_source.weekly_data(seasons)
+    def cached(name, fetch, required=(), *, index=None):
+        """The same read, replay guard and atomic write for complete raw sources."""
+        path = f"{cache_dir}/{name}_{signature}.parquet"
+        if os.path.exists(path) and (not required or cached_parquet_has_columns(path, required)):
+            return pd.read_parquet(path)
+        assert_source_fetch_allowed(path)
+        frame = fetch(seasons)
+        atomic_write_parquet(frame, path, index=index)
+        return frame
+
+    def _fetch_weekly(years):
+        weekly = nfl_source.weekly_data(years)
         weekly["_weekly_modern_schema_v2"] = True
-        atomic_write_parquet(weekly, weekly_path)
         return weekly
 
-    def _fetch_rosters():
-        # Schema-gate (mirror _fetch_weekly): regenerate if the cache is missing
-        # the columns the position-override merge below keys on — a stale cache
-        # lacking ``position`` would left-merge then leave it NaN. (#350 F15b)
-        _rosters_required = ("player_id", "season", "position")
-        if os.path.exists(rosters_path) and _cached_parquet_has_columns(
-            rosters_path, _rosters_required
-        ):
-            return pd.read_parquet(rosters_path)
-        assert_source_fetch_allowed(rosters_path)
-        rosters = nfl_source.rosters(seasons)
-        # Coerce mixed-type columns that break parquet serialization
-        # (e.g. jersey_number is str in older seasons, int in newer)
+    def _fetch_rosters(years):
+        rosters = nfl_source.rosters(years)
+        # Mixed jersey numbers (strings and integers) cannot round-trip as objects.
         for col in rosters.columns:
             if rosters[col].dtype == object:
                 rosters[col] = rosters[col].astype("string")
-        atomic_write_parquet(rosters, rosters_path)
         return rosters
 
-    def _fetch_schedules():
-        # Schema-gate (mirror _fetch_weekly): regenerate if the cache lacks the
-        # columns downstream consumers key on (the depth as-of join + the
-        # weather/points-allowed merges all read these). (#350 F15b)
-        _schedules_required = ("season", "week", "home_team")
-        if os.path.exists(schedules_path) and _cached_parquet_has_columns(
-            schedules_path, _schedules_required
-        ):
-            return pd.read_parquet(schedules_path)
-        assert_source_fetch_allowed(schedules_path)
-        schedules = nfl_source.schedules(seasons)
-        atomic_write_parquet(schedules, schedules_path)
-        return schedules
-
-    def _fetch_weekly_rosters():
-        # Identity aliases must cover midseason team changes and players absent
-        # from the season roster. The same cache supplies pregame availability.
-        if os.path.exists(weekly_rosters_path):
-            return pd.read_parquet(weekly_rosters_path)
-        assert_source_fetch_allowed(weekly_rosters_path)
-        weekly_rosters = nfl_source.rosters_weekly(seasons)
-        atomic_write_parquet(weekly_rosters, weekly_rosters_path, index=False)
-        return weekly_rosters
-
-    def _fetch_snap_counts():
-        # Schema-gate (mirror _fetch_weekly): regenerate if the cache lacks the
-        # ID-bridge merge key (``pfr_player_id``) or its season/week keys — a
-        # stale cache missing these would silently zero snap_pct for every row.
-        # (#350 F15b)
-        _snap_required = ("pfr_player_id", "season", "week")
-        if os.path.exists(snap_path) and _cached_parquet_has_columns(snap_path, _snap_required):
-            snap_counts = pd.read_parquet(snap_path)
-        else:
-            assert_source_fetch_allowed(snap_path)
-            snap_seasons = [s for s in seasons if s >= 2012]
-            snap_counts = nfl_source.snap_counts(snap_seasons) if snap_seasons else pd.DataFrame()
-            atomic_write_parquet(snap_counts, snap_path)
-        covered = (
-            set(snap_counts["season"].dropna().astype(int)) if "season" in snap_counts else set()
-        )
-        missing_seasons = sorted(set(seasons) - covered)
-        if missing_seasons:
-            print(
-                f"WARNING: snap-count source has no rows for seasons {missing_seasons}; "
-                "snap coverage is unknown, not observed zero participation"
-            )
-        return snap_counts
-
-    def _fetch_injuries():
-        # Schema-gate (mirror _fetch_weekly): regenerate if the cache lacks the
-        # merge keys the injury aggregation joins on — a stale cache missing
-        # ``gsis_id`` would leave practice/game status at their neutral fills for
-        # every row. (#350 F15b)
-        _injuries_required = ("gsis_id", "season", "week")
-        if os.path.exists(injury_path) and _cached_parquet_has_columns(
-            injury_path, _injuries_required
-        ):
-            return pd.read_parquet(injury_path)
-        assert_source_fetch_allowed(injury_path)
-        injuries = nfl_source.injuries(seasons)
-        atomic_write_parquet(injuries, injury_path)
-        return injuries
+    def _fetch_snap_counts(years):
+        supported = [s for s in years if s >= 2012]
+        return nfl_source.snap_counts(supported) if supported else pd.DataFrame()
 
     def _fetch_depth(schedules):
+        # v3 preserves week realignment and ranks WRs within each slot.
+        depth_path = f"{cache_dir}/depth_charts_v3_{signature}.parquet"
         if os.path.exists(depth_path):
             return pd.read_parquet(depth_path)
         assert_source_fetch_allowed(depth_path)
@@ -432,46 +337,37 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         atomic_write_parquet(depth, depth_path)
         return depth
 
-    def _fetch_redzone():
-        # Schema-gated cache lives inside reconstruct_redzone_from_pbp; the
-        # cache_path is derived from CACHE_DIR + seasons range, so this call
-        # short-circuits to a parquet read on warm cache.
-        return reconstruct_redzone_from_pbp(seasons, cache_dir=cache_dir)
-
-    def _fetch_ff_opp():
-        return load_ff_opportunity(seasons, cache_dir=cache_dir)
-
-    def _fetch_qbr():
-        # Merge-ready weekly QBR (ESPN id already bridged to gsis internally).
-        return load_qbr_weekly(seasons, cache_dir=cache_dir)
-
-    def _fetch_contracts():
-        return load_contracts(seasons, cache_dir=cache_dir)
-
     with ThreadPoolExecutor(max_workers=10) as pool:
 
-        def submit(function):
-            return pool.submit(copy_context().run, function)
+        def submit(function, *args, **kwargs):
+            # Each concurrent provider must inherit the capture or replay context.
+            return pool.submit(copy_context().run, function, *args, **kwargs)
 
-        weekly_f = submit(_fetch_weekly)
-        rosters_f = submit(_fetch_rosters)
-        weekly_rosters_f = submit(_fetch_weekly_rosters)
-        schedules_f = submit(_fetch_schedules)
-        snap_counts_f = submit(_fetch_snap_counts)
-        injuries_f = submit(_fetch_injuries)
-        redzone_f = submit(_fetch_redzone)
-        ff_opp_f = submit(_fetch_ff_opp)
-        qbr_f = submit(_fetch_qbr)
-        contracts_f = submit(_fetch_contracts)
+        weekly_f = submit(
+            cached,
+            "weekly",
+            _fetch_weekly,
+            ("recent_team", "interceptions", "sacks", "sack_yards", "_weekly_modern_schema_v2"),
+        )
+        rosters_f = submit(cached, "rosters", _fetch_rosters, ("player_id", "season", "position"))
+        weekly_rosters_f = submit(cached, "rosters_weekly", nfl_source.rosters_weekly, index=False)
+        schedules_f = submit(
+            cached, "schedules", nfl_source.schedules, ("season", "week", "home_team")
+        )
+        snap_counts_f = submit(
+            cached, "snap_counts", _fetch_snap_counts, ("pfr_player_id", "season", "week")
+        )
+        injuries_f = submit(
+            cached, "injuries", nfl_source.injuries, ("gsis_id", "season", "week"), index=False
+        )
+        redzone_f = submit(reconstruct_redzone_from_pbp, seasons, cache_dir=cache_dir)
+        ff_opp_f = submit(load_ff_opportunity, seasons, cache_dir=cache_dir)
+        qbr_f = submit(load_qbr_weekly, seasons, cache_dir=cache_dir)
+        contracts_f = submit(load_contracts, seasons, cache_dir=cache_dir)
+
         weekly = weekly_f.result()
-        rosters = rosters_f.result()
-        weekly_rosters = weekly_rosters_f.result()
-        rosters = pd.concat([rosters, weekly_rosters], ignore_index=True)
-        # _fetch_schedules() persists schedules_{min}_{max}.parquet for downstream
-        # consumers (src/k/data.py::load_data, src/shared/weather_features.py::
-        # _load_schedules). The frame is also consumed below by _fetch_depth, which
-        # needs kickoff dates to map the 2025+ ESPN depth feed (a daily snapshot
-        # series with no week column) onto NFL weeks via an as-of join.
+        # Weekly aliases include midseason team changes and short stints.
+        rosters = pd.concat([rosters_f.result(), weekly_rosters_f.result()], ignore_index=True)
         schedules = schedules_f.result()
         snap_counts = snap_counts_f.result()
         injuries = injuries_f.result()
@@ -479,6 +375,14 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         ff_opp = ff_opp_f.result()
         qbr = qbr_f.result()
         contracts = contracts_f.result()
+
+    covered = set(snap_counts["season"].dropna().astype(int)) if "season" in snap_counts else set()
+    missing_seasons = sorted(set(seasons) - covered)
+    if missing_seasons:
+        print(
+            f"WARNING: snap-count source has no rows for seasons {missing_seasons}; "
+            "snap coverage is unknown, not observed zero participation"
+        )
 
     # Depth charts depend on the schedule (as-of join for the 2025+ ESPN format),
     # so they run after the pool rather than inside it. Cold cache pays one extra
@@ -634,7 +538,7 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
             on=["player_id", "season", "week", "recent_team"],
             how="left",
         )
-    for col in _REDZONE_COLUMNS:
+    for col in RZ_PBP_FEATURE_COLUMNS:
         if col not in weekly.columns:
             weekly[col] = 0.0
         weekly[col] = weekly[col].fillna(0.0)

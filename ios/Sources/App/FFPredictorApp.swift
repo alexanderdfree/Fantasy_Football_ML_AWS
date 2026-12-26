@@ -10,7 +10,6 @@ struct FFPredictorApp: App {
                 .environment(appState)
                 .preferredColorScheme(.dark)
                 .tint(FFColor.accent)
-                .task { await appState.checkHealth() }
         }
     }
 }

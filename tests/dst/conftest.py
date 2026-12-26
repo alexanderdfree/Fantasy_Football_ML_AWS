@@ -1,12 +1,4 @@
-"""Shared fixtures for DST tests.
-
-The standard make_sim_df / make_test_df / make_tensors / make_splits fixtures
-get installed by ``register_standard_fixtures`` (see
-``tests/shared/position_fixtures.py``); DST is team-level so ``id_prefix``
-is ``"TEAM"`` (each ``player_id`` is a team code). DST-specific helpers
-for single-row target rows, multi-week team frames, and the tiny synthetic
-pipeline dataset stay here.
-"""
+"""Fixtures for DST tests."""
 
 from __future__ import annotations
 
@@ -16,28 +8,6 @@ import pytest
 
 from src.dst.config import POSITION_CONFIG
 from src.dst.targets import compute_targets
-from tests.shared.position_fixtures import (
-    register_position_markers,
-    register_standard_fixtures,
-)
-
-# DST scoring scale: team defenses typically score 5-15 fantasy pts/week.
-SCORING_SCALE = 15
-
-
-def pytest_configure(config):
-    register_position_markers(config)
-
-
-register_standard_fixtures(
-    globals(),
-    scoring_scale=SCORING_SCALE,
-    id_prefix="TEAM",
-    targets=POSITION_CONFIG.targets,
-    stat_col="passing_yards",  # DST tests don't use make_position_df
-    rng_kind="legacy",
-)
-
 
 # ---------------------------------------------------------------------------
 # DST-specific fixtures (not generalisable across positions)

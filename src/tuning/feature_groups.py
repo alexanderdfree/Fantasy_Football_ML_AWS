@@ -1,16 +1,7 @@
 """Shared feature-GROUPING + DoE main-effects for the feature-selection screens.
 
-The single source of truth that the feature-selection family/sub-family screens
-([ab_feature_screen_extended.py](ab_feature_screen_extended.py),
-[ab_feature_screen_k.py](ab_feature_screen_k.py),
-[ab_feature_screen_dst.py](ab_feature_screen_dst.py),
-[ab_feature_subscreen.py](ab_feature_subscreen.py)) and the
-[feature_selection.py](feature_selection.py) driver all import. The validated
-core-8 family screen ([ab_feature_screen.py](ab_feature_screen.py)) is left
-untouched (its #1172 regression tests pin its internals); this module
-generalises the same pattern to: the position-defining ``specific`` family, the
-flat K/DST lists, within-family sub-groups, and a **metric-agnostic** effects
-estimator (MAE *and* RMSE).
+Core, extended, K/DST and within-family screens use this module for
+design generation, configuration changes and effect estimation.
 
 Grouping is by column NAME, sourced from each position's ``PositionConfig`` —
 NEVER from the runtime cfg. ``build_pipeline_config`` flattens
@@ -37,10 +28,7 @@ from src.tuning.attn_knob_experiments import plackett_burman_design
 SKILL_POSITIONS = ("QB", "RB", "WR", "TE")
 SPECIAL_POSITIONS = ("K", "DST")
 
-# The validated core-8 (mirrors ab_feature_screen.SCREENED_FAMILIES; a test
-# asserts they stay equal). ``specific`` (position-defining; dropping the whole
-# block can starve the model) and ``ewma`` (usually empty) are screened only by
-# the EXTENDED set, deliberately separate from the validated core screen.
+# The extended screen adds position-specific columns and EWMA where populated.
 CORE_FAMILIES: tuple[str, ...] = (
     "rolling",
     "prior_season",
@@ -286,8 +274,7 @@ def drop_columns_mutator(
 
     Filters ``get_feature_columns_fn`` (Ridge / LightGBM / base-NN, and K/DST
     whose callable reads ``POSITION_CONFIG.all_features``) and
-    ``attn_static_features`` (the attention NN's static branch). Mirrors
-    ``ab_feature_screen._drop_families`` at the column level.
+    ``attn_static_features`` (the attention NN's static branch).
 
     ``disable_pca`` (default True) sets ``ridge_pca_components=None`` so the
     screen's Ridge runs on raw features. This is deliberate: the screen is a
@@ -319,6 +306,7 @@ def build_drop_variants(
     group_cols: dict[str, frozenset[str]],
     *,
     full_feature_set: bool = False,
+    disable_pca: bool = True,
 ) -> tuple[list[Variant], dict[str, frozenset[str]]]:
     """``baseline`` + one drop variant per design row.
 
@@ -326,9 +314,8 @@ def build_drop_variants(
     variant name to the set of GROUP names it drops — the contrast matrix the
     :func:`main_effects` estimator reconstructs the per-group effect from.
 
-    The ``baseline`` carries a drop-nothing mutator (not the identity) so it
-    shares the screen's PCA-off Ridge config with every drop arm — otherwise the
-    per-arm contrast would conflate PCA-on/off with the feature drop.
+    Every row shares one PCA policy. Extended and sub-family screens use raw
+    Ridge by default. The core screen retains the production configuration.
 
     Two degenerate design rows are skipped: one that drops no columns
     (baseline-identical), and — when ``full_feature_set`` (the screened groups
@@ -340,14 +327,16 @@ def build_drop_variants(
     group_cols = {g: c for g, c in group_cols.items() if c}
     names = list(group_cols)
     all_groups = frozenset(names)
-    # Baseline shares the PCA-off config (drops nothing) so the contrast is clean.
-    variants = [
+    baseline = (
         Variant(
             "baseline",
             cfg_mutator=drop_columns_mutator(frozenset()),
             label="keep all groups (production features, PCA off)",
         )
-    ]
+        if disable_pca
+        else Variant("baseline", label="all feature families (production)")
+    )
+    variants = [baseline]
     row_drops: dict[str, frozenset[str]] = {}
     for vname, dropped in design_for_groups(names):
         cols = frozenset(c for g in dropped for c in group_cols[g])
@@ -363,7 +352,7 @@ def build_drop_variants(
         variants.append(
             Variant(
                 vname,
-                cfg_mutator=drop_columns_mutator(cols),
+                cfg_mutator=drop_columns_mutator(cols, disable_pca=disable_pca),
                 expect_ridge_identical=False,  # a real drop MUST move Ridge (#1172)
                 label=f"drop={sorted(dropped)} keep={kept}",
             )
@@ -429,9 +418,7 @@ def main_effects(
     group DROPPED) - mean(value | group KEPT), then averaged across seeds.
     For leave-one-group-out designs, KEPT is the unchanged same-seed baseline. A
     POSITIVE effect = dropping the group RAISES the metric = the group carries
-    signal for that model. Metric-agnostic (pass MAE or RMSE values). Mirrors
-    ``attn_knob_experiments.estimate_doe_effects`` /
-    ``ab_feature_screen.feature_main_effects``.
+    signal for that model. The knob screen passes the high settings as the treatment.
     """
     seeds = sorted({s for m in variant_seed_value.values() for s in m})
     # Single-group drop arms change different variables. Their control is the

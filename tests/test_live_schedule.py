@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 import pandas as pd
 import pytest
 
-from src.serving import live_schedule as live
+from src.data import live_schedule as live
 from src.shared import weather_features
 
 pytestmark = pytest.mark.unit

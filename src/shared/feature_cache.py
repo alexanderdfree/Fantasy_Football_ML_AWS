@@ -194,7 +194,7 @@ def _side_input_fingerprint() -> dict:
     # Resolve the same module-level configuration as the actual consumers.
     # Do not fetch data merely to check the cache: missing artifacts have a
     # distinct identity, and creation during compute is handled below.
-    from src.data.external_sources import _seasons_cache_signature
+    from src.data.cache_io import cache_signature
     from src.shared import team_box_score, weather_features
     from src.training.context import raw_data_dir
 
@@ -202,7 +202,7 @@ def _side_input_fingerprint() -> dict:
         f"schedules_{weather_features.SEASONS[0]}_{weather_features.SEASONS[-1]}.parquet"
     )
     team_stats = Path(raw_data_dir(team_box_score.CACHE_DIR)) / (
-        f"team_stats_{_seasons_cache_signature(team_box_score.SEASONS)}.parquet"
+        f"team_stats_{cache_signature(team_box_score.SEASONS)}.parquet"
     )
     return {str(path.resolve()): _file_fingerprint(path) for path in (schedules, team_stats)}
 

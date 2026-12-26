@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import pytest
 
+from src.serving import wiki
+
 pytestmark = pytest.mark.integration
 
 
@@ -18,7 +20,8 @@ class TestWikiIndex:
         assert r.is_json
         body = r.get_json()
         assert isinstance(body, list)
-        assert len(body) >= 1
+        assert len(body) == len(wiki.WIKI_DOCS)
+        assert {row["slug"] for row in body} == wiki.WIKI_DOCS.keys()
 
     def test_each_entry_has_required_fields(self, client):
         body = client.get("/api/wiki/index").get_json()
@@ -57,7 +60,7 @@ class TestWikiPage:
         r = client.get("/api/wiki/this-doc-does-not-exist")
         assert r.status_code == 404
         assert r.is_json
-        assert "error" in r.get_json()
+        assert r.get_json() == {"error": "Unknown doc"}
 
     def test_intra_wiki_links_get_rewritten(self, client):
         # ADR-001 contains links like `[batch_design.md](batch_design.md)`
@@ -86,17 +89,15 @@ class TestWikiRegistryIntegrity:
         """
         import os
 
-        import src.serving.app as app_mod
-
         # WIKI_DOCS paths are repo-root-relative (e.g. "docs/ARCHITECTURE.md").
-        # After the src/ migration the app module lives at src/serving/app.py,
+        # After the src/ migration the wiki module lives at src/serving/wiki.py,
         # so repo root is two parents up from its file location — must match
         # the resolution _render_wiki_doc() uses.
-        app_dir = os.path.dirname(os.path.abspath(app_mod.__file__))
+        app_dir = os.path.dirname(os.path.abspath(wiki.__file__))
         repo_root = os.path.abspath(os.path.join(app_dir, "..", ".."))
         missing = [
             (slug, meta["path"])
-            for slug, meta in app_mod.WIKI_DOCS.items()
+            for slug, meta in wiki.WIKI_DOCS.items()
             if not os.path.isfile(os.path.join(repo_root, meta["path"]))
         ]
         assert not missing, f"WIKI_DOCS references missing files: {missing}"

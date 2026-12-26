@@ -10,34 +10,23 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 
+from src.evaluation import MODEL_COLUMNS, MODELS
+
 ACTUAL = "fantasy_points"
-MODELS = {
-    "Ridge": "pred_ridge_total",
-    "NN": "pred_nn_total",
-    "Attention NN": "pred_attn_nn_total",
-    "LightGBM": "pred_lgbm_total",
-}
 CANONICAL_PRED_COLUMNS = {
     "Season Avg": "pred_baseline",
-    "Ridge": "pred_ridge_total",
-    "Neural Net": "pred_nn_total",
-    "ElasticNet": "pred_enet_total",
-    "Attention NN": "pred_attn_nn_total",
-    "LightGBM": "pred_lgbm_total",
+    **{"Neural Net" if name == "NN" else name: column for name, column in MODEL_COLUMNS.items()},
 }
 
 
 def pred_columns_from_test_df(test_df: pd.DataFrame) -> dict[str, str]:
     """Discover the canonical prediction columns actually present."""
-    return {name: col for name, col in CANONICAL_PRED_COLUMNS.items() if col in test_df.columns}
+    return available_models(test_df, CANONICAL_PRED_COLUMNS)
 
 
 def prediction_columns(df: pd.DataFrame) -> dict[str, str]:
     """Dynamic discovery preserving cohort reports' historical short NN label."""
-    return {
-        "NN" if name == "Neural Net" else name: col
-        for name, col in pred_columns_from_test_df(df).items()
-    }
+    return available_models(df, {"Season Avg": "pred_baseline", **MODEL_COLUMNS})
 
 
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:

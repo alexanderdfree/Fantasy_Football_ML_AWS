@@ -1,6 +1,6 @@
 """Current-season contract features for live projection builds.
 
-Practice reports are handled by src.serving.practice_reports, which verifies
+Practice reports are handled by src.data.practice_reports, which verifies
 per-team coverage against the official NFL report.
 """
 
@@ -48,10 +48,3 @@ def fetch_contract_result(season: int) -> SourceResult[pd.DataFrame]:
         value_kind="derived",
         coverage={"rows": len(frame), "missing_cells": missing},
     )
-
-
-def fetch_contract_features(season: int) -> pd.DataFrame:
-    """Compatibility frame view carrying the actual typed retrieval outcome."""
-    result = fetch_contract_result(season)
-    result.data.attrs["source_result"] = result.metadata()
-    return result.data

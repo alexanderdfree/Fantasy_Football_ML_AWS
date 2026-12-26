@@ -22,7 +22,8 @@ import pandas as pd
 import pytest
 
 import src.shared.pipeline as pipeline_mod
-from tests._pipeline_e2e_utils import build_tiny_config
+from src.data import split
+from src.shared.run_pipeline_factory import build_tiny_config
 
 # Attention ON (tiny dims) — _TINY_OVERRIDES disables it, but the memo's
 # array hook lives on the attention path.
@@ -148,7 +149,7 @@ def test_prepared_memo_skips_split_reads_and_stat_guard_invalidates(
         df.loc[:, ~df.columns.duplicated()].to_parquet(splits_dir / f"{name}.parquet")
     monkeypatch.setattr(pipeline_mod, "SPLITS_DIR", str(splits_dir))
 
-    read_calls = _count_calls(monkeypatch, pipeline_mod, "_read_split")
+    read_calls = _count_calls(monkeypatch, split, "read_split")
     prepare_calls = _count_calls(monkeypatch, pipeline_mod, "_prepare_position_data")
 
     memo: dict = {}
@@ -268,7 +269,8 @@ def test_prepared_memo_invalidates_recipe_and_honors_disable(monkeypatch, change
         pass
 
     class Prepared:
-        def __iter__(self):
+        @property
+        def feature_columns(self):
             raise PreparedBoundary
 
     cfg = _tiny_attn_config({})
@@ -290,7 +292,7 @@ def test_prepared_memo_invalidates_recipe_and_honors_disable(monkeypatch, change
         preparations.append(1)
         return Prepared()
 
-    monkeypatch.setattr(pipeline_mod, "_read_split", read)
+    monkeypatch.setattr(split, "read_split", read)
     monkeypatch.setattr(pipeline_mod, "_prepare_position_data", prepare)
 
     def run_to_preparation():

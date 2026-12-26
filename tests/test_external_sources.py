@@ -13,12 +13,11 @@ import pandas as pd
 import pytest
 
 from src.data import external_sources
+from src.data.cache_io import cache_signature, cached_parquet_has_columns
 from src.data.external_sources import (
     CONTRACT_FEATURE_COLUMNS,
     FF_OPP_FEATURE_COLUMNS,
     QBR_FEATURE_COLUMNS,
-    _cached_parquet_has_columns,
-    _seasons_cache_signature,
     bridge_qbr_to_gsis,
     derive_active_contracts,
 )
@@ -233,7 +232,7 @@ def test_derive_active_contracts_drops_year_signed_zero():
     """OTC uses ``year_signed == 0`` as a missing-year placeholder (~1.1k mostly
     retired / practice-squad players). Left in, ``contract_age = season - 0 ≈
     season`` — a wildly out-of-distribution value the live serving override
-    (``src.serving.live_sources.fetch_contract_features``) would feed straight to
+    (``src.data.live_sources.fetch_contract_result``) would feed straight to
     inference for any such rostered player. It must be dropped (treated as no
     contract), like a null ``gsis_id`` / ``year_signed``."""
     contracts = pd.DataFrame(
@@ -356,16 +355,16 @@ def test_seasons_cache_signature_contiguous_is_inert():
     literals in model_sync / CI / docs are unchanged.
     """
     # Production range — the exact literal the cache filenames depend on.
-    assert _seasons_cache_signature(list(range(2012, 2026))) == "2012_2025"
+    assert cache_signature(list(range(2012, 2026))) == "2012_2025"
     # Contiguous sub-ranges and single seasons are unchanged too. A single
     # season renders ``{y}_{y}`` — identical to the legacy
     # ``seasons[0]_seasons[-1]`` key, which also doubled the year.
-    assert _seasons_cache_signature([2020, 2021, 2022]) == "2020_2022"
-    assert _seasons_cache_signature([2023]) == "2023_2023"
+    assert cache_signature([2020, 2021, 2022]) == "2020_2022"
+    assert cache_signature([2023]) == "2023_2023"
     # Order- and duplicate-insensitive (still contiguous as a set).
-    assert _seasons_cache_signature([2022, 2020, 2021, 2020]) == "2020_2022"
+    assert cache_signature([2022, 2020, 2021, 2020]) == "2020_2022"
     # Empty selection has its own sentinel rather than crashing on min/max.
-    assert _seasons_cache_signature([]) == "none"
+    assert cache_signature([]) == "none"
 
 
 @pytest.mark.unit
@@ -377,13 +376,13 @@ def test_seasons_cache_signature_sparse_disambiguates_shared_min_max():
     the other's cached data. The signature appends ``_{len}_{8hex}`` for sparse
     sets so the two render distinctly.
     """
-    a = _seasons_cache_signature([2018, 2020])
-    b = _seasons_cache_signature([2018, 2019, 2020])  # contiguous → plain
+    a = cache_signature([2018, 2020])
+    b = cache_signature([2018, 2019, 2020])  # contiguous → plain
     assert a != b
     assert a.startswith("2018_2020_") and a != "2018_2020"
     assert b == "2018_2020"
     # Deterministic and set-stable (order/dupes don't change the hash).
-    assert a == _seasons_cache_signature([2020, 2018, 2018])
+    assert a == cache_signature([2020, 2018, 2018])
 
 
 @pytest.mark.unit
@@ -400,12 +399,12 @@ def test_cached_parquet_has_columns_gate(tmp_path):
     pd.DataFrame(
         {"player_id": ["00-A"], "season": [2024], "feat_a": [1.0], "feat_b": [2.0]}
     ).to_parquet(complete)
-    assert _cached_parquet_has_columns(str(complete), required) is True
+    assert cached_parquet_has_columns(str(complete), required) is True
 
     # Missing ``feat_b`` (added after this cache was written) → regenerate.
     stale = tmp_path / "stale.parquet"
     pd.DataFrame({"player_id": ["00-A"], "season": [2024], "feat_a": [1.0]}).to_parquet(stale)
-    assert _cached_parquet_has_columns(str(stale), required) is False
+    assert cached_parquet_has_columns(str(stale), required) is False
 
 
 @pytest.mark.unit
@@ -421,7 +420,7 @@ def test_cached_parquet_gate_busts_on_missing_merge_key():
         # Feature-complete but the ``week`` merge key is missing → reject.
         keyless = f"{d}/keyless.parquet"
         pd.DataFrame({"player_id": ["00-A"], "season": [2024], "feat_a": [1.0]}).to_parquet(keyless)
-        assert _cached_parquet_has_columns(keyless, required) is False
+        assert cached_parquet_has_columns(keyless, required) is False
 
 
 @pytest.mark.unit
@@ -488,7 +487,7 @@ def test_load_contracts_gate_busts_sentinelless_and_keyless_caches(tmp_path, mon
 
     monkeypatch.setattr(es.nfl_source, "contracts", _fake_contracts)
 
-    path = f"{tmp_path}/contracts_{es._seasons_cache_signature([2023])}.parquet"
+    path = f"{tmp_path}/contracts_{cache_signature([2023])}.parquet"
 
     # (a) A feature+key-complete cache WITHOUT the sentinel (pre-#1397) is stale:
     # the value-blind gate can't see the tie-break changed, so the sentinel busts

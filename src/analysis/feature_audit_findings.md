@@ -107,6 +107,6 @@ model for an affected target.
 
 The tool reproduces K's independently-measured conditioning: this run gives K
 **cond 8.27 / max VIF 2.3 / max|r| 0.777 / 0 drop candidates**, matching the standalone
-`analysis_k_feature_audit.py` (cond 8.33, no drops). K and DST are population-invariant
+the original K audit (#231, cond 8.33, no drops). K and DST are population-invariant
 (%cc 100/91), confirming the impute-vs-dropna split only moves the rookie-heavy skill
 positions.

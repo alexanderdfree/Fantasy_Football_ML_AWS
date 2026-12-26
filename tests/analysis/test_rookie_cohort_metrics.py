@@ -1,12 +1,4 @@
-"""Unit tests for src/analysis/rookie_cohort_metrics.py.
-
-The CLI ``main()`` runs the full pipeline (slow, data-dependent) and pulls the
-splits, so it is out of scope here. These cover the pure helpers against tiny
-synthetic frames so a future change to the cohort/metric logic is caught by CI,
-and assert that importing the module does not fire the pipeline (``run`` is
-imported lazily inside ``main()``) — the drift class CLAUDE.md flags for
-operator-only CLIs.
-"""
+"""Rookie labels and cohort error metrics."""
 
 from __future__ import annotations
 
@@ -14,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.analysis import rookie_cohort_metrics as a
+from src.analysis import cohort_analysis as a
 
 pytestmark = pytest.mark.unit
 
@@ -44,33 +36,6 @@ def _test_df() -> pd.DataFrame:
             "pred_attn_nn_total": [6.0, 7.0, 8.0, 12.0, 16.0, 17.0],
         }
     )
-
-
-def test_import_is_cheap_and_defers_pipeline():
-    # run() is imported lazily inside main()/_load_run, so a bare import cannot
-    # pull torch / the pipeline.
-    assert not hasattr(a, "run")
-    for fn in (
-        "player_min_season",
-        "label_rookie_rows",
-        "available_models",
-        "cohort_model_table",
-        "bias_corrected_mae",
-        "best_model",
-        "rookie_gap",
-        "main",
-    ):
-        assert callable(getattr(a, fn))
-    assert a.ACTUAL == "fantasy_points"
-    assert a.MODELS["LightGBM"] == "pred_lgbm_total"
-    assert a.EARLY_GAMES == 3
-    assert a.DEFAULT_POSITIONS == ["QB", "RB", "WR", "TE"]
-    assert {a.ROOKIE_EARLY, a.ROOKIE_REST, a.VETERAN, a.UNKNOWN} == {
-        "rookie_early",
-        "rookie_rest",
-        "veteran",
-        "unknown",
-    }
 
 
 def test_player_min_season_takes_earliest_and_skips_bad_frames():
@@ -124,16 +89,15 @@ def test_label_is_robust_to_a_nonunique_index():
 
 
 def test_available_models_filters_absent_columns():
-    df = _test_df()  # has ridge/lgbm/nn/attn but not enet
+    df = _test_df().drop(columns="pred_nn_total")
     models = a.available_models(df)
-    assert "ElasticNet" not in models
-    assert set(models) == {"Ridge", "LightGBM", "NN", "Attention NN"}
+    assert set(models) == {"Ridge", "LightGBM", "Attention NN"}
 
 
 def test_cohort_model_table_reports_per_bucket_mae_and_bias():
     df = _test_df()
     df[a.ROOKIE_BUCKET] = a.label_rookie_rows(df, _min_season())
-    tbl = a.cohort_model_table(df)
+    tbl = a.rookie_cohort_model_table(df)
     assert set(tbl["bucket"]) == {"rookie_early", "rookie_rest", "veteran"}
     assert set(tbl["model"]) == {"Ridge", "LightGBM", "NN", "Attention NN"}
     assert {"mae", "mae_corr", "rmse", "bias"} <= set(tbl.columns)

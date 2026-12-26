@@ -1,10 +1,22 @@
 """Flask context adapter for HTTP-independent snapshot state."""
 
-import sys
+import os
 
 from flask import current_app, has_app_context, has_request_context
 
+from src.artifacts import serving_snapshot, snapshot_runtime
 from src.artifacts import snapshot_state as _state
+
+# The serving image has no ML dependencies. Select once, before importing routes.
+ALLOW_RUNTIME_INFERENCE = os.environ.get("FF_ALLOW_RUNTIME_INFERENCE", "1").lower() not in {
+    "0",
+    "false",
+    "off",
+}
+if ALLOW_RUNTIME_INFERENCE:
+    from src.prediction import historical as core
+else:
+    core = snapshot_runtime
 
 
 def _application_state():
@@ -20,9 +32,7 @@ def install_snapshot_context(app):
 
     @app.before_request
     def capture_snapshot():
-        from src.serving import core
-
-        core._discard_invalidated_generation()
+        snapshot_runtime._discard_invalidated_generation()
         snapshot = None if request.path == "/warm" else _state.current_state().snapshots.current()
         # Local inference refreshes must reach the invalidation/reload path;
         # artifact-only workers never inspect model files or raw input state.
@@ -39,12 +49,9 @@ def install_snapshot_context(app):
     def snapshot_header(response):
         snapshot = _state.current_snapshot()
         if snapshot is not None:
-            from src.artifacts import serving_snapshot
-            from src.serving import core
-
             generation = snapshot.cache.get("snapshot_generation")
             if generation is not None and serving_snapshot.is_invalidated(
-                core._PREDICTIONS_CACHE_DIR, generation
+                snapshot_runtime._PREDICTIONS_CACHE_DIR, generation
             ):
                 # Keep contract/security headers already applied by other
                 # after-request handlers, but discard the revoked entity tag.
@@ -68,5 +75,3 @@ def install_snapshot_context(app):
 _state._context_state = _application_state
 _state._context_inference = _application_inference
 _state._has_request_context = has_request_context
-_state.install_snapshot_context = install_snapshot_context
-sys.modules[__name__] = _state

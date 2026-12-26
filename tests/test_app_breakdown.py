@@ -14,11 +14,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.artifacts.position_metadata import POSITION_INFO
+from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
+
 
 @pytest.mark.integration
 def test_breakdown_qb_contract(client_with_data):
     """QB row: every model present, components match POSITION_INFO order."""
-    import src.serving.app as app
 
     resp = client_with_data.get("/api/predictions/breakdown?player_id=QB000&week=1")
     assert resp.status_code == 200
@@ -28,7 +30,7 @@ def test_breakdown_qb_contract(client_with_data):
     assert body["unavailable_models"] == []  # QB has all four models
 
     keys = [c["key"] for c in body["components"]]
-    expected = [t["key"] for t in app.POSITION_INFO["QB"]["targets"]]
+    expected = [t["key"] for t in POSITION_INFO["QB"]["targets"]]
     assert keys == expected  # order preserved
 
     # Each component carries label, unit, actual, and all four model values.
@@ -117,12 +119,11 @@ def test_breakdown_route_resolves_to_handler(client_with_data):
 @pytest.mark.integration
 def test_breakdown_degrades_on_stale_snapshot(client_with_data):
     """When the per-target columns are absent (old cache), report degraded."""
-    import src.serving.app as app
 
-    results = app._cache["results"]
+    results = current_cache()["results"]
     drop = [c for c in results.columns if c.startswith(("pred_", "actual_"))]
-    app._cache["results"] = results.drop(columns=drop)
-    stale = app._default_state.publish()
+    current_cache()["results"] = results.drop(columns=drop)
+    stale = DEFAULT_STATE.publish()
 
     resp = client_with_data.get("/api/predictions/breakdown?player_id=QB000&week=1")
     assert resp.status_code == 200

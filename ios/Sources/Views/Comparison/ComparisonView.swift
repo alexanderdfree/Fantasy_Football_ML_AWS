@@ -15,7 +15,7 @@ struct CmpSource: Identifiable {
     }
 }
 
-let cmpSources: [CmpSource] =
+private let cmpSources: [CmpSource] =
     PredictionModel.allCases.map { CmpSource(key: $0.bareKey, label: $0.shortLabel, color: $0.color, isModel: true) }
     + [
         CmpSource(key: "nflcom", label: "NFL.com", color: FFColor.textSecondary, isModel: false),
@@ -30,7 +30,7 @@ private func valueIsBest(_ value: Double?, _ best: Double?) -> Bool {
 
 /// Our models vs experts, preserving server scoring and cohort semantics.
 struct ComparisonView: View {
-    @State private var store = ComparisonStore()
+    @State private var store = EndpointStore<Comparison>(.comparison)
     @State private var metric: MetricKind = .mae
 
     var body: some View {
@@ -47,22 +47,6 @@ struct ComparisonView: View {
                         if let definition = comparison.cohortDefinitions?[subset] {
                             Text(definition)
                         }
-                    }
-                    .listRowBackground(FFColor.bgSecondary)
-                }
-
-                if comparison.expertReliability != nil {
-                    Section("Historical reliability — residual σ (2025)") {
-                        ForEach(Position.displayOrder) { pos in
-                            ReliabilityGroup(comparison: comparison, position: pos)
-                        }
-                    }
-                    .listRowBackground(FFColor.bgSecondary)
-                }
-
-                if let intervals = comparison.intervals {
-                    Section("Historical prediction intervals") {
-                        IntervalsSection(intervals: intervals)
                     }
                     .listRowBackground(FFColor.bgSecondary)
                 }
@@ -226,66 +210,6 @@ struct ComparisonPositionGroup: View {
                     Text("≈").font(.caption.monospacedDigit()).foregroundStyle(FFColor.textMuted)
                         .accessibilityLabel("Statistical tie")
                 }
-            }
-        }
-    }
-}
-
-/// One position's residual-σ reliability rows (lower σ = steadier).
-struct ReliabilityGroup: View {
-    let comparison: Comparison
-    let position: Position
-
-    private struct Cell {
-        let source: CmpSource
-        let sigma: Double?
-        let bias: Double?
-        let n: Int?
-        let totalsOnly: Bool
-    }
-
-    private func resolve(_ source: CmpSource) -> Cell {
-        if source.isModel {
-            let m = comparison.modelReliability(position: position.rawValue, model: source.key)
-            return Cell(source: source, sigma: m?.sigma, bias: m?.bias, n: m?.n, totalsOnly: false)
-        }
-        let cell = comparison.expertReliability?.positions[position.rawValue]?[source.key] ?? nil
-        // This archived block used 2025 held-out model residuals. Keep expert
-        // residuals on that same season instead of substituting all-season data.
-        let season = cell?.perSeason?["2025"]
-        return Cell(source: source, sigma: season?.sigma, bias: season?.bias, n: season?.n, totalsOnly: cell?.totalsOnly ?? false)
-    }
-
-    var body: some View {
-        let cells = cmpSources.filter { source in
-            if source.isModel { return comparison.modelReliability(position: position.rawValue, model: source.key) != nil }
-            return comparison.expertReliability?.positions[position.rawValue]?[source.key] != nil
-        }.map(resolve)
-        let best = cells.compactMap(\.sigma).min()
-
-        DisclosureGroup {
-            ForEach(cells, id: \.source.id) { cell in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Circle().fill(cell.source.color).frame(width: 8, height: 8)
-                        Text(cell.source.label).font(.caption).foregroundStyle(FFColor.textPrimary)
-                        if cell.totalsOnly { Text("totals-only").font(.caption2).foregroundStyle(FFColor.textMuted) }
-                        Spacer()
-                        Text(cell.sigma.map { Fmt.num($0, 2) } ?? "—")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(valueIsBest(cell.sigma, best) ? FFColor.accent : FFColor.textPrimary)
-                            .fontWeight(valueIsBest(cell.sigma, best) ? .bold : .regular)
-                    }
-                    if let bias = cell.bias, let n = cell.n {
-                        Text("bias \(Fmt.delta(bias)) · n=\(n)").font(.caption2).foregroundStyle(FFColor.textMuted)
-                    }
-                }
-            }
-        } label: {
-            HStack {
-                PositionBadge(position: position.rawValue)
-                Spacer()
-                if let best { Text("σ \(Fmt.num(best, 2))").font(.caption.monospacedDigit()).foregroundStyle(FFColor.accent) }
             }
         }
     }

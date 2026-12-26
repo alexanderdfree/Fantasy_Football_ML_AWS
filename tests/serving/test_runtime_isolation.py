@@ -44,7 +44,7 @@ class NoHTTP(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoHTTP())
 import pandas as pd
 from src.prediction import historical, upcoming, build_snapshot, comparison_snapshot
-from src.artifacts import serving_snapshot
+from src.artifacts import serving_snapshot, snapshot_runtime
 from src.artifacts.snapshot_state import ServingState, use_state
 from src.contracts.serialization import _VALID_SCORING, _ROW_PRED_PREFIXES, _actual_col
 
@@ -60,7 +60,7 @@ for position in ("QB", "RB", "WR", "TE", "K", "DST"):
 owner = ServingState()
 owner.cache.update(results=pd.DataFrame(rows), prediction_inputs_fingerprint="fixed-inputs")
 with tempfile.TemporaryDirectory() as directory, use_state(owner):
-    historical._PREDICTIONS_CACHE_DIR = directory
+    snapshot_runtime._PREDICTIONS_CACHE_DIR = directory
     historical._compute_models_fingerprint = lambda: ("fixed-inputs", [])
     historical._any_position_sentinel_advanced = lambda: False
     historical._ensure_all_positions_loaded = lambda: None

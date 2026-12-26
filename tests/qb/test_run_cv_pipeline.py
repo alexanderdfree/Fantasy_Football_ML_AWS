@@ -12,7 +12,7 @@ metrics the consumers (benchmark.py, summarize_pipeline_result) read.
 
 The same fixture also serves as a regression guard against drift between
 run_pipeline and run_cv_pipeline — they share most of the inner machinery
-(_prepare_train_val, _train_nn, RidgeMultiTarget) so config-key renames or
+(_prepare_position_data, _train_nn, RidgeMultiTarget) so config-key renames or
 new mandatory cfg entries surface here first.
 
 Budget: < 60s on CPU (CV trains the same NN four times on tiny data).

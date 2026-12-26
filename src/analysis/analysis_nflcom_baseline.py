@@ -41,12 +41,12 @@ import pandas as pd
 from src.config import TEST_SEASONS
 from src.data.expert_sources import score_offensive_projections
 from src.data.nflcom_loader import load_nflcom_with_gsis_id
+from src.evaluation.metrics import compute_metrics
 from src.shared.aggregate_targets import (
     POSITION_TARGET_MAP,
     TARGET_UNITS,
     predictions_to_fantasy_points,
 )
-from src.shared.evaluation import compute_metrics
 from src.shared.evaluation_cohorts import regular_season_rows
 from src.shared.expert_eligibility import filter_eligible_forecasts
 

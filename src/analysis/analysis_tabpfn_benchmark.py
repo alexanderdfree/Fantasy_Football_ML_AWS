@@ -38,9 +38,9 @@ import numpy as np
 import pandas as pd
 
 from src.config import TEST_SEASONS
+from src.evaluation.metrics import compute_metrics
 from src.shared.comparison_scoring import comparison_actuals
 from src.shared.comparison_truth import restore_comparison_actuals
-from src.shared.evaluation import compute_metrics
 
 # pred_*_total column -> display label, in report order.
 MODEL_LABELS: dict[str, str] = {
@@ -254,7 +254,7 @@ def run_position(pos: str, seed: int = 42, cache_dir: str | None = None) -> pd.D
 def load_rotowire(seasons: Sequence[int], pos: str, scoring_format: str = "ppr") -> pd.DataFrame:
     """RotoWire projection for ``pos`` -> ``[player_id, season, week, expert_pred_total]``."""
     from src.analysis.analysis_expert_comparison import _project_sleeper_comparison
-    from src.analysis.sleeper_loader import load_sleeper_with_gsis_id
+    from src.data.expert_sources import load_sleeper_with_gsis_id
 
     raw = load_sleeper_with_gsis_id(list(seasons))
     # Grade the expert on the same projected components as the comparison truth.

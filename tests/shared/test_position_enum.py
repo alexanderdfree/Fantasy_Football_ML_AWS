@@ -149,15 +149,3 @@ def test_src_config_positions_matches_position_enum():
     from src.config import POSITIONS
 
     assert Position.values() == POSITIONS
-
-
-@pytest.mark.unit
-def test_run_pipeline_factory_tiny_allowlist_matches_position_enum():
-    """GH #1429: ``run_pipeline_factory._ALL_POSITIONS`` gates the
-    ``python -m src.<pos>.run_pipeline --tiny`` CLI path. A position added
-    to the enum/registry would dispatch fine through normal registry lookup
-    while ``--tiny`` raised "Unknown position" — pin the private allowlist
-    to the enum."""
-    from src.shared import run_pipeline_factory
-
-    assert tuple(Position.values()) == run_pipeline_factory._ALL_POSITIONS

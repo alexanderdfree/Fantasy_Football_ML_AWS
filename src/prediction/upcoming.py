@@ -1,4 +1,4 @@
-"""Live upcoming-week predictions: frame builder, inference, cache, and poller.
+"""Live upcoming-week predictions: frame builder, inference, and artifact publication.
 
 The forward-looking slate (matchups, Vegas lines, active rosters, injuries)
 comes from ESPN (:mod:`src.data.espn_live`); historical context stays on
@@ -33,12 +33,15 @@ import numpy as np
 import pandas as pd
 
 import src.data.roster_meta as roster_meta
+from src.artifacts import snapshot_runtime
 from src.artifacts import snapshot_state as app_pkg
+from src.artifacts import upcoming as artifact
 from src.artifacts import upcoming_transfer as upcoming_artifact
 from src.config import CACHE_DIR, SEASONS
 from src.contracts import upcoming_status
 from src.contracts.serialization import (
     _MODEL_PRED_PREFIXES,
+    _VALID_SCORING,
     _bool_or_none,
     _int_or_none,
     _pred_col,
@@ -70,7 +73,7 @@ from src.data.nflcom_loader import load_nflcom_with_gsis_id
 from src.data.official_rosters import OfficialRosterVerifier
 from src.data.preprocessing import preprocess
 from src.data.release import live_source_cache
-from src.data.source_result import SourceResult, content_identity
+from src.data.source_result import content_identity
 from src.features.engineer import _OUT_SET_TEAM_NORMALIZATION, build_features
 from src.features.roster_availability import weekly_roster_status
 from src.prediction import historical as core
@@ -78,21 +81,8 @@ from src.prediction import upcoming_special_teams
 from src.shared import weather_features
 
 UPCOMING_POSITIONS = (*espn_live.SKILL_POSITIONS, "K", "DST")
-_VALID_SCORING = ("ppr", "half_ppr", "standard")
-
-_ARTIFACT_NAME = "upcoming_week.json"
 _ESPN_HEADSHOT = "https://a.espncdn.com/i/headshots/nfl/players/full/{espn_id}.png"
 
-# The artifact is built OUT of serving (a scheduled CI job — see
-# .github/workflows/refresh-upcoming-week.yml) and uploaded to S3; the serving
-# container only DOWNLOADS + serves it. Running the full data+feature build in
-# the 2-worker serving task OOM'd it (PBP rebuild + 2025-PBP download), so the
-# build never runs here. This is the ADR-0018 CI-artifact path.
-_ENV_BUCKET = "FF_MODEL_S3_BUCKET"
-_ENV_PREFIX = "FF_MODEL_S3_PREFIX"
-# How often the serving container re-pulls the artifact from S3 (a cheap GET);
-# 0 disables. Conditional reads avoid downloading an unchanged artifact.
-_DOWNLOAD_INTERVAL_S = int(os.environ.get("FF_UPCOMING_SYNC_INTERVAL_S", "60"))
 # This is source coverage, separate from the fixed training/evaluation years.
 _NFLCOM_ARCHIVE_LAST_SEASON = 2025
 
@@ -130,10 +120,6 @@ _history_seasons: tuple[int, ...] | None = None
 # Last-built input signature → skip the heavy rebuild when nothing changed.
 _state_lock = threading.Lock()
 _last_signature: str | None = None
-
-
-def _artifact_path() -> str:
-    return os.path.join(core._PREDICTIONS_CACHE_DIR, _ARTIFACT_NAME)
 
 
 def _schedules_path() -> str:
@@ -639,7 +625,7 @@ def run_upcoming_inference(
     for prefix in _MODEL_PRED_PREFIXES:
         results[f"{prefix}_pred"] = np.nan
 
-    splits = app_pkg._cache.get("splits", {})
+    splits = app_pkg.current_cache().get("splits", {})
     positions = UPCOMING_POSITIONS if special_teams is not None else espn_live.SKILL_POSITIONS
     for pos in positions:
         if pos not in splits:
@@ -846,7 +832,7 @@ def _build_artifact(season: int, week: int, results: pd.DataFrame, *, source_sta
         "week_label": f"Week {week} · {season}",
         "no_actuals": True,
         "positions": list(UPCOMING_POSITIONS),
-        "degraded_positions": core._degraded_positions(),
+        "degraded_positions": snapshot_runtime._degraded_positions(),
         "source_status": source_status or {},
         "scoring": {fmt: _results_to_upcoming_rows(results, scoring=fmt) for fmt in _VALID_SCORING},
     }
@@ -913,9 +899,9 @@ def _input_signature(
 # Cache write + read
 # --------------------------------------------------------------------------
 def _write_artifact(payload: dict) -> None:
-    path = _artifact_path()
+    path = artifact._artifact_path()
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    os.makedirs(core._PREDICTIONS_CACHE_DIR, exist_ok=True)
+    os.makedirs(snapshot_runtime._PREDICTIONS_CACHE_DIR, exist_ok=True)
     with open(tmp, "w") as f:
         json.dump(payload, f)
     os.replace(tmp, path)
@@ -925,18 +911,6 @@ def _write_unavailable(reason: str) -> None:
     _write_artifact(
         {"generated_at": datetime.now(UTC).isoformat(), "available": False, "reason": reason}
     )
-
-
-def read_cached_artifact() -> dict | None:
-    """Return the on-disk artifact, or ``None`` if absent/unreadable."""
-    path = _artifact_path()
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
@@ -969,7 +943,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     slate, sched_rows = espn_live.fetch_slate(season, week)
     if slate.empty:
         _write_unavailable("no_slate")
-        return read_cached_artifact()
+        return artifact.read_cached_artifact()
     with live_source_cache(CACHE_DIR):
         schedule_context, weather_metadata = live_schedule.fetch_schedule_context(
             season, sched_rows
@@ -998,7 +972,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     roster_source["weekly_reference_available"] = bool(roster_source.get("identity_reference_rows"))
     if roster.empty:
         _write_unavailable("no_roster")
-        return read_cached_artifact()
+        return artifact.read_cached_artifact()
     missing_roster_teams = set(slate["recent_team"]) - set(roster["recent_team"])
     if missing_roster_teams:
         raise RuntimeError(
@@ -1055,16 +1029,8 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         )
     practice_status_map = practice_report.values
     with live_source_cache(CACHE_DIR):
-        contract_features = live_sources.fetch_contract_features(season)
-    contract_metadata = (
-        contract_features.attrs.get("source_result")
-        or SourceResult.capture(
-            contract_features,
-            provider="nflverse OTC contracts",
-            effective_period={"season": season},
-            value_kind="derived",
-        ).metadata()
-    )
+        contracts = live_sources.fetch_contract_result(season)
+    contract_features, contract_metadata = contracts.data, contracts.metadata()
     # Retrieval timestamps describe freshness, not a change to input data.
     source_references = {
         name: {key: metadata.get(key) for key in ("status", "content_id", "coverage")}
@@ -1088,7 +1054,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         week,
         roster,
         sched_rows,
-        app_pkg._cache["k_kicks_df"],
+        app_pkg.current_cache()["k_kicks_df"],
         schedule_context=schedule_context,
         weather_status=weather_metadata["by_game"],
     )
@@ -1111,8 +1077,10 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         source_digest=content_identity(source_references),
     )
     with _state_lock:
-        if not force and sig == _last_signature and read_cached_artifact() is not None:
-            return read_cached_artifact()
+        if not force and sig == _last_signature:
+            cached = artifact.read_cached_artifact()
+            if cached is not None:
+                return cached
 
     featurized = build_upcoming_week_frame(
         season,
@@ -1199,7 +1167,7 @@ def _publish_artifact(payload: dict, sig: str) -> None:
     """
     global _last_signature
     _write_artifact(payload)
-    if not upload_artifact_to_s3() and os.environ.get(_ENV_BUCKET, "").strip():
+    if not upload_artifact_to_s3() and os.environ.get(artifact._ENV_BUCKET, "").strip():
         raise RuntimeError(
             "[upcoming_week] artifact built but the S3 upload failed; "
             "left _last_signature uncommitted so the next run re-publishes"
@@ -1208,63 +1176,14 @@ def _publish_artifact(payload: dict, sig: str) -> None:
         _last_signature = sig
 
 
-# --------------------------------------------------------------------------
-# S3 transfer (CI builds + uploads; serving downloads)
-# --------------------------------------------------------------------------
-def _s3_artifact_key() -> str:
-    prefix = os.environ.get(_ENV_PREFIX, "models").strip("/")
-    return f"{prefix}/predictions_cache/{_ARTIFACT_NAME}"
-
-
 def upload_artifact_to_s3() -> bool:
     """Upload the local artifact to S3 (the CI builder). Best-effort; ``False`` on
     unset bucket / missing file / any S3 error (never raises)."""
-    bucket = os.environ.get(_ENV_BUCKET, "").strip()
-    path = _artifact_path()
+    bucket = os.environ.get(artifact._ENV_BUCKET, "").strip()
+    path = artifact._artifact_path()
     if not bucket or not os.path.isfile(path):
         return False
-    return upcoming_artifact.upload(path, bucket, _s3_artifact_key())
-
-
-def sync_artifact_from_s3() -> bool:
-    """Download the CI-built artifact from S3 into data/serving_cache (serving).
-    Validate before replacement, retaining last-good data on errors. Cold starts
-    can recover a valid prior S3 version. Unchanged/failed syncs return False."""
-    bucket = os.environ.get(_ENV_BUCKET, "").strip()
-    if not bucket:
-        return False
-    return upcoming_artifact.sync(_artifact_path(), bucket, _s3_artifact_key())
-
-
-# --------------------------------------------------------------------------
-# Serving-side download poller (lightweight — no build, just an S3 GET)
-# --------------------------------------------------------------------------
-def start_artifact_download_poller(
-    interval_s: int | None = None, stop_event: threading.Event | None = None
-) -> threading.Thread | None:
-    """Daemon thread that re-pulls the CI-built artifact from S3 so a fresh build
-    appears without a redeploy.
-
-    Interval from ``FF_UPCOMING_SYNC_INTERVAL_S`` (default 60s); ``0`` disables.
-    Cheap (a single S3 GET) — none of the build/PBP/OOM cost that the in-serving
-    build had. Broad try/except so a transient S3 error never kills the loop.
-    """
-    interval = _DOWNLOAD_INTERVAL_S if interval_s is None else interval_s
-    if interval <= 0:
-        return None
-    ev = stop_event or threading.Event()
-
-    def _loop():
-        while not ev.is_set():
-            try:
-                sync_artifact_from_s3()
-            except Exception as e:  # noqa: BLE001 - poller must never die
-                print(f"[upcoming_week] artifact sync failed: {e!r}")
-            ev.wait(interval)
-
-    t = threading.Thread(target=_loop, name="upcoming-week-sync", daemon=True)
-    t.start()
-    return t
+    return upcoming_artifact.upload(path, bucket, artifact._s3_artifact_key())
 
 
 def main() -> None:

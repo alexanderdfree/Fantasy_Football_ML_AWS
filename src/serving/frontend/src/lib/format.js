@@ -1,7 +1,5 @@
 /* Shared formatting + URL helpers, ported from the vanilla app.js. */
 
-export const VALID_SCORING = ["ppr", "half_ppr", "standard"];
-
 export function fmt(n, d = 1) {
     return (n == null || isNaN(n)) ? "--" : Number(n).toFixed(d);
 }

@@ -12,7 +12,6 @@ SPECS = [
     "ab_example",
     "ab_attn_arch",
     "ab_scheduler_type",
-    "ab_opp_def",
     "ab_feature_screen",
     "ab_feature_screen_extended",
     "ab_feature_screen_k",
@@ -21,13 +20,7 @@ SPECS = [
     "ab_feature_confirm",
     "ab_knob_doe",
     "ab_air_yards",
-    "ab_history_token",
-    "ab_inheritance_te",
-    "ab_qb_inheritance",
-    "ab_boom_signals_wr",
-    "ab_boom_signals_te",
     "ab_opp_coverage_wr",
-    "ab_rolling_origin_rotowire",
     "ab_verify_cuda_capture",
 ]
 

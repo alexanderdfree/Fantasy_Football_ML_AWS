@@ -12,8 +12,8 @@ import pytest
 from botocore.exceptions import ClientError
 
 from src.artifacts import publication, source
+from src.artifacts.model_sync import manifest_key
 from src.batch import benchmark, launch, run_history, train
-from src.shared.model_sync import manifest_key
 from src.shared.registry import ALL_POSITIONS
 
 pytestmark = pytest.mark.unit

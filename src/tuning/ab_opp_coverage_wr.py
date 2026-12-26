@@ -185,7 +185,7 @@ def _mut_coverage_static(cfg):
 
 
 # --------------------------------------------------------------------------- #
-# Metric — WR boom subgroup (mirrors ab_boom_signals_wr)
+# Metric — WR boom subgroup
 # --------------------------------------------------------------------------- #
 def metric_fn(result, position):
     from src.evaluation.metrics import available_models, per_model_metrics

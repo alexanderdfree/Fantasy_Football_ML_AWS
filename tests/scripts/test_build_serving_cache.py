@@ -1,6 +1,6 @@
 """Import + guard smoke tests for the off-container serving-cache builder.
 
-Operator CLI (src/scripts/build_serving_cache.py): an import-smoke test makes
+Operator CLI (src/prediction/build_snapshot.py): an import-smoke test makes
 signature/import drift fail the unit shard instead of surfacing only when the
 refresh-splits workflow runs it. The no-bucket guard is exercised directly — it
 returns before importing torch/serving, so it stays fast and dependency-light.
@@ -14,7 +14,7 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-_MODULE = "src.scripts.build_serving_cache"
+_MODULE = "src.prediction.build_snapshot"
 
 
 def test_module_imports_and_exposes_main():
@@ -31,7 +31,7 @@ def test_main_refuses_without_s3_bucket(monkeypatch):
 
 def test_legacy_build_selects_exact_receipts_for_its_trained_subset(monkeypatch):
     from src.artifacts import receipts
-    from src.scripts.build_serving_cache import expected_model_keys
+    from src.prediction.build_snapshot import expected_model_keys
 
     calls = []
 
@@ -58,7 +58,7 @@ def test_legacy_build_selects_exact_receipts_for_its_trained_subset(monkeypatch)
 
 def test_legacy_build_never_falls_back_when_its_receipt_is_missing(monkeypatch):
     from src.artifacts import receipts
-    from src.scripts.build_serving_cache import expected_model_keys
+    from src.prediction.build_snapshot import expected_model_keys
 
     def missing(*_):
         raise RuntimeError("exact run receipt missing")
@@ -71,7 +71,7 @@ def test_legacy_build_never_falls_back_when_its_receipt_is_missing(monkeypatch):
 
 
 def test_training_cache_build_requires_unambiguous_source_identity(monkeypatch):
-    from src.scripts.build_serving_cache import expected_model_keys
+    from src.prediction.build_snapshot import expected_model_keys
 
     with pytest.raises(RuntimeError, match="both plan and legacy"):
         expected_model_keys(None, "b", "models", plan_id="plan", legacy_run_id="run")
@@ -83,7 +83,7 @@ def test_training_cache_build_requires_unambiguous_source_identity(monkeypatch):
 def test_planned_build_checks_the_selected_namespace_and_dataset(monkeypatch):
     from src.artifacts import receipts
     from src.orchestration import build_plan
-    from src.scripts.build_serving_cache import expected_model_keys
+    from src.prediction.build_snapshot import expected_model_keys
 
     monkeypatch.setattr(
         build_plan,
@@ -104,7 +104,7 @@ def test_standalone_receipts_must_match_selected_canonical_data_release(
     monkeypatch, receipt_dataset
 ):
     from src.artifacts import receipts
-    from src.scripts.build_serving_cache import expected_model_keys
+    from src.prediction.build_snapshot import expected_model_keys
 
     monkeypatch.setenv("FF_BUILD_POSITIONS", "QB")
     monkeypatch.setattr(

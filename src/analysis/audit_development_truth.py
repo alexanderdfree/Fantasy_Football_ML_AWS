@@ -16,6 +16,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+from src.data.cache_io import cached_parquet_has_columns
 from src.shared.comparison_scoring import ACTUAL_BASIS
 from src.shared.comparison_truth import SOURCE_AVAILABLE, SOURCE_BASIS
 from src.shared.evaluation_cohorts import KEYS, regular_season_rows
@@ -118,7 +119,7 @@ def _native_frame(position: str, root: Path) -> pd.DataFrame:
             range(2015, 2026)
         ):
             raise ValueError("K provider seasons no longer match the pinned report release")
-        if not data._cached_pbp_is_current(str(root / _KICKER)):
+        if not cached_parquet_has_columns(str(root / _KICKER), data._REQUIRED_PBP_COLUMNS):
             raise ValueError("Pinned kicker weekly cache has a stale schema")
         # Validate through the native cache reader before load_data's backfill
         # wrapper, which tolerates some feature-only failures in production.

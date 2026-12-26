@@ -907,13 +907,12 @@ def _make_objective(
         _apply_attention_scheduler_overrides(cfg, overrides)
 
         # The objective only reads result["attn_history"]["val_fantasy_rmse_ppr"] (below),
-        # so Ridge / ElasticNet / LightGBM / base NN are wasted compute per
+        # so Ridge / LightGBM / base NN are wasted compute per
         # trial. Disabling them drops trial wall-clock substantially and frees
         # the CPU branch, which is what makes n_jobs > 1 in study.optimize
         # viable on the 4 vCPU Batch GPU hosts. Attention NN is independent of
         # the other branches (it builds its own scaler; no stacking).
         cfg["train_ridge"] = False
-        cfg["train_elasticnet"] = False
         cfg["train_lightgbm"] = False
         cfg["train_base_nn"] = False
         # Post-deepcopy on purpose (see _TRIAL_DATA_MEMO).

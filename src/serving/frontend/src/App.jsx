@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fetchJSON } from "./api.js";
-import { VALID_SCORING } from "./lib/format.js";
+import { contract } from "./api-contract.js";
 import { applyChartTheme } from "./lib/chartTheme.js";
 import { Header } from "./Header.jsx";
 import { Navigation, PageLink, PageIcon } from "./Navigation.jsx";
@@ -103,7 +103,7 @@ export function App() {
     const [scoring, setScoring] = useState(() => {
         try {
             const stored = localStorage.getItem("scoringFormat");
-            return VALID_SCORING.includes(stored) ? stored : "ppr";
+            return contract.scoring_formats.includes(stored) ? stored : "ppr";
         } catch (_e) { return "ppr"; }
     });
     const [searchInput, setSearchInput] = useState("");
@@ -119,11 +119,9 @@ export function App() {
     const playerPage = view === "homepage" || view === "predictions";
     const { View } = page;
     const related = PAGES.get(page.related);
-    // Snapshot-first bootstrap (zero server compute; falls back to the live API).
+    // undefined while pending, null when the live predictions endpoint is needed.
     const bootstrapStarted = useRef(false);
-    const [bootstrap, setBootstrap] = useState({
-        ready: false, usingSnapshot: false, snapshotData: null, weeks: [], teams: [], degraded: [],
-    });
+    const [snapshot, setSnapshot] = useState();
 
     // Debounce the header search (300ms, matching the vanilla app).
     const searchTimer = useRef(null);
@@ -139,43 +137,7 @@ export function App() {
     useEffect(() => {
         if (!playerPage || bootstrapStarted.current) return;
         bootstrapStarted.current = true;
-        (async () => {
-            try {
-                const snap = await fetchJSON("/api/snapshot");
-                if (snap && snap.scoring) {
-                    // Teams aren't carried in the snapshot payload — derive them
-                    // from the rows we already have (scoring-invariant).
-                    const teams = [...new Set((snap.scoring.ppr || []).map((p) => p.team).filter(Boolean))].sort();
-                    setBootstrap({
-                        ready: true,
-                        usingSnapshot: true,
-                        snapshotData: snap,
-                        weeks: snap.weeks || [],
-                        teams,
-                        degraded: snap.degraded_positions || [],
-                    });
-                    return;
-                }
-            } catch (_e) {
-                // 404 or network error — fall through to the live API path.
-            }
-            try {
-                const [weeksData, teamsData] = await Promise.all([
-                    fetchJSON("/api/weeks").catch(() => ({ weeks: [] })),
-                    fetchJSON("/api/teams").catch(() => ({ teams: [] })),
-                ]);
-                setBootstrap({
-                    ready: true,
-                    usingSnapshot: false,
-                    snapshotData: null,
-                    weeks: weeksData.weeks || [],
-                    teams: teamsData.teams || [],
-                    degraded: [],
-                });
-            } catch (_e) {
-                setBootstrap((b) => ({ ...b, ready: true }));
-            }
-        })();
+        fetchJSON("/api/snapshot").catch(() => null).then(setSnapshot);
     }, [playerPage]);
 
     // Routing: normalize the initial hash, follow back/forward.
@@ -263,7 +225,7 @@ export function App() {
                         <p>{page.description}</p>
                     </div>
                     <View scoring={scoring} search={search} theme={theme} onPlayer={openPlayer}
-                        activateView={activateView} bootstrap={bootstrap} />
+                        activateView={activateView} snapshot={snapshot} />
                 </main>
             </div>
             {modal && (

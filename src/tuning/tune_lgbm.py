@@ -276,10 +276,9 @@ def _prepare_cv_folds(pos, cfg):
     feature_cols: list[str] = []
     folds_data = []
     for _fold_idx, fold_train_df, fold_val_df in folds:
-        (X_train, X_val, _, y_train_dict, y_val_dict, _, _, _, _, feature_cols) = (
-            _prepare_position_data(pos, cfg, fold_train_df, fold_val_df)
-        )
-        folds_data.append((X_train, X_val, y_train_dict, y_val_dict, feature_cols))
+        fold = _prepare_position_data(pos, cfg, fold_train_df, fold_val_df)
+        feature_cols = list(fold.feature_columns)
+        folds_data.append((fold.X_train, fold.X_val, fold.y_train, fold.y_val, feature_cols))
 
     print(
         f"  {len(folds_data)} folds prepared, {len(feature_cols)} features, "
@@ -483,18 +482,8 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
 
     targets = cfg["targets"]
 
-    (
-        X_train,
-        X_val,
-        X_test,
-        y_train_dict,
-        y_val_dict,
-        y_test_dict,
-        pos_train,
-        pos_val,
-        pos_test,
-        feature_cols,
-    ) = _prepare_position_data(pos, cfg, train_df, val_df, test_df)
+    prepared = _prepare_position_data(pos, cfg, train_df, val_df, test_df)
+    feature_cols = list(prepared.feature_columns)
 
     # --- Old params (from config) ---
     old_params = {
@@ -514,7 +503,7 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
 
     # Both models are ranked against the same shared-component truth (ADR-0024).
     report_test = _reporting_frame(
-        pos_test, {**cfg, "aggregate_fn": agg or _total}, y_test_dict, position=pos
+        prepared.test, {**cfg, "aggregate_fn": agg or _total}, prepared.y_test, position=pos
     )
 
     per_seed = []
@@ -526,9 +515,15 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
                 n_jobs=leased_n_jobs,
                 **old_params,
             )
-            old_model.fit(X_train, y_train_dict, X_val, y_val_dict, feature_names=feature_cols)
-        old_preds = old_model.predict(X_test)
-        old_metrics = compute_target_metrics(y_test_dict, old_preds, targets)
+            old_model.fit(
+                prepared.X_train,
+                prepared.y_train,
+                prepared.X_val,
+                prepared.y_val,
+                feature_names=feature_cols,
+            )
+        old_preds = old_model.predict(prepared.X_test)
+        old_metrics = compute_target_metrics(prepared.y_test, old_preds, targets)
 
         pos_test_old = report_test.copy()
         pos_test_old["pred_lgbm_total"] = _total(old_preds)
@@ -551,9 +546,15 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
                 n_jobs=leased_n_jobs,
                 **new_params,
             )
-            new_model.fit(X_train, y_train_dict, X_val, y_val_dict, feature_names=feature_cols)
-        new_preds = new_model.predict(X_test)
-        new_metrics = compute_target_metrics(y_test_dict, new_preds, targets)
+            new_model.fit(
+                prepared.X_train,
+                prepared.y_train,
+                prepared.X_val,
+                prepared.y_val,
+                feature_names=feature_cols,
+            )
+        new_preds = new_model.predict(prepared.X_test)
+        new_metrics = compute_target_metrics(prepared.y_test, new_preds, targets)
 
         pos_test_new = report_test.copy()
         pos_test_new["pred_lgbm_total"] = _total(new_preds)

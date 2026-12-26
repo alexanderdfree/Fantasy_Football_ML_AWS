@@ -269,7 +269,7 @@ def test_submit_tune_job_n_jobs_rides_env_never_argv(n_jobs):
 
 
 def test_cli_rejects_unknown_position_name(monkeypatch):
-    """argparse ``choices`` pins ``--positions`` to ``SUPPORTED_POSITIONS`` so
+    """argparse ``choices`` pins ``--positions`` to ``ALL_POSITIONS`` so
     a typo'd position fails locally instead of submitting a Spot job that
     will eventually fail on ``get_config()``. All six real positions are now
     supported; only nonsense names should be rejected."""
@@ -278,9 +278,9 @@ def test_cli_rejects_unknown_position_name(monkeypatch):
         launch_tune.main()
 
 
-@pytest.mark.parametrize("pos", list(launch_tune.SUPPORTED_POSITIONS))
+@pytest.mark.parametrize("pos", list(launch_tune.ALL_POSITIONS))
 def test_submit_tune_job_works_for_all_supported_positions(pos):
-    """Every position in SUPPORTED_POSITIONS — including the K/DST additions
+    """Every position in ALL_POSITIONS — including the K/DST additions
     in PR 3 — must round-trip through submit_tune_job without special-casing.
     Catches a regression if a future PR adds a position-type carve-out
     inside submit_tune_job."""
@@ -426,7 +426,7 @@ def test_submit_tune_job_eager_explicitly_disables_container_default():
     assert "FF_TUNE_STACKED_EPOCHS" not in env
 
 
-@pytest.mark.parametrize("position", launch_tune.SUPPORTED_POSITIONS)
+@pytest.mark.parametrize("position", launch_tune.ALL_POSITIONS)
 @pytest.mark.parametrize("width", [None, 0, 4])
 @pytest.mark.parametrize("graph", [False, True])
 def test_batch_namespaces_match_effective_container_mode(position, width, graph):
@@ -475,7 +475,6 @@ class WithoutTorch:
 sys.meta_path.insert(0, WithoutTorch())
 import src.tuning.launch_tune
 import src.tuning.aggregate_results
-import src.tuning.ab_opp_def
 """
     result = subprocess.run(
         [sys.executable, "-c", code],

@@ -15,7 +15,7 @@ a fixed seed and identical splits, swapping only ``scheduler_type`` (+ that
 type's hyperparameters) and prints a side-by-side decision table.
 
 The scheduler is the ONLY thing that differs between a position's variants:
-  * Ridge / ElasticNet are scheduler-free, so their FP MAE MUST be identical
+  * Ridge is scheduler-free, so its FP MAE MUST be identical
     across variants for a given seed — asserted as a *data-identity sentinel*
     (a mismatch means the variants did not see the same data/seed, so the NN
     deltas are meaningless).

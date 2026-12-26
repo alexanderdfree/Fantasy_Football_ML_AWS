@@ -1,4 +1,4 @@
-"""Tests for the in-flight model refresh path in src.shared.model_sync.
+"""Tests for the in-flight model refresh path in src.artifacts.model_sync.
 
 Covers refresh_position (head-then-fall-through-and-swap) and
 start_refresh_poller (daemon thread driving the above for all positions).
@@ -22,7 +22,7 @@ PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from src.shared import model_sync
+from src.artifacts import model_sync
 from tests.shared._helpers import FakeBody as _FakeBody
 from tests.shared._helpers import make_tarball as _make_tarball
 

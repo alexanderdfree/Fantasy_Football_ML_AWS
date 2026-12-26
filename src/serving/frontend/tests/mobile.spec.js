@@ -47,8 +47,6 @@ async function localAPI(page, { longWiki = false } = {}) {
         let body = {};
         if (url.pathname === "/api/snapshot") body = snapshot;
         else if (url.pathname === "/api/predictions") body = { ...fixtures.predictions[scoring], players: snapshot.scoring[scoring] };
-        else if (url.pathname === "/api/weeks") body = { weeks: [1] };
-        else if (url.pathname === "/api/teams") body = { teams: ["BUF", "KC"] };
         else if (url.pathname === "/api/upcoming_week") body = {
             available: true, week_label: "2026 Week 7", positions: ["QB", "RB", "WR", "TE", "K", "DST"],
             scoring: snapshot.scoring, generated_at: new Date().toISOString(),
@@ -320,6 +318,12 @@ test("desktop navigation groups pages by task and preserves player controls acro
     await page.getByRole("main").getByRole("link", { name: "Model guide" }).click();
     await expect(page).toHaveURL("/#model-guide");
     await expect(nav.locator('a[aria-current="page"]')).toHaveText("Model guide");
+});
+
+test("wide desktops keep dashboard content within its reading width", async ({ page }) => {
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.goto("/#model-guide");
+    await expect(page.getByRole("main")).toHaveCSS("width", "1400px");
 });
 
 test("a snapshot started on Upcoming projections survives a visit to the guide", async ({ page }) => {

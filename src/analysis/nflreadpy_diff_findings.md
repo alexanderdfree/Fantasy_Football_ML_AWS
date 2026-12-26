@@ -1,6 +1,6 @@
 # `nflreadpy` vs `nfl_data_py`: historical-data diff (validation of #383)
 
-Findings from [`analysis_nflreadpy_diff.py`](analysis_nflreadpy_diff.py), run over the
+Findings from the [migration comparison at #385](https://github.com/alexanderdfree/Fantasy_Football_ML_AWS/blob/a186d0ab/src/analysis/analysis_nflreadpy_diff.py), run over the
 full project range (`nfl_data_py 0.3.3` vs `nflreadpy 0.1.5`).
 
 > **Status note.** This started as a "should we migrate?" investigation. While it
@@ -9,15 +9,6 @@ full project range (`nfl_data_py 0.3.3` vs `nflreadpy 0.1.5`).
 > shim and removed `nfl_data_py` entirely. So this is now an **independent
 > post-hoc validation** of that migration's data-equivalence — and it both
 > **corroborates and refines** #383's own pre-merge A/B.
-
-Reproduce (note: `nfl_data_py` was removed from the project in #383 — install it
-ad-hoc alongside `nflreadpy` to run the comparison):
-
-```bash
-pip install nfl_data_py            # no longer a project dep post-#383
-python -m src.analysis.analysis_nflreadpy_diff      # full range, all 9 sources
-# per-source tables land in analysis_output/nflreadpy_diff/{source}.md (+ SUMMARY.md)
-```
 
 ---
 
