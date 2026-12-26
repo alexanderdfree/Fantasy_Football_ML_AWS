@@ -319,7 +319,7 @@ def _force_eager_for_concurrent_thread_trials(parallel_backend: str, n_jobs: int
     state") the moment any OTHER thread in the process has in-flight GPU work —
     with the thread backend and ``n_jobs > 1``, one trial's
     ``MultiHeadTrainer._maybe_graph_model`` capture races every other trial's
-    kernel launches (measured on Batch g6/L4 2026-06-11, job 614ae7d7,
+    kernel launches (measured on Batch g6/L4 2026-06-11,
     ``--parallel-backend thread --n-jobs 4``). A capture lock can't fix it:
     global-mode capture also conflicts with other threads' *ordinary* kernel
     launches mid-capture, not just with concurrent captures, so eager is the
@@ -528,7 +528,7 @@ def _default_n_jobs_text() -> str:
 
     The Batch route: the training image's ENTRYPOINT parses argv with
     ``src/batch/train.py``, whose ``--n-jobs`` is ``type=int`` — the "auto"
-    sentinel can't ride the command (exit 2 — Batch job 23b157e3), so
+    sentinel can't ride the command (exit 2 on Batch), so
     ``src/tuning/launch_tune.py`` passes it via the job environment instead
     (same fixed-ENTRYPOINT channel as FF_TUNE_STACKED_SEEDS / FF_TUNE_AB_SPEC).
     An explicit ``--n-jobs`` flag still wins over the env value; either way

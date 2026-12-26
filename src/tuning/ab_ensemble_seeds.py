@@ -92,9 +92,9 @@ _EMPTY_TRAINING_ERROR = (
 )
 
 # Default stacked width for the comparative pipelines (tune / ablation / A/B).
-# 24 is the measured per-seed optimum on the L4 (2026-06-11, jobs b12a4b6a/
-# 330a698a): ~1.0 s/seed, ~14x the eager per-seed cost, flat-region top before
-# the (24, 50] bandwidth knee. CPU/RAM are width-invariant; ~0.10 GiB VRAM/seed.
+# 24 is the measured per-seed optimum on the L4 (2026-06-11), at
+# ~1.0 s/seed, ~14x the eager per-seed cost, flat-region top before the
+# (24, 50] bandwidth knee. CPU/RAM are width-invariant; ~0.10 GiB VRAM/seed.
 
 
 def resolve_default_stacked_seeds(explicit: int | str | None = None) -> int:

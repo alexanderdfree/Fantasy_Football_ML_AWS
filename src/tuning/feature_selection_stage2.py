@@ -494,16 +494,17 @@ def collect_effects(
     import boto3
     from botocore.config import Config
 
-    from src.batch.launch import AWS_REGION, S3_BUCKET
+    from src.batch.launch import AWS_REGION, launch_bucket
     from src.tuning import feature_selection as fs
     from src.tuning.launch_ab import collect_results
 
     # A Stage-2 family is up to ~400 cells; give the parallel collector a pool wide
     # enough that boto3's default max_pool_connections=10 isn't the bottleneck, and
     # match the worker count to it so the GETs are 32-way concurrent.
+    bucket = launch_bucket()
     s3 = boto3.client("s3", region_name=AWS_REGION, config=Config(max_pool_connections=32))
     results = collect_results(
-        spec, bucket=S3_BUCKET, s3_prefix=s3_prefix, run_id=run_id, s3_client=s3, max_workers=32
+        spec, bucket=bucket, s3_prefix=s3_prefix, run_id=run_id, s3_client=s3, max_workers=32
     )
     return fs.position_effects(results, position.upper(), group_names, row_drops)
 

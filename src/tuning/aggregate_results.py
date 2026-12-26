@@ -10,7 +10,7 @@ markers so the existing log-extraction tooling (modeled on
 ``src/tuning/tune_lgbm.py``'s convention) keeps working.
 
 Usage:
-    python -m src.tuning.aggregate_results                    # uses $S3_BUCKET
+    python -m src.tuning.aggregate_results                    # uses $FF_S3_BUCKET or $S3_BUCKET
     python -m src.tuning.aggregate_results --bucket my-bucket
     python -m src.tuning.aggregate_results --positions QB RB  # subset
     python -m src.tuning.aggregate_results --no-s3 --local-dir ./local-runs
@@ -156,11 +156,12 @@ def main():
     )
     parser.add_argument(
         "--bucket",
-        default=os.environ.get("S3_BUCKET", "ff-predictor-training"),
+        type=str.strip,
+        default=os.environ.get("FF_S3_BUCKET", "").strip() or os.environ.get("S3_BUCKET", ""),
         help=(
             "S3 bucket holding the per-position results.json under "
             f"{s3_prefix(SEARCH_SPACE_VERSION)}/{{pos}}/ "
-            "(default: $S3_BUCKET or ff-predictor-training)"
+            "(default: $FF_S3_BUCKET or $S3_BUCKET)"
         ),
     )
     storage = parser.add_mutually_exclusive_group()
@@ -203,6 +204,8 @@ def main():
     if args.no_s3:
         paths = _collect_local_files(args.local_dir, positions)
     else:
+        if not args.bucket:
+            parser.error("Set FF_S3_BUCKET or S3_BUCKET or supply --bucket for remote downloads")
         versions = args.search_space_version
         if args.batch_cuda_graph is not None:
             versions = resolve_batch_storage_versions(

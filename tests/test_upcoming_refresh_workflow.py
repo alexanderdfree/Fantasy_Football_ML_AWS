@@ -41,7 +41,7 @@ def test_version_recovery_permission_is_scoped_to_the_upcoming_snapshot():
     read = statements["ReadUpcomingArtifactVersions"]
     assert read["Effect"] == "Allow" and read["Action"] == ["s3:GetObjectVersion"]
     key = "models/predictions_cache/upcoming_week.json"
-    bucket = "arn:aws:s3:::ff-predictor-training"
+    bucket = "arn:aws:s3:::__S3_BUCKET__"
     assert read["Resource"] == f"{bucket}/{key}"
     listing = statements["ListUpcomingArtifactVersions"]
     assert listing["Effect"] == "Allow" and listing["Action"] == ["s3:ListBucketVersions"]

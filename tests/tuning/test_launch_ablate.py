@@ -16,7 +16,7 @@ import pytest
 from src.tuning import launch_ablate
 from src.tuning.ablate_batch import cell_result_key, selected_variants
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("launch_bucket")]
 
 MOD = "src.tuning.ablate_attn_arch"
 

@@ -12,9 +12,10 @@ Use AWS CLI v2 and the GitHub CLI with the intended account and region.
 Check `AWS_REGION` against the repository variable and local CLI configuration.
 The script defaults to `us-east-1`. Provisioning can modify existing resources.
 
-1. Confirm the `ff-predictor-training` bucket and `ff-training` ECR repository
-   exist. Create the repository before the first image push. The
-   [image workflow](../../.github/workflows/batch-image.yml) assumes it exists.
+1. Export `S3_BUCKET` with the existing artifact bucket name. Setup scopes
+   the Batch job role to that bucket. Configure the matching `S3_BUCKET`
+   repository secret for GitHub Actions. Create the `ff-training` ECR repository
+   before the first [image build](../../.github/workflows/batch-image.yml).
 2. Check the default VPC and at least two eligible default subnets per pool.
    [setup.sh](setup.sh) checks for **64 vCPUs each** in the GPU G/VT Spot
    and Standard Spot quotas. Confirm available capacity separately.

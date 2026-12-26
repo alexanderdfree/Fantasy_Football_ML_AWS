@@ -1,7 +1,7 @@
 name: Refresh data splits in S3
 
 # Workflow that regenerates ``data/splits/{train,val,test}.parquet`` from
-# nflverse + PBP and uploads the result to s3://ff-predictor-training/data/.
+# nflverse + PBP and uploads the result to s3://$S3_BUCKET/data/.
 #
 # Fires on:
 #   - workflow_dispatch (manual, with optional kick_off_train chain)
@@ -83,7 +83,7 @@ concurrency:
 env:
   FF_MAINTENANCE_LOCK_TABLE: ${{ vars.FF_MAINTENANCE_LOCK_TABLE }}
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: ff-predictor-training
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   # Mirrors tests.yml / train-batch.yml — uv otherwise refuses to fall
   # through the PyTorch CPU index for transitive deps that exist on multiple
   # registries (e.g. `requests`).
@@ -108,6 +108,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+
+      - name: Require artifact bucket
+        run: ': "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"'
 
       # AWS creds + the pending race-gate marker go FIRST (right after checkout)
       # so the marker lands ~30s in. Sitting behind setup-python + the uv
@@ -585,7 +588,6 @@ jobs:
           {
             echo "## Refresh splits run"
             echo ""
-            echo "- Bucket: \`s3://${S3_BUCKET}/data/\`"
             echo "- Region: \`${AWS_REGION}\`"
             echo "- Trigger: \`$TRIGGER\`"
             echo "- kick_off_train: \`$KICK_OFF\`"
@@ -601,5 +603,6 @@ jobs:
       release_id: ${{ needs.refresh.outputs.release_id }}
       timeout_minutes: 360  # Preserve the refresh job's default runner budget.
     secrets:
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

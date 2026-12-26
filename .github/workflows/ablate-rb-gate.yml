@@ -30,6 +30,7 @@ permissions:
   contents: read
 
 env:
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   AWS_REGION: ${{ vars.AWS_REGION }}
   ECR_REPOSITORY: ff-training
 
@@ -39,6 +40,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Validate bucket before starting the remote shell
+        run: |
+          if [[ ! "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+            echo "::error::Configure the S3_BUCKET secret with the artifact bucket name."
+            exit 1
+          fi
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
@@ -126,7 +133,7 @@ jobs:
           aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin \$(echo $IMAGE | cut -d/ -f1) >/dev/null
           docker pull $IMAGE
           flock -xn -E 99 /var/lock/ff-train.lock docker run --rm --gpus all \
-            -e S3_BUCKET=ff-predictor-training \
+            -e S3_BUCKET=$S3_BUCKET \
             -e S3_DATA_PREFIX=data \
             -e LOG_EVERY=1 \
             -e REQUIRE_GPU=1 \

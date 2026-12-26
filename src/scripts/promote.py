@@ -4,7 +4,7 @@ History includes failed candidates, so even an operator-selected rollback must
 pass the runtime smoke test before serving. Publication uses the manifest ETag
 captured before validation; a concurrent publisher makes this attempt fail.
 
-Usage:
+Usage (export S3_BUCKET or pass --bucket):
     python -m src.scripts.promote --position WR --list
     python -m src.scripts.promote --position WR --to models/WR/history/...sha7/model.tar.gz
     python -m src.scripts.promote --position WR --to ... --dry-run
@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import uuid
@@ -287,8 +288,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--position", required=True, choices=_POSITIONS)
     parser.add_argument(
         "--bucket",
-        default="ff-predictor-training",
-        help="S3 bucket. Defaults to the prod training bucket.",
+        type=str.strip,
+        default=os.environ.get("S3_BUCKET", ""),
+        help="S3 bucket (defaults to $S3_BUCKET)",
     )
     parser.add_argument(
         "--prefix",
@@ -304,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Print the new manifest without writing or copying.",
     )
     args = parser.parse_args(argv)
+    if not args.bucket:
+        parser.error("specify --bucket or set S3_BUCKET")
 
     import boto3
 

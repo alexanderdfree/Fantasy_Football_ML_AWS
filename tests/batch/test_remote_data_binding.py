@@ -92,6 +92,7 @@ class S3:
 
 @pytest.fixture
 def remote(monkeypatch):
+    monkeypatch.setenv("FF_S3_BUCKET", "test-bucket")
     batch, s3 = Batch(), S3()
     s3.published(RECIPE_A)
     for name in (
@@ -332,6 +333,7 @@ def test_explicit_workflow_revision_does_not_resolve_newer_latest():
 
 
 def test_cpu_only_launch_uses_cpu_revision_map_for_explicit_source(monkeypatch):
+    monkeypatch.setenv("FF_S3_BUCKET", "test-bucket")
     cpu = {**definition(4, SHA_A), "jobDefinitionName": "cpu"}
     batch = mock.Mock()
     batch.describe_job_definitions.return_value = {"jobDefinitions": [cpu]}

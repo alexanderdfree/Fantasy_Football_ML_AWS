@@ -29,7 +29,7 @@ concurrency:
 
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: ff-predictor-training
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   FF_MODEL_S3_PREFIX: models
 
 permissions:
@@ -59,6 +59,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require artifact bucket
+        run: ': "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"'
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
@@ -442,5 +444,6 @@ jobs:
     with:
       release_id: ${{ needs.train.outputs.data_release }}
     secrets:
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

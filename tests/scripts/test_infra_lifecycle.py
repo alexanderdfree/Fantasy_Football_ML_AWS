@@ -1,4 +1,4 @@
-"""Exercise Batch teardown against local AWS command stubs."""
+"""Exercise infrastructure scripts against local AWS command stubs."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+import yaml
 
 pytestmark = pytest.mark.unit
 _ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +68,84 @@ def test_bootstrap_sets_dashboard_repo_without_aws(tmp_path, origin, override, e
     assert result.returncode == 0, result.stderr
     environment = json.loads(result.stdout)["containerDefinitions"][0]["environment"]
     assert [v["value"] for v in environment if v["name"] == "BENCHMARK_REPO_SLUG"] == [expected]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "aws/bootstrap.sh",
+        "aws/enable_bucket_versioning.sh",
+        "batch/setup.sh",
+        "ec2/launch-instance.sh",
+    ],
+)
+@pytest.mark.parametrize("bucket", ["", "wild*card", "a|bad|value"])
+def test_provisioning_rejects_missing_or_unsafe_bucket_before_aws(tmp_path, script, bucket):
+    trace = tmp_path / "aws-called"
+    path = _stub_aws(tmp_path, f"import pathlib\npathlib.Path({str(trace)!r}).touch()\nexit(1)\n")
+    result = subprocess.run(
+        ["bash", str(_ROOT / "infra" / script)],
+        env={**os.environ, "PATH": path, "PYTHON": "aws", "S3_BUCKET": bucket},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0 and "S3_BUCKET" in result.stderr
+    assert not trace.exists()
+
+
+def test_maintenance_requires_an_explicit_artifact_bucket():
+    parameter = yaml.safe_load((_ROOT / "infra/maintenance/template.yaml").read_text())[
+        "Parameters"
+    ]["ArtifactBucket"]
+    assert "Default" not in parameter
+    assert re.fullmatch(parameter["AllowedPattern"], "my.test-artifacts")
+    assert not re.fullmatch(parameter["AllowedPattern"], "wild*card")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    ["aws/task-role-policy.json", "batch/iam-job-policy.json", "ec2/iam-instance-policy.json"],
+)
+def test_provisioning_scopes_rendered_policy_to_configured_bucket(tmp_path, policy):
+    path = _stub_aws(
+        tmp_path,
+        "import pathlib, sys\n"
+        "assert sys.argv[1:3] == ['iam', 'put-role-policy']\n"
+        "file = sys.argv[sys.argv.index('--policy-document') + 1]\n"
+        "print(pathlib.Path(file.removeprefix('file://')).read_text())\n",
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source ./artifact-bucket.sh; put_artifact_policy "$1" role policy',
+            "_",
+            policy,
+        ],
+        cwd=_ROOT / "infra",
+        env={**os.environ, "PATH": path, "S3_BUCKET": "my.test-artifacts", "REGION": "us-west-2"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "__REGION__" not in result.stdout
+    assert json.loads(result.stdout)["Statement"]
+    buckets = re.findall(r'arn:aws:s3:::([^/"]+)', result.stdout)
+    assert set(buckets) == {"my.test-artifacts"}
+
+
+def test_ec2_user_data_uses_the_configured_artifact_bucket():
+    result = subprocess.run(
+        ["bash", "-euc", "source ./artifact-bucket.sh; render_artifact_template ec2/user-data.sh"],
+        cwd=_ROOT / "infra",
+        env={**os.environ, "S3_BUCKET": "my.test-artifacts", "REGION": "us-west-2"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert 'BUCKET="my.test-artifacts"' in result.stdout
+    assert 'REGION="us-west-2"' in result.stdout
 
 
 def test_bootstrap_requests_certificate_for_deployed_application_host(tmp_path):

@@ -16,7 +16,7 @@ import pytest
 
 from src.tuning import launch_tune
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("launch_bucket")]
 
 
 @pytest.mark.parametrize("graph", ["true", "false"])
@@ -254,8 +254,8 @@ def test_submit_tune_job_omits_timeout_when_none():
 def test_submit_tune_job_n_jobs_rides_env_never_argv(n_jobs):
     """--n-jobs must NEVER appear in the container command: the fixed
     ENTRYPOINT parses argv with src/batch/train.py, whose --n-jobs is
-    type=int — the default "auto" sentinel died at argparse (exit 2, Batch
-    job 23b157e3, 2026-06-11). The value rides FF_TUNE_N_JOBS instead, which
+    type=int — the default "auto" sentinel died at argparse (exit 2, Batch,
+    2026-06-11). The value rides FF_TUNE_N_JOBS instead, which
     feeds tune_nn's --n-jobs default (same env-over-argv channel as
     FF_TUNE_STACKED_SEEDS). Ints take the same path so there is exactly one
     channel to reason about."""

@@ -28,6 +28,21 @@ test, local benchmark and retraining scopes. Keep its
   review and any pending or failing checks. Never use `--admin`. If branch
   protection still blocks the merge, the owner decides.
 
+### Private deployment configuration
+
+Set the Actions repository secret `S3_BUCKET` to the existing artifact bucket
+name, without a URI scheme or prefix. Training, publishing and refresh jobs
+read it from the environment. Callers of [the rollout workflow](../.github/workflows/_rollout.yml)
+must forward the secret. Use the same name locally for provisioning or pass
+the bucket explicitly to an operator CLI. Scope it to the command when local
+tuning should stay offline. [Batch launchers](../docs/batch_design.md#launcher-environment-variables-srcbatchlaunchpy)
+also accept `FF_S3_BUCKET`. Local benchmark uploads and [agent memory transfers](../SETUP.md#sync-agent-auto-memory-across-machines-owner-only)
+require separate opt-ins.
+
+Keep deployment identifiers, workstation paths and private job references out
+of public evidence. Retain measurements and content hashes. Label redacted
+copies and distinguish their checksums from those of the remote originals.
+
 ### From source to a training run
 
 1. Check retraining scope. Most shared pipeline edits affect all six

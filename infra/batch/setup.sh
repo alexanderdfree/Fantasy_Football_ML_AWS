@@ -7,7 +7,7 @@
 #   - "All G and VT Spot Instance Requests" vCPU quota >= 64 (sixteen 4-vCPU
 #     GPU Spot hosts: two concurrent six-position fan-outs plus tune-fleet
 #     headroom). Script refuses to proceed otherwise.
-#   - S3 bucket ff-predictor-training exists (training uses it).
+#   - Export S3_BUCKET naming the existing training bucket.
 #   - ECR repo ff-training exists (created by batch-image.yml's first run).
 #
 # Run from the repo root:  bash infra/batch/setup.sh
@@ -15,7 +15,6 @@
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
-BUCKET="ff-predictor-training"
 COMPUTE_ENV="ff-gpu-spot"
 JOB_QUEUE="ff-training-queue"
 JOB_DEF="ff-training-job"
@@ -70,6 +69,7 @@ CPU_INSTANCE_TYPES_JSON="[\"$CPU_PRIMARY_INSTANCE_TYPE\",\"$CPU_FALLBACK_INSTANC
 FF_BATCH_AMI_ID="${FF_BATCH_AMI_ID:-}"
 WARM_AMI_LT_NAME="${FF_WARM_AMI_LT_NAME:-ff-warm-ami-lt}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../artifact-bucket.sh"
 
 log() { echo "[batch-setup] $*"; }
 
@@ -197,13 +197,7 @@ if ! aws iam get-role --role-name "$JOB_ROLE" >/dev/null 2>&1; then
     --description "ff-training Batch job role (S3, ECR pull, CW Logs)"
 fi
 log "Putting inline policy ff-batch-workload..."
-POLICY_FILE="$(mktemp)"
-sed -e "s|__REGION__|$REGION|g" "$SCRIPT_DIR/iam-job-policy.json" > "$POLICY_FILE"
-aws iam put-role-policy \
-  --role-name "$JOB_ROLE" \
-  --policy-name ff-batch-workload \
-  --policy-document "file://$POLICY_FILE"
-rm -f "$POLICY_FILE"
+put_artifact_policy "$SCRIPT_DIR/iam-job-policy.json" "$JOB_ROLE" ff-batch-workload
 
 # --- 4. ecsInstanceRole (Spot EC2 instance role) ------------------------
 # Some accounts have this auto-created by Batch console; new accounts don't.

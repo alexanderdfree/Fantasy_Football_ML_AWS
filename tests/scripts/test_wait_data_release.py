@@ -176,6 +176,31 @@ def workflow(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
 
 
+def test_artifact_buckets_come_from_actions_secrets():
+    for path in (ROOT / ".github/workflows").glob("*.yml"):
+        env = workflow(path.name).get("env", {})
+        for key in ("S3_BUCKET", "FF_MODEL_S3_BUCKET"):
+            if key in env:
+                assert env[key] == "${{ secrets.S3_BUCKET }}", (path, key)
+
+
+@pytest.mark.parametrize(
+    ("name", "job"), [("ablate-rb-gate.yml", "ablate"), ("retune-lgbm.yml", "retune")]
+)
+def test_remote_shell_validates_bucket_before_starting_ec2(name, job):
+    steps = workflow(name)["jobs"][job]["steps"]
+    validate = steps[0]["run"]
+    for value in ("", "s3://wrong-format", "two words", "unsafe;exit 0", "example-bucket"):
+        result = subprocess.run(
+            ["bash", "-e", "-c", validate],
+            env={"S3_BUCKET": value},
+            capture_output=True,
+            text=True,
+        )
+        assert (result.returncode == 0) == (value == "example-bucket")
+    assert any("-e S3_BUCKET=$S3_BUCKET" in step.get("run", "") for step in steps)
+
+
 def test_deploy_gate_precedes_all_running_service_changes():
     steps = workflow("deploy.yml")["jobs"]["deploy"]["steps"]
     gate_index = next(
@@ -258,7 +283,9 @@ def test_snapshot_publishers_forward_the_verified_release(name, producer, output
     shared = workflow("_rollout.yml")
     assert shared["env"]["S3_BUCKET"] == caller["env"]["S3_BUCKET"]
     assert caller["concurrency"]["group"] != shared["jobs"]["rollout"]["concurrency"]["group"]
-    assert set(job["secrets"]) == {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
+    assert set(job["secrets"]) == {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "S3_BUCKET"}
+    assert job["secrets"]["S3_BUCKET"] == "${{ secrets.S3_BUCKET }}"
+    assert shared[True]["workflow_call"]["secrets"]["S3_BUCKET"]["required"] is True
 
 
 def test_release_rollout_serializes_with_deploy_and_restores_on_interruption():

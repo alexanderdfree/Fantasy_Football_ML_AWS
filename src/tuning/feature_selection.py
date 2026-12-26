@@ -122,12 +122,13 @@ def collect_run(
     """
     import boto3
 
-    from src.batch.launch import AWS_REGION, S3_BUCKET
+    from src.batch.launch import AWS_REGION, launch_bucket
     from src.tuning.ab_harness import resolve_spec
     from src.tuning.launch_ab import collect_results, load_run_manifest
 
+    bucket = launch_bucket()
     s3 = boto3.client("s3", region_name=AWS_REGION)
-    manifest = load_run_manifest(s3, bucket=S3_BUCKET, s3_prefix=s3_prefix, run_id=run_id)
+    manifest = load_run_manifest(s3, bucket=bucket, s3_prefix=s3_prefix, run_id=run_id)
     if manifest:
         spec_dotted = manifest.get("spec", spec_dotted)
         positions = positions or manifest.get("positions")
@@ -137,9 +138,7 @@ def collect_run(
             spec_dotted, extra.get("FF_SUBSCREEN_POSITION"), extra.get("FF_SUBSCREEN_FAMILY")
         )
     spec = resolve_spec(spec_dotted, positions=positions, seeds=seeds)
-    results = collect_results(
-        spec, bucket=S3_BUCKET, s3_prefix=s3_prefix, run_id=run_id, s3_client=s3
-    )
+    results = collect_results(spec, bucket=bucket, s3_prefix=s3_prefix, run_id=run_id, s3_client=s3)
     return spec, results
 
 

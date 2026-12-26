@@ -21,11 +21,14 @@ if PROJECT_ROOT not in sys.path:
 
 
 class TestConfiguration:
-    def test_s3_bucket_is_set(self):
-        from src.batch.launch import S3_BUCKET
+    def test_bucket_requires_explicit_configuration(self, monkeypatch):
+        from src.batch.launch import launch_bucket
 
-        assert S3_BUCKET and isinstance(S3_BUCKET, str)
-        assert " " not in S3_BUCKET
+        monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+        monkeypatch.delenv("S3_BUCKET", raising=False)
+        with pytest.raises(RuntimeError, match="FF_S3_BUCKET or S3_BUCKET"):
+            launch_bucket()
+        assert launch_bucket(required=False) == "<unset>"
 
     def test_job_queue_is_set(self):
         from src.batch.launch import JOB_QUEUE
@@ -67,12 +70,14 @@ class TestEnvVarOverrides:
 
         return importlib.reload(mod)
 
-    def test_bucket_override(self):
-        with mock.patch.dict(os.environ, {"FF_S3_BUCKET": "alt-bucket"}):
-            mod = self._reload()
-            assert mod.S3_BUCKET == "alt-bucket"
-        # Reset to defaults for subsequent tests
-        self._reload()
+    def test_bucket_override(self, monkeypatch):
+        from src.batch.launch import launch_bucket
+
+        monkeypatch.setenv("S3_BUCKET", "ci-bucket")
+        monkeypatch.setenv("FF_S3_BUCKET", "   ")
+        assert launch_bucket() == "ci-bucket"
+        monkeypatch.setenv("FF_S3_BUCKET", "alt-bucket")
+        assert launch_bucket() == "alt-bucket"
 
     def test_job_queue_override(self):
         with mock.patch.dict(os.environ, {"FF_JOB_QUEUE": "alt-queue"}):
@@ -276,6 +281,7 @@ def _submit_verified(*args, **kwargs):
 class TestSubmitJob:
     @pytest.fixture(autouse=True)
     def identified_request(self, monkeypatch):
+        monkeypatch.setenv("FF_S3_BUCKET", "test-bucket")
         monkeypatch.delenv("FF_BUILD_PLAN_ID", raising=False)
         monkeypatch.delenv("FF_DATASET_ID", raising=False)
         monkeypatch.delenv("FF_REQUIRE_BUILD_PLAN", raising=False)
@@ -306,6 +312,7 @@ class TestSubmitJob:
         assert call_kwargs["jobDefinition"] == _revision(JOB_DEFINITION)
         overrides = call_kwargs["containerOverrides"]
         assert overrides["command"] == ["--position", "WR", "--seed", "99"]
+        assert {"name": "S3_BUCKET", "value": "test-bucket"} in overrides["environment"]
 
     def test_submit_forwards_train_git_sha_when_set(self):
         """FF_TRAIN_GIT_SHA is appended to the container environment so
@@ -708,14 +715,3 @@ class TestCrossModuleConsistency:
         from src.shared.registry import CPU_ONLY_POSITIONS as REG_CPU
 
         assert LAUNCH_CPU == REG_CPU
-
-    def test_train_and_launch_s3_bucket_match(self):
-        from src.batch.launch import S3_BUCKET
-
-        # train.py uses env var with default "ff-predictor-training"
-        # launch.py uses S3_BUCKET constant — they should agree
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("S3_BUCKET", None)
-            os.environ.pop("FF_S3_BUCKET", None)
-            default_bucket = os.environ.get("S3_BUCKET", "ff-predictor-training")
-        assert default_bucket == S3_BUCKET

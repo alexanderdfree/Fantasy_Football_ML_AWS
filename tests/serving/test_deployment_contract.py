@@ -20,7 +20,7 @@ def test_serving_role_can_read_snapshots_and_history_without_write_access():
         for s in reads
         for resource in ([s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"])
     }
-    assert "arn:aws:s3:::ff-predictor-training/models/*" in resources
+    assert "arn:aws:s3:::__S3_BUCKET__/models/*" in resources
     listing = next(s for s in statements if "s3:ListBucket" in s["Action"])
     assert listing["Condition"]["StringLike"]["s3:prefix"] == [
         "models/benchmark_history/",

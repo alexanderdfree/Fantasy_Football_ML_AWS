@@ -38,7 +38,7 @@ env:
   # Same bucket train-batch.yml uses. The revision-stash step below writes to
   # s3://${S3_BUCKET}/job-def-revisions/${sha}.txt so train-batch.yml can pin
   # FF_JOB_DEFINITION_REVISION to the revision the image build registered.
-  S3_BUCKET: ff-predictor-training
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
 
 jobs:
   check-docs-only:
@@ -101,6 +101,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Require artifact bucket
+        run: ': "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"'
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0

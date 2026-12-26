@@ -18,6 +18,7 @@ RUN_ID = "operator:request-17"
 
 @pytest.fixture(autouse=True)
 def no_inherited_identity(monkeypatch):
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     for name in (
         "FF_BUILD_PLAN_ID",
         "FF_DATASET_ID",
@@ -45,6 +46,22 @@ def test_unbound_training_refuses_before_effects(monkeypatch, entrypoint, source
     with pytest.raises(SystemExit) as error:
         entrypoint.main()
     assert error.value.code == 2
+    effects.assert_not_called()
+
+
+@pytest.mark.parametrize("entrypoint", [launch, benchmark])
+def test_missing_bucket_fails_before_aws(monkeypatch, entrypoint, capsys):
+    monkeypatch.setenv("FF_TRAIN_GIT_SHA", SOURCE)
+    monkeypatch.setenv("FF_LEGACY_RUN_ID", RUN_ID)
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr("sys.argv", ["operator", "--positions", "QB"])
+    effects = Mock(side_effect=AssertionError("Missing bucket caused an AWS request"))
+    monkeypatch.setattr(entrypoint.boto3, "client", effects)
+    with pytest.raises(SystemExit) as error:
+        entrypoint.main()
+    assert error.value.code == 2
+    assert "FF_S3_BUCKET or S3_BUCKET" in capsys.readouterr().err
     effects.assert_not_called()
 
 
@@ -123,8 +140,6 @@ def test_newer_global_head_cannot_replace_own_download_or_benchmark(monkeypatch,
     monkeypatch.setenv("FF_TRAIN_GIT_SHA", SOURCE)
     monkeypatch.setenv("FF_LEGACY_RUN_ID", RUN_ID)
     monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
-    monkeypatch.setattr(launch, "S3_BUCKET", "bucket")
-    monkeypatch.setattr(benchmark, "S3_BUCKET", "bucket")
     monkeypatch.setattr(benchmark.boto3, "client", lambda *_, **__: s3)
     monkeypatch.setattr(
         model_sync, "_resolve_manifest_extract", lambda *_: pytest.fail("Mutable head read")

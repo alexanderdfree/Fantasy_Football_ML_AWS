@@ -61,9 +61,9 @@ from src.batch.launch import (  # noqa: E402
     JOB_DEFINITION,
     JOB_QUEUE,
     RETRY_STRATEGY,
-    S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     data_release_environment,
+    launch_bucket,
     pin_data_release,
     submit_positions,
 )
@@ -226,9 +226,10 @@ def submit_ab_job(
     """
     import boto3
 
+    bucket = launch_bucket()
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
     environment = [
-        {"name": "S3_BUCKET", "value": S3_BUCKET},
+        {"name": "S3_BUCKET", "value": bucket},
         {"name": "S3_DATA_PREFIX", "value": data_prefix},
         {"name": "FF_DEVICE", "value": "cuda"},
         {"name": ENV_SPEC, "value": spec_dotted},
@@ -347,9 +348,10 @@ def collect_results(
 
 
 def _print_plan(spec, *, args, run_id: str, image_sha: str, cells: int) -> None:
+    bucket = launch_bucket(required=False)
     print("DRY RUN — no AWS calls will be made.")
     print(f"  region:        {AWS_REGION}")
-    print(f"  bucket:        {S3_BUCKET}")
+    print(f"  bucket:        {bucket}")
     print(f"  data prefix:   {args.data_prefix}")
     print(f"  queue:         {JOB_QUEUE}")
     print(
@@ -363,7 +365,7 @@ def _print_plan(spec, *, args, run_id: str, image_sha: str, cells: int) -> None:
         f"  cells:         {cells} ({len(spec.variants)} variants x {len(spec.seeds)} seeds per position)"
     )
     print(f"  run id:        {run_id}")
-    print(f"  results:       s3://{S3_BUCKET}/{_run_prefix(args.s3_prefix, run_id)}/")
+    print(f"  results:       s3://{bucket}/{_run_prefix(args.s3_prefix, run_id)}/")
     print(f"  cuda graph:    {args.cuda_graph} (auto = production graphed path on sm_80+)")
     print(f"  attempt cap:   {args.attempt_timeout}s")
     print("  jobs:")
@@ -483,15 +485,16 @@ def _default_run_id(spec_dotted: str, image_sha: str) -> str:
 def _aggregate_and_report(spec, results, *, s3, run_id: str, s3_prefix: str) -> int:
     agg = aggregate(spec, results)
     print_report(spec, agg, jobs=len(spec.positions))
+    bucket = launch_bucket()
     summary_key = f"{_run_prefix(s3_prefix, run_id)}/summary.json"
     try:
         s3.put_object(
-            Bucket=S3_BUCKET,
+            Bucket=bucket,
             Key=summary_key,
             Body=json.dumps(agg, indent=2, default=str).encode(),
             ContentType="application/json",
         )
-        print(f"[ab] summary -> s3://{S3_BUCKET}/{summary_key}")
+        print(f"[ab] summary -> s3://{bucket}/{summary_key}")
     except Exception as e:  # noqa: BLE001 — the printed report is the deliverable
         print(f"[ab] WARNING: summary upload failed: {e!r}")
     return len(agg["failed"])
@@ -520,6 +523,7 @@ def main() -> None:
 
     import boto3
 
+    bucket = launch_bucket(required=not args.dry_run)
     s3 = None
     manifest = None
     if args.collect_only:
@@ -530,7 +534,7 @@ def main() -> None:
             # The manifest is authoritative for the grid (the submitting
             # invocation may have used different overrides than this one).
             manifest = load_run_manifest(
-                s3, bucket=S3_BUCKET, s3_prefix=args.s3_prefix, run_id=args.run_id
+                s3, bucket=bucket, s3_prefix=args.s3_prefix, run_id=args.run_id
             )
         if manifest:
             args.spec = manifest["spec"]
@@ -561,7 +565,7 @@ def main() -> None:
 
     if args.collect_only:
         results = collect_results(
-            spec, bucket=S3_BUCKET, s3_prefix=args.s3_prefix, run_id=run_id, s3_client=s3
+            spec, bucket=bucket, s3_prefix=args.s3_prefix, run_id=run_id, s3_client=s3
         )
         n_failed = _aggregate_and_report(
             spec, results, s3=s3, run_id=run_id, s3_prefix=args.s3_prefix
@@ -620,7 +624,7 @@ def main() -> None:
 
     write_run_manifest(
         s3,
-        bucket=S3_BUCKET,
+        bucket=bucket,
         s3_prefix=args.s3_prefix,
         run_id=run_id,
         manifest={
@@ -658,7 +662,7 @@ def main() -> None:
     # position can still contribute completed cells, and missing cells show
     # up as not-ok rows in the report rather than vanishing.
     results = collect_results(
-        spec, bucket=S3_BUCKET, s3_prefix=args.s3_prefix, run_id=run_id, s3_client=s3
+        spec, bucket=bucket, s3_prefix=args.s3_prefix, run_id=run_id, s3_client=s3
     )
     n_failed_cells = _aggregate_and_report(
         spec, results, s3=s3, run_id=run_id, s3_prefix=args.s3_prefix

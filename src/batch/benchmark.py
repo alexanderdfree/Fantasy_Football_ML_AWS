@@ -25,9 +25,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from src.batch.launch import (
     ALL_POSITIONS,
     AWS_REGION,
-    S3_BUCKET,
     WAIT_TIMEOUT_SECONDS,
     download_position,
+    launch_bucket,
     register_history,
     submit_job,
     submit_positions,
@@ -121,10 +121,11 @@ def _derive_instance_label(all_metrics: dict, *, backend: str, fallback: str) ->
 
 def download_metrics(positions):
     """Read exact-run metrics or, without a run identity, approved generations only."""
+    bucket = launch_bucket()
     s3 = boto3.client("s3", region_name=AWS_REGION)
 
     def fetch(position):
-        return position, download_position(s3, S3_BUCKET, position)
+        return position, download_position(s3, bucket, position)
 
     with ThreadPoolExecutor(max_workers=max(1, len(positions))) as pool:
         return {pos: metrics for pos, metrics in pool.map(fetch, positions) if metrics is not None}
@@ -176,9 +177,10 @@ def record_benchmark_run(
     if run_id:
         from src.batch.run_history import complete_run
 
+        bucket = launch_bucket()
         entry = complete_run(
             boto3.client("s3", region_name=AWS_REGION),
-            S3_BUCKET,
+            bucket,
             run_id,
             positions=positions,
             git_sha=git_hash,
@@ -377,6 +379,10 @@ def main():
         help="Use the selected image-compatible published release",
     )
     args = parser.parse_args()
+    try:
+        launch_bucket()
+    except RuntimeError as error:
+        parser.error(str(error))
 
     project_root = os.path.join(os.path.dirname(__file__), "..", "..")
     os.chdir(project_root)

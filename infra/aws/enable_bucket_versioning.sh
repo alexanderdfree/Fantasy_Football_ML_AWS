@@ -15,27 +15,28 @@
 # cheap. If costs grow, add a lifecycle rule to expire non-current versions
 # after N days — see the comment block at the bottom of this file.
 #
-# Run once, with bucket-owner IAM:
+# Export S3_BUCKET and run once with bucket-owner IAM.
 #   bash infra/aws/enable_bucket_versioning.sh
 
 set -euo pipefail
 
-BUCKET="${S3_BUCKET:-ff-predictor-training}"
 REGION="${AWS_REGION:-us-east-1}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../artifact-bucket.sh"
 
-echo "Enabling versioning on s3://${BUCKET} (region=${REGION})..."
+echo "Enabling versioning on s3://${S3_BUCKET} (region=${REGION})..."
 aws s3api put-bucket-versioning \
-    --bucket "$BUCKET" \
+    --bucket "$S3_BUCKET" \
     --versioning-configuration Status=Enabled \
     --region "$REGION"
 
 echo "Current versioning state:"
-aws s3api get-bucket-versioning --bucket "$BUCKET" --region "$REGION"
+aws s3api get-bucket-versioning --bucket "$S3_BUCKET" --region "$REGION"
 
 # Optional — uncomment and customize to bound non-current-version storage cost:
 #
 # aws s3api put-bucket-lifecycle-configuration \
-#     --bucket "$BUCKET" \
+#     --bucket "$S3_BUCKET" \
 #     --region "$REGION" \
 #     --lifecycle-configuration '{
 #         "Rules": [{

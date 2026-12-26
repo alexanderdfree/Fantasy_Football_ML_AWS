@@ -10,6 +10,8 @@ on:
         type: number
         default: 30
     secrets:
+      S3_BUCKET:
+        required: true
       AWS_ACCESS_KEY_ID:
         required: true
       AWS_SECRET_ACCESS_KEY:
@@ -21,7 +23,7 @@ permissions:
 env:
   FF_MAINTENANCE_LOCK_TABLE: ${{ vars.FF_MAINTENANCE_LOCK_TABLE }}
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: ff-predictor-training
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   ECS_CLUSTER: fantasy-cluster
   ECS_SERVICE: fantasy-service
 
@@ -36,6 +38,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
+      - name: Require artifact bucket
+        run: ': "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"'
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
         with:

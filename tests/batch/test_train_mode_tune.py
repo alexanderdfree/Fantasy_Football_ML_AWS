@@ -15,6 +15,11 @@ from src.batch import train
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def configured_worker_bucket(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+
+
 def test_mode_tune_delegates_to_tune_nn_with_forwarded_args(monkeypatch):
     """--mode=tune must call src.tuning.tune_nn.main() after rewriting sys.argv
     to the tune CLI shape with --checkpoint-s3 always enabled."""

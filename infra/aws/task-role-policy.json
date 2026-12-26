@@ -7,7 +7,7 @@
       "Action": [
         "s3:GetObject"
       ],
-      "Resource": "arn:aws:s3:::ff-predictor-training/models/*"
+      "Resource": "arn:aws:s3:::__S3_BUCKET__/models/*"
     },
     {
       "Sid": "ListBenchmarkHistory",
@@ -15,7 +15,7 @@
       "Action": [
         "s3:ListBucket"
       ],
-      "Resource": "arn:aws:s3:::ff-predictor-training",
+      "Resource": "arn:aws:s3:::__S3_BUCKET__",
       "Condition": {
         "StringLike": {
           "s3:prefix": [
@@ -31,7 +31,7 @@
       "Action": [
         "s3:GetObjectVersion"
       ],
-      "Resource": "arn:aws:s3:::ff-predictor-training/models/predictions_cache/upcoming_week.json"
+      "Resource": "arn:aws:s3:::__S3_BUCKET__/models/predictions_cache/upcoming_week.json"
     },
     {
       "Sid": "ListUpcomingArtifactVersions",
@@ -39,7 +39,7 @@
       "Action": [
         "s3:ListBucketVersions"
       ],
-      "Resource": "arn:aws:s3:::ff-predictor-training",
+      "Resource": "arn:aws:s3:::__S3_BUCKET__",
       "Condition": {
         "StringEquals": {
           "s3:prefix": "models/predictions_cache/upcoming_week.json"

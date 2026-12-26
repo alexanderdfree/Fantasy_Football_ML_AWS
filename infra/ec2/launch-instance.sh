@@ -5,14 +5,13 @@
 # Prereqs:
 #   - AWS CLI v2 with credentials for the target account.
 #   - G-instance vCPU quota >= 4 (this script refuses to proceed otherwise).
-#   - S3 bucket ff-predictor-training exists (it already does — training uses it).
+#   - Export S3_BUCKET naming the existing training bucket.
 #
 # Run from the repo root:  bash infra/ec2/launch-instance.sh
 
 set -euo pipefail
 
 REGION="${AWS_REGION:-us-east-1}"
-BUCKET="ff-predictor-training"
 INFRA_PREFIX="infra/ec2"
 INSTANCE_TYPE="g6.xlarge"
 ROLE_NAME="ff-training-ec2-role"
@@ -24,6 +23,7 @@ INSTANCE_NAME="ff-training"
 # "Running On-Demand G and VT instances" quota code.
 GPU_QUOTA_CODE="L-DB2E81BA"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../artifact-bucket.sh"
 
 log() { echo "[launch-instance] $*"; }
 
@@ -54,9 +54,9 @@ fi
 log "Account $ACCOUNT_ID, default VPC $VPC_ID"
 
 # --- 2. Upload companion files to S3 ------------------------------------
-log "Uploading companion files to s3://$BUCKET/$INFRA_PREFIX/..."
+log "Uploading companion files to s3://$S3_BUCKET/$INFRA_PREFIX/..."
 for f in cloudwatch-agent.json auto-shutdown.sh auto-shutdown.service auto-shutdown.timer; do
-  aws s3 cp "$SCRIPT_DIR/$f" "s3://$BUCKET/$INFRA_PREFIX/$f" --region "$REGION"
+  aws s3 cp "$SCRIPT_DIR/$f" "s3://$S3_BUCKET/$INFRA_PREFIX/$f" --region "$REGION"
 done
 
 # --- 3. IAM role + instance profile -------------------------------------
@@ -76,13 +76,7 @@ for p in \
 done
 
 log "Putting inline policy ff-training-workload..."
-POLICY_FILE="$(mktemp)"
-sed -e "s|__REGION__|$REGION|g" "$SCRIPT_DIR/iam-instance-policy.json" > "$POLICY_FILE"
-aws iam put-role-policy \
-  --role-name "$ROLE_NAME" \
-  --policy-name ff-training-workload \
-  --policy-document "file://$POLICY_FILE"
-rm -f "$POLICY_FILE"
+put_artifact_policy "$SCRIPT_DIR/iam-instance-policy.json" "$ROLE_NAME" ff-training-workload
 
 if ! aws iam get-instance-profile --instance-profile-name "$PROFILE_NAME" >/dev/null 2>&1; then
   log "Creating instance profile $PROFILE_NAME..."
@@ -161,7 +155,7 @@ if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
 else
   log "Launching $INSTANCE_TYPE..."
   USER_DATA_FILE="$(mktemp)"
-  sed -e "s|__REGION__|$REGION|g" "$SCRIPT_DIR/user-data.sh" > "$USER_DATA_FILE"
+  render_artifact_template "$SCRIPT_DIR/user-data.sh" > "$USER_DATA_FILE"
   INSTANCE_ID=$(aws ec2 run-instances \
     --image-id "$AMI_ID" \
     --instance-type "$INSTANCE_TYPE" \

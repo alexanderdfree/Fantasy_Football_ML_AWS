@@ -1,7 +1,7 @@
 #!/bin/bash
 # Cloud-init for the ff-training g6.xlarge. Runs once as root on first boot.
 # Companion files (CW agent config, auto-shutdown units) are fetched from
-# s3://ff-predictor-training/infra/ec2/ using the instance profile.
+# s3://__S3_BUCKET__/infra/ec2/ using the instance profile.
 #
 # On success, writes /opt/ff/config/bootstrap-complete. CI refuses to run
 # training until this breadcrumb exists.
@@ -14,7 +14,7 @@ exec > >(tee -a /var/log/ff-train/user-data.log) 2>&1
 echo "=== ff-training bootstrap $(date -Iseconds) ==="
 
 REGION="__REGION__"
-BUCKET="ff-predictor-training"
+BUCKET="__S3_BUCKET__"
 INFRA_PREFIX="infra/ec2"
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text --region "$REGION")
 IMAGE="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/ff-training:latest"

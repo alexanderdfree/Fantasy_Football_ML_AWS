@@ -145,11 +145,18 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("batch", "ec2"))
     parser.add_argument("--sha", default="")
-    parser.add_argument("--bucket", default="ff-predictor-training")
+    parser.add_argument(
+        "--bucket",
+        type=str.strip,
+        default=os.environ.get("S3_BUCKET", ""),
+        help="Bucket for Batch revision lookups (defaults to $S3_BUCKET)",
+    )
     parser.add_argument("--split", action="store_true")
     parser.add_argument("--region", default=os.environ.get("AWS_REGION"))
     args = parser.parse_args(argv)
     if args.backend == "batch":
+        if (args.sha or args.split) and not args.bucket:
+            parser.error("Batch revision lookups require --bucket or S3_BUCKET")
         result = resolve_batch(
             boto3.client("batch", region_name=args.region),
             boto3.client("s3", region_name=args.region),

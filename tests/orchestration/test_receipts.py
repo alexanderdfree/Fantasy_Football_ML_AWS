@@ -68,7 +68,7 @@ def test_benchmark_plan_mode_uses_receipt_and_refuses_fallback(published, monkey
     s3, plan_id, _, metrics = _published_artifact(published)
     monkeypatch.setenv("FF_BUILD_PLAN_ID", plan_id)
     monkeypatch.setattr(benchmark.boto3, "client", lambda *_, **__: s3)
-    monkeypatch.setattr(benchmark, "S3_BUCKET", "bucket")
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setattr(
         model_sync, "_resolve_manifest_extract", lambda *_: pytest.fail("mutable manifest used")
     )

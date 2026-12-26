@@ -449,6 +449,7 @@ def test_parse_env_pairs():
         _parse_env_pairs(["NOEQUALS"])
 
 
+@pytest.mark.usefixtures("launch_bucket")
 def test_submit_ab_job_forwards_extra_env_and_guards_collisions():
     from src.tuning.launch_ab import submit_ab_job
 

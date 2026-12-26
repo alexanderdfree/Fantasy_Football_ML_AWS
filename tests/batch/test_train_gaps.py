@@ -320,6 +320,7 @@ def _stub_main_io(t, monkeypatch, *, runner_returns=_UNSET):
     """
     import pandas as pd
 
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
     monkeypatch.setattr(t, "sync_raw_data", lambda bucket: None)
     monkeypatch.setattr(t, "download_data", lambda *a, **k: None)
     monkeypatch.setattr(t, "upload_artifacts", lambda *a, **k: None)

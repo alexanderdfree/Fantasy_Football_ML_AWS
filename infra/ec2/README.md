@@ -10,6 +10,9 @@ image and rollout contracts.
 ## First-time setup
 
 Use AWS CLI v2 and the GitHub CLI with the intended account and region.
+Export `S3_BUCKET` with the existing training bucket name and configure the
+matching `S3_BUCKET` repository secret for GitHub Actions. The launch script
+uses the local value for companion files, the role policy and first-boot user data.
 [launch-instance.sh](launch-instance.sh) needs a default VPC, the training
 bucket, access to IAM, EC2, Secrets Manager, S3 and CloudWatch Logs, and
 at least four on-demand G-instance vCPUs. It uploads bootstrap assets and

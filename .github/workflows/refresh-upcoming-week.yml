@@ -37,8 +37,8 @@ concurrency:
 
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: ff-predictor-training
-  FF_MODEL_S3_BUCKET: ff-predictor-training
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
+  FF_MODEL_S3_BUCKET: ${{ secrets.S3_BUCKET }}
   FF_MODEL_S3_PREFIX: models
   # uv otherwise refuses the PyTorch CPU index for multi-registry transitive
   # deps (mirrors tests.yml / refresh-splits.yml).
@@ -57,6 +57,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Require artifact bucket
+        run: ': "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"'
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0

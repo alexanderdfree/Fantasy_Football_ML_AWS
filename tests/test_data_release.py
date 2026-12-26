@@ -238,6 +238,7 @@ def test_manifest_corruption_rejected(producer):
 def test_split_jobs_receive_same_release(monkeypatch):
     from src.batch import launch
 
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setenv("FF_DATA_RELEASE", "a" * 64)
     monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", "cpu")
     monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu-q")
@@ -423,6 +424,7 @@ def test_live_builder_uses_separate_cache_without_unpinning_history(monkeypatch,
 def test_operator_launchers_forward_the_selected_release(kind, monkeypatch):
     from src.tuning import launch_ab, launch_ablate, launch_ablate_scheduler, launch_tune
 
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setenv("FF_DATA_RELEASE", "c" * 64)
     batch = mock.Mock()
     batch.submit_job.return_value = {"jobId": "job"}
@@ -601,6 +603,7 @@ def test_unpinned_local_launcher_uses_its_recipe_after_global_current_changes(
 ):
     from src.batch import launch
 
+    monkeypatch.setenv("FF_S3_BUCKET", "bucket")
     monkeypatch.setenv("FF_DATA_RELEASE", "")
     source = producer["repo_root"] / "src/config.py"
     source.parent.mkdir()

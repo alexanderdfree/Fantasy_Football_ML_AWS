@@ -52,7 +52,7 @@ permissions:
 
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
-  S3_BUCKET: ff-predictor-training
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   # The identified-standalone run id launch.py::require_training_identity
   # demands instead of a build plan. submit_job forwards it into every
   # container, where the job reserves its publication intent under it and
@@ -69,6 +69,8 @@ jobs:
     # give headroom for cold start + metric download + artifact upload.
     timeout-minutes: 210
     steps:
+      - name: Require artifact bucket
+        run: ': "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"'
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0

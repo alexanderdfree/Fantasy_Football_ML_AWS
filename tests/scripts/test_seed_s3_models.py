@@ -266,7 +266,7 @@ def test_verify_only_cli_never_registers_or_uploads(monkeypatch):
     monkeypatch.setattr(boto3, "client", lambda *_, **__: s3)
     monkeypatch.setattr(seed, "_check_models", check_extracted_models)
     monkeypatch.setattr(seed, "seed_models", lambda *_: pytest.fail("verify-only seeded"))
-    assert seed.main(["--verify-only"]) == 0
+    assert seed.main(["--verify-only", "--bucket", "bucket"]) == 0
 
 
 def test_shell_wrapper_runs_module_from_repo_root(tmp_path):
@@ -305,6 +305,7 @@ def test_bootstrap_failed_preflight_never_calls_aws(tmp_path):
             "PYTHON": str(interpreter),
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "AWS_CALL_LOG": str(calls),
+            "S3_BUCKET": "example-artifacts",
         },
         capture_output=True,
         text=True,
@@ -329,7 +330,7 @@ def test_task_role_reconciliation_keeps_artifact_only_read_permissions():
                 return True
         return False
 
-    bucket = "arn:aws:s3:::ff-predictor-training"
+    bucket = "arn:aws:s3:::__S3_BUCKET__"
     assert allowed("s3:ListBucket", bucket)
     for suffix in (
         "/models/QB/releases/manifest.json",

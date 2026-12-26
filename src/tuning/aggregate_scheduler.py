@@ -12,7 +12,7 @@ failed) so the rest still aggregate — mirrors ``aggregate_results.py``.
 Usage:
     python -m src.tuning.aggregate_scheduler \
         --positions QB RB WR TE K DST \
-        --bucket ff-predictor-training \
+        --bucket "$S3_BUCKET" \
         --output scheduler_ablation_results.json \
         --summary-output "$GITHUB_STEP_SUMMARY"
 """
@@ -33,7 +33,6 @@ from src.tuning.ablate_scheduler_type import (  # noqa: E402
 )
 
 DEFAULT_POSITIONS = ["QB", "RB", "WR", "TE", "K", "DST"]
-DEFAULT_BUCKET = os.environ.get("S3_BUCKET", "ff-predictor-training")
 RESULT_PREFIX = "ablate_scheduler"
 
 
@@ -89,13 +88,19 @@ def _md_table(summaries: list[dict]) -> str:
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--positions", nargs="+", default=DEFAULT_POSITIONS)
-    p.add_argument("--bucket", default=DEFAULT_BUCKET)
+    p.add_argument(
+        "--bucket",
+        type=str.strip,
+        default=os.environ.get("FF_S3_BUCKET", "").strip() or os.environ.get("S3_BUCKET", ""),
+    )
     p.add_argument("--local-dir", default="./scheduler_ablation_results")
     p.add_argument("--output", default="scheduler_ablation_results.json")
     p.add_argument(
         "--summary-output", default=None, help="Markdown summary path (e.g. step summary)"
     )
     args = p.parse_args(argv)
+    if not args.bucket:
+        p.error("Set FF_S3_BUCKET or S3_BUCKET or supply --bucket")
 
     os.makedirs(args.local_dir, exist_ok=True)
     s3 = boto3.client("s3")

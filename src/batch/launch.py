@@ -13,7 +13,7 @@ with FF_TRAIN_GIT_SHA (the actual image's full 40-character source SHA). Registe
 the source with src.scripts.register_training_source before launching legacy jobs.
 
 Config (other environment variables are optional):
-    FF_S3_BUCKET        (default: ff-predictor-training)
+    FF_S3_BUCKET        (or S3_BUCKET, required for remote operations)
     FF_JOB_QUEUE        (default: ff-training-queue)
     FF_JOB_QUEUE_CPU    (optional)                          CPU split queue
     FF_JOB_DEFINITION   (default: ff-training-job)          GPU job definition
@@ -42,7 +42,6 @@ import boto3
 from src.batch import run_history
 
 # --- Configuration (env-var overridable) ---------------------------------
-S3_BUCKET = os.environ.get("FF_S3_BUCKET", "ff-predictor-training")
 JOB_QUEUE = os.environ.get("FF_JOB_QUEUE", "ff-training-queue")
 JOB_QUEUE_CPU = os.environ.get("FF_JOB_QUEUE_CPU", "") or None
 JOB_DEFINITION = os.environ.get("FF_JOB_DEFINITION", "ff-training-job")
@@ -54,7 +53,7 @@ JOB_DEFINITION_CPU = os.environ.get("FF_JOB_DEFINITION_CPU", "") or None
 JOB_DEFINITION_CPU_REVISION = os.environ.get("FF_JOB_DEFINITION_CPU_REVISION", "") or None
 # Pin job submissions to a specific job-definition revision. batch-image.yml
 # registers a new revision each time it pushes an image and stashes the
-# revision number at s3://ff-predictor-training/job-def-revisions/{sha}.txt;
+# revision number at s3://$S3_BUCKET/job-def-revisions/{sha}.txt;
 # train-batch.yml resolves that file and exports the value here. Without this
 # pinning, AWS Batch resolves bare job-definition names to the latest active
 # revision at submission time, so two concurrent train-batch runs (image A
@@ -121,6 +120,14 @@ RETRY_STRATEGY = {
 }
 
 
+def launch_bucket(*, required: bool = True) -> str:
+    """Resolve the operator override or the S3_BUCKET supplied by CI."""
+    bucket = os.environ.get("FF_S3_BUCKET", "").strip() or os.environ.get("S3_BUCKET", "").strip()
+    if not bucket and required:
+        raise RuntimeError("Set FF_S3_BUCKET or S3_BUCKET before accessing AWS")
+    return bucket or "<unset>"
+
+
 def _job_label(key) -> str:
     if isinstance(key, tuple):
         return "/".join(str(part) for part in key)
@@ -178,6 +185,7 @@ def pin_data_release(s3_client=None, *, prefix="data", source_ref=None):
         from src.orchestration.datasets import bind_data_release
 
         return bind_data_release("legacy")
+    bucket = launch_bucket()
     s3 = s3_client or boto3.client("s3", region_name=AWS_REGION)
     if source_ref:
         from src.scripts.wait_data_release import producer_hashes_at_revision
@@ -187,7 +195,7 @@ def pin_data_release(s3_client=None, *, prefix="data", source_ref=None):
         expected = data_producer_hashes(Path(__file__).resolve().parents[2])
     if selected:
         # CI may launch image A while its bookkeeping checkout has advanced to B.
-        release_id, manifest = resolve_release(s3, S3_BUCKET, prefix=prefix, release_id=selected)
+        release_id, manifest = resolve_release(s3, bucket, prefix=prefix, release_id=selected)
         if source_ref and any(
             manifest.get("producer", {}).get(name) != digest for name, digest in expected.items()
         ):
@@ -195,7 +203,7 @@ def pin_data_release(s3_client=None, *, prefix="data", source_ref=None):
                 f"Pinned data release is incompatible with selected image {source_ref}"
             )
     else:
-        release_id, _ = resolve_compatible_release(s3, S3_BUCKET, expected, prefix=prefix)
+        release_id, _ = resolve_compatible_release(s3, bucket, expected, prefix=prefix)
     from src.orchestration.datasets import bind_data_release
 
     return bind_data_release(release_id)
@@ -205,6 +213,7 @@ def resolve_launch_binding(batch, s3, positions, *, split=False, gpu_only=False)
     """Snapshot all selected job revisions and require one actual source image."""
     from src.scripts.resolve_training_image import resolve_batch
 
+    bucket = launch_bucket()
     batch = batch or boto3.client("batch", region_name=AWS_REGION)
     s3 = s3 or boto3.client("s3", region_name=AWS_REGION)
 
@@ -214,7 +223,7 @@ def resolve_launch_binding(batch, s3, positions, *, split=False, gpu_only=False)
     selected = resolve_batch(
         batch,
         s3,
-        S3_BUCKET,
+        bucket,
         sha=os.environ.get("FF_TRAIN_GIT_SHA") or TRAIN_GIT_SHA or "",
         split=use_cpu and not only_cpu,
         name=JOB_DEFINITION_CPU if only_cpu else JOB_DEFINITION,
@@ -368,7 +377,7 @@ def register_submission_source(s3_client):
 
         register_source(
             s3_client,
-            S3_BUCKET,
+            launch_bucket(),
             os.environ.get("FF_MODEL_S3_PREFIX", "models").strip("/"),
             source_sha,
             os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
@@ -389,7 +398,7 @@ def prepare_submission(
     if plan_id:
         from src.orchestration.build_plan import load_plan, verify_plan_data_environment
 
-        plan = load_plan(s3_client, S3_BUCKET, plan_id)
+        plan = load_plan(s3_client, launch_bucket(), plan_id)
         verify_plan_data_environment(plan)
         return None  # The immutable plan supplies every exact job revision.
     binding = resolve_launch_binding(batch_client, s3_client, positions, split=split)
@@ -401,7 +410,7 @@ def prepare_submission(
         if os.environ.get("FF_DATA_RELEASE"):
             raise RuntimeError("An explicit release is already pinned; use --skip-upload")
         validate_local_publish(binding["image_sha"])
-        upload_data(S3_BUCKET, s3_client=s3_client)
+        upload_data(launch_bucket(), s3_client=s3_client)
     pin_data_release(s3_client, source_ref=binding["image_sha"])
     return binding
 
@@ -419,6 +428,7 @@ def submit_job(
 ):
     """Submit a single Batch job. Returns (position-or-branch-key, job_id)."""
     plan_id, run_id, source_sha = require_training_identity()
+    bucket = launch_bucket()
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
     # int-seconds timestamp collides if two launches happen in the same second;
     # a short uuid suffix makes the name unique without sacrificing readability.
@@ -427,7 +437,7 @@ def submit_job(
     job_definition = _job_definition_for(position, branch=branch)
     job_queue = _job_queue_for(position, branch=branch)
     environment = [
-        {"name": "S3_BUCKET", "value": S3_BUCKET},
+        {"name": "S3_BUCKET", "value": bucket},
         {"name": "S3_DATA_PREFIX", "value": "data"},
         {"name": "LOG_EVERY", "value": "1"},
     ]
@@ -444,7 +454,7 @@ def submit_job(
             verify_plan_data_environment,
         )
 
-        plan = load_plan(boto3.client("s3"), S3_BUCKET, plan_id)
+        plan = load_plan(boto3.client("s3"), bucket, plan_id)
         verify_plan_data_environment(plan)
         if (
             plan["git_sha"] != source_sha
@@ -605,7 +615,7 @@ def register_history(s3, positions, *, run_id, pr_number, seed, note="AWS Batch 
     """Snapshot the resolved training identity before workers can finish."""
     return run_history.create_run(
         s3,
-        S3_BUCKET,
+        launch_bucket(),
         positions,
         run_id=run_id,
         git_sha=os.environ["FF_TRAIN_GIT_SHA"],
@@ -836,16 +846,17 @@ def download_position(s3, bucket, position, *, model_dir=None):
 
 def download_artifacts(positions, s3_client=None):
     """Install complete model generations without retaining old sidecars."""
+    bucket = launch_bucket()
     s3 = s3_client or boto3.client("s3", region_name=AWS_REGION)
     for pos in positions:
-        download_position(s3, S3_BUCKET, pos, model_dir=Path(pos.lower()) / "outputs/models")
+        download_position(s3, bucket, pos, model_dir=Path(pos.lower()) / "outputs/models")
 
 
 def _print_plan(positions, seed, *, split: bool = False, split_run_id: str | None = None):
     """--dry-run: print what would be submitted, touch nothing."""
     print("DRY RUN — no AWS calls will be made.")
     print(f"  region:       {AWS_REGION}")
-    print(f"  bucket:       {S3_BUCKET}")
+    print(f"  bucket:       {launch_bucket(required=False)}")
     print(f"  queue:        {JOB_QUEUE}")
     print(f"  definition:   {JOB_DEFINITION}")
     if JOB_DEFINITION_REVISION:
@@ -1020,6 +1031,7 @@ def main():
 
     try:
         require_training_identity(allow_unresolved_source=True)
+        launch_bucket()
     except RuntimeError as error:
         parser.error(str(error))
 

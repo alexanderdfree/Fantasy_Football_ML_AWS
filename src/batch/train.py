@@ -6,7 +6,7 @@ Environment variables set via job definition / container overrides:
   TRAINING_DATA_DIR  = /opt/ml/input/data/training/
   MODEL_OUTPUT_DIR   = /opt/ml/model/
   LOG_EVERY          = 1
-  S3_BUCKET          = ff-predictor-training
+  S3_BUCKET            (required for remote operations)
   S3_DATA_PREFIX     = data
 """
 
@@ -1251,6 +1251,9 @@ def main():
             parser.error("--split-run-id is required for --branch nn/cpu/merge")
     if args.ablation == "rb-gate" and pos != "RB":
         parser.error("--ablation rb-gate requires --position RB")
+    s3_bucket = os.environ.get("S3_BUCKET", "").strip()
+    if not args.dry_run and not s3_bucket:
+        parser.error("Set S3_BUCKET before running a Batch job")
     if args.mode == "tune":
         # Tune mode runs Optuna over the attention NN — no artifact upload, no
         # ablation. Reject conflicting flags up front so the Batch
@@ -1282,7 +1285,6 @@ def main():
         tune_nn.main()
         return
 
-    s3_bucket = os.environ.get("S3_BUCKET", "ff-predictor-training")
     plan = None
     if not args.dry_run and not args.ablation:
         from src.artifacts.source import image_source_sha, source_key

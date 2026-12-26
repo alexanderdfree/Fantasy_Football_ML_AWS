@@ -40,6 +40,7 @@ permissions:
   contents: read
 
 env:
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
   AWS_REGION: ${{ vars.AWS_REGION }}
   ECR_REPOSITORY: ff-training
 
@@ -52,6 +53,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Validate bucket before starting the remote shell
+        run: |
+          if [[ ! "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+            echo "::error::Configure the S3_BUCKET secret with the artifact bucket name."
+            exit 1
+          fi
       - name: Configure AWS credentials
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
@@ -153,7 +160,7 @@ jobs:
           docker pull $IMAGE
           flock -xn -E 99 /var/lock/ff-train.lock docker run --rm \
             --entrypoint python \
-            -e S3_BUCKET=ff-predictor-training \
+            -e S3_BUCKET=$S3_BUCKET \
             -e S3_DATA_PREFIX=data \
             -e LOG_EVERY=10 \
             -e AWS_DEFAULT_REGION=$AWS_REGION \
@@ -239,7 +246,7 @@ jobs:
           # ``_format_config_lines`` into the affected position's
           # ``build_position_config(...)`` call in src/{pos.lower()}/config.py.
           # (No auto-rewrite step exists; manual paste is the current flow.)
-          aws s3 cp s3://ff-predictor-training/tune_lgbm/tune_lgbm_results.json \
+          aws s3 cp "s3://$S3_BUCKET/tune_lgbm/tune_lgbm_results.json" \
             tune_lgbm_results.json --region "$AWS_REGION"
           echo "== tune_lgbm_results.json =="
           cat tune_lgbm_results.json

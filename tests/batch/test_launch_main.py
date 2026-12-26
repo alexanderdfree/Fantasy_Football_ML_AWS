@@ -20,6 +20,8 @@ def identified_training_request(monkeypatch):
     from tests.batch._submission_fixture import mock_submission_boundaries
 
     mock_submission_boundaries(monkeypatch, launch)
+    monkeypatch.delenv("FF_S3_BUCKET", raising=False)
+    monkeypatch.setenv("S3_BUCKET", "ci-bucket")
     monkeypatch.delenv("FF_BUILD_PLAN_ID", raising=False)
     monkeypatch.delenv("FF_DATASET_ID", raising=False)
     monkeypatch.delenv("FF_REQUIRE_BUILD_PLAN", raising=False)
@@ -60,6 +62,7 @@ def test_main_dry_run_makes_no_aws_calls(monkeypatch, capsys):
         raise AssertionError(f"boto3.client called during --dry-run: {args} {kwargs}")
 
     monkeypatch.setattr(lm.boto3, "client", _boom)
+    monkeypatch.delenv("S3_BUCKET")
     monkeypatch.setattr("sys.argv", ["launch.py", "--positions", "QB", "--dry-run"])
     lm.main()
 

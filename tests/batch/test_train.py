@@ -261,6 +261,19 @@ def test_invalid_invocations_exit_before_training(monkeypatch, argv):
     assert exc.value.code == 2
 
 
+@pytest.mark.parametrize("mode", ["train", "tune"])
+def test_batch_worker_requires_bucket_before_aws(monkeypatch, capsys, mode):
+    from src.batch import train
+
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr(sys, "argv", ["train.py", "--position", "RB", "--mode", mode])
+    monkeypatch.setattr(train.boto3, "client", lambda *a, **k: pytest.fail("unexpected AWS call"))
+    with pytest.raises(SystemExit) as exc:
+        train.main()
+    assert exc.value.code == 2
+    assert "Set S3_BUCKET" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------------------
 # _assert_gpu: CPU-only bypass
 # ---------------------------------------------------------------------------
@@ -1394,8 +1407,9 @@ class TestMainIntegration:
         self-contained loaders (and weather features) read from data/raw/.
         """
         fake = _FakeS3Producer()
+        monkeypatch.setenv("S3_BUCKET", "test-bucket")
         _publication_metrics(
-            fake, monkeypatch, tmp_path / "image", position="K", bucket="ff-predictor-training"
+            fake, monkeypatch, tmp_path / "image", position="K", bucket="test-bucket"
         )
         monkeypatch.setenv("FF_TRAIN_GIT_SHA", "d" * 40)
         monkeypatch.setattr("src.batch.train.boto3.client", lambda *_: fake)
@@ -1434,7 +1448,7 @@ class TestMainIntegration:
             main()
 
         assert runner_called["seed"] == 42
-        mock_sync.assert_called_once_with("ff-predictor-training")
+        mock_sync.assert_called_once_with("test-bucket")
         mock_upload.assert_called_once()
         metrics_path = model_dir / "benchmark_metrics.json"
         assert metrics_path.exists()

@@ -484,6 +484,7 @@ class TestMainCLI:
         import types
 
         def _factory(fake_s3: _FakeS3):
+            monkeypatch.setenv("S3_BUCKET", "bucket")
             fake_mod = types.ModuleType("boto3")
             fake_mod.client = lambda *a, **kw: fake_s3  # type: ignore[attr-defined]
             monkeypatch.setitem(_sys.modules, "boto3", fake_mod)

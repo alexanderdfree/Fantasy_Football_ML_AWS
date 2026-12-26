@@ -35,7 +35,7 @@ def test_actual_history_sync_request_is_allowed_by_serving_task_policy(monkeypat
                 )
             yield {"Contents": []}
 
-    monkeypatch.setenv("FF_MODEL_S3_BUCKET", "ff-predictor-training")
+    monkeypatch.setenv("FF_MODEL_S3_BUCKET", "test-bucket")
     monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
     monkeypatch.setattr(model_sync, "_repo_root", lambda: tmp_path)
     monkeypatch.setattr("boto3.client", lambda *_: PolicyS3())
