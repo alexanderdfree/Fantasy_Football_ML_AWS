@@ -551,6 +551,24 @@ def test_release_prewarms_and_requires_the_shared_reference(producer, monkeypatc
         loader, "load_team_week_stats", lambda s: materialize("team_stats_2024_2025.parquet")
     )
     monkeypatch.setattr(
+        loader.nfl_source,
+        "transactions_release",
+        lambda year: pd.DataFrame(
+            {
+                "season": [year],
+                "date": [f"{year}-09-01"],
+                "transaction_type": ["trades"],
+                "transaction_code": ["TR01"],
+                "description": ["Traded"],
+                "gsis_id": ["00-0000001"],
+                "esb_id": ["ABC123456"],
+                "full_name": ["A Player"],
+                "from_team": ["SEA"],
+                "to_team": ["MIN"],
+            }
+        ),
+    )
+    monkeypatch.setattr(
         dst_scoring,
         "load_dst_scoring_events",
         lambda s: materialize("dst_scoring_pbp_v1_2024_2025.parquet"),
@@ -621,6 +639,10 @@ def test_release_prewarms_and_requires_the_shared_reference(producer, monkeypatc
         manifest = release.seal_inputs(**producer)
         assert "raw/player_id_bridge_v2.parquet" in manifest["files"]
         assert "raw/player_metadata_v1.parquet" in manifest["files"]
+        for year in config.SEASONS:
+            name = f"raw/transactions_{year}.parquet"
+            assert name in manifest["files"]
+            assert manifest["coverage"][name]["seasons_present"] == [year]
         assert f"raw/{REFERENCE_FILENAME}" in manifest["files"]
         coverage = manifest["coverage"][f"raw/{REFERENCE_FILENAME}"]
         assert coverage["seasons_present"] == origins
@@ -656,12 +678,14 @@ def test_hydration_quarantines_unlisted_cache_hits_preserving_unrelated_files(
     release.download_release(s3, "bucket", raw_dir=raw, splits_dir=splits, release_id=first)
     for name in ("kicker_notes.md", "player_metadata_notes.txt", "research.parquet"):
         (raw / name).write_text("user-owned")
+    (raw / "transactions_2025.parquet").write_bytes(b"unlisted local cache")
     source.unlink()
     release.seal_inputs(**producer)
     second = release.publish_release(s3, "bucket", **producer)
     release.download_release(s3, "bucket", raw_dir=raw, splits_dir=splits, release_id=second)
     assert not (raw / source.name).exists()
     assert (raw / ".quarantine" / second / source.name).is_file()
+    assert (raw / ".quarantine" / second / "transactions_2025.parquet").is_file()
     for name in ("kicker_notes.md", "player_metadata_notes.txt", "research.parquet"):
         assert (raw / name).read_text() == "user-owned"
     monkeypatch.setenv("FF_DATA_RELEASE", second)

@@ -120,6 +120,12 @@ Identity sources are part of the release rather than a per-run network lookup.
 
 ## Changelog
 
+- 2026-12-26 · New releases include [annual nflverse transactions](../../src/data/transactions.py)
+  alongside the weekly inputs. The producer requires every configured league year.
+  [Replay tests](../../tests/data/test_transactions.py) cover independent season
+  reads and the exclusive calendar cutoff. Existing models can still read
+  older releases without requesting transactions.
+
 - 2026-12-26 · Reuse seasonal play-by-play downloads within one release while preserving individual provider records.
 
 - **2026-12-26** — Recover verified 2012 participation for new releases and prevent conflicting snap identities from multiplying player-weeks. (PR #1681.)

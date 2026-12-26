@@ -1,7 +1,7 @@
 """Convert nflreadpy Polars frames to the pipeline's pandas schema.
 
 Keep loader names and arguments stable: snapshot capture and replay use
-them to identify each request. Team-week stats, QBR and the verified 2012
+them to identify each request. Team-week stats, transactions, QBR and the verified 2012
 snap-count supplement read nflverse parquet releases directly.
 """
 
@@ -197,6 +197,28 @@ def player_metadata() -> pd.DataFrame:
 def teams() -> pd.DataFrame:
     # nflreadpy 0.2 defaults to current teams, dropping historical abbreviations.
     return _to_pandas(_nflreadpy.load_teams(current=False))
+
+
+@snapshot_source
+def transactions_release(season: int) -> pd.DataFrame:
+    """One league year of NFL moves. nflreadpy 0.2 only exposes the separate trades feed."""
+    url = (
+        "https://github.com/nflverse/nflverse-data/releases/download/"
+        f"transactions/transactions_{season}.parquet"
+    )
+    # Retry transient failures inside the snapshot boundary. A missing
+    # release or malformed parquet must fail the build without a partial year.
+    for attempt in range(3):
+        try:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            break
+        except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if attempt == 2 or (status is not None and status < 500 and status != 429):
+                raise
+            _sleep(2**attempt)
+    return pd.read_parquet(io.BytesIO(response.content))
 
 
 @snapshot_source
