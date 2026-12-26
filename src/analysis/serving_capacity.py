@@ -92,7 +92,7 @@ def _resources(task, cpu, memory):
     return {"memory_peak_mib": round(int(peak) / 1024**2, 1)}
 
 
-def _measure(image, root, size, dataset, *, clients, count):
+def _measure(image, root, size, dataset, *, generations, clients, count):
     task = "ff-capacity-" + uuid.uuid4().hex
     cpu, memory = map(int, SERVING_TASK_SIZES[size])
     mount = f"type=bind,source={root},target="
@@ -101,7 +101,11 @@ def _measure(image, root, size, dataset, *, clients, count):
         # The client gets its own cgroup and shares only the isolated loopback
         # network. Neither container has an AWS role or a published host port.
         script = Path(__file__).with_name("serving_load.py").read_text()
-        args = json.dumps(dict(clients=clients, count=count, refresh=refresh))
+        # The client checks responses against the verified staging result, even
+        # on worker reload. A stale local pointer cannot redefine success.
+        args = json.dumps(
+            dict(clients=clients, count=count, refresh=refresh, generations=generations)
+        )
         return json.loads(
             _docker(
                 "run",
@@ -191,7 +195,13 @@ def main():
             for name, value in pointers.items():
                 (root / name).write_bytes(value)
             report = _measure(
-                image, root, size, dataset, clients=args.clients, count=args.requests_per_path
+                image,
+                root,
+                size,
+                dataset,
+                generations=ids,
+                clients=args.clients,
+                count=args.requests_per_path,
             )
             print(json.dumps({"image": image, "generations": ids, **report}), flush=True)
 

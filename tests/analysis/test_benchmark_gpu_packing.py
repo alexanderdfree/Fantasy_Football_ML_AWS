@@ -118,7 +118,73 @@ def _cell(pos, value=2.0):
     )
 
 
-def test_report_paired_deltas_with_mixed_launch_order(tmp_path, monkeypatch):
+@pytest.fixture
+def release_id(tmp_path, monkeypatch):
+    from src.data import release
+
+    monkeypatch.delenv("FF_DATA_RELEASE", raising=False)
+    monkeypatch.delenv("FF_DATASET_ID", raising=False)
+    raw, splits = tmp_path / "raw", tmp_path / "splits"
+    raw.mkdir()
+    splits.mkdir()
+    (raw / "weekly.parquet").write_bytes(b"sample")
+    for name in release.SPLIT_NAMES:
+        (splits / name).write_bytes(name.encode())
+    seal = splits / release.SEAL_NAME
+    release._atomic_json(
+        seal,
+        {
+            "schema_version": release.SCHEMA_VERSION,
+            "files": {k: release._record(p) for k, p in release._input_files(raw, splits).items()},
+        },
+    )
+    selected = release._hash(seal)
+    release._atomic_json(
+        raw / ".release.json",
+        {
+            "release_id": selected,
+            "provider_sources": "derived_only",
+        },
+    )
+    return selected
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "raw/weekly.parquet",
+        "raw/extra.json",
+        "splits/train.parquet",
+        "splits/val.parquet",
+        "splits/test.parquet",
+    ],
+)
+def test_rejects_preexisting_data_drift_before_gpu_use(tmp_path, monkeypatch, release_id, name):
+    monkeypatch.setattr(bench, "_preflight", lambda w: pytest.fail("GPU accessed"))
+    path = tmp_path / name
+    path.write_bytes(b"x" * (path.stat().st_size if path.exists() else 1))
+    with pytest.raises(ValueError, match="files disagree"):
+        bench.main(["--data-root", str(tmp_path), "--output", str(tmp_path / "run")])
+    assert not (tmp_path / "run").exists()
+
+
+def test_release_marker_and_both_env_pins_must_match(tmp_path, monkeypatch, release_id):
+    marker = tmp_path / "raw/.release.json"
+    for key in ("FF_DATA_RELEASE", "FF_DATASET_ID"):
+        monkeypatch.setenv(key, "0" * 64)
+        with pytest.raises(ValueError, match=key):
+            bench._verified_release(tmp_path)
+        monkeypatch.setenv(key, release_id)
+    assert bench._verified_release(tmp_path) == release_id
+    marker.write_text(json.dumps({"release_id": "a" * 64}))
+    with pytest.raises(ValueError, match="marker disagrees"):
+        bench._verified_release(tmp_path)
+    marker.unlink()
+    with pytest.raises(ValueError, match="Missing raw release marker"):
+        bench._verified_release(tmp_path)
+
+
+def test_report_paired_deltas_with_mixed_launch_order(tmp_path, monkeypatch, release_id):
     from src.artifacts import source
 
     monkeypatch.setattr(source, "image_source_sha", lambda: "a" * 40)
@@ -135,7 +201,6 @@ def test_report_paired_deltas_with_mixed_launch_order(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(bench, "_run_pack", measure)
-    (tmp_path / "raw").mkdir()
     dest = tmp_path / "run"
     argv = [
         "--positions",
@@ -157,6 +222,7 @@ def test_report_paired_deltas_with_mixed_launch_order(tmp_path, monkeypatch):
     report = json.loads((dest / "report.json").read_text())
     assert report["ok"]
     assert report["source"] == "a" * 40
+    assert report["release_id"] == release_id
     assert report["packs"][0]["cells"][0]["cohorts"] == build_cohorts("QB", None)
     unavailable = report["comparison"]["2"]["incomplete_cohorts"]["DST"]["elite_top24"]
     assert unavailable["status"] == "unavailable"
@@ -171,7 +237,7 @@ def test_report_paired_deltas_with_mixed_launch_order(tmp_path, monkeypatch):
         bench.main(argv)
 
 
-def test_rejects_mid_run_raw_data_drift(tmp_path, monkeypatch):
+def test_rejects_mid_run_raw_data_drift(tmp_path, monkeypatch, release_id):
     from src.artifacts import source
 
     monkeypatch.setattr(source, "image_source_sha", lambda: "a" * 40)
@@ -182,7 +248,6 @@ def test_rejects_mid_run_raw_data_drift(tmp_path, monkeypatch):
         return dict(seed=seed, width=1, wall_s=1, ok=True, cells=[_cell(positions[0])])
 
     monkeypatch.setattr(bench, "_run_pack", measure)
-    (tmp_path / "raw").mkdir()
     dest = tmp_path / "run"
     with pytest.raises(ValueError, match="inputs or splits changed"):
         bench.main(
@@ -202,14 +267,19 @@ def test_rejects_mid_run_raw_data_drift(tmp_path, monkeypatch):
     assert not json.loads((dest / "report.json").read_text())["ok"]
 
 
-def test_preflight_rejects_ram_overcommit(monkeypatch):
+@pytest.mark.parametrize("model", ["L4", "NVIDIA L4", "NVIDIA A10G"])
+def test_preflight_rejects_ram_overcommit(monkeypatch, model):
     import torch
 
     from src.shared import platform_detect
     from src.tuning import tune_nn
 
     gpu = SimpleNamespace(
-        backend="cuda", os="Linux", is_wsl=False, gpu_name="L4", compute_capability=(8, 9)
+        backend="cuda",
+        os="Linux",
+        is_wsl=False,
+        gpu_name=model,
+        compute_capability=(8, 6) if "A10G" in model else (8, 9),
     )
     monkeypatch.setattr(platform_detect, "detect_platform", lambda: gpu)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
@@ -217,6 +287,26 @@ def test_preflight_rejects_ram_overcommit(monkeypatch):
     monkeypatch.setattr(tune_nn, "_cgroup_memory_limit_bytes", lambda: 4 * 1024**3)
     with pytest.raises(RuntimeError, match="memory limit"):
         bench._preflight(6)
+
+
+@pytest.mark.parametrize(
+    "model,capability",
+    [
+        ("NVIDIA L40S", (8, 9)),
+        ("NVIDIA GeForce RTX 4090", (8, 9)),
+        ("NVIDIA A10", (8, 6)),
+        ("NVIDIA A10G-virtual", (8, 6)),
+    ],
+)
+def test_preflight_rejects_other_models_at_the_same_capability(monkeypatch, model, capability):
+    from src.shared import platform_detect
+
+    gpu = SimpleNamespace(
+        backend="cuda", os="Linux", is_wsl=False, gpu_name=model, compute_capability=capability
+    )
+    monkeypatch.setattr(platform_detect, "detect_platform", lambda: gpu)
+    with pytest.raises(RuntimeError, match="L4 or A10G"):
+        bench._preflight(1)
 
 
 @pytest.mark.parametrize(

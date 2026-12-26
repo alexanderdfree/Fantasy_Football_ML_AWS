@@ -4,7 +4,9 @@
     python -m src.analysis.benchmark_gpu_packing --positions RB --seeds 42 --widths 1 --output /tmp/one
     python -m src.analysis.benchmark_gpu_packing --output /tmp/packed
 
-Run against an already materialized release. Default to the split NN workload.
+Run against a release materialized by python -m src.data.release. Both the
+raw release marker and split seal must match every input file. Default to
+the split NN workload.
 Use --branch full to include Ridge and LightGBM in every arm. Each pack runs on
 the same host in turn, with fresh spawned workers sharing a GPU via NVIDIA MPS.
 Width one measures an isolated process without MPS. Summed pack time measures
@@ -16,6 +18,7 @@ measurement of production Batch turnaround. No model or history is published.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -317,8 +320,13 @@ def _preflight(width):
     )
 
     info = detect_platform()
-    if not _is_batch_mps_gpu_linux(info) or torch.cuda.device_count() != 1:
-        raise RuntimeError("Use a dedicated native Linux host with one L4 or A10G class GPU")
+    model = (info.gpu_name or "").strip().upper().removeprefix("NVIDIA ")
+    if (
+        not _is_batch_mps_gpu_linux(info)
+        or model not in {"L4", "A10G"}
+        or torch.cuda.device_count() != 1
+    ):
+        raise RuntimeError("Use a dedicated native Linux host with one L4 or A10G GPU")
     # nvidia-smi can see devices hidden from PyTorch.
     devices = subprocess.check_output(["nvidia-smi", "-L"], text=True)
     if len(devices.splitlines()) != 1:
@@ -329,6 +337,32 @@ def _preflight(width):
     available = os.sched_getaffinity(0)
     cores = sorted(set(physical_cores()) & available) or sorted(available)
     return info.summary(), cores
+
+
+def _verified_release(root):
+    """Enforce the materialized release contract before timing any fit."""
+    from src.data import release
+
+    raw, splits = root / "raw", root / "splits"
+    marker, seal = raw / ".release.json", splits / release.SEAL_NAME
+    if not marker.is_file() or not seal.is_file():
+        raise ValueError("Missing raw release marker or split seal")
+    body = seal.read_bytes()
+    release_id = hashlib.sha256(body).hexdigest()
+    manifest = json.loads(body)
+    if manifest.get("schema_version") != release.SCHEMA_VERSION:
+        raise ValueError("Unsupported split seal schema")
+    if json.loads(marker.read_bytes()).get("release_id") != release_id:
+        raise ValueError("Raw release marker disagrees with split seal")
+    for name in ("FF_DATA_RELEASE", "FF_DATASET_ID"):
+        if os.environ.get(name) and os.environ[name] != release_id:
+            raise ValueError(f"{name} disagrees with materialized release")
+    # Enumerate real paths using the producer's allowlist, never paths
+    # supplied by the manifest. Detect missing and extra raw inputs too.
+    files = release._input_files(raw, splits)
+    if manifest.get("files") != {k: release._record(p) for k, p in files.items()}:
+        raise ValueError("Training input files disagree with split seal")
+    return release_id
 
 
 def main(argv=None):
@@ -358,8 +392,7 @@ def main(argv=None):
     if args.output is None or args.output.exists():
         parser.error("Specify a new --output directory")
     args.data_root = args.data_root.resolve()
-    if not (args.data_root / "raw").is_dir():
-        parser.error("Expected a materialized --data-root with cached raw inputs")
+    release_id = _verified_release(args.data_root)
     from src.artifacts.source import image_source_sha
     from src.training.context import RunContext
     from src.training.reuse_identity import data_identity
@@ -373,6 +406,7 @@ def main(argv=None):
         "platform": platform,
         "cores": cores,
         "source": image_source_sha(),
+        "release_id": release_id,
         "data": data_identity(context),
         "branch": args.branch,
         "packs": [],

@@ -4,9 +4,11 @@ import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
+from botocore.exceptions import ClientError
 
 from src.artifacts import intent, model_sync, publication, receipts, serving_snapshot
 from src.artifacts.source import read_source, source_key
@@ -19,6 +21,39 @@ OLD, NEW = "1" * 40, "2" * 40
 DATA = "a" * 64
 BUCKET = "bucket"
 MARKER = f"train-success-markers/{NEW}.txt"
+
+
+def pins(sha):
+    return {
+        role: {
+            "arn": f"arn:example:batch:region:account:job-definition/train-{role}:{sha[0]}",
+            "image": f"registry:5000/train:{sha}",
+        }
+        for role in ("gpu", "cpu")
+    }
+
+
+@pytest.fixture(autouse=True)
+def batch(monkeypatch):
+    client = Mock()
+    # Return definitions in a different order from the request. Only their
+    # revision-pinned ARNs establish identity.
+    client.describe_job_definitions.return_value = {
+        "jobDefinitions": [
+            {
+                "jobDefinitionArn": pin["arn"],
+                "jobDefinitionName": f"train-{role}",
+                "revision": int(sha[0]),
+                "status": "ACTIVE",
+                "type": "container",
+                "containerProperties": {"image": pin["image"], "environment": [], "vcpus": 4},
+            }
+            for sha in (NEW, OLD)
+            for role, pin in pins(sha).items()
+        ]
+    }
+    monkeypatch.setattr(coalesce_batch.boto3, "client", lambda name: {"batch": client}[name])
+    return client
 
 
 class Index(MemoryS3):
@@ -52,9 +87,7 @@ def make_plan(s3, sha, *, positions=("QB",), lineage=None, epoch=None, **overrid
         "run_id": run,
         "positions": list(positions),
         "seed": 42,
-        "job_definitions": {
-            role: {"image": f"registry:5000/train:{sha}"} for role in ("gpu", "cpu")
-        },
+        "job_definitions": pins(sha),
         "publication_revisions": dict.fromkeys(positions, epoch),
         **overrides,
     }
@@ -118,10 +151,11 @@ def publish(s3, pid, plan, tmp_path):
     s3.put_object(Bucket=BUCKET, Key=MARKER, Body=b"200\n", Metadata={"build-plan-id": pid})
 
 
-def test_newer_automatic_fleet_finishes_while_older_gate_waits(tmp_path, monkeypatch):
+def test_newer_automatic_fleet_finishes_while_older_gate_waits(tmp_path, monkeypatch, batch):
     s3 = Index()
     new, plan = make_plan(s3, NEW, lineage=[NEW, OLD], positions=serving_snapshot.POSITIONS)
     assert coalesce_batch.coalesce(s3, BUCKET, new) is None
+    batch.describe_job_definitions.assert_not_called()
     old, _ = make_plan(s3, OLD, positions=("QB", "DST"))
     calls = []
 
@@ -130,13 +164,112 @@ def test_newer_automatic_fleet_finishes_while_older_gate_waits(tmp_path, monkeyp
         publish(s3, new, plan, tmp_path)
 
     assert coalesce_batch.coalesce(s3, BUCKET, old, sleep=finish) == new
+    batch.describe_job_definitions.assert_called_once_with(
+        jobDefinitions=sorted(pin["arn"] for sha in (OLD, NEW) for pin in pins(sha).values())
+    )
     assert calls == [15]
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setattr(coalesce_batch.boto3, "client", lambda _: s3)
+    monkeypatch.setattr(
+        coalesce_batch.boto3, "client", lambda name: {"batch": batch, "s3": s3}[name]
+    )
     coalesce_batch.main(["--bucket", BUCKET, "--plan-id", old])
     assert output.read_text() == f"superseded_by={new}\n"
     assert f"train-success-markers/{OLD}.txt" not in s3.objects
+
+
+def test_non_split_plans_only_compare_the_gpu_revisions(tmp_path, batch):
+    s3 = Index()
+    new, plan = make_plan(s3, NEW, lineage=[NEW, OLD], job_definitions={"gpu": pins(NEW)["gpu"]})
+    old, _ = make_plan(s3, OLD, job_definitions={"gpu": pins(OLD)["gpu"]})
+    assert coalesce_batch.coalesce(s3, BUCKET, new) is None
+    publish(s3, new, plan, tmp_path)
+    rows = batch.describe_job_definitions.return_value["jobDefinitions"]
+    rows[:] = [row for row in rows if row["jobDefinitionName"] == "train-gpu"]
+    assert coalesce_batch.coalesce(s3, BUCKET, old, batch=batch) == new
+    batch.describe_job_definitions.assert_called_once_with(
+        jobDefinitions=[pins(OLD)["gpu"]["arn"], pins(NEW)["gpu"]["arn"]]
+    )
+
+
+@pytest.mark.parametrize(
+    "difference",
+    [
+        "FF_AMP_DTYPE",
+        "FF_CUDA_GRAPH_OPT",
+        "FF_CUDA_GRAPH",
+        "FF_UNRECOGNIZED_FUTURE_SETTING",
+        "cpu",
+        "vcpus",
+        "image",
+        "inactive",
+        "revision",
+        "missing",
+        "duplicate",
+        "denied",
+        "secrets",
+    ],
+)
+def test_pinned_execution_mismatch_or_unavailable_revision_trains(
+    tmp_path, batch, difference, monkeypatch, capsys
+):
+    monkeypatch.setenv("FF_CUDA_GRAPH", "")
+    s3 = Index()
+    new, plan = make_plan(s3, NEW, lineage=[NEW, OLD])
+    old, _ = make_plan(s3, OLD)
+    assert coalesce_batch.coalesce(s3, BUCKET, new) is None
+    publish(s3, new, plan, tmp_path)
+    revisions = batch.describe_job_definitions.return_value["jobDefinitions"]
+    gpu, cpu = revisions[:2]
+    if difference == "cpu":
+        cpu["containerProperties"]["environment"] = [{"name": "FF_DETERMINISTIC", "value": "1"}]
+    elif difference == "inactive":
+        gpu["status"] = "INACTIVE"
+    elif difference == "revision":
+        gpu["revision"] += 1
+    elif difference == "missing":
+        revisions.pop()
+    elif difference == "duplicate":
+        revisions.append(cpu)
+    elif difference == "denied":
+        batch.describe_job_definitions.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "private-value"}},
+            "DescribeJobDefinitions",
+        )
+    elif difference == "secrets":
+        gpu["containerProperties"]["secrets"] = [{"name": "TOKEN", "valueFrom": "private-value"}]
+    elif difference == "vcpus":
+        gpu["containerProperties"]["vcpus"] = 2
+    elif difference == "image":
+        gpu["containerProperties"]["image"] = pins(OLD)["gpu"]["image"]
+    else:
+        gpu["containerProperties"]["environment"] = [{"name": difference, "value": "private-value"}]
+    assert coalesce_batch.coalesce(s3, BUCKET, old, sleep=lambda _: pytest.fail("waited")) is None
+    assert MARKER not in s3.reads
+    assert "private-value" not in capsys.readouterr().out
+    assert all(not s3.objects[key] for key in s3.objects if key.startswith("train-candidates/"))
+
+
+def test_effective_overrides_and_environment_order_match(tmp_path, monkeypatch, batch):
+    monkeypatch.setenv("FF_CUDA_GRAPH", "0")
+    monkeypatch.setenv("FF_FEATURE_CACHE_DISABLE", "1")
+    s3 = Index()
+    new, plan = make_plan(s3, NEW, lineage=[NEW, OLD])
+    old, _ = make_plan(s3, OLD)
+    assert coalesce_batch.coalesce(s3, BUCKET, new) is None
+    publish(s3, new, plan, tmp_path)
+    gpu, _, old_gpu, _ = batch.describe_job_definitions.return_value["jobDefinitions"]
+    common = [
+        {"name": "FF_AMP_DTYPE", "value": "fp32"},
+        {"name": "FF_CUDA_GRAPH_OPT", "value": "1"},
+    ]
+    gpu["containerProperties"]["environment"] = [
+        *common,
+        {"name": "FF_CUDA_GRAPH", "value": "1"},
+        {"name": "FF_FEATURE_CACHE_DISABLE", "value": "0"},
+    ]
+    old_gpu["containerProperties"]["environment"] = list(reversed(common))
+    assert coalesce_batch.coalesce(s3, BUCKET, old, batch=batch) == new
 
 
 @pytest.mark.parametrize(

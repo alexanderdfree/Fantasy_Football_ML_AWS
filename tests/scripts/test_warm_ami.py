@@ -42,6 +42,7 @@ def _cohorts(position):
 
 def paired_evidence():
     from infra.batch.warm_ami import POSITIONS, TYPES
+    from src.shared.registry import position_config
 
     state = {
         "bake": {
@@ -70,10 +71,6 @@ def paired_evidence():
                     "image_id": state["bake"]["image_uri"],
                     "phase_seconds": {"run_pipeline": 56.1},
                     "dataset_id": state["dataset_id"],
-                    **{
-                        f"{name}_metrics": {"total": {"mae": 1.5, "rmse": 2.0}}
-                        for name in ("ridge", "lgbm", "nn", "attn_nn")
-                    },
                 }
                 state["resources"].append(
                     {
@@ -88,6 +85,13 @@ def paired_evidence():
                                     **copy.deepcopy(metrics),
                                     "position": pos,
                                     "cohorts": _cohorts(pos),
+                                    **{
+                                        f"{name}_metrics": {
+                                            key: {"mae": 1.5, "rmse": 2.0}
+                                            for key in ["total", *position_config(pos).targets]
+                                        }
+                                        for name in ("ridge", "lgbm", "nn", "attn_nn")
+                                    },
                                 },
                             }
                             for pos in POSITIONS
@@ -95,6 +99,20 @@ def paired_evidence():
                     }
                 )
     return state
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), None, -0.5, False, "absent"])
+def test_matching_invalid_raw_target_errors_block_activation(bad):
+    from infra.batch.warm_ami import assess
+
+    state = paired_evidence()
+    for arm in state["resources"]:
+        errors = arm["jobs"]["RB"]["metrics"]["attn_nn_metrics"]
+        if bad == "absent":
+            del errors["rushing_yards"]
+        else:
+            errors["rushing_yards"]["rmse"] = bad
+    assert not assess(state)["passed"]
 
 
 @pytest.mark.parametrize(
@@ -316,7 +334,8 @@ def test_activation_preserves_measured_snapshots_before_changing_the_fleet(
     if lost_snapshot:
         del created["BlockDeviceMappings"][0]["Ebs"]["SnapshotId"]
     batch.describe_compute_environments.side_effect = [
-        {"computeEnvironments": [ce]} for ce in (current, deployed, deployed, current)
+        {"computeEnvironments": [ce]}
+        for ce in (current, current, deployed, deployed, deployed, current)
     ]
     ec2.describe_launch_template_versions.side_effect = lambda LaunchTemplateId, Versions: {
         "LaunchTemplateVersions": [
@@ -699,7 +718,7 @@ def test_invalid_idle_fleet_rollback_recovers_original_template_and_state(tmp_pa
     batch.update_compute_environment.assert_not_called()
 
     ecs.list_tasks.return_value = {"taskArns": []}
-    responses = [failed]
+    responses = [failed, failed]
     if original_state == "ENABLED":
         responses.append({**failed, "state": "DISABLED"})
     restored = copy.deepcopy(original)
@@ -722,6 +741,68 @@ def test_invalid_idle_fleet_rollback_recovers_original_template_and_state(tmp_pa
     assert json.loads(out.read_text())["verified"]
 
 
+@pytest.mark.parametrize("rollback", [True, False])
+@pytest.mark.parametrize("change", ["task", "capacity", "template", "status", "types"])
+def test_rollout_rechecks_idle_fleet_after_saving_receipt(rollback, change, tmp_path, monkeypatch):
+    from infra.batch import warm_ami
+
+    batch, ec2, ecs = Mock(), Mock(), Mock()
+    aws = {"batch": batch, "ec2": ec2, "ecs": ecs, "ecr": Mock(), "ssm": Mock()}
+    old = {"launchTemplateId": "lt-old", "version": "7"}
+    current = {
+        "status": "VALID",
+        "state": "ENABLED",
+        "ecsClusterArn": "cluster",
+        "computeResources": {
+            "type": "SPOT",
+            "minvCpus": 0,
+            "maxvCpus": 64,
+            "securityGroupIds": ["sg-test"],
+            "subnets": ["subnet-test"],
+            "desiredvCpus": 0,
+            "instanceTypes": list(warm_ami.TYPES),
+            "launchTemplate": old,
+        },
+    }
+    live = copy.deepcopy(current)
+    if change == "status":
+        live["status"] = "UPDATING"
+    if change == "capacity":
+        live["computeResources"]["desiredvCpus"] = 4
+    if change == "types":
+        live["computeResources"]["instanceTypes"].append("other")
+    batch.describe_compute_environments.side_effect = [
+        {"computeEnvironments": [ce]} for ce in (current, live)
+    ]
+    ecs.list_tasks.side_effect = [
+        {"taskArns": []},
+        {"taskArns": ["training"] if change == "task" else []},
+    ]
+    evidence = paired_evidence()
+    evidence.update(
+        template_identity=warm_ami.template_identity({}),
+        rollback=False,
+        selected_template=old,
+        previous_template={},
+    )
+    target = {"launchTemplateId": "lt-old", "version": "8"}
+    ec2.create_launch_template_version.return_value = {
+        "LaunchTemplateVersion": {"LaunchTemplateId": "lt-old", "VersionNumber": 8}
+    }
+    resolved = [(old, {})]
+    if not rollback:
+        resolved.append((target, {"ImageId": "ami-warm"}))
+    resolved.append((old, {"UserData": "changed"} if change == "template" else {}))
+    monkeypatch.setattr(warm_ami, "template", Mock(side_effect=resolved))
+    monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
+    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    receipt = tmp_path / "receipt.json"
+    with pytest.raises(RuntimeError, match="GPU"):
+        warm_ami.activate(aws, evidence, receipt, rollback=rollback)
+    assert not json.loads(receipt.read_text()).get("verified")
+    batch.update_compute_environment.assert_not_called()
+
+
 def test_stock_rollback_explicitly_removes_template_and_refreshes_ami(tmp_path, monkeypatch):
     from infra.batch import warm_ami
 
@@ -739,7 +820,9 @@ def test_stock_rollback_explicitly_removes_template_and_refreshes_ami(tmp_path, 
     batch, ec2, ecs = Mock(), Mock(), Mock()
     batch.describe_compute_environments.return_value = {"computeEnvironments": [current]}
     ecs.list_tasks.return_value = {"taskArns": []}
-    monkeypatch.setattr(warm_ami, "template", Mock(side_effect=[(selected, {}), ({}, {})]))
+    monkeypatch.setattr(
+        warm_ami, "template", Mock(side_effect=[(selected, {}), (selected, {}), ({}, {})])
+    )
     monkeypatch.setattr(warm_ami, "wait_until", lambda *args, **kwargs: current)
     evidence = {
         "selected_template": selected,
@@ -869,6 +952,7 @@ def test_activation_never_advances_live_latest_before_recording_receipt(tmp_path
                 }
             ]
         },
+        ec2.describe_launch_template_versions.return_value,
         ec2.describe_launch_template_versions.return_value,
     ]
     batch.update_compute_environment.side_effect = RuntimeError("stopped before update")

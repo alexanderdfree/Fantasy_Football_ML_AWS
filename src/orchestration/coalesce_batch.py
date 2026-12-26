@@ -44,12 +44,75 @@ def _image_roles(plan):
     between the CUDA and CPU-only repositories is an independent change.
     """
     roles = {}
+    if set(plan["job_definitions"]) not in ({"gpu"}, {"gpu", "cpu"}):
+        raise ValueError("Unsupported Batch execution roles")
     for role, definition in plan["job_definitions"].items():
         repo, _, sha = definition["image"].rpartition(":")
         if not repo or sha != plan["git_sha"]:
             raise ValueError("Unpinned training image")
         roles[role] = repo
     return roles
+
+
+def _execution_id(plan, revisions):
+    """Fingerprint the worker settings in memory. Never log or persist operator values."""
+    from src.batch.job_definition import cpu_branch_environment
+    from src.batch.launch import _worker_options
+
+    split = "cpu" in plan["job_definitions"]
+    branches = {"gpu": ("nn",), "cpu": ("cpu", "merge")} if split else {"gpu": ("full",)}
+    workers = {}
+    for role, jobs in branches.items():
+        pin = plan["job_definitions"][role]
+        revision = revisions[pin["arn"]]
+        container = dict(revision["containerProperties"])
+        if (
+            revision["status"] != "ACTIVE"
+            or revision["type"] != "container"
+            or type(revision["revision"]) is not int
+            or revision["revision"] < 1
+            or not pin["arn"].endswith(f"/{revision['jobDefinitionName']}:{revision['revision']}")
+            or container.pop("image") != pin["image"]
+            or container.get("secrets")
+        ):
+            raise ValueError("Cannot verify pinned Batch execution settings")
+        # Ignore only metadata and values replaced at submission. The image
+        # repositories and SHA pins are checked separately by _image_roles.
+        excluded = {"jobDefinitionArn", "revision", "containerProperties", "retryStrategy", "tags"}
+        definition = {key: value for key, value in revision.items() if key not in excluded}
+        container.pop("command", None)
+        entries = container.pop("environment", [])
+        inherited = {entry["name"]: entry["value"] for entry in entries}
+        if len(inherited) != len(entries):
+            raise ValueError("Ambiguous Batch worker environment")
+        # Mirror launch.submit_job: empty graph overrides preserve the revision's
+        # defaults. Every other operator setting (including AMP, optimizer graph
+        # and future environment names) participates unless actually overridden.
+        for name in ("FF_CUDA_GRAPH", "FF_CUDA_GRAPH_FULL"):
+            if value := os.getenv(name):
+                inherited[name] = value
+        for branch in jobs:
+            flags, resources = _worker_options(branch, pinned_split=split)
+            cpu = cpu_branch_environment(4) if branch == "cpu" else {}
+            workers[branch] = {
+                "definition": definition,
+                "container": {**container, **resources},
+                "environment": {**inherited, **cpu, **flags},
+            }
+    return content_id(workers)
+
+
+def _same_execution(batch, plan, candidate):
+    """Resolve both immutable plans in a single call, never by family/latest."""
+    pins = {
+        pin["arn"] for selected in (plan, candidate) for pin in selected["job_definitions"].values()
+    }
+    response = batch.describe_job_definitions(jobDefinitions=sorted(pins))
+    rows = response["jobDefinitions"]
+    revisions = {row["jobDefinitionArn"]: row for row in rows}
+    if response.get("nextToken") or revisions.keys() != pins or len(rows) != len(pins):
+        raise ValueError("Batch did not return the exact pinned revisions")
+    return _execution_id(plan, revisions) == _execution_id(candidate, revisions)
 
 
 def _covers(plan, candidate):
@@ -69,7 +132,7 @@ def _covers(plan, candidate):
     )
 
 
-def _successor(s3, bucket, plan_id, plan):
+def _successor(s3, bucket, plan_id, plan, batch):
     # Distinct execution regimes are separate production runs. Manual experiments
     # do not advertise or consult this index. Expired hints cannot cause waits.
     regime = content_id({key: os.getenv(key, "") for key in _EXECUTION_ENV})
@@ -92,6 +155,10 @@ def _successor(s3, bucket, plan_id, plan):
             # first-parent chain, never workflow start order or downstream SHA.
             other = read_source(s3, bucket, "models", candidate["git_sha"])["lineage"]
             if len(other) > newest and other[-len(lineage) :] == lineage:
+                if batch is None:
+                    batch = boto3.client("batch")
+                if not _same_execution(batch, plan, candidate):
+                    continue
                 newest = len(other)
                 best = other_id, candidate
     return best
@@ -129,13 +196,13 @@ def _published(s3, bucket, plan_id, plan, positions):
     return read_json(s3, bucket, "models/predictions_cache/current.json") == pointer
 
 
-def coalesce(s3, bucket, plan_id, *, clock=time.monotonic, sleep=time.sleep):
+def coalesce(s3, bucket, plan_id, *, batch=None, clock=time.monotonic, sleep=time.sleep):
     """Return the covering plan ID, or None to proceed with normal validation."""
     plan = load_plan(s3, bucket, plan_id)
     if plan["model_prefix"] != "models" or plan.get("data_format") != DATA_RELEASE_FORMAT:
         return None
     try:
-        successor = _successor(s3, bucket, plan_id, plan)
+        successor = _successor(s3, bucket, plan_id, plan, batch)
         if not successor:
             return None
         other_id, candidate = successor

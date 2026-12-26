@@ -576,15 +576,21 @@ def _valid_cohorts(position, cohorts):
 
 
 def valid_metrics(metrics):
+    from src.shared.registry import position_config
+
     if not _valid_cohorts(metrics.get("position"), metrics.get("cohorts")):
         return False
     if not {"ridge_metrics", "nn_metrics", "attn_nn_metrics", "lgbm_metrics"} <= metrics.keys():
         return False
+    required = {"total", *position_config(metrics["position"]).targets}
     models = [value for key, value in metrics.items() if key.endswith("_metrics")]
     return all(
         isinstance(value, dict)
-        and _finite_scores(value.get("total"), ("mae", "rmse"))
-        and min(value["total"]["mae"], value["total"]["rmse"]) >= 0
+        and required <= value.keys()
+        and all(
+            _finite_scores(scores, ("mae", "rmse")) and min(scores["mae"], scores["rmse"]) >= 0
+            for scores in value.values()
+        )
         for value in models
     )
 
@@ -933,6 +939,31 @@ def _idle_template(aws, current):
     return template(aws["ec2"], current["computeResources"])
 
 
+def _check_fleet_resources(current, final):
+    for key in ("type", "minvCpus", "maxvCpus", "instanceTypes", "subnets", "securityGroupIds"):
+        before, after = current["computeResources"][key], final["computeResources"][key]
+        if key in {"instanceTypes", "subnets", "securityGroupIds"}:
+            # A reordered AWS response must not strand a recovered fleet disabled.
+            before, after = sorted(before), sorted(after)
+        if before != after:
+            raise RuntimeError(f"Unexpected GPU fleet capacity/network change: {key}")
+
+
+def _recheck_idle_fleet(aws, original, previous, data):
+    """Batch submissions can race the relatively slow preflight and receipt write."""
+    live = compute_environment(aws["batch"], "ff-gpu-spot")
+    if not live or any(
+        live.get(k) != original.get(k)
+        for k in ("status", "state", "computeEnvironmentArn", "ecsClusterArn")
+    ):
+        raise RuntimeError("GPU fleet changed during preflight")
+    _check_fleet_resources(original, live)
+    if live["computeResources"].get("launchTemplate") != original["computeResources"].get(
+        "launchTemplate"
+    ) or _idle_template(aws, live) != (previous, data):
+        raise RuntimeError("GPU launch template changed during preflight")
+
+
 def _verify_invalid_recovery(current, evidence, data):
     original = evidence.get("previous_environment", {})
     if (
@@ -1028,6 +1059,7 @@ def activate(aws, evidence, output, rollback=False):
             or template_identity(created) != expected_template
         ):
             raise RuntimeError("Created launch template differs from the measured AMI and settings")
+    _recheck_idle_fleet(aws, current, previous, data)
     if recovering and current["state"] != "DISABLED":
         batch.update_compute_environment(computeEnvironment="ff-gpu-spot", state="DISABLED")
         disabled = wait_until(
@@ -1037,6 +1069,7 @@ def activate(aws, evidence, output, rollback=False):
             "GPU AMI recovery disable",
             allow_invalid=True,
         )
+        _check_fleet_resources(current, disabled)
         if _idle_template(aws, disabled) != (previous, data):
             raise RuntimeError("GPU launch template changed during recovery")
         _verify_invalid_recovery(disabled, evidence, data)
@@ -1065,13 +1098,7 @@ def activate(aws, evidence, output, rollback=False):
         "GPU AMI rollout",
         allow_invalid=recovering,
     )
-    for key in ("type", "minvCpus", "maxvCpus", "instanceTypes", "subnets", "securityGroupIds"):
-        before, after = current["computeResources"][key], final["computeResources"][key]
-        if key in {"instanceTypes", "subnets", "securityGroupIds"}:
-            # A reordered AWS response must not strand a recovered fleet disabled.
-            before, after = sorted(before), sorted(after)
-        if before != after:
-            raise RuntimeError(f"Unexpected capacity/network drift during activation: {key}")
+    _check_fleet_resources(current, final)
     check_template_ami(final["computeResources"])
     if not selected(final):
         raise RuntimeError("Batch did not select the pinned launch-template version")

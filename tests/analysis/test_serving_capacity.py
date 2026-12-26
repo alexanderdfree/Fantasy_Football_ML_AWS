@@ -2,6 +2,8 @@
 
 import json
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,7 +42,7 @@ def test_load_switches_generations_and_checks_served_bytes(tmp_path, monkeypatch
     first, second = tmp_path / "first", tmp_path / "second"
     a, b = _publish(first, 1), _publish(second, 2)
     scratch = tmp_path / "scratch"
-    capacity._stage(scratch, (first, second))
+    ids, _ = capacity._stage(scratch, (first, second))
     observed = set()
 
     def get(path):
@@ -50,7 +52,7 @@ def test_load_switches_generations_and_checks_served_bytes(tmp_path, monkeypatch
             return 200, current.name, data["snapshot.json"]
         return (
             200,
-            None,
+            None if path in ("/health", "/ready") else current.name,
             json.dumps(
                 {
                     "generation": current.name,
@@ -62,7 +64,7 @@ def test_load_switches_generations_and_checks_served_bytes(tmp_path, monkeypatch
 
     monkeypatch.setattr(load, "_get", get)
     monkeypatch.setattr(load.time, "sleep", lambda _: None)
-    report = load.exercise(scratch, count=4, clients=2, refresh=True)
+    report = load.exercise(scratch, count=4, clients=2, refresh=True, generations=ids)
     assert observed == {a.name, b.name}
     assert report["verified_refresh_snapshots"] == 2
     assert set(report["transition_ms"]) == {"/warm", *load.PATHS}
@@ -79,7 +81,7 @@ def test_load_switches_generations_and_checks_served_bytes(tmp_path, monkeypatch
         lambda path: (200, b.name, b"broken") if path == "/api/snapshot" else get(path),
     )
     with pytest.raises(RuntimeError, match="checksum"):
-        load.exercise(scratch, count=4, clients=2, refresh=False)
+        load.exercise(scratch, count=4, clients=2, refresh=False, generations=ids)
 
     # Even accurate old bytes must fail if all measured requests stay stale.
     scratch = tmp_path / "stale"
@@ -87,7 +89,106 @@ def test_load_switches_generations_and_checks_served_bytes(tmp_path, monkeypatch
     stale = (200, a.name, (a / "snapshot.json").read_bytes())
     monkeypatch.setattr(load, "_get", lambda path: stale if path == "/api/snapshot" else get(path))
     with pytest.raises(RuntimeError, match="generation"):
-        load.exercise(scratch, count=2, clients=4, refresh=True)
+        load.exercise(scratch, count=2, clients=4, refresh=True, generations=ids)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/predictions?position=ALL",
+        "/api/metrics",
+        "/api/comparison",
+        "/api/teams",
+        "/api/weeks",
+        "/api/snapshot",
+    ],
+)
+def test_reload_rejects_missing_generation_on_each_data_route(tmp_path, monkeypatch, path):
+    root = tmp_path / "cache"
+    selected = _publish(root, 2)
+    generation = selected.name
+    payload = (selected / "snapshot.json").read_bytes()
+
+    def get(url):
+        if url == "/ready":
+            return 200, None, json.dumps({"generation": generation}).encode()
+        if url == "/warm":
+            return (
+                200,
+                generation,
+                json.dumps({"fingerprint": generation[:12], "degraded_positions": []}).encode(),
+            )
+        return 200, None if url == path else generation, payload
+
+    monkeypatch.setattr(load, "_get", get)
+    with pytest.raises(RuntimeError, match="missing or unexpected snapshot generation") as error:
+        load.exercise(root, count=2, clients=2, refresh=False, generations=["a" * 64, generation])
+    assert path in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "window,returned",
+    [
+        ("before", "new"),
+        ("transition", "old"),
+        ("transition", "missing"),
+        ("transition", "foreign"),
+        ("late", "old"),
+        ("after", "old"),
+    ],
+)
+def test_handoff_allows_only_approved_generations_until_deadline(
+    tmp_path, monkeypatch, window, returned
+):
+    first, second, root = (tmp_path / name for name in ("first", "second", "scratch"))
+    old, new = _publish(first, 1), _publish(second, 2)
+    ids, _ = capacity._stage(root, (first, second))
+    completed = False
+    offset = 0
+
+    def sleep(seconds):
+        nonlocal completed
+        assert 0 <= seconds <= load.HANDOFF_SECONDS
+        completed = True
+
+    def get(path):
+        nonlocal offset
+        before = (root / "next.json").exists()
+        phase = "before" if before else "after" if completed else "transition"
+        active = old if before else new
+        if path == "/api/metrics":
+            if phase == "transition" and window == "late":
+                # The response itself crosses the deadline, before the client
+                # pool has completed its transition wave.
+                offset += load.HANDOFF_SECONDS + 1
+                return 200, old.name, b"{}"
+            if phase == window:
+                labels = {"old": old.name, "new": new.name, "missing": None, "foreign": "f" * 64}
+                return 200, labels[returned], b"{}"
+        if path == "/api/snapshot":
+            return 200, active.name, (active / "snapshot.json").read_bytes()
+        body = {
+            "generation": active.name,
+            "fingerprint": active.name[:12],
+            "degraded_positions": [],
+        }
+        return 200, active.name, json.dumps(body).encode()
+
+    monkeypatch.setattr(load, "_get", get)
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset, sleep=sleep)
+    monkeypatch.setattr(load, "time", clock)
+    if window == "transition" and returned == "old":
+        load.exercise(root, count=2, clients=2, refresh=True, generations=ids)
+        assert completed
+    else:
+        with pytest.raises(RuntimeError, match="/api/metrics.*generation"):
+            load.exercise(root, count=2, clients=2, refresh=True, generations=ids)
+
+
+def test_reload_cannot_adopt_stale_staging_pointer(tmp_path):
+    old = _publish(tmp_path, 1)
+    with pytest.raises(RuntimeError, match="staged serving generation"):
+        load.exercise(tmp_path, count=2, clients=2, refresh=False, generations=[old.name, "b" * 64])
 
 
 def test_size_matrix_resets_input_before_each_task(tmp_path, monkeypatch, capsys):
@@ -102,6 +203,7 @@ def test_size_matrix_resets_input_before_each_task(tmp_path, monkeypatch, capsys
 
     def measure(image, root, size, dataset, **options):
         assert image == "sha256:local"
+        assert options["generations"] == [a.name, b.name]
         assert serving_snapshot.active_directory(root).name == a.name
         (root / "next.json").replace(root / "current.json")
         assert serving_snapshot.active_directory(root).name == b.name
@@ -129,6 +231,7 @@ def test_isolated_task_checks_limits_restarts_and_cleans_up(tmp_path, monkeypatc
     def docker(*args, **kwargs):
         calls.append(args)
         if args[0] == "run":
+            assert json.loads(args[-1])["generations"] == ["a" * 64, "b" * 64]
             assert "--pull=never" in args and args[args.index("--network") + 1].startswith(
                 "container:ff-capacity-"
             )
@@ -145,7 +248,13 @@ def test_isolated_task_checks_limits_restarts_and_cleans_up(tmp_path, monkeypatc
 
     def measure():
         return capacity._measure(
-            "sha256:image", tmp_path, "0.5vCPU-2GiB", "a" * 64, clients=4, count=20
+            "sha256:image",
+            tmp_path,
+            "0.5vCPU-2GiB",
+            "a" * 64,
+            generations=["a" * 64, "b" * 64],
+            clients=4,
+            count=20,
         )
 
     if failure:

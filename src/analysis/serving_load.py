@@ -23,6 +23,9 @@ PATHS = (
     "/api/teams",
     "/api/predictions?position=ALL",
 )
+# The worker hydration loop runs every 15 seconds. Bound the handoff from
+# pointer replacement, including any time spent waiting for the client pool.
+HANDOFF_SECONDS = 16
 
 
 def _get(path):
@@ -40,10 +43,14 @@ def _wait_ready(generation):
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         try:
-            status, _, body = _get("/ready")
+            status, header, body = _get("/ready")
         except ConnectionRefusedError:
             status = 503
-        if status == 200 and json.loads(body)["generation"] == generation:
+        if (
+            status == 200
+            and header in (None, generation)
+            and json.loads(body)["generation"] == generation
+        ):
             return
         if status != 503:
             raise RuntimeError(f"Unexpected readiness response, HTTP {status}")
@@ -59,34 +66,45 @@ def _latency(values):
     }
 
 
-def exercise(root, *, count, clients, refresh):
+def exercise(root, *, count, clients, refresh, generations):
     """Run steady and concurrent-refresh traffic against the same task."""
     start = time.monotonic()
-    current = json.loads((root / "current.json").read_text())["generation"]
-    following = json.loads((root / "next.json").read_text())["generation"] if refresh else current
+    original, following = generations
+    current = original if refresh else following
+    if json.loads((root / "current.json").read_text())["generation"] != current:
+        raise RuntimeError("Unexpected staged serving generation")
+    if refresh and json.loads((root / "next.json").read_text())["generation"] != following:
+        raise RuntimeError("Unexpected staged refresh generation")
     _wait_ready(current)
     digests = {}
     for key in (current, following):
         manifest = json.loads((root / "generations" / key / "manifest.json").read_text())
         digests[key] = manifest["files"]["snapshot.json"]["sha256"]
 
-    def request(path, *, expected=None):
+    def request(path, *, expected, transition_until=None):
         then = time.monotonic()
         status, generation, body = _get(path)
-        elapsed = (time.monotonic() - then) * 1000
+        finished = time.monotonic()
         if status != 200:
             raise RuntimeError(f"{path} returned HTTP {status}")
-        if path == "/api/snapshot" and (
-            generation not in digests
-            or (expected and generation != expected)
-            or hashlib.sha256(body).hexdigest() != digests[generation]
+        allowed = (expected,)
+        if transition_until is not None and finished < transition_until and path != "/warm":
+            allowed = (current, following)
+        # A probe may run before its worker captures a snapshot. All data
+        # routes must carry a generation, even during refresh or worker reload.
+        if generation not in allowed and (
+            generation is not None or path not in ("/health", "/ready")
         ):
-            raise RuntimeError("Snapshot generation or checksum mismatch")
+            raise RuntimeError(f"{path} returned a missing or unexpected snapshot generation")
+        if path == "/ready" and json.loads(body)["generation"] not in allowed:
+            raise RuntimeError("Unexpected readiness generation")
+        if path == "/api/snapshot" and hashlib.sha256(body).hexdigest() != digests[generation]:
+            raise RuntimeError("Snapshot checksum mismatch")
         if path == "/warm":
             warm = json.loads(body)
             if warm["degraded_positions"] or warm["fingerprint"] != expected[:12]:
                 raise RuntimeError("Degraded or stale serving generation")
-        return elapsed
+        return (finished - then) * 1000
 
     request("/warm", expected=current)
     request("/api/snapshot", expected=current)
@@ -111,14 +129,13 @@ def exercise(root, *, count, clients, refresh):
         transition = {}
         if refresh:
             (root / "next.json").replace(root / "current.json")
-            # Check both generations' bytes during handoff, then require every
-            # measured snapshot after the post-fork refresh cycle to be new.
+            deadline = time.monotonic() + HANDOFF_SECONDS
             jobs = {
-                path: pool.submit(request, path, expected=following if path == "/warm" else None)
+                path: pool.submit(request, path, expected=following, transition_until=deadline)
                 for path in ("/warm", *PATHS)
             }
             transition = {path: round(job.result(), 2) for path, job in jobs.items()}
-            time.sleep(16)
+            time.sleep(max(0, deadline - time.monotonic()))
             duration += measure(count - first, following)
     return {
         "client_warm_probe_seconds": round(warm, 3),
