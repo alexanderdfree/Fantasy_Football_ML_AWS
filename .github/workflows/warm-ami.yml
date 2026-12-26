@@ -1,0 +1,138 @@
+name: Warm training AMI
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Build, measure, check freshness, activate or recover an AMI
+        type: choice
+        options: [build, canary, check, activate, rollback, cleanup]
+        default: check
+      evidence_uri:
+        description: JSON key under experiments/warm-ami/control/ or matching S3 URI (unused for build)
+        default: ""
+      image_uri:
+        description: Image to bake; blank resolves current training image (build only)
+        default: ""
+      data_release:
+        description: Optional compatible immutable data release for canary
+        default: ""
+      smoke:
+        description: One RB cold/warm pair on the selected GPU family, ineligible for activation
+        type: boolean
+        default: false
+      smoke_instance:
+        description: GPU family for the one-pair smoke (full canary always tests both)
+        type: choice
+        options: [g6.xlarge, g5.xlarge]
+        default: g6.xlarge
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-ami-${{ (inputs.action == 'activate' || inputs.action == 'rollback') && 'rollout' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  warm-ami:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      ACTION: ${{ inputs.action }}
+      INPUT_URI: ${{ inputs.evidence_uri }}
+      IMAGE_URI: ${{ inputs.image_uri }}
+      DATA_RELEASE: ${{ inputs.data_release }}
+      SMOKE: ${{ inputs.smoke }}
+      SMOKE_INSTANCE: ${{ inputs.smoke_instance }}
+      CONTROL_PREFIX: experiments/warm-ami/control/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Require artifact bucket
+        run: |
+          : "${S3_BUCKET:?Configure the S3_BUCKET repository secret}"
+          if ! [[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+            echo "S3_BUCKET must be a bucket name without a URI scheme or prefix" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements*.txt
+      - name: Install operator dependencies
+        run: uv pip install --system --index-strategy unsafe-best-match -r requirements-dev.txt
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Resolve operator inputs
+        run: |
+          mkdir -p "$RUNNER_TEMP/warm-ami"
+          if [ "$ACTION" != build ]; then
+            key="${INPUT_URI#s3://"$S3_BUCKET"/}"
+            if ! [[ "$key" =~ ^experiments/warm-ami/control/([[:alnum:]_-]+/)*[[:alnum:]_.-]+\.json$ ]]; then
+              echo "Select a prior warm-AMI controller JSON key in the configured bucket" >&2
+              exit 1
+            fi
+            aws s3 cp "s3://$S3_BUCKET/$key" "$RUNNER_TEMP/warm-ami/input.json" --only-show-errors
+          fi
+      - name: Execute selected operation
+        run: |
+          if [ "$ACTION" = build ]; then
+            if [ -z "$IMAGE_URI" ]; then
+              IMAGE_URI=$(python -c 'import boto3; from src.scripts.resolve_training_image import resolve_ec2; print(resolve_ec2(boto3.client("ecr"))["image_uri"])')
+            fi
+            # Pulling needs CPU, disk and ECR access; the canary verifies GPUs.
+            FF_WARM_AMI_BUILDER_TYPE=m7a.large \
+            FF_WARM_AMI_MANIFEST="$RUNNER_TEMP/warm-ami/manifest.json" \
+              bash infra/batch/build-warm-ami.sh "$IMAGE_URI"
+          else
+            flags=()
+            if [ "$ACTION" = canary ]; then
+              flags+=(--output "$RUNNER_TEMP/warm-ami/canary.json")
+              if [ "$SMOKE" = true ]; then flags+=(--smoke --smoke-instance "$SMOKE_INSTANCE"); fi
+              if [ -n "$DATA_RELEASE" ]; then flags+=(--data-release "$DATA_RELEASE"); fi
+            elif [ "$ACTION" = activate ] || [ "$ACTION" = rollback ]; then
+              flags+=(--output "$RUNNER_TEMP/warm-ami/$ACTION.json")
+            fi
+            python infra/batch/warm_ami.py "$ACTION" \
+              --input "$RUNNER_TEMP/warm-ami/input.json" --region "$AWS_REGION" \
+              --bucket "$S3_BUCKET" --checkpoint-prefix "$CONTROL_PREFIX" "${flags[@]}"
+          fi
+      - name: Preserve evidence
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/warm-ami" ]; then
+            aws s3 sync "$RUNNER_TEMP/warm-ami/" \
+              "s3://$S3_BUCKET/$CONTROL_PREFIX/" --only-show-errors
+          fi
+      - name: Index private evidence
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          prefix = os.environ["CONTROL_PREFIX"]
+          names = ("manifest.json", "canary.json", "activate.json", "rollback.json")
+          keys = [f"{prefix}/{name}" for name in names if (root / "warm-ami" / name).is_file()]
+          (root / "warm-ami-summary.json").write_text(
+              json.dumps({"control_prefix": prefix, "receipt_keys": keys}, indent=2)
+          )
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: warm-ami-${{ github.run_id }}
+          path: ${{ runner.temp }}/warm-ami-summary.json
+          if-no-files-found: ignore

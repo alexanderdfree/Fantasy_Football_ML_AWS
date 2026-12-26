@@ -176,8 +176,9 @@ def test_reference_ranks_shared_components_while_display_preserves_full_forecast
             },
         ]
     ).assign(receiving_tds=0, receptions=0, fumbles_lost=0, nflcom_projected_pts=0)
+    # ESPN supplies only the kicker reference. Keep this WR fixture offline.
     reference = build_reference(
-        [2025], nflcom_loader=lambda seasons: frame, rotowire_loader=lambda seasons: frame
+        [2025], rotowire_loader=lambda seasons: frame, espn_loader=lambda seasons: None
     )
     assert project_nflcom_to_fantasy(frame, "WR").iloc[0].nflcom_pred_total == 11
     assert reference.iloc[0].player_id == "receive"

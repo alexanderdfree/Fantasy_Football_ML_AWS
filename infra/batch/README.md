@@ -69,13 +69,13 @@ Hub. For a configured cache, check the CI identity's permissions on
 `ecr:GetDownloadUrlForLayer` and `ecr:BatchGetImage`. Batch hosts pull the
 finished training image from ECR in either case.
 
-### Warm pre-pulled AMI (opt-in — the active cold-start lever, ADR-0022)
+### Warm pre-pulled AMI (opt-in, ADR-0022)
 
 [ADR-0022](../../docs/adr/0022-warm-prepulled-ami-cold-start.md) describes
 an optional custom GPU machine image with the training layers pre-pulled.
 The [builder](build-warm-ami.sh) resolves the ECS GPU AMI **even during a
-dry run**. The dry run reads the SSM parameter and prints the plan without
-launching a builder.
+dry run**. The dry run reads source AMI and ECR metadata and prints the
+plan without launching a builder.
 
 ```bash
 bash infra/batch/build-warm-ami.sh "${IMAGE_URI:?set a trusted training image URI}" --dry-run
@@ -89,18 +89,16 @@ and record the AMI, source image, snapshots and previous launch template.
 Base-layer changes such as new CUDA or torch pins justify a fresh bake.
 Application changes alone can reuse cached base layers.
 
-To attach the selected AMI, run
-`FF_BATCH_AMI_ID="${AMI_ID:?set the verified AMI ID}" bash infra/batch/setup.sh`.
-The `ff-warm-ami-lt` version applies to the GPU environment only.
-Leaving the variable unset preserves the existing attachment. Check the
-next fresh host's `pullStartedAt` and `pullStoppedAt` against the Batch
-lifecycle ledger before reporting an improvement.
+Follow the [AMI operator workflow](WARM_AMI.md) to measure paired cold starts
+on both GPU families, verify all six positions and activate the candidate.
+Compare the fresh hosts' `pullStartedAt` and `pullStoppedAt` with the Batch
+lifecycle ledger before reporting an improvement. Remove the retired
+`FF_BATCH_AMI_ID` override before provisioning. Plain `setup.sh` leaves the
+launch template alone.
 
-For rollback, restore the recorded template or explicitly detach it if the
-environment originally had none. Confirm the environment is idle, disable
-`ff-gpu-spot`, apply the intended launch-template update and re-enable it,
-waiting for `VALID` between changes. Verify the resulting template and AMI
-on a fresh host. Plain `setup.sh` does not detach a template.
+Keep the activation receipt. The controller uses it to restore the previous
+numeric template or the stock configuration on an idle GPU environment.
+Verify the resulting template and AMI on a fresh host.
 
 ### SOCI snapshotter — ⚠️ REMOVED 2026-06-07 (did not work on Batch)
 
@@ -192,7 +190,7 @@ result, including resources that were still in use.
 
 The script preserves the shared execution role, service-linked roles,
 ECR repository, pull-through rule and log group. It does not remove the
-warm AMI, its snapshots or the `ff-warm-ami-lt` template.
+warm AMI, its snapshots or the controller’s launch template.
 
 ## What lives where
 
@@ -200,6 +198,7 @@ warm AMI, its snapshots or the `ff-warm-ami-lt` template.
 |---|---|
 | [setup.sh](setup.sh) | Provision and reconcile the two pools, IAM, queues and initial definitions |
 | [build-warm-ami.sh](build-warm-ami.sh) | Optional custom GPU AMI builder |
+| [warm_ami.py](warm_ami.py) | Measure paired canaries, verify eligibility, activate and roll back the GPU AMI |
 | [teardown.sh](teardown.sh) | Remove the Batch resources described above |
 | [Job trust](iam-trust-policy-job.json), [instance trust](iam-trust-policy-instance.json) | ECS task and EC2 host role trust |
 | [iam-job-policy.json](iam-job-policy.json) | Training bucket, ECR and log permissions |

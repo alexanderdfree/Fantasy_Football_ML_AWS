@@ -10,6 +10,8 @@
 
 - 2026-12-25 · Group dashboard pages by task, add a model guide and separate release notes from weekly accuracy · (PR #1669) · → ADR-0023
 
+- 2026-12-25 · Require paired GPU and six-position evidence for AMI activation and retire direct setup overrides · (PR #1633) · → ADR-0022
+
 - 2026-12-26 · Use one benchmark command parser and rolling-origin option. Direct position CV stays available. · (PR #1672) · → ADR-0001
 - 2026-12-26 · Share the position callable loader, tiny configuration and model checks across the six positions. Remove unweighted raw-stat totals. · (PR #1672) · → ADR-0002
 - 2026-12-26 · Retire the unused ElasticNet training and CV branches. Keep Ridge, both neural families, LightGBM and the separate opt-in TabPFN benchmark. · (PR #1672) · → ADR-0003
@@ -31,6 +33,8 @@
 - 2026-09-25 · Comparison verdicts grade the served model (ADR-0003 head selection) against the best expert with the best-of-four gap as context; season-leader and expert-reference cohorts carry no verdict; the backtest information set is disclosed on the tab and Timeline · (PR #1641) · → ADR-0024
 
 - 2026-09-25 · Fairness re-audit — all-zero provider rows count as missing; NFL.com offense, a stale RotoWire copy, is no longer graded; forecast-free depth-chart and prior-season headline cohorts; a secondary RotoWire reference (ESPN for K, v4); paired bootstrap intervals with a both-metrics winner rule; Timeline graded on RotoWire+ESPN with edge intervals; 2025 labelled a development-season backtest; cache schema 12 · (PR #1595) · → ADR-0024
+
+- 2026-09-24 · Pin AL2023 warm AMI inputs and gate activation on paired timing and correctness evidence · (PR #1633) · → ADR-0022
 
 - 2026-09-23 · Enforce DST synthetic-export cache compatibility before loading and preserve observed zero opponent counts · (PR #1599) · → ADR-0029
 
