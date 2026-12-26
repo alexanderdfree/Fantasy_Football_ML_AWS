@@ -109,6 +109,17 @@ struct UpcomingWeek: Codable, Sendable {
                      allStarted: gameday?.allStarted == true || (!rows.isEmpty && remaining.isEmpty))
     }
 
+    private static let chartLifetime: TimeInterval = 14_400
+
+    var kickerExpirations: [Date] {
+        // The observation is still valid at exactly four hours. Wake on the
+        // first millisecond after that boundary, as on the web board.
+        (dataQuality?.notes ?? []).compactMap { note in
+            guard note.source == "kicker_role", let date = Fmt.kickoffDate(note.retrievedAt) else { return nil }
+            return date.addingTimeInterval(Self.chartLifetime + 0.001)
+        }.sorted()
+    }
+
     func warnings(receivedAt: Date?, now: Date = Date(), startedTeams: Set<String> = []) -> [String] {
         var messages = [String]()
         let elapsed = receivedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
@@ -138,7 +149,7 @@ struct UpcomingWeek: Codable, Sendable {
         for note in dataQuality?.notes ?? [] where note.source == "kicker_role" {
             guard let team = note.team, !started.contains(team) else { continue }
             if let observed = Fmt.kickoffDate(note.retrievedAt),
-               (-300...14_400).contains(now.timeIntervalSince(observed)),
+               (-300...Self.chartLifetime).contains(now.timeIntervalSince(observed)),
                let message = note.message, !message.isEmpty {
                 messages.append(message)
             } else {

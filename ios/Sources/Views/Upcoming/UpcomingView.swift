@@ -1,5 +1,19 @@
 import SwiftUI
 
+/// Keep the minute ticks for kickoff and freshness, with extra ticks when
+/// named kicker guidance expires while a network refresh is still pending.
+struct UpcomingSchedule: TimelineSchedule {
+    let kickerExpirations: [Date]
+
+    func entries(from startDate: Date, mode: Mode) -> some Sequence<Date> {
+        sequence(first: startDate) { previous in
+            let minutes = floor(previous.timeIntervalSinceReferenceDate / 60)
+            let nextMinute = Date(timeIntervalSinceReferenceDate: (minutes + 1) * 60)
+            return kickerExpirations.first { $0 > previous && $0 < nextMinute } ?? nextMinute
+        }
+    }
+}
+
 /// Upcoming projections for the positions available in this update.
 struct UpcomingView: View {
     @Environment(AppState.self) private var app
@@ -63,7 +77,7 @@ struct UpcomingView: View {
                 retry: { Task { await store.refreshProjections() } }
             )
         case let .ready(week):
-            TimelineView(.everyMinute) { _ in
+            TimelineView(UpcomingSchedule(kickerExpirations: week.kickerExpirations)) { _ in
                 readyList(week, now: Date())
             }
         }

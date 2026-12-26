@@ -52,8 +52,10 @@ _POSITIONS = {"offense": {"QB", "RB", "WR", "TE"}, "special teams": {"K", "PK"}}
 _HEADERS = ["position", "first", "second", "third", "fourth", "fifth", "sixth"]
 _NON_CHART = {"a", "article", "aside", "nav", "script", "style", "template"}
 _PERIOD_HEADING = re.compile(
-    r"(?:(?:20\d\d|nfl|regular|season|week\s+\d{1,2})[\s:|,./–—-]*)+", re.I
+    r"(?:(?:20\d\d|nfl|regular|season|week\s+\d{1,2}|offense|defense|special teams)[\s:|,./–—-]*)+",
+    re.I,
 )
+_SECTION_NAME = re.compile(r"\b(?:offense|defense|special teams)\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ class _DepthParser(HTMLParser):
         self.non_chart = 0
         self.intro_tag = None
         self.intro = []
+        self.table_intros = {}
         self.section = None
         self.tables = {}
         self.cell = None
@@ -101,18 +104,24 @@ class _DepthParser(HTMLParser):
             self.intro_tag = None
         elif (
             not self.non_chart
+            and not self.section
             and tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"}
-            and not self.tables
         ):
             self.intro_tag = tag
             self.intro_text = []
         elif tag not in {"span", "b", "strong", "i", "em", "br"}:
             self.intro_tag = None
+        if self.non_chart and not self.section:
+            return
+        if tag == "table" and self.section:
+            raise ValueError("nested club depth table")
         if tag == "table" and "d3-o-depthchart" in attrs.get("class", "").split():
             section = attrs.get("summary", "").lower()
             if section in _POSITIONS:
-                if section in self.tables or self.section:
+                if section in self.tables:
                     raise ValueError("ambiguous club depth table")
+                self.table_intros[section] = self.intro
+                self.intro = []
                 self.section = section
                 self.tables[section] = []
         if not self.section:
@@ -142,7 +151,7 @@ class _DepthParser(HTMLParser):
             # A headline about that week's news does not date the chart.
             if "depth chart" in text.lower() or (tag != "p" and _PERIOD_HEADING.fullmatch(text)):
                 self.intro.append(text)
-            if tag == "h1":
+            if tag == "h1" and not self.tables:
                 self.heading.append(text)
             self.intro_tag = None
         if tag == "main":
@@ -156,6 +165,28 @@ class _DepthParser(HTMLParser):
             self.tables[self.section].append(self.row)
         if tag == "table":
             self.section = None
+
+    def dated(self, season: int, week: int) -> bool:
+        """A standalone period can contradict a chart, but cannot date one.
+
+        Only a chart-wide statement before the first table or an explicit
+        season on each section can establish the year for all returned ranks.
+        """
+        dated_sections = set()
+        for section, intro in self.table_intros.items():
+            for text in intro:
+                years = set(re.findall(r"\b20\d\d\b", text))
+                weeks = set(re.findall(r"\bweek\s+(\d+)\b", text, re.I))
+                if years - {str(season)} or weeks - {str(week)}:
+                    raise ValueError("conflicting club depth chart period")
+                if not years or "depth chart" not in text.lower():
+                    continue
+                label = _SECTION_NAME.search(text)
+                if not label and section == next(iter(self.table_intros)):
+                    dated_sections.update(self.table_intros)
+                elif not label or label[0].lower() == section:
+                    dated_sections.add(section)
+        return dated_sections == self.table_intros.keys()
 
     def ranks(self):
         ranks = {}
@@ -244,20 +275,14 @@ def fetch_team_depth(
         ranks = parser.ranks()
         if parser.section or not ranks:
             return None
-        intro = " ".join(parser.intro)
-        years = set(re.findall(r"\b20\d\d\b", intro))
-        weeks = set(re.findall(r"\bweek\s+(\d+)\b", intro, re.I))
-        if weeks and weeks != {str(week)}:
-            return None
-        if years:
-            if years != {str(season)}:
-                return None
+        dated = parser.dated(season, week)
+        if dated:
             evidence = f"{season} depth chart"
         elif _upcoming_game(html, team, season, week, now, schedule_rows):
             evidence = f"Undated chart on a page listing {club} in {season} Week {week}"
         else:
             return None
-        return TeamDepthChart(url, now.isoformat(), ranks, evidence, season if years else None)
+        return TeamDepthChart(url, now.isoformat(), ranks, evidence, season if dated else None)
     except Exception as exc:  # Network and schema failures preserve the original coverage gap.
         print(f"[team_depth] {team} chart unavailable: {exc!r}")
         return None

@@ -246,22 +246,27 @@ def _undecided_indianapolis_page():
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
+    "candidate", [_undecided_indianapolis_page(), indianapolis_page()], ids=["pending", "open"]
+)
+@pytest.mark.parametrize(
     "other",
     [
         indianapolis_page("Open if weather permits"),
         indianapolis_page().replace("</p>", "</p><p>Roof: Closed</p>", 1),
         indianapolis_page("Closed"),
         indianapolis_page().replace("nfl-c-custom-promo__description", "changed"),
+        indianapolis_page().replace("&quot;Week&quot;: 6", "&quot;Week&quot;: null"),
+        "<html>Unrecognized official game page</html>",
         _undecided_indianapolis_page(),
         None,  # Failed detail request.
     ],
+    ids=["conditional", "conflict", "closed", "layout", "bad-week", "unknown", "pending", "error"],
 )
-def test_pending_roof_requires_unambiguous_discovery(monkeypatch, other, reverse):
+def test_roof_requires_unambiguous_discovery(monkeypatch, candidate, other, reverse):
     index = "https://www.colts.com/game-day/"
     first, second = (index + f"regular-season-game-{n}" for n in (3, 4))
-    pending = _undecided_indianapolis_page()
     pages = {index: f'<a href="{first}"></a><a href="{second}"></a>'}
-    pages[first], pages[second] = (other, pending) if reverse else (pending, other)
+    pages[first], pages[second] = (other, candidate) if reverse else (candidate, other)
 
     def read(url):
         if pages[url] is None:
@@ -273,6 +278,33 @@ def test_pending_roof_requires_unambiguous_discovery(monkeypatch, other, reverse
     assert reports.fetch_verified_roof(game("IND"), metadata=check) is None
     assert check["status"] == "unavailable"
     assert "url" not in check
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("pending", [True, False])
+def test_verified_other_week_does_not_veto_unique_game(monkeypatch, reverse, pending):
+    index = "https://www.colts.com/game-day/"
+    current, other = (index + f"regular-season-game-{n}" for n in (3, 4))
+    if reverse:
+        current, other = other, current
+    pages = {
+        index: f'<a href="{current}"></a><a href="{other}"></a>',
+        current: _undecided_indianapolis_page() if pending else indianapolis_page("Open"),
+        other: indianapolis_page("Closed")
+        .replace("2026-10-18", "2026-10-25")
+        .replace("&quot;Week&quot;: 6", "&quot;Week&quot;: 7"),
+    }
+    monkeypatch.setattr(reports, "_read_html", pages.__getitem__)
+    check = {}
+    result = reports.fetch_verified_roof(game("IND"), metadata=check)
+    if pending:
+        assert result is None
+        assert check["status"] == "pending"
+        assert check["url"] == current
+    else:
+        assert result["roof"] == "open"
+        assert result["url"] == current
+        assert check == {}
 
 
 def test_duplicate_links_to_same_undecided_game_are_unambiguous(monkeypatch):

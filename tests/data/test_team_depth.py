@@ -81,8 +81,37 @@ def test_period_headers_exclude_news_and_links(monkeypatch):
         <article><h3>Week 14</h3></article>
         <h3>Week 13 injury report</h3><script>Week 12</script>
     """
-    html = _PAGE.replace("</h1>", "</h1>" + headings).replace("The 2026", "The")
+    html = _PAGE.replace("</h1>", "</h1>" + headings)
     assert _read(monkeypatch, html).chart_season == 2026
+    # The standalone 2026 heading does not establish the chart's age.
+    assert _read(monkeypatch, html.replace("The 2026", "The")) is None
+
+
+@pytest.mark.parametrize(
+    "label", ["Week 15", "2025 Season", "Special Teams – Week 15", "2025 Special Teams Depth Chart"]
+)
+def test_conflicting_period_before_second_chart_rejects_page(monkeypatch, label):
+    heading = f"<h2><span>{label}</span></h2>"
+    assert _read(monkeypatch, _PAGE.replace("</table>", "</table>" + heading, 1)) is None
+
+
+def test_section_date_does_not_apply_to_other_tables(monkeypatch):
+    page = _PAGE.replace("2026 depth chart", "2026 Offense Depth Chart")
+    assert _read(monkeypatch, page) is None
+    page = page.replace("</table>", "</table><h2>2026 Special Teams Depth Chart</h2>", 1)
+    assert _read(monkeypatch, page).chart_season == 2026
+    assert _read(monkeypatch, page.replace("2026 Offense", "Offense")) is None
+
+
+@pytest.mark.parametrize("container", ["article", "aside", "nav", "template", "a"])
+def test_non_chart_tables_are_excluded_with_their_headings(monkeypatch, container):
+    intro, tables = _PAGE.split('<table summary="Offense"')
+    offense, special = tables.split("</table>", 1)
+    archive = f'<{container}><h2>2025 Depth Chart</h2><table summary="Offense"{offense}</table></{container}>'
+    assert _read(monkeypatch, intro + archive + "</main>") is None
+    assert _read(monkeypatch, intro + archive + special).ranks == {"K": [(1, "First Kicker")]}
+    with_archive = _PAGE.replace("</p>", "</p>" + archive)
+    assert _read(monkeypatch, with_archive).ranks["TE"][-1] == (4, "Jack Westover")
 
 
 def test_undated_chart_requires_current_club_game_but_remains_undated(monkeypatch):
@@ -112,6 +141,11 @@ def test_undated_chart_requires_current_club_game_but_remains_undated(monkeypatc
     chart = read(schedule + page)
     assert chart.chart_season is None
     assert "2026 Week 16" in chart.evidence
+    standalone = page.replace("</h1>", "</h1><h2>2026 Season</h2>")
+    assert read(schedule + standalone).chart_season is None
+    assert read(schedule + standalone, rows.assign(kickoff=start + timedelta(minutes=1))) is None
+    stale = standalone.replace("</table>", "</table><h2>Week 15</h2>", 1)
+    assert read(schedule + stale) is None
     assert read(schedule.replace('"16"', '"15"') + page) is None
     assert read(schedule.replace("New England Patriots", "Buffalo Bills") + page) is None
     assert read(schedule.replace("New York Jets", "Buffalo Bills") + page) is None

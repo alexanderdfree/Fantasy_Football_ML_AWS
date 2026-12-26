@@ -327,6 +327,26 @@ final class DecodingTests: XCTestCase {
         }
     }
 
+    func testKickerExpirySchedulesATickBetweenMinuteUpdates() throws {
+        let json = """
+        {"available":true,"freshness":{"status":"fresh","age_seconds":0},
+         "data_quality":{"status":"complete","notes":[
+          {"source":"kicker_role","team":"KC","message":"KC first.","retrieved_at":"2026-12-26T12:00:42Z"},
+          {"source":"kicker_role","team":"LV","message":"LV first.","retrieved_at":"2026-12-26T12:00:16Z"},
+          {"source":"contracts","retrieved_at":"2026-12-26T12:00:25Z"}]}}
+        """
+        let week = try JSONDecoder().decode(UpcomingWeek.self, from: Data(json.utf8))
+        let start = try XCTUnwrap(Fmt.isoDate("2026-12-26T16:00:00Z"))
+        let timeline = UpcomingSchedule(kickerExpirations: week.kickerExpirations)
+        let ticks = Array(timeline.entries(from: start, mode: .normal).prefix(4))
+        XCTAssertEqual(ticks, [start, start.addingTimeInterval(16.001), start.addingTimeInterval(42.001),
+                               start.addingTimeInterval(60)])
+        let warnings = week.warnings(receivedAt: start, now: ticks[1])
+        XCTAssertTrue(warnings.contains("KC first."))
+        XCTAssertFalse(warnings.contains("LV first."))
+        XCTAssertFalse(week.warnings(receivedAt: start, now: ticks[2]).contains("KC first."))
+    }
+
     func testUpcomingWarningsExpireByTeamAtKickoff() throws {
         let json = """
         {"available":true,"freshness":{"status":"fresh","age_seconds":0},

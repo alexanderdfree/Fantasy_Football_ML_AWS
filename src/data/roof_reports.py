@@ -14,6 +14,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html.parser import HTMLParser
+from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
 import pandas as pd
@@ -176,11 +177,21 @@ def _indianapolis_roof_fields(page, game):
     module = modules[0]
     info = module["GameInformation"]
     period = info["Week"]
+    # The Colts index can list several home games. Only a positively
+    # identified different period can safely be skipped during discovery.
+    season, week = period.get("Season"), period.get("Week")
     if (
-        period.get("Season") != int(game["season"])
-        or period.get("Week") != int(game["week"])
-        or period.get("SeasonType") != "REG"
-        or module.get("IsNeutralSite") is not False
+        period.get("SeasonType") != "REG"
+        or type(season) is not int
+        or type(week) is not int
+        or not 1 <= week <= 18
+        or not 1000 <= season <= 9999
+    ):
+        return None
+    if (season, week) != (int(game["season"]), int(game["week"])):
+        return "other_game"
+    if (
+        module.get("IsNeutralSite") is not False
         or _kickoff(module.get("GameDateTime")) != _kickoff(game["kickoff"])
         or (info.get("Venue") or {}).get("Name") != _SOURCES["IND"][2]
     ):
@@ -256,8 +267,10 @@ def _dallas_roof_fields(page, game, team_names):
     return values
 
 
-def _roof_fields(html: str, game: dict, team_names: dict) -> list[str] | None:
-    """An empty list means a matched event without a roof field. None means unverified."""
+def _roof_fields(
+    html: str, game: dict, team_names: dict
+) -> list[str] | Literal["other_game"] | None:
+    """Lists belong to a matched event. None means unverified, never a known other game."""
     if _source(game) is None:
         return None
     try:
@@ -282,7 +295,8 @@ def parse_roof_report(html: str, game: dict, *, team_names: dict | None = None) 
     ``team_names`` maps canonical team abbreviations to NFL directory names
     for Atlanta and Dallas, which identify their opponents by name.
     """
-    return _only_roof(_roof_fields(html, game, team_names or {}) or [])
+    fields = _roof_fields(html, game, team_names or {})
+    return _only_roof(fields) if isinstance(fields, list) else None
 
 
 def _read_html(url):
@@ -359,8 +373,10 @@ def fetch_verified_roof(game: dict, *, metadata: dict | None = None) -> dict | N
         for url in urls:
             html = _read_html(url)
             fields = _roof_fields(html, game, team_names)
-            if fields is None:
+            if fields == "other_game":
                 continue
+            if fields is None:
+                raise ValueError("Could not verify official game page or its roof statement")
             if match is not None:
                 raise ValueError("Multiple official pages match the projected game")
             match = (url, html, fields, datetime.now(UTC).isoformat())
@@ -387,8 +403,7 @@ def fetch_verified_roof(game: dict, *, metadata: dict | None = None) -> dict | N
                     "roof": roof,
                     "value_kind": "official_game_roof_announcement",
                 }
-            # An unparsed sibling could also contain a roof statement.
-            if not fields and len(urls) == 1:
+            if not fields:
                 pending = evidence
     except Exception as exc:  # real source boundary; unknown remains unknown
         print(f"[roof_reports] {game.get('home_team')} announcement unavailable: {exc!r}")
