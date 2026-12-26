@@ -69,7 +69,15 @@ async function localAPI(page, { longWiki = false } = {}) {
         else if (url.pathname === "/api/benchmark_history") body = { repo_slug: "owner/repo", rows: historyRows };
         else if (url.pathname === "/api/timeline") body = {
             schema_version: 2, season: 2025, positions: ["QB"], experts: ["espn"], sources, model_labels: modelLabels,
-            scoring_components: { QB: ["passing_yards"] }, excluded_sources: {}, releases: [],
+            scoring_components: { QB: ["passing_yards"] }, excluded_sources: {},
+            releases: [
+                { version: "v2026.09.18", date: "2026-09-18", family: "attn_nn", model: "Attention NN",
+                    title: "Updated game history for receivers", summary: "Revised the per-game inputs for wide receivers and tight ends.",
+                    mae: 4.12, r2: 0.31, prev_mae: 4.25, pr: 201 },
+                { version: "v2026.09.01", date: "2026-09-01", family: "ridge", model: "Ridge",
+                    title: "First kicker baseline", summary: "Added a linear model for kicker projections.",
+                    mae: 3.25, r2: -0.021, prev_mae: null, pr: 200 },
+            ],
             weekly: [{ week: 1, n: 24, cohort_n: 24, actual_n: 24, source_n: sourceN, mae, edges: mae }],
             summary: { n: 24, cohort_n: 24, actual_n: 24, source_n: sourceN, evaluated_weeks: 1, total_weeks: 1,
                 models: Object.fromEntries(models.map(model => [model, { mae: 2, beat_experts: 0, evaluated_weeks: 1 }])) },
@@ -161,6 +169,7 @@ for (const width of [320, 375, 390, 768, 820, 1024, 1440]) {
             ["homepage", "#homepage-body > tr"], ["model-performance", "#pos-model-detail .pos-model-card"],
             ["comparison", "#comparison-all-body > tr"], ["model-architecture", "#arch-config-table tbody tr"],
             ["wiki", "#wiki-content h1"], ["history", "#history-body > tr"], ["timeline", "#timeline-table tbody tr"],
+            ["model-guide", "#view-model-guide"], ["releases", ".release-card"],
         ]) {
             await page.goto(`/?mobile-layout=${view}#${view}`);
             await expect(page.locator(ready).first()).toBeVisible();
@@ -192,11 +201,14 @@ for (const width of [320, 375, 390, 768, 820, 1024, 1440]) {
     });
 }
 
-test("tablet Wiki sidebar links remain clickable below the wrapped header", async ({ page }) => {
+test("tablet Wiki sidebar links remain clickable as the header changes height", async ({ page }) => {
     await page.setViewportSize({ width: 1024, height: 700 });
     await localAPI(page, { longWiki: true });
     await page.goto("/#wiki");
     await expect(page.locator("#wiki-content h1")).toHaveText("Architecture");
+    // The wiki no longer needs player controls. Simulate a tall header on the tablet
+    // to keep exercising the ResizeObserver and sticky sidebar after a resize.
+    await page.addStyleTag({ content: "@media (max-width: 1024px) { .header { min-height: 120px; } }" });
     const sidebar = page.locator("#wiki-sidebar");
     await page.evaluate(() => window.scrollTo(0, 350));
     expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
@@ -230,34 +242,142 @@ test("tablet Wiki sidebar links remain clickable below the wrapped header", asyn
     }).toBe(true);
 });
 
-test("mobile deep links and back reveal the active tab without moving the page", async ({ page }) => {
+test("mobile navigation follows deep links, Back and Forward without moving the page", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 650 });
     await localAPI(page);
-    for (const view of ["timeline", "history"]) {
-        await page.goto(`/?mobile-nav=${view}#${view}`);
-        await expect(page.locator(`#view-${view}`)).toBeVisible();
-        await expect.poll(async () => {
-            const box = await page.locator(`.tab.active[data-view="${view}"]`).boundingBox();
-            return box && box.x >= -1 && box.x + box.width <= 376;
-        }).toBe(true);
-    }
+    await page.goto("/?mobile-nav=1#history");
+    await expect(page.locator("#history-body > tr")).toHaveCount(12);
+    const open = page.getByRole("button", { name: "Open navigation" });
+    const menu = page.getByRole("dialog", { name: "Dashboard pages" });
+    const current = menu.locator('a[aria-current="page"]');
+    await open.click();
+    await expect(current).toHaveText("Training runs");
+    await fitsHorizontally(current, 375);
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(open).toBeFocused();
+
     // Set this before pushState: scroll restoration belongs to each history entry.
     await page.evaluate(() => { history.scrollRestoration = "manual"; });
-    await page.locator('.tab[data-view="timeline"]').click();
+    await open.click();
+    await menu.getByRole("link", { name: "Weekly accuracy" }).click();
+    await expect(menu).toBeHidden();
+    await expect(page).toHaveURL("/?mobile-nav=1#timeline");
     await expect(page.locator("#timeline-table tbody tr")).toHaveCount(1);
-    await page.evaluate(() => {
-        window.scrollTo(0, 250);
-        document.querySelector(".nav-tabs").scrollLeft = 0;
-    });
+    await page.evaluate(() => window.scrollTo(0, 250));
     const scrollY = await page.evaluate(() => window.scrollY);
     expect(scrollY).toBeGreaterThan(0);
     await page.goBack();
     await expect(page.locator("#history-body > tr")).toHaveCount(12);
-    await expect.poll(async () => {
-        const box = await page.locator('.tab.active[data-view="history"]').boundingBox();
-        return box && box.x >= -1 && box.x + box.width <= 376;
-    }).toBe(true);
     expect(await page.evaluate(() => window.scrollY)).toBe(scrollY);
+    await open.click();
+    await expect(current).toHaveText("Training runs");
+    await page.goForward();
+    await expect(menu).toBeHidden();
+    await expect(page.getByRole("heading", { name: "Weekly accuracy" })).toBeVisible();
+    await open.click();
+    await expect(current).toHaveText("Weekly accuracy");
+});
+
+test("desktop navigation groups pages by task and preserves player controls across reports", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await localAPI(page);
+    await page.goto("/");
+    const nav = page.getByRole("navigation", { name: "Main navigation" });
+    for (const [group, titles] of [
+        ["Players", ["Upcoming projections", "Past results"]],
+        ["Accuracy", ["Model accuracy", "Models vs experts", "Weekly accuracy"]],
+        ["Models", ["Model guide", "Model architecture"]],
+        ["Project", ["Training runs", "Release notes", "Project wiki"]],
+    ]) {
+        await expect(nav.getByRole("group", { name: group, exact: true }).getByRole("link")).toHaveText(titles);
+    }
+    const search = page.getByRole("textbox", { name: "Search players" });
+    const scoring = page.locator("#scoring-filter");
+    await search.fill(playerName);
+    await scoring.getByRole("button", { name: "Standard" }).click();
+    await expect(page.locator("#homepage-body tr[data-player-id]")).toHaveCount(1);
+    await nav.getByRole("link", { name: "Models vs experts" }).click();
+    await expect(search).toBeHidden();
+    await expect(scoring).toBeHidden();
+    await expect(page.locator(".page-heading")).toContainText("Full PPR");
+    await nav.getByRole("link", { name: "Past results" }).click();
+    await expect(search).toHaveValue(playerName);
+    await expect(page.locator("#predictions-body .col-actual")).toHaveText("12.0");
+    await page.getByRole("main").getByRole("link", { name: "Model guide" }).click();
+    await expect(page).toHaveURL("/#model-guide");
+    await expect(nav.locator('a[aria-current="page"]')).toHaveText("Model guide");
+});
+
+test("the model guide works without player data and links back to the matching reports", async ({ page }) => {
+    const requests = [];
+    page.on("request", (request) => {
+        if (new URL(request.url()).pathname.startsWith("/api/")) requests.push(request.url());
+    });
+    await localAPI(page);
+    await page.goto("/#model-guide");
+    const main = page.getByRole("main");
+    await expect(page).toHaveTitle("Model guide · Fantasy Football Predictor");
+    await expect(main.locator("article span")).toHaveText(["Ridge", "NN", "Attn NN", "LGBM"]);
+    await expect(main.locator("article h3")).toHaveText(["Ridge regression", "Neural network", "Attention neural network", "LightGBM"]);
+    const totals = main.locator(".scoring-example dd");
+    await expect(totals).toHaveText([/^6\.0/, /^8\.5/, /^11\.0/]);
+    await main.getByRole("slider", { name: "Catches" }).press("ArrowRight");
+    await expect(totals).toHaveText([/^6\.0/, /^9\.0/, /^12\.0/]);
+    await main.getByText("Which model determines the default ranking?").click();
+    const ranking = main.locator(".guide-rankings");
+    await expect(ranking.locator("dt")).toHaveText(["QB", "RB", "WR", "TE", "K", "DST"]);
+    await expect(ranking.locator("dd")).toHaveText([
+        "Attn NN → LGBM → NN", "LGBM → Attn NN → NN", "LGBM → Attn NN → NN",
+        "Attn NN → LGBM → NN", "Ridge → Attn NN → LGBM → NN", "Attn NN → LGBM → NN",
+    ]);
+    await main.getByText("How do I read Err", { exact: false }).click();
+    expect(requests).toEqual([]);
+    await main.getByRole("link", { name: "Past results" }).click();
+    await expect(page).toHaveURL("/#predictions");
+    await expect(page.locator("#page-title")).toBeFocused();
+    await expect(page.locator("#predictions-body > tr")).toHaveCount(6);
+    await page.goBack();
+    await expect(page.locator("#page-title")).toHaveText("Model guide");
+    await main.getByRole("link", { name: "Model architecture" }).click();
+    await expect(page.locator("#arch-config-table")).toContainText("Served nn bundle");
+});
+
+test("short screens reveal the selected page and preserve wiki bookmarks", async ({ page }) => {
+    await localAPI(page);
+    await page.setViewportSize({ width: 1280, height: 450 });
+    await page.goto("/#wiki:architecture:mobile-prose-link");
+    const active = page.getByRole("navigation").getByRole("link", { name: "Project wiki" });
+    await expect(active).toHaveAttribute("aria-current", "page");
+    await expect(active).toBeInViewport({ ratio: 1 });
+    await expect(page.locator("#wiki-content h1")).toHaveText("Architecture");
+    await expect(page).toHaveURL("/#wiki:architecture:mobile-prose-link");
+    await page.setViewportSize({ width: 320, height: 450 });
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    await expect(active).toBeFocused();
+    await expect(active).toBeInViewport({ ratio: 1 });
+    await page.getByRole("link", { name: "Upcoming projections" }).click();
+    await expect(page).toHaveURL("/");
+    await expect(page.locator("#homepage-body > tr")).toHaveCount(6);
+});
+
+test("weekly accuracy links to separate release notes with model filters", async ({ page }) => {
+    await localAPI(page);
+    await page.goto("/#timeline");
+    await expect(page.locator("#timeline-table tbody tr")).toHaveCount(1);
+    await expect(page.locator(".release-card")).toHaveCount(0);
+    await page.getByRole("main").getByRole("link", { name: "Release notes" }).click();
+    await expect(page).toHaveURL("/#releases");
+    await expect(page.locator("#timeline-table")).toHaveCount(0);
+    const releases = page.locator(".release-card");
+    await expect(releases).toHaveCount(2);
+    const family = page.getByRole("group", { name: "Model family" });
+    await family.getByRole("button", { name: "Attention NN" }).click();
+    await expect(releases).toHaveCount(1);
+    await expect(releases).toContainText("Updated game history for receivers");
+    await expect(releases).toContainText("+0.13");
+    await family.getByRole("button", { name: "All" }).click();
+    await expect(releases).toHaveCount(2);
 });
 
 test("phone header controls and long-name player detail remain usable", async ({ page }) => {

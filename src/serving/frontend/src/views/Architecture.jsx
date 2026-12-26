@@ -5,7 +5,6 @@
  * copy mirror templates/index.html. */
 import { useEffect, useState } from "react";
 import { fetchJSON } from "../api.js";
-import { ApproachBanner } from "../components/common.jsx";
 
 const ARCH_CATEGORY_LABELS = {
     specific: "Position-specific",
@@ -178,10 +177,6 @@ export function ArchitectureView(props) {
 
     return (
         <section id="view-model-architecture" className="view active">
-            <ApproachBanner icon="layers" title="Per-Position Multi-Head Neural Networks">
-                Each position predicts raw NFL stats, then converts them to fantasy points. Settings and inputs below come from the bundles that produced the served predictions when available. Configured fallback rows are labeled explicitly.
-            </ApproachBanner>
-
             <div className="section-header">Neural Network Reference</div>
             <pre className="arch-diagram">{ARCH_DIAGRAM}</pre>
 

@@ -11,7 +11,7 @@
 import { useEffect, useState } from "react";
 import { fetchJSON } from "../api.js";
 import { contract } from "../api-contract.js";
-import { PillGroup, ApproachBanner } from "../components/common.jsx";
+import { PillGroup } from "../components/common.jsx";
 
 const COMPARISON_POSITIONS = contract.positions;
 // Our four model architectures, then the archived expert sources. Keys match the
@@ -296,11 +296,8 @@ export function ComparisonView({ scoring, search, theme, onPlayer, activateView 
 
     return (
         <section id="view-comparison" className="view active">
-            <ApproachBanner icon="chart" title="Our Models vs Expert Projections">
-                Model and expert forecast accuracy. Scoring components, sample coverage, and cohort definitions are supplied by the server below. Lower MAE / RMSE is better; higher R² is better.
-            </ApproachBanner>
-
-            {data && <div className="comparison-notes" id="comparison-contract">
+            {data && <details className="comparison-notes" id="comparison-contract">
+                <summary>Scoring, coverage and excluded sources</summary>
                 <p>{data.sample_basis === "shared_player_weeks"
                     ? "Every displayed source is scored on the same regular-season player-weeks. Missing forecasts are excluded. A projected zero is retained, but a provider row with every published stat at zero is an unprojected placeholder and counts as missing."
                     : `Sample basis: ${data.sample_basis || "not supplied by this response"}.`}</p>
@@ -315,13 +312,13 @@ export function ComparisonView({ scoring, search, theme, onPlayer, activateView 
                     const graded = (cell.sources || []).map((s) => SOURCE_LABELS[s] || s).join(", ") || "unavailable";
                     const missing = (cell.unavailable_sources || []).map((s) => SOURCE_LABELS[s] || s).join(", ");
                     return `${pos}: ${graded}${missing ? ` (no usable forecasts: ${missing})` : ""}`;
-                }).join(" · ")}. The Timeline tab grades the same source groups.</p>}
+                }).join(" · ")}. Weekly accuracy grades the same source groups.</p>}
                 {groupedExclusions(data.excluded_sources).map(({ positions, source, reason }) => (
                     <p key={`${source}-${reason}`}>{positions.join(", ")} · {SOURCE_LABELS[source] || source}: {reason}</p>
                 ))}
                 {Object.entries(data.excluded_components || {}).flatMap(([position, components]) =>
                     Object.entries(components).map(([component, reason]) => <p key={`${position}-${component}`}>{position} · {component.replaceAll("_", " ")}: {reason}</p>))}
-            </div>}
+            </details>}
 
             <div className="comparison-controls">
                 <span className="comparison-metric-label">Metric</span>
@@ -467,7 +464,7 @@ export function ComparisonView({ scoring, search, theme, onPlayer, activateView 
                         <ul className="comparison-note-list">
                             {data.quartile_bias_meta?.seasons?.length > 0 && <li><strong>Evaluation seasons.</strong> {data.quartile_bias_meta.seasons.join(", ")}.{data.evaluation_season_note ? ` ${data.evaluation_season_note}` : ""}</li>}
                             <li><strong>Scoring.</strong> {data.scoring}. {["shared_projected_components_v1", "shared_projected_components_v2"].includes(data.actual_basis) ? "Predictions and regular-season actuals include only the shared projected components listed above. These component scores differ from full fantasy totals." : "Refer to the response's actual basis above."}</li>
-                            <li><strong>Our models.</strong> {modelLine}MAE/RMSE/R² are on weekly shared-component point totals. {data.served_model ? `The verdict on each row grades the served model, the one the Next Week board ranks first for that position (${COMPARISON_POSITIONS.map((pos) => `${pos}: ${SOURCE_LABELS[data.served_model[pos]] || data.served_model[pos] || "—"}`).join(", ")}), against the best expert; when that model has no graded forecasts the row falls through the board's chain and says so. ` : "This snapshot predates the served-model verdict, so its rows carry no verdict. "}{data.uncertainty_meta?.winner_rule || "A row names a winner (that cell highlighted) only when the 95% interval for the served model minus the best expert excludes zero under both MAE and RMSE; otherwise it reads “≈ tie”."}{data.uncertainty_meta ? ` Intervals resample whole players (${data.uncertainty_meta.replicates} paired draws).` : ""} Season-leader and expert-reference tables carry no verdict: their rows are selected on outcomes or on a graded expert’s own forecasts.</li>
+                            <li><strong>Our models.</strong> {modelLine}MAE/RMSE/R² are on weekly shared-component point totals. {data.served_model ? `The verdict compares the best expert with the model that Upcoming projections uses first for that position (${COMPARISON_POSITIONS.map((pos) => `${pos}: ${SOURCE_LABELS[data.served_model[pos]] || data.served_model[pos] || "—"}`).join(", ")}). If that model has no graded forecasts, the row identifies the next eligible model. ` : "This snapshot predates the served-model verdict, so its rows carry no verdict. "}{data.uncertainty_meta?.winner_rule || "A row names a winner only when the 95% interval for the served model minus the best expert excludes zero under both MAE and RMSE. Otherwise it reads “≈ tie”."}{data.uncertainty_meta ? ` Intervals resample whole players (${data.uncertainty_meta.replicates} paired draws).` : ""} Season-leader and expert-reference tables carry no verdict because their rows are selected on outcomes or on a graded expert’s own forecasts.</li>
                             <li><strong>Metrics.</strong> MAE rewards median-like forecasts on these right-skewed points; RMSE rewards accurate expected points, which is what published projections estimate. Bias is shown for context and never ranked.</li>
                             {data.information_set_note && <li><strong>Backtest inputs.</strong> {data.information_set_note}</li>}
                             <li><strong>NFL.com.</strong> {nflNote}</li>
