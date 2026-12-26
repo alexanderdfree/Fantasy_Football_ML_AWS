@@ -228,6 +228,18 @@ def test_indianapolis_discovery_follows_rotated_home_game_url(monkeypatch):
     assert result["effective_event"]["week"] == 7
 
 
+@pytest.mark.parametrize(
+    ("team", "page", "field"),
+    [
+        ("ATL", atlanta_page(), "events_feature_details_dt"),
+        ("IND", indianapolis_page(), "nfl-c-custom-promo__description"),
+    ],
+)
+def test_unparsed_roof_announcement_is_not_a_pending_decision(team, page, field):
+    assert reports._roof_fields(page, game(team), TEAM_NAMES)
+    assert reports._roof_fields(page.replace(field, "changed"), game(team), TEAM_NAMES) is None
+
+
 def test_stale_home_game_link_and_source_outage_remain_unknown(monkeypatch):
     index = "https://www.colts.com/game-day/"
     detail = "https://www.colts.com/game-day/regular-season-game-3"

@@ -262,11 +262,16 @@ def _roof_fields(html: str, game: dict, team_names: dict) -> list[str] | None:
         return None
     try:
         page = _Page(html)
-        if game["home_team"] == "ATL":
-            return _atlanta_roof_fields(page, game, team_names)
         if game["home_team"] == "DAL":
             return _dallas_roof_fields(page, game, team_names)
-        return _indianapolis_roof_fields(page, game)
+        fields = (
+            _atlanta_roof_fields(page, game, team_names)
+            if game["home_team"] == "ATL"
+            else _indianapolis_roof_fields(page, game)
+        )
+        if fields == [] and re.search(r"\broof\b", page.root.text(), re.I):
+            return None  # Unrecognized layout or prose announcement.
+        return fields
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
 

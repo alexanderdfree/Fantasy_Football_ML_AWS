@@ -87,9 +87,13 @@ class _DepthParser(HTMLParser):
             self.in_main = True
         if not self.in_main:
             return
-        # Only direct, visible introductory text above the chart may date it.
-        # Ignore scripts, metadata, linked headlines and articles below it.
-        self.intro_tag = tag if tag in {"p", "h1", "h2", "h3"} and not self.tables else None
+        # Date the chart from introductory text, including nested formatting.
+        # Discard paragraphs containing scripts or linked headlines.
+        if tag in {"p", "h1", "h2", "h3"} and not self.tables:
+            self.intro_tag = tag
+            self.intro_text = []
+        elif tag not in {"span", "b", "strong", "i", "em", "br"}:
+            self.intro_tag = None
         if tag == "table" and "d3-o-depthchart" in attrs.get("class", "").split():
             section = attrs.get("summary", "").lower()
             if section in _POSITIONS:
@@ -111,14 +115,17 @@ class _DepthParser(HTMLParser):
 
     def handle_data(self, data):
         if self.intro_tag:
-            self.intro.append(data)
-        if self.intro_tag == "h1":
-            self.heading.append(data)
+            self.intro_text.append(data)
         if self.cell is not None:
             self.cell.append(data)
 
     def handle_endtag(self, tag):
-        self.intro_tag = None
+        if tag == self.intro_tag:
+            text = " ".join(" ".join(self.intro_text).split())
+            self.intro.append(text)
+            if tag == "h1":
+                self.heading.append(text)
+            self.intro_tag = None
         if tag == "main":
             self.in_main = False
         if not self.section:

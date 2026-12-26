@@ -83,6 +83,10 @@ def test_undated_chart_requires_current_club_game_but_remains_undated(monkeypatc
     assert _read(monkeypatch, schedule + _PAGE.replace("2026", "2025")) is None
     assert _read(monkeypatch, schedule + _PAGE.replace("2026", "2025 Week 16")) is None
     assert _read(monkeypatch, schedule + _PAGE.replace("2026", "2026 Week 15")) is None
+    for label in ("2025", "2026 Week 15"):
+        heading = f"<h2><span>{label}</span> Unofficial <b>Depth Chart</b></h2>"
+        assert _read(monkeypatch, schedule + page.replace("<main>", "<main>" + heading)) is None
+    assert _read(monkeypatch, _PAGE.replace("2026", "<span>2026</span>")).chart_season == 2026
 
 
 def test_uncharted_source_failure_redirect_or_oversize_is_safe(monkeypatch):

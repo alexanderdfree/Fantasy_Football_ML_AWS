@@ -147,7 +147,7 @@ from the offseason. The web and iOS clients refresh while active, show live
 affiliations and label historical player statistics with their season.
 
 The live builder uses ranks from the current team and season only. For a gap
-in a current ESPN chart, the club's season-labelled table may supply a rank
+in a current ESPN chart, the club's season-labelled table may supply a backup rank
 only for the same position with a unique current weekly and active roster
 identity. Record the original rank alongside the capped model value. Unresolved
 ranks receive the existing unknown encoding. Malformed participation tables

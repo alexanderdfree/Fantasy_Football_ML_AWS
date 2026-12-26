@@ -102,6 +102,17 @@ def test_known_espn_role_never_uses_club_chart(depth_inputs, monkeypatch):
     assert kwargs["metadata"]["provider"] == "ESPN"
 
 
+def test_club_cannot_add_a_second_starting_quarterback(depth_inputs):
+    slots, chart, kwargs = depth_inputs
+    slots["qb"] = slots.pop("te")
+    for frame in ("roster", "rosters_df"):
+        kwargs[frame]["position"] = "QB"
+    chart.ranks["QB"] = [(1, "Target Player"), (2, "Another Player")]
+    assert espn_live.fetch_depth_chart_ranks(**kwargs) == {}
+    assert kwargs["observed"] == {("NE", "QB", "00-1"): 1.0}
+    assert kwargs["metadata"]["missing_players"] == 1
+
+
 @pytest.mark.parametrize(
     "failure", ["outage", "prior_year", "undated", "wrong_position", "duplicate", "unknown"]
 )

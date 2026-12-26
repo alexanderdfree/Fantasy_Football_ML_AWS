@@ -854,7 +854,9 @@ def capture_depth_charts(
                 if chart is None or chart.chart_season != season:
                     break
             ranks = [rank for rank, label in chart.ranks.get(pos, []) if label == name]
-            if len(ranks) != 1 or ranks[0] < 1:
+            # A supplementary club listing must never add a starter to
+            # the archived weekly_depth_starters comparison cohort.
+            if len(ranks) != 1 or ranks[0] <= 1:
                 continue
             entries.append({"espn_id": eid, "position": pos, "order": ranks[0]})
             evidence.append(
