@@ -192,6 +192,28 @@ def _bare_trainer(model):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("entropy", [0.0, 0.01])
+@pytest.mark.parametrize("full_step", [False, True])
+def test_entropy_blocks_both_graph_modes(monkeypatch, entropy, full_step):
+    """Exercise the eligibility decision without allocating CUDA tensors."""
+    model = nn.Linear(3, 2)
+    model.attn_entropy_coeff = entropy
+    trainer = MultiHeadTrainer(model, None, None, None, torch.device("cuda"), ["y"])
+    monkeypatch.setattr("src.shared.training.cuda_graph_enabled", lambda: True)
+    monkeypatch.setattr("src.shared.training.cuda_graph_full_enabled", lambda: True)
+    monkeypatch.setattr(trainer, "_capture", lambda net, inputs: net)
+    trainer.device = torch.device("cpu")  # keep the capture samples on the CPU
+    loader = _GPUResidentBatcher(
+        (torch.ones(4, 3),), {"y": torch.ones(4)}, batch_size=4, shuffle=False, drop_last=True
+    )
+    if full_step:
+        assert trainer._maybe_graph_full_step(loader) == (entropy == 0)
+    else:
+        trainer._maybe_graph_model(loader)
+    assert trainer._graphed == (entropy == 0)
+
+
+@pytest.mark.unit
 def test_maybe_graph_model_noop_when_disabled(monkeypatch):
     """Force-off override → _maybe_graph_model leaves self.model untouched (same object).
 

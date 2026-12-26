@@ -83,8 +83,6 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.shared.registry import ALL_POSITIONS, get_config, get_runner
-from src.tuning.ablation_runner import parse_seed_list
 from src.tuning.history import append_ablation_run
 
 ABLATION_NAME = "scheduler_type"
@@ -395,6 +393,8 @@ def run_position(
     """
     scheds = list(scheds) if scheds else list(SCHEDULERS)
     if run_fn is None or base_cfg is None:
+        from src.shared.registry import get_config, get_runner
+
         run_fn, base_cfg = get_runner(position.upper()), get_config(position.upper())
     targets = base_cfg["targets"]
     prod_type = base_cfg.get("scheduler_type")
@@ -489,6 +489,10 @@ def _write_history(summaries: list[dict], rows: list[dict], positions, seeds) ->
 
 
 def parse_args(argv=None) -> argparse.Namespace:
+    # The scheduler report imports this module in a boto3-only CI job.
+    from src.shared.registry import ALL_POSITIONS
+    from src.tuning.ablation_runner import parse_seed_list
+
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -516,6 +520,8 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def main(argv=None) -> None:
+    from src.shared.registry import get_config
+
     args = parse_args(argv)
     seeds = args.seeds
     scheds = [s for s in SCHEDULERS if s in args.only]

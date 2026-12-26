@@ -810,8 +810,13 @@ class MultiHeadTrainer:
         self.scheduler = scheduler
         self.criterion = criterion
         self.device = device
-        # Device choice belongs to this fit, even on CUDA-capable hosts.
-        self._allow_cuda_graph = allow_cuda_graph and getattr(device, "type", None) == "cuda"
+        # Entropy is read outside forward, so neither the full step nor the
+        # model-only fallback can capture its gradient with the predictions.
+        self._allow_cuda_graph = (
+            allow_cuda_graph
+            and getattr(device, "type", None) == "cuda"
+            and not getattr(model, "attn_entropy_coeff", 0.0)
+        )
         self.target_names = target_names
         self.patience = patience
         self.scheduler_per_batch = scheduler_per_batch
@@ -1001,7 +1006,6 @@ class MultiHeadTrainer:
             or not cuda_graph_full_enabled()
             or not isinstance(train_loader, _GPUResidentBatcher)
             or not train_loader._drop_last
-            or getattr(self.model, "attn_entropy_coeff", 0.0)
         ):
             return False
         step = _GraphedTrainStep(
@@ -1118,11 +1122,6 @@ class MultiHeadTrainer:
         un-graphed run (capture warmup iters + offset stepping), so flag-on MAE
         differs from eager by seed-noise, not 0 — see the two-part A/B gate in
         todo/gpu_launch_bound_levers.md.
-
-        NOTE: if ``attn_entropy_coeff`` is ever set > 0, ``last_attn_entropy``
-        becomes a static graph buffer written at capture; the entropy term (read
-        outside the forward in :meth:`train`) would then need re-validation that it
-        sees post-replay state. It is 0 / off in every current config.
         """
         if self._graphed or not self._allow_cuda_graph or not cuda_graph_enabled():
             return
