@@ -112,7 +112,11 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, local_ca
             {"ridge": {"ppr": np.zeros(3)}},
             {},
             {"n_features": 1},
-            {"ridge": SimpleNamespace(bundle_id="bundle")},
+            {
+                "ridge": SimpleNamespace(
+                    bundle_id="bundle", inputs=SimpleNamespace(targets=tuple(raw))
+                )
+            },
         )
 
     monkeypatch.setattr("src.prediction.frames.predict_position", predict)
@@ -132,6 +136,68 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, local_ca
     assert not updated.frame.attrs["reuse"]["cache_hit"]
     predict_reusing(position, frame, frame, frame, spec, fresh=True)
     assert calls == [1, 1, 1]
+
+
+@pytest.mark.parametrize("position,target,sign", [("K", "fg_misses", -1), ("DST", "def_sacks", 1)])
+def test_reduced_bundle_uses_saved_heads_for_fresh_and_cached_inference(
+    position, target, sign, local_cache, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from src.prediction import frames
+    from src.prediction.bundle import InputSchema, ModelBundle, canonical_json, digest
+    from src.prediction.predictor import Predictor
+    from src.shared.comparison_truth import SOURCE_AVAILABLE
+
+    spec = dict(get_inference_spec(position), model_dir=str(local_cache))
+    schema = InputSchema(features=("signal",), targets=(target,))
+    document = {
+        "schema_version": 1,
+        "scoring_version": 1,
+        "family": "ridge",
+        "position": position,
+        "inputs": schema.to_dict(),
+        "preparation": {"features": ["signal"]},
+        "preprocessing": {},
+        "provenance": {},
+    }
+    document["bundle_id"] = digest(document)
+    bundle = ModelBundle(canonical_json(document))
+    model = Mock()
+    raw = {target: np.array([2.0, 3.0])}
+    model.predict.return_value = raw
+    predictor = Predictor(position, "ridge", schema, model, device="cpu", bundle=bundle)
+    frame = pd.DataFrame(
+        {
+            "signal": [1.0, 2.0],
+            target: [1.0, 100.0],
+            "fantasy_points": [999.0, 999.0],
+            SOURCE_AVAILABLE: [True, False],
+        }
+    )
+    monkeypatch.setattr(frames, "bundled_families", lambda _: ("ridge",))
+    monkeypatch.setattr(Predictor, "from_bundle", Mock(return_value=predictor))
+    monkeypatch.setattr(
+        frames, "prepare_position_frame", lambda *a, **k: (frame, frame, frame.copy(), ["signal"])
+    )
+    first = predict_reusing(position, frame, frame, frame, spec)
+    second = predict_reusing(position, frame, frame, frame, spec)
+    model.predict.assert_called_once()
+    assert not first.errors and not first.frame.attrs["reuse"]["cache_hit"]
+    assert second.frame.attrs["reuse"]["cache_hit"]
+    assert first.details == second.details
+    assert first.details["target_metrics"][target]["ridge_rmse"] == 1.0
+    for scoring in frames.SCORING_FORMATS:
+        expected = sign * raw[target]
+        np.testing.assert_array_equal(predictor.score(raw, scoring), expected)
+        for prediction in (first, second):
+            np.testing.assert_array_equal(prediction.totals["ridge"][scoring], expected)
+            metrics = prediction.details["target_metrics"]["total_by_format"][scoring]
+            assert metrics == {"ridge_mae": 1.0, "ridge_rmse": 1.0}
+    missing = frames._details(
+        frame.drop(columns=target), first.raw, first.totals, 1, schema.targets, position=position
+    )
+    assert missing["target_metrics"]["total"] == {}
 
 
 @pytest.mark.parametrize("position", ["RB", "K", "DST"])

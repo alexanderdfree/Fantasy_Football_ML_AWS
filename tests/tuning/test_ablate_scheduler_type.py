@@ -194,9 +194,31 @@ def test_production_winner_noise_uses_alternative_dispersion():
         "onecycle": {"attn_fp_rmse_mean": 4.0, "attn_fp_rmse_std": 0.0},
         "plateau": {"attn_fp_rmse_mean": 4.1, "attn_fp_rmse_std": 1.0},
     }
-    result = ast._position_verdict("QB", agg, list(agg), "onecycle", True, True)
+    scores = {"onecycle": {1: 4.0, 2: 4.0, 3: 4.0}, "plateau": {1: 3.1, 2: 4.1, 3: 5.1}}
+    result = ast._position_verdict("QB", agg, list(agg), "onecycle", scores, True)
     assert result["pooled_std"] == pytest.approx(1.0)
+    assert result["paired_std"] == pytest.approx(1.0)
     assert result["note"] == "production_best_flat"
+
+
+def test_scheduler_verdict_pairs_correlated_scores_by_seed():
+    def run(*, seed, config):
+        scores = {"onecycle": float(seed), "plateau": seed - 0.1}
+        fake_run = _fake_run_factory(dict.fromkeys(scores, 3.0), rmse_by_sched=scores)
+        return fake_run(seed=seed, config=config)
+
+    result = ast.run_position(
+        "QB", [4, 5, 6], ["onecycle", "plateau"], run_fn=run, base_cfg=_onecycle_base()
+    )
+    # Reverse one arm to ensure matching by seed, never by row order.
+    rows = result["rows"][::2] + result["rows"][::-2]
+    verdict = ast.print_position_summary("QB", rows, "onecycle", ["a", "b"])["verdict"]
+    assert verdict["margin_vs_production"] == pytest.approx(0.1)
+    assert verdict["paired_n"] == 3
+    assert verdict["paired_std"] == pytest.approx(0.0)
+    assert verdict["note"] == "alt_candidate_multiseed"
+    incomplete = ast.print_position_summary("QB", rows[:-1], "onecycle", ["a", "b"])
+    assert incomplete["verdict"]["note"] == "incomplete"
 
 
 def test_result_is_json_serializable():

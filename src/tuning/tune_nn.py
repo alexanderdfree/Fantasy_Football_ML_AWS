@@ -380,8 +380,28 @@ def _study_state_counts(study: optuna.Study) -> dict[str, int]:
     return counts
 
 
+def _finite_completed_trials(study: optuna.Study) -> list[optuna.trial.FrozenTrial]:
+    """Older studies can contain COMPLETE trials with infinite objectives."""
+    return [
+        trial
+        for trial in study.trials
+        if trial.state == optuna.trial.TrialState.COMPLETE
+        and trial.value is not None
+        and math.isfinite(trial.value)
+    ]
+
+
 def _completed_trials(study: optuna.Study) -> int:
-    return _study_state_counts(study).get("complete", 0)
+    return len(_finite_completed_trials(study))
+
+
+def _best_finite_trial(study: optuna.Study, pos: str) -> optuna.trial.FrozenTrial:
+    trials = _finite_completed_trials(study)
+    if not trials:
+        raise RuntimeError(
+            f"{pos}: no completed trial with finite validation RMSE: {_study_state_counts(study)}"
+        )
+    return min(trials, key=lambda trial: (trial.value, trial.number))
 
 
 def _current_cpu_ids() -> list[int]:
@@ -1669,10 +1689,11 @@ def main(argv=None):
                     study_name=study_name,
                     storage=_make_storage(db_path, args.sqlite_timeout),
                 )
-                best = _trial_to_params(study.best_trial, scope, pos)
+                winner = _best_finite_trial(study, pos)
+                best = _trial_to_params(winner, scope, pos)
                 print(
-                    f"\n{pos} best trial #{study.best_trial.number} "
-                    f"(validation PPR RMSE = {study.best_value:.4f}):"
+                    f"\n{pos} best trial #{winner.number} "
+                    f"(validation PPR RMSE = {winner.value:.4f}):"
                 )
                 print(_format_config_lines(pos, best))
             except Exception as e:
@@ -1710,7 +1731,7 @@ def main(argv=None):
         if parallel_backend == _MPS_BACKEND:
             _configure_sqlite_for_parallel(db_path, args.sqlite_timeout)
 
-        completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
+        completed = _completed_trials(study)
         remaining = max(0, args.n_trials - completed)
 
         from src.tuning.resource_probe import ResourceProbe
@@ -1795,21 +1816,16 @@ def main(argv=None):
         resources = probe.stop()
         elapsed = time.time() - t0
         state_counts = _study_state_counts(study)
-        if not state_counts["complete"] or not math.isfinite(study.best_value):
-            raise RuntimeError(
-                f"{pos}: no completed trial with finite validation RMSE: {state_counts}"
-            )
-        best = _trial_to_params(study.best_trial, scope, pos)
+        winner = _best_finite_trial(study, pos)
+        best = _trial_to_params(winner, scope, pos)
         print(f"\n{pos} tuning complete in {elapsed:.0f}s")
-        print(
-            f"  Best trial #{study.best_trial.number}: validation PPR RMSE = {study.best_value:.4f}"
-        )
+        print(f"  Best trial #{winner.number}: validation PPR RMSE = {winner.value:.4f}")
         print(f"  Trial states: {state_counts}")
         print(f"\n{_format_config_lines(pos, best)}")
 
         all_results[pos] = {
-            "best_trial": study.best_trial.number,
-            "best_validation_rmse": study.best_value,
+            "best_trial": winner.number,
+            "best_validation_rmse": winner.value,
             "objective_metric": OBJECTIVE_METRIC,
             "scoring_format": "ppr",
             "best_params": best,

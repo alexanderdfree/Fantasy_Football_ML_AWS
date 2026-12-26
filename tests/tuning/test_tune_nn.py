@@ -795,6 +795,7 @@ def test_mps_worker_bounds_divergence_without_counting_hyperband(monkeypatch, re
     monkeypatch.setattr(tune_nn, "_configure_sqlite_for_parallel", lambda *_: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     study = optuna.create_study(pruner=optuna.pruners.NopPruner())
+    study.add_trial(optuna.trial.create_trial(value=float("inf")))
     monkeypatch.setattr(tune_nn, "_create_or_load_study", lambda *a, **kw: study)
     attempts = iter([None, "prune", "prune", 0.75 if recover else None, None, 0.5])
 
@@ -811,11 +812,50 @@ def test_mps_worker_bounds_divergence_without_counting_hyperband(monkeypatch, re
     if recover:
         tune_nn._mps_worker_entry(*args)
         assert study.best_value == 0.5
-        assert len(study.trials) == 6
+        assert len(study.trials) == 7
     else:
         with pytest.raises(RuntimeError, match="2 numerically divergent trials"):
             tune_nn._mps_worker_entry(*args)
-        assert len(study.trials) == 4
+        assert len(study.trials) == 5
+
+
+def test_persisted_divergence_does_not_consume_budget_or_win(monkeypatch, tmp_path, capsys):
+    study = optuna.create_study()
+    for value in (float("inf"), float("-inf"), 2.0):
+        study.add_trial(optuna.trial.create_trial(value=value))
+    assert tune_nn._completed_trials(study) == 1
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tune_nn, "_create_or_load_study", lambda *a, **kw: study)
+    monkeypatch.setattr(tune_nn, "ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr(tune_nn.search_protocol, "dataset_identity", lambda: "a" * 64)
+    monkeypatch.setattr("src.tuning.resource_probe.ResourceProbe", MagicMock())
+    monkeypatch.setattr(tune_nn, "_make_objective", lambda *a, **kw: lambda trial: 0.5)
+    monkeypatch.setattr(tune_nn, "_trial_to_params", lambda trial, *_: {"id": trial.number})
+    monkeypatch.setattr(tune_nn, "_format_config_lines", lambda *_: "")
+    history = MagicMock()
+    monkeypatch.setattr(tune_nn, "append_tuning_run", history)
+    args = ["QB", "--stacked-seeds", "0", "--n-trials", "2", "--n-jobs", "1"]
+    tune_nn.main(args)
+    assert [t.value for t in study.trials] == [float("inf"), float("-inf"), 2.0, 0.5]
+    result = history.call_args.args[1]["QB"]
+    assert result["best_trial"] == 3
+    assert result["best_validation_rmse"] == 0.5
+    assert result["trial_state_counts"]["complete"] == 4  # Raw historical states stay intact.
+    monkeypatch.setattr(tune_nn, "_make_storage", lambda *_: None)
+    monkeypatch.setattr(optuna, "load_study", lambda **kw: study)
+    tune_nn.main([*args, "--print-best"])
+    assert "QB best trial #3 (validation PPR RMSE = 0.5000)" in capsys.readouterr().out
+
+
+def test_persisted_nonfinite_only_has_no_winner():
+    study = MagicMock()
+    study.trials = [
+        MagicMock(state=optuna.trial.TrialState.COMPLETE, value=value)
+        for value in (float("nan"), float("inf"), float("-inf"), None)
+    ]
+    assert tune_nn._completed_trials(study) == 0
+    with pytest.raises(RuntimeError, match="no completed trial with finite validation RMSE"):
+        tune_nn._best_finite_trial(study, "QB")
 
 
 def test_thread_study_fails_clearly_without_a_valid_trial(monkeypatch):

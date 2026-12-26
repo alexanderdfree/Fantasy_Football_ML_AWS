@@ -255,6 +255,26 @@ def test_print_summary_verdict_single_seed_note(capsys):
     aaa.print_summary(results, targets, ["baseline", "alibi"])
     out = capsys.readouterr().out
     assert "Directional only" in out
+    assert "PROMISING" not in out
+
+
+def test_verdict_counts_finite_pairs_for_each_variant(capsys):
+    results = [_make_result("baseline", seed, 4.5, 4.0, 4.72) for seed in (42, 43, 44)]
+    results.extend(
+        [
+            _make_result("alibi", 42, 4.1, 4.0, 4.72),
+            _make_result("alibi", 43, 4.1, 4.0, 4.72, attn_rmse=float("nan")),
+            _make_result("temp", 42, 4.3, 4.0, 4.72),
+            _make_result("temp", 43, 4.3, 4.0, 4.72),
+        ]
+    )
+    aaa.print_summary(results, ["rushing_yards"], ["baseline", "alibi", "temp"])
+    verdict = capsys.readouterr().out.split("VERDICT")[-1]
+    alibi = next(line for line in verdict.splitlines() if line.strip().startswith("alibi"))
+    temp = next(line for line in verdict.splitlines() if line.strip().startswith("temp"))
+    assert "n=1" in alibi and "Directional only" in alibi
+    assert "n=2" in temp and "PROMISING" in temp
+    assert "confirm ['temp']" in verdict
 
 
 def test_print_summary_errors_are_skipped(capsys):

@@ -126,6 +126,7 @@ def build_test_df_from_artifacts(
 ):
     """Use the same prediction adapter as serving, including nested K history."""
     from src.analysis.prediction_reuse import predict_reusing
+    from src.prediction.frames import reduced_special_teams
 
     reg = get_inference_spec(pos)
     reg["model_dir"] = resolve_model_dir(pos, reg, model_dir)
@@ -156,9 +157,10 @@ def build_test_df_from_artifacts(
     )
     result = prediction.frame.copy()
     for family, predictions in prediction.raw.items():
-        result[f"pred_{family}_total"] = prediction.totals[family][scoring_format]
-        for target in reg["targets"]:
-            result[f"pred_{family}_{target}"] = predictions[target]
+        if not reduced_special_teams(pos, predictions):
+            result[f"pred_{family}_total"] = prediction.totals[family][scoring_format]
+        for target, values in predictions.items():
+            result[f"pred_{family}_{target}"] = values
     result.attrs["prediction_errors"] = prediction.errors
     result.attrs["model_bundle_ids"] = prediction.bundle_ids
     for family, error in prediction.errors.items():

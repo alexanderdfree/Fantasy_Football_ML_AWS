@@ -176,6 +176,8 @@ def _validate(config):
         raise ValueError("FF_FORCE_DROPOUT_ZERO changes production dropout")
     if os.environ.get("FF_NN_NORM", "").strip().lower() in {"layer", "ln", "layernorm"}:
         raise ValueError("FF_NN_NORM changes production normalization")
+    if os.environ.get("FF_CUDA_GRAPH_RESTORE_BN", "").strip().lower() in {"1", "true", "yes", "on"}:
+        raise ValueError("FF_CUDA_GRAPH_RESTORE_BN changes production BatchNorm warmup")
     if os.environ.get("FF_AB_STACKED", "").strip().lower() in {"1", "true", "yes", "on"}:
         raise ValueError("RMSE evidence requires nonstacked production fits")
     if int(os.environ.get("FF_NN_FIXED_EPOCHS", "0") or "0") > 0 or config.get("epoch_callback"):

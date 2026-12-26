@@ -247,8 +247,12 @@ def print_position_summary(position: str, pos_rows: list[dict], prod_type: str, 
     metrics = ("rmse", "mae") if all("attn_fp_rmse" in r for r in pos_rows) else ("mae",)
     primary = metrics[0]
     agg: dict[str, dict] = {}
+    scores_by_seed = {}
     for s in scheds:
         srows = [r for r in pos_rows if r["scheduler_type"] == s]
+        scores_by_seed[s] = {r["seed"]: r[f"attn_fp_{primary}"] for r in srows}
+        if len(scores_by_seed[s]) != len(srows):
+            raise ValueError(f"Duplicate {s} scheduler seed for {position}")
         agg[s] = {}
         for metric in metrics:
             for model in ("attn", "base"):
@@ -297,7 +301,7 @@ def print_position_summary(position: str, pos_rows: list[dict], prod_type: str, 
             cells = "".join(f"{agg[s][target_key][t]:>12.4f}" for s in scheds)
             print(f"  {t:<20}{cells}")
 
-    verdict = _position_verdict(position, agg, scheds, prod_type, multi, sok, primary)
+    verdict = _position_verdict(position, agg, scheds, prod_type, scores_by_seed, sok, primary)
     return {
         "position": position.upper(),
         "production_type": prod_type,
@@ -314,7 +318,7 @@ def _position_verdict(
     agg: dict,
     scheds: list[str],
     prod_type: str,
-    multi: bool,
+    scores_by_seed: dict[str, dict[int, float]],
     sentinel_ok: bool,
     metric: str = "rmse",
 ) -> dict:
@@ -330,6 +334,11 @@ def _position_verdict(
         print("  VERDICT: incomplete — comparison needs production and an alternative scheduler.")
         return {"winner": None, "note": "incomplete"}
 
+    production = scores_by_seed[prod_type]
+    if not production or any(scores_by_seed[s].keys() != production.keys() for s in scheds):
+        print("  VERDICT: incomplete — scheduler seed sets differ.")
+        return {"winner": None, "note": "incomplete"}
+    multi = len(production) > 1
     attn_means = {s: agg[s][f"attn_fp_{metric}_mean"] for s in scheds}
     winner = min(attn_means, key=attn_means.get)
     prod_score = attn_means[prod_type]
@@ -339,6 +348,9 @@ def _position_verdict(
         if winner == prod_type
         else winner
     )
+    paired = [score - scores_by_seed[comparator][seed] for seed, score in production.items()]
+    paired_sd = statistics.stdev(paired) if multi else 0.0
+    # Retain the original marginal dispersion in the JSON for older consumers.
     std_key = f"attn_fp_{metric}_std"
     pooled_sd = (
         (agg[prod_type][std_key] ** 2 + agg[comparator][std_key] ** 2) ** 0.5 if multi else 0.0
@@ -352,7 +364,7 @@ def _position_verdict(
             f"  VERDICT ({position.upper()}): production '{prod_type}' is best on attention FP "
             f"{metric.upper()} ({win_score:.4f}). Best alt '{best_alt}' +{margin:.4f}."
         )
-        if margin < FLAT_NOISE_THRESHOLD or (multi and margin <= pooled_sd):
+        if margin < FLAT_NOISE_THRESHOLD or (multi and margin <= paired_sd):
             print(
                 "    FLAT: alternatives within noise — production not distinguishable, not beaten."
             )
@@ -369,7 +381,7 @@ def _position_verdict(
             f"  VERDICT ({position.upper()}): alternative '{winner}' ({win_score:.4f}) beats "
             f"production '{prod_type}' ({prod_score:.4f}) by {margin:.4f} on attention FP {metric.upper()}."
         )
-        if margin < FLAT_NOISE_THRESHOLD or (multi and margin <= pooled_sd):
+        if margin < FLAT_NOISE_THRESHOLD or (multi and margin <= paired_sd):
             print("    FLAT: gap within noise — not a real lead. Keep production.")
             note = "alt_ahead_flat"
         elif not multi:
@@ -380,7 +392,7 @@ def _position_verdict(
             note = "alt_candidate_single_seed"
         else:
             print(
-                f"    '{winner}' leads by {margin:.4f} > pooled σ {pooled_sd:.4f} across seeds — "
+                f"    '{winner}' leads by {margin:.4f} > paired σ {paired_sd:.4f} across seeds — "
                 f"strong candidate (and UNTUNED). Tune it, then ship."
             )
             note = "alt_candidate_multiseed"
@@ -393,6 +405,8 @@ def _position_verdict(
             if f"attn_fp_{key}_mean" in agg[s]
         },
         "margin_vs_production": float(prod_score - win_score),
+        "paired_std": float(paired_sd),
+        "paired_n": len(paired),
         "pooled_std": float(pooled_sd),
         "note": note,
     }

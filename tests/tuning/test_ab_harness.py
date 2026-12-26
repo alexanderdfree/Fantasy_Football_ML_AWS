@@ -521,6 +521,25 @@ def test_print_report_runs(capsys):
     assert "[LightGBM]  metric=mae" in out and "[Ridge]  metric=rmse" in out
 
 
+@pytest.mark.parametrize("legacy", ["baseline", "v"])
+def test_report_chooses_common_metric_across_variants_and_seeds(capsys, legacy):
+    spec = _spec([Variant("baseline"), Variant("v")], seeds=(1, 2))
+    rows = []
+    for seed in spec.seeds:
+        for variant, mae in [("baseline", 4.0), ("v", 3.9)]:
+            result = _cell_result("K", variant, seed, 5.0, lgbm_mae=mae)
+            if variant == legacy:
+                del result["metrics"]["LightGBM"]["rmse"]
+                if seed == 1:
+                    del result["metrics"]["Ridge"]["rmse"]
+            rows.append(result)
+    H.print_report(spec, H.aggregate(spec, rows), jobs=1)
+    output = capsys.readouterr().out
+    assert "[LightGBM]  metric=mae" in output and "-0.100" in output
+    assert "4.000±0.000" in output and "3.900±0.000" in output
+    assert "[Ridge]  metric=mae" in output
+
+
 def test_cli_list_mode(capsys):
     # --no-stacked-seeds forces the eager grid so the count line is device-
     # independent: on a CUDA box the GPU-gated stacked default instead prints

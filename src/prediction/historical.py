@@ -258,7 +258,7 @@ def _apply_position_models(
     train, val, test, pos, results, *, kick_history=None, opponent_weekly=None, upcoming=False
 ):
     """Write per-format forecasts and, only for played rows, historical diagnostics."""
-    from src.prediction.frames import predict_position
+    from src.prediction.frames import predict_position, reduced_special_teams
     from src.shared.comparison_scoring import ACTUAL_BASIS, EXCLUDED_SOURCES, comparison_actuals
 
     # Select a registry-owned name before deriving any artifact filename.
@@ -299,6 +299,9 @@ def _apply_position_models(
     )
     for key, error in prediction.errors.items():
         print(f"[prediction] {key}: {error}")
+    # A reduced bundle can supply raw heads, but the dashboard and live
+    # forecast columns promise complete, format-specific fantasy points.
+    partial = {family for family, raw in prediction.raw.items() if reduced_special_teams(pos, raw)}
     index = prediction.frame.index
     with app_pkg.current_state().results_write_lock:
         owner = results.attrs if upcoming else cache
@@ -308,7 +311,7 @@ def _apply_position_models(
                 errors.pop(key)
         errors.update(prediction.errors)
         for family in _MODEL_PRED_PREFIXES:
-            totals = prediction.totals.get(family)
+            totals = None if family in partial else prediction.totals.get(family)
             for scoring in _VALID_SCORING:
                 results.loc[index, _pred_col(family, scoring)] = (
                     np.round(totals[scoring], 2).astype(np.float32)
@@ -357,7 +360,15 @@ def _apply_position_models(
                 results.loc[index, f"actual_{target}"] = prediction.frame[target].to_numpy(
                     dtype=np.float32
                 )
-        cache.setdefault("position_details", {})[pos] = prediction.details
+        details = prediction.details
+        if partial:
+            metrics = {
+                key: row
+                for key, row in details["target_metrics"].items()
+                if key not in ("total", "total_by_format")
+            }
+            details = {**details, "target_metrics": metrics}
+        cache.setdefault("position_details", {})[pos] = details
         cache.setdefault("model_bundle_ids", {})[pos] = prediction.bundle_ids
         cache.setdefault("model_metadata", {})[pos] = metadata
 

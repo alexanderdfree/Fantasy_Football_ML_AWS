@@ -131,9 +131,9 @@ def _build_jobs(
 
 
 def _vals(by: dict, variant: str, seeds: list[int], key: str) -> list[float]:
-    # ``key in metrics`` guard so an optional metric (e.g. ``attn_fp_rmse``, absent
-    # from pre-RMSE-capture result JSONs) is tolerated rather than raising.
-    return [by[(variant, s)][key] for s in seeds if (variant, s) in by and key in by[(variant, s)]]
+    # Keep missing and nonfinite results out of the absolute summary as well.
+    values = (by.get((variant, seed), {}).get(key) for seed in seeds)
+    return [value for value in values if value is not None and math.isfinite(value)]
 
 
 def _paired_deltas(by: dict, variant: str, seeds: list[int], key: str) -> list[float]:
@@ -243,35 +243,29 @@ def _verdict(
             scored.append((v, mean_d, sd, len(deltas)))
     scored.sort(key=lambda x: x[1])
 
-    print(f"VERDICT (attention NN FP {metric.upper()}, headline) over {len(seeds)} seed(s):")
-    single_seed = len(seeds) < 2
-    for v, mean_d, sd, _n in scored:
+    print(f"VERDICT (attention NN FP {metric.upper()}, headline)")
+    promising = []
+    for v, mean_d, sd, n in scored:
+        if n < 2:
+            print(f"  {v:<12} n={n} Δ={mean_d:+.4f}  Directional only — single paired seed.")
+            continue
         if abs(mean_d) < FLAT_NOISE_THRESHOLD or abs(mean_d) <= sd:
             tag = "FLAT (within noise)"
         elif mean_d < 0:
             tag = f"PROMISING — improves {abs(mean_d):.4f} (> noise {sd:.4f})"
+            promising.append(v)
         else:
             tag = f"REGRESSION — worsens {mean_d:.4f} (> noise {sd:.4f})"
-        print(f"  {v:<12} Δ={mean_d:+.4f}±{sd:.4f}  {tag}")
-    if single_seed:
+        print(f"  {v:<12} n={n} Δ={mean_d:+.4f}±{sd:.4f}  {tag}")
+    if promising:
         print(
-            "  Directional only — single seed. Re-run with ≥8 seeds (project floor for small NN "
-            "deltas) before promoting any flag; judge by mean±std, never one seed."
+            f"  Next: confirm {promising} on a 2nd position (QB = small-sample/overfit stress "
+            "test), then enable in that POSITION_CONFIG + update ADR-0004 (accepts a retrain)."
         )
+    elif any(n > 1 for _, _, _, n in scored):
+        print("  No flag with multiple paired seeds beats baseline beyond seed noise.")
     else:
-        promising = [
-            v for v, m, sd, _ in scored if m < 0 and abs(m) >= FLAT_NOISE_THRESHOLD and abs(m) > sd
-        ]
-        if promising:
-            print(
-                f"  Next: confirm {promising} on a 2nd position (QB = small-sample/overfit stress "
-                "test), then enable in that POSITION_CONFIG + update ADR-0004 (accepts a retrain)."
-            )
-        else:
-            print(
-                "  No flag beats baseline beyond seed noise — leave them OFF (or delete the dead "
-                "code) and document this result."
-            )
+        print("  Insufficient paired seeds. Re-run with ≥8 seeds before promoting any flag.")
 
 
 def main(argv: list[str] | None = None) -> None:

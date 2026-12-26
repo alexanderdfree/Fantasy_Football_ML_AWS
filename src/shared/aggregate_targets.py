@@ -139,12 +139,15 @@ def _tier_bonuses(values, boundaries: list[int], bonuses: list[int]):
     if torch is not None and isinstance(values, torch.Tensor):
         b = torch.tensor(boundaries, dtype=values.dtype, device=values.device)
         bns = torch.tensor(bonuses, dtype=values.dtype, device=values.device)
-        clamped = torch.clamp(values.detach(), min=0)
+        raw = values.detach()
+        clamped = torch.clamp(raw, min=0)
         idx = torch.bucketize(clamped, b, right=True)
-        return bns[idx]
-    arr = np.clip(np.asarray(values, dtype=np.float64), 0, None)
-    idx = np.digitize(arr, boundaries, right=False)
-    return np.asarray(bonuses, dtype=np.float64)[idx]
+        return torch.where(torch.isfinite(raw), bns[idx], raw)
+    raw = np.asarray(values, dtype=np.float64)
+    idx = np.digitize(np.clip(raw, 0, None), boundaries, right=False)
+    # Invalid raw forecasts have no tier, even outside model selection.
+    # Preserve their missingness for weekly, snapshot and cached scoring.
+    return np.where(np.isfinite(raw), np.asarray(bonuses, dtype=np.float64)[idx], np.nan)
 
 
 _DST_LINEAR_WEIGHTS = {

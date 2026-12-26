@@ -16,7 +16,8 @@ from src.analysis import artifact_eval as ae
 pytestmark = pytest.mark.unit
 
 
-def test_artifact_analysis_delegates_nested_kick_predictions(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reduced", [False, True])
+def test_artifact_analysis_delegates_nested_kick_predictions(monkeypatch, tmp_path, reduced):
     from types import SimpleNamespace
 
     from src.prediction import frames
@@ -25,7 +26,8 @@ def test_artifact_analysis_delegates_nested_kick_predictions(monkeypatch, tmp_pa
     reg = get_inference_spec("K")
     frame = pd.DataFrame({"player_id": ["kicker"], "season": [2025], "week": [1]})
     kicks = pd.DataFrame({"player_id": ["kicker"]})
-    raw = {target: np.array([1.0]) for target in reg["targets"]}
+    targets = ["pat_points"] if reduced else reg["targets"]
+    raw = {target: np.array([1.0]) for target in targets}
     seen = []
 
     def predict(position, train, val, test, spec, **kwargs):
@@ -44,7 +46,11 @@ def test_artifact_analysis_delegates_nested_kick_predictions(monkeypatch, tmp_pa
         "K", frame, frame, frame, model_dir=str(tmp_path), kick_history=kicks
     )
     assert seen[0][0] == "K" and seen[0][1] is kicks
-    assert result["pred_attn_nn_total"].tolist() == [2.0]
+    assert result["pred_attn_nn_pat_points"].tolist() == [1.0]
+    if reduced:
+        assert "pred_attn_nn_total" not in result
+    else:
+        assert result["pred_attn_nn_total"].tolist() == [2.0]
     assert result.attrs["model_bundle_ids"] == {"attn_nn": "bundle"}
 
 

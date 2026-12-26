@@ -48,6 +48,8 @@ def test_rejects_modes_that_bypass_checkpoint_selection(monkeypatch, key, value)
         ("FF_NN_NORM", "layer"),
         ("FF_NN_NORM", " LN "),
         ("FF_NN_NORM", "LayerNorm"),
+        ("FF_CUDA_GRAPH_RESTORE_BN", "1"),
+        ("FF_CUDA_GRAPH_RESTORE_BN", " On "),
     ],
 )
 def test_production_readiness_rejects_model_overrides(monkeypatch, key, value):

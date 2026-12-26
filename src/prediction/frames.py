@@ -13,7 +13,8 @@ from src.contracts.serialization import _actual_col
 from src.prediction.bundle import ModelBundle, bundled_families, canonical_json
 from src.prediction.forward import check_forecast_scope
 from src.prediction.predictor import Predictor
-from src.shared.aggregate_targets import TARGET_UNITS, predictions_to_fantasy_points
+from src.shared.aggregate_targets import DST_TARGETS, K_TARGETS, TARGET_UNITS, aggregate_fn_for
+from src.shared.comparison_truth import SOURCE_AVAILABLE
 from src.shared.feature_build import build_position_features
 
 
@@ -31,13 +32,20 @@ class PositionPredictions:
         return {family: bundle.bundle_id for family, bundle in self.bundles.items()}
 
 
+def reduced_special_teams(position, targets):
+    """A component-only recipe cannot supply a full fantasy forecast."""
+    canonical = {"K": K_TARGETS, "DST": DST_TARGETS}.get(position)
+    return canonical is not None and not set(canonical).issubset(targets)
+
+
 def score_formats(position, predictions, targets, *, legacy_signs=None):
     """Use the same fantasy scoring on fresh and cached raw predictions."""
     if legacy_signs is not None:
         value = sum(predictions[t] * legacy_signs.get(t, 1.0) for t in targets)
         return dict.fromkeys(SCORING_FORMATS, value)
     return {
-        fmt: predictions_to_fantasy_points(position, predictions, fmt) for fmt in SCORING_FORMATS
+        fmt: aggregate_fn_for(position, fmt, targets=targets)(predictions)
+        for fmt in SCORING_FORMATS
     }
 
 
@@ -106,7 +114,13 @@ def _model_errors(actual, predictions, key):
     return scores
 
 
-def _details(frame, raw, totals, feature_count, targets):
+def _details(frame, raw, totals, feature_count, targets, *, position=None, legacy_signs=None):
+    reduced = reduced_special_teams(position, targets)
+    if reduced and SOURCE_AVAILABLE in frame:
+        # Never grade a training fill as an observed component.
+        frame = frame.loc[:, frame.columns.intersection(targets)].where(
+            frame[SOURCE_AVAILABLE].eq(True)
+        )
     target_metrics = {}
     for target in targets:
         if target in frame:
@@ -115,13 +129,25 @@ def _details(frame, raw, totals, feature_count, targets):
                 "unit": TARGET_UNITS.get(target, ""),
             }
     total_metrics = {}
-    for scoring in SCORING_FORMATS:
-        column = _actual_col(scoring)
-        if column not in frame and "receptions" not in targets:
-            # Only positions without a reception term are format invariant.
-            column = "fantasy_points"
-        if column in frame:
-            total_metrics[scoring] = _model_errors(frame[column], totals, scoring)
+    if reduced:
+        # Full fantasy points include omitted heads. Aggregate only the heads
+        # shared by these predictions and their observed components.
+        if targets and set(targets).issubset(frame.columns):
+            observed = {t: frame[t].to_numpy(dtype=float, na_value=np.nan) for t in targets}
+            valid = np.logical_and.reduce([np.isfinite(v) for v in observed.values()])
+            actuals = score_formats(position, observed, targets, legacy_signs=legacy_signs)
+            for scoring, actual in actuals.items():
+                total_metrics[scoring] = _model_errors(
+                    np.where(valid, actual, np.nan), totals, scoring
+                )
+    else:
+        for scoring in SCORING_FORMATS:
+            column = _actual_col(scoring)
+            if column not in frame and "receptions" not in targets:
+                # Only positions without a reception term are format invariant.
+                column = "fantasy_points"
+            if column in frame:
+                total_metrics[scoring] = _model_errors(frame[column], totals, scoring)
     target_metrics["total"] = total_metrics.get("ppr", {})
     target_metrics["total_by_format"] = total_metrics
     return {
@@ -223,6 +249,14 @@ def predict_position(
         raw,
         totals,
         errors,
-        _details(prepared, raw, totals, len(features), preparation["targets"]),
+        _details(
+            prepared,
+            raw,
+            totals,
+            len(features),
+            preparation["targets"],
+            position=position,
+            legacy_signs=None if bundles else spec.get("target_signs"),
+        ),
         used_bundles,
     )

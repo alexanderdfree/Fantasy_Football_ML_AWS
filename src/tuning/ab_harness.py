@@ -809,7 +809,7 @@ def aggregate(spec: Spec, results: list[dict]) -> dict:
                 table[pos][v][model] = {}
                 for mn in metric_names:
                     vals = [
-                        idx[(pos, v, s)]["metrics"][model][mn]
+                        idx[(pos, v, s)]["metrics"][model].get(mn)
                         for s in spec.seeds
                         if idx.get((pos, v, s)) and model in idx[(pos, v, s)]["metrics"]
                     ]
@@ -893,11 +893,15 @@ def print_report(spec: Spec, agg: dict, *, jobs: int, primary: str = "rmse") -> 
         models = list({m for v in table[pos].values() for m in v})
         models.sort()
         for model in models:
-            # Legacy MAE-only cells can still be reported. Never mix metrics
-            # between variants when only part of a comparison has RMSE.
-            available = {k for row in table[pos].values() for k in row.get(model, {})}
+            # Keep the baseline and all measured arms in one set of units.
+            # Older variants or individual seeds can have MAE alone.
+            arms = [row[model] for row in table[pos].values() if row.get(model)]
             metric = primary
-            if primary == "rmse" and "rmse" not in available and "mae" in available:
+            if (
+                primary == "rmse"
+                and all(arm.get("mae", {}).get("n") for arm in arms)
+                and any(arm.get("rmse", {}).get("n", 0) < arm["mae"]["n"] for arm in arms)
+            ):
                 metric = "mae"
             print(f"\n  [{model}]  metric={metric}")
             print(f"    {'variant':22}{metric + ' (mean±std)':>20}{'Δ vs base':>14}")

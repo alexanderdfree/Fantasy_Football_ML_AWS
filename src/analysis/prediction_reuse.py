@@ -63,13 +63,16 @@ def predict_reusing(
             if prediction.errors or identity() != before:
                 raise ValueError("Incomplete or changed prediction generation")
             # Totals/metrics belong to this evaluation, never to a cached report.
+            # predict_position requires identical ordered heads across bundles.
+            # A saved experiment can differ from today's production registry.
+            targets = (
+                next(iter(prediction.bundles.values())).inputs.targets
+                if prediction.bundles
+                else spec["targets"]
+            )
+            signs = None if prediction.bundles else spec.get("target_signs")
             totals = {
-                family: score_formats(
-                    position,
-                    raw,
-                    spec["targets"],
-                    legacy_signs=None if family in prediction.bundles else spec.get("target_signs"),
-                )
+                family: score_formats(position, raw, targets, legacy_signs=signs)
                 for family, raw in prediction.raw.items()
             }
             details = _details(
@@ -77,7 +80,9 @@ def predict_reusing(
                 prediction.raw,
                 totals,
                 prediction.details["n_features"],
-                spec["targets"],
+                targets,
+                position=position,
+                legacy_signs=signs,
             )
             prediction = replace(prediction, totals=totals, details=details)
             prediction.frame.attrs["reuse"] = {
