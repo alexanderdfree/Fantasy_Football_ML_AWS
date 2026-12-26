@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.prediction.frames import prepare_position_frame
+from src.shared.registry import get_inference_spec
 from tests.wr.conftest import make_wr_player_games
 
 pytestmark = pytest.mark.unit
@@ -113,3 +115,38 @@ def test_current_game_changes_do_not_rewrite_prior_share_windows(feature_module)
     feature_module._compute_features(baseline)
     feature_module._compute_features(changed)
     pd.testing.assert_frame_equal(baseline[SHARES], changed[SHARES])
+
+
+@pytest.mark.parametrize("position", ["WR", "TE"])
+@pytest.mark.filterwarnings(
+    "ignore:DataFrame is highly fragmented:pandas.errors.PerformanceWarning"
+)
+def test_prediction_replays_saved_fill_values_at_stint_openers(position):
+    spec = get_inference_spec(position)
+    frame = _games().assign(
+        position=position,
+        sack_fumbles_lost=0,
+        rushing_fumbles_lost=0,
+        receiving_fumbles_lost=0,
+        _schedule_merged=True,
+        _team_box_score_merged=True,
+    )
+    # Supply unrelated split columns, leaving position-specific features to the builder.
+    extras = [
+        col
+        for col in spec["get_feature_columns_fn"]()
+        if col not in spec["specific_features"] and col not in frame
+    ]
+    frame = pd.concat([frame, pd.DataFrame(0.0, index=frame.index, columns=extras)], axis=1)
+    saved = {"fill_values": {"opportunity_index_L3": 0.31, "redzone_target_share_L3": 0.17}}
+    _, _, replayed, columns = prepare_position_frame(
+        position, frame, frame, frame, spec, fitted_state=saved
+    )
+    assert [col for col in columns if col in SHARES] == [
+        "redzone_target_share_L3",
+        "opportunity_index_L3",
+    ]
+    receiver = _player(replayed).set_index("week")
+    np.testing.assert_allclose(receiver.loc[[4, 6], SHARES], [[0.31, 0.17], [0.31, 0.17]])
+    np.testing.assert_allclose(receiver.loc[[5, 7], SHARES], [[0.01, 0.02], [0.2, 0.4]])
+    np.testing.assert_allclose(receiver.loc[[4, 6], "redzone_targets_L3"], [2, 4])
