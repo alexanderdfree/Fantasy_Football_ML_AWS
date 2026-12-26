@@ -17,7 +17,12 @@ def paired_evidence():
     from infra.batch.warm_ami import POSITIONS, TYPES
 
     state = {
-        "bake": {"source_ami": "ami-stock", "candidate_ami": "ami-warm", "source_sha": "a" * 40},
+        "bake": {
+            "source_ami": "ami-stock",
+            "candidate_ami": "ami-warm",
+            "source_sha": "a" * 40,
+            "image_uri": "training@digest",
+        },
         "dataset_id": "b" * 64,
         "resources": [],
     }
@@ -29,11 +34,14 @@ def paired_evidence():
                     "instance_type": kind,
                     "ami": "ami-warm" if arm == "warm" else "ami-stock",
                     "pull_seconds": 10 if arm == "warm" else 100,
+                    "execution_seconds": 65,
                     "total_seconds": 180 if arm == "warm" else 300,
                 }
                 metrics = {
                     "gpu_name": "NVIDIA L4" if kind == "g6.xlarge" else "NVIDIA A10G",
                     "git_sha": state["bake"]["source_sha"],
+                    "image_id": state["bake"]["image_uri"],
+                    "phase_seconds": {"run_pipeline": 56.1},
                     "dataset_id": state["dataset_id"],
                     **{
                         f"{name}_metrics": {"total": {"mae": 1.5, "rmse": 2.0}}
@@ -101,6 +109,11 @@ def test_canary_requires_separate_cold_hosts_full_coverage_and_measured_savings(
             "models"
         ]["NN"].update(mae=1.2),
         lambda state: state["resources"][0]["jobs"]["RB"]["lifecycle"].pop("total_seconds"),
+        lambda state: state["resources"][0]["jobs"]["RB"]["lifecycle"].pop("execution_seconds"),
+        lambda state: state["resources"][0]["jobs"]["RB"]["metrics"].pop("phase_seconds"),
+        lambda state: state["resources"][0]["jobs"]["RB"]["metrics"]["phase_seconds"].update(
+            run_pipeline=float("nan")
+        ),
         lambda state: [r["jobs"].pop("K") for r in state["resources"]],
         lambda state: state["resources"].append(copy.deepcopy(state["resources"][0])),
         lambda state: state["resources"][0]["jobs"]["QB"].update(status="FAILED"),
@@ -109,6 +122,7 @@ def test_canary_requires_separate_cold_hosts_full_coverage_and_measured_savings(
         lambda state: state["resources"][1]["jobs"]["DST"]["metrics"].update(position="K"),
         lambda state: state["resources"][1]["jobs"]["WR"]["metrics"].update(dataset_id="old"),
         lambda state: state["resources"][1]["jobs"]["TE"]["metrics"].update(git_sha="stale"),
+        lambda state: state["resources"][1]["jobs"]["K"]["metrics"].update(image_id="cpu@digest"),
         lambda state: [r["jobs"]["K"]["metrics"].pop("cohorts") for r in state["resources"]],
         lambda state: [
             r["jobs"]["WR"]["metrics"]["cohorts"].pop("weekly_reference_top24")
@@ -123,6 +137,26 @@ def test_failed_canary_gate_is_not_accepted(mutation):
     state = paired_evidence()
     mutation(state)
     assert not assess(state)["passed"]
+
+
+@pytest.mark.parametrize("slower", ["pipeline", "execution"])
+def test_image_pull_savings_cannot_hide_cold_execution_regressions(slower):
+    from infra.batch.warm_ami import assess
+
+    state = paired_evidence()
+    for resource in state["resources"]:
+        if resource["arm"] == "warm" and resource["instance_type"] == "g5.xlarge":
+            rb = resource["jobs"]["RB"]
+            if slower == "pipeline":
+                rb["metrics"]["phase_seconds"]["run_pipeline"] += 6
+            else:
+                rb["lifecycle"]["execution_seconds"] += 6
+    result = assess(state)
+    assert not result["passed"]
+    assert any(f"median {slower}" in message for message in result["errors"])
+    times = result["timings"]["g5.xlarge"]
+    assert times["paired_pull_savings_seconds"] == [90] * 3
+    assert times[f"paired_{slower}_savings_seconds"] == [-6] * 3
 
 
 def test_numeric_template_version_preserves_existing_userdata():
@@ -143,6 +177,57 @@ def test_numeric_template_version_preserves_existing_userdata():
     )
     assert selected == {"launchTemplateId": "lt-one", "version": "17"}
     assert data == {"UserData": "existing"}
+
+
+@pytest.mark.parametrize("registration_pending", [False, True])
+def test_explicit_recovery_deregisters_only_the_final_owned_active_definition(
+    tmp_path, monkeypatch, registration_pending
+):
+    from infra.batch import warm_ami
+
+    batch = Mock()
+    aws = {"batch": batch, "ec2": Mock()}
+    monkeypatch.setattr(warm_ami, "clients", lambda _: aws)
+    state = {"id": "ff-ami-owned", "resources": [], "registration_pending": registration_pending}
+    if not registration_pending:
+        state["job_definition"] = "arn:ours"
+    path = tmp_path / "canary.json"
+    path.write_text(json.dumps(state))
+    definition = {
+        "status": "ACTIVE",
+        "jobDefinitionName": state["id"],
+        "jobDefinitionArn": "arn:ours",
+        "tags": {"ff-warm-ami-run": state["id"], "ff-purpose": "warm-ami-canary"},
+    }
+    batch.describe_job_definitions.return_value = {"jobDefinitions": [definition]}
+    warm_ami.cleanup(aws, state, path)  # intermediate pair
+    batch.deregister_job_definition.assert_not_called()
+    warm_ami.main(["cleanup", "--input", str(path)])
+    batch.deregister_job_definition.assert_called_once_with(jobDefinition="arn:ours")
+    if registration_pending:
+        batch.describe_job_definitions.assert_called_once_with(
+            jobDefinitionName=state["id"], status="ACTIVE"
+        )
+    else:
+        batch.describe_job_definitions.assert_called_once_with(jobDefinitions=["arn:ours"])
+    definition["status"] = "INACTIVE"
+    warm_ami.main(["cleanup", "--input", str(path)])
+    batch.deregister_job_definition.assert_called_once()
+    definition.update(status="ACTIVE", tags={})
+    with pytest.raises(ValueError, match="unowned canary definition"):
+        warm_ami.main(["cleanup", "--input", str(path)])
+    batch.deregister_job_definition.assert_called_once()
+
+
+def test_final_cleanup_attempts_definition_cleanup_after_teardown_failure(tmp_path, monkeypatch):
+    from infra.batch import warm_ami
+
+    monkeypatch.setattr(warm_ami, "cleanup", Mock(side_effect=RuntimeError("queue cleanup")))
+    monkeypatch.setattr(warm_ami, "deregister_owned_definition", Mock())
+    state = {"job_definition": "arn:ours"}
+    with pytest.raises(RuntimeError, match="queue cleanup"):
+        warm_ami.cleanup_run({"batch": "batch"}, state, tmp_path / "state.json")
+    warm_ami.deregister_owned_definition.assert_called_once_with("batch", state)
 
 
 def test_cleanup_cannot_touch_another_runs_resources(tmp_path):
@@ -307,11 +392,14 @@ def test_stock_rollback_explicitly_removes_template_and_refreshes_ami(tmp_path, 
     }
 
 
-def test_bake_requires_matching_candidate_tags():
+def test_bake_requires_matching_candidate_tags(monkeypatch):
     from infra.batch.warm_ami import validate_bake
+    from src.scripts import resolve_training_image
 
     ec2 = Mock()
     bake = {**paired_evidence()["bake"], "eligible": True, "image_uri": "training@digest"}
+    resolved = {"image_uri": "training@digest"}
+    monkeypatch.setattr(resolve_training_image, "resolve_ec2", lambda *_: resolved)
     common = {"State": "available", "Architecture": "x86_64"}
     source = {**common, "ImageId": "ami-stock", "Name": "al2023-ecs-gpu"}
     candidate = {
@@ -324,9 +412,30 @@ def test_bake_requires_matching_candidate_tags():
         ],
     }
     ec2.describe_images.return_value = {"Images": [source, candidate]}
-    validate_bake(bake, {"ec2": ec2})
+    aws = {"ec2": ec2, "ecr": Mock()}
+    validate_bake(bake, aws)
+    with pytest.raises(ValueError, match="GPU training image"):
+        validate_bake({**bake, "image_uri": "training-cpu@digest"}, aws)
+    candidate["Tags"][-1]["Value"] = "different"
     with pytest.raises(ValueError, match="bake manifest"):
-        validate_bake({**bake, "image_uri": "different"}, {"ec2": ec2})
+        validate_bake(bake, aws)
+
+
+def test_check_rejects_deleted_candidate_even_if_the_recipe_is_current(tmp_path, monkeypatch):
+    from infra.batch import warm_ami
+    from src.scripts import resolve_training_image
+
+    bake = {**paired_evidence()["bake"], "eligible": True}
+    path = tmp_path / "bake.json"
+    path.write_text(json.dumps(bake))
+    ec2 = Mock()
+    ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-stock"}]}
+    monkeypatch.setattr(warm_ami, "clients", lambda _: {"ec2": ec2, "ecr": Mock(), "ssm": Mock()})
+    monkeypatch.setattr(resolve_training_image, "resolve_ec2", lambda *_: bake)
+    monkeypatch.setattr(warm_ami, "freshness", Mock(return_value={"fresh": True}))
+    with pytest.raises(ValueError, match="unavailable"):
+        warm_ami.main(["check", "--input", str(path)])
+    warm_ami.freshness.assert_not_called()
 
 
 def test_activation_never_advances_live_latest_before_recording_receipt(tmp_path, monkeypatch):
@@ -368,9 +477,17 @@ def test_activation_never_advances_live_latest_before_recording_receipt(tmp_path
     monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
     monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
     receipt = tmp_path / "activation.json"
+    evidence = paired_evidence()
+    evidence["template_identity"] = warm_ami.template_identity({"UserData": "changed"})
+    with pytest.raises(ValueError, match="differ from the measured canary"):
+        warm_ami.activate(aws, evidence, receipt)
+    ec2.create_launch_template.assert_not_called()
+    evidence["template_identity"] = warm_ami.template_identity(
+        {"UserData": "kept", "ImageId": "ami-ignored"}
+    )
     batch.update_compute_environment.side_effect = RuntimeError("stopped before update")
     with pytest.raises(RuntimeError, match="before update"):
-        warm_ami.activate(aws, paired_evidence(), receipt)
+        warm_ami.activate(aws, evidence, receipt)
     ec2.create_launch_template_version.assert_not_called()
     assert ec2.create_launch_template.call_args.kwargs["LaunchTemplateData"] == {
         "UserData": "kept",
@@ -383,6 +500,49 @@ def test_activation_never_advances_live_latest_before_recording_receipt(tmp_path
         warm_ami.activate(
             aws, {**saved, "rollback": True}, tmp_path / "rollback.json", rollback=True
         )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"imageId": "ami-conflict"}, {"ec2Configuration": [{"imageIdOverride": "ami-conflict"}]}],
+)
+@pytest.mark.parametrize("before", [True, False])
+def test_ami_overrides_block_activation_and_final_verification(
+    tmp_path, monkeypatch, override, before
+):
+    from infra.batch import warm_ami
+
+    resources = {
+        "type": "SPOT",
+        "minvCpus": 0,
+        "maxvCpus": 64,
+        "desiredvCpus": 0,
+        "instanceTypes": list(warm_ami.TYPES),
+        "subnets": ["subnet-one"],
+        "securityGroupIds": ["sg-one"],
+    }
+    initial = {"status": "VALID", "ecsClusterArn": "cluster", "computeResources": resources}
+    final = copy.deepcopy(initial)
+    (initial if before else final)["computeResources"].update(override)
+    batch, ec2, ecs = Mock(), Mock(), Mock()
+    aws = {"batch": batch, "ec2": ec2, "ecs": ecs, "ssm": Mock(), "ecr": Mock()}
+    batch.describe_compute_environments.return_value = {"computeEnvironments": [initial]}
+    ecs.list_tasks.return_value = {"taskArns": []}
+    ec2.create_launch_template.return_value = {
+        "LaunchTemplate": {"LaunchTemplateId": "lt-new", "LatestVersionNumber": 1}
+    }
+    monkeypatch.setattr(warm_ami, "wait_until", lambda *a, **kw: final)
+    monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
+    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    evidence = {**paired_evidence(), "template_identity": warm_ami.template_identity({})}
+    out = tmp_path / "activation.json"
+    with pytest.raises(ValueError, match="override"):
+        warm_ami.activate(aws, evidence, out)
+    if before:
+        batch.update_compute_environment.assert_not_called()
+    else:
+        batch.update_compute_environment.assert_called_once()
+        assert not json.loads(out.read_text()).get("verified")
 
 
 def test_setup_refuses_ungated_ami_before_aws_access(tmp_path):
@@ -451,7 +611,7 @@ def test_ecr_digest_can_have_multiple_tags_but_one_manifest():
     from infra.batch.warm_ami import layers
 
     digest = "sha256:" + "a" * 64
-    manifest = json.dumps({"layers": [{"digest": "dependency"}, {"digest": "code"}]})
+    manifest = json.dumps({"layers": [{"digest": d} for d in ("dependency", "code", "stamp")]})
     client = Mock()
     client.batch_get_image.return_value = {
         "images": [
@@ -459,13 +619,44 @@ def test_ecr_digest_can_have_multiple_tags_but_one_manifest():
             for tag in ["latest", "b" * 40]
         ]
     }
-    assert layers(client, "registry/repository@" + digest) == ["dependency", "code"]
+    assert layers(client, "registry/repository@" + digest) == ["dependency", "code", "stamp"]
     client.batch_get_image.return_value["images"][1]["imageManifest"] = json.dumps({"layers": []})
     with pytest.raises(ValueError, match="inconsistent"):
         layers(client, "registry/repository@" + digest)
 
 
-def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path):
+def test_gpu_recipe_uses_real_split_manifests_and_excludes_cpu_torch(monkeypatch):
+    from infra.batch import warm_ami
+
+    files = {
+        name: (ROOT / "src/batch" / name).read_bytes()
+        for name in (
+            "Dockerfile.train",
+            "requirements-torch-gpu.txt",
+            "requirements-torch-cpu.txt",
+            "requirements-common.txt",
+        )
+    }
+    monkeypatch.setattr(
+        warm_ami.subprocess, "check_output", lambda cmd: files[cmd[-1].split("/")[-1]]
+    )
+    original = warm_ami.recipe("abc")
+    files["requirements-torch-cpu.txt"] += b"cpu"
+    assert warm_ami.recipe("abc") == original
+    files["requirements-torch-gpu.txt"] += b"gpu"
+    changed = warm_ami.recipe("abc")
+    assert changed != original
+    files["requirements-common.txt"] += b"common"
+    assert warm_ami.recipe("abc") != changed
+    files["Dockerfile.train"] += b"\nRUN true\n"
+    with pytest.raises(ValueError, match="layout changed"):
+        warm_ami.recipe("abc")
+
+
+@pytest.mark.parametrize("failure", ["", "image", "tags"])
+def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path, failure):
+    from infra.batch.warm_ami import recipe
+
     shim = tmp_path / "aws"
     shim.write_text(
         "#!/usr/bin/env python3\n"
@@ -475,7 +666,8 @@ def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path):
         "with open(os.environ['WARM_TEST_CALLS'], 'a') as f: f.write(json.dumps(args)+'\\n')\n"
         "if operation == 'get-parameters': print('ami-0123456789abcdef0')\n"
         "elif operation == 'describe-images' and service == 'ec2':\n"
-        "    print('al2023-ami-ecs-gpu-x86_64' if 'Name' in arg('--query') else 'available')\n"
+        "    state='failed' if os.environ['WARM_TEST_FAILURE']=='image' else 'available'\n"
+        "    print('al2023-ami-ecs-gpu-x86_64' if 'Name' in arg('--query') else state)\n"
         "elif operation == 'describe-images':\n"
         "    print(json.dumps([os.environ['WARM_TEST_SHA']]) if 'imageTags' in arg('--query') else 'sha256:'+'a'*64)\n"
         "elif operation == 'describe-security-groups': print('sg-0123')\n"
@@ -494,6 +686,7 @@ def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path):
         "elif operation == 'get-command-invocation':\n"
         "    print('Success' if arg('--query')=='Status' else json.dumps(['sha256:'+str(i)*64 for i in range(5)]))\n"
         "elif operation == 'create-image': print('ami-0aaaaaaaaaaaaaaaa')\n"
+        "elif operation == 'create-tags' and os.environ['WARM_TEST_FAILURE']=='tags': sys.exit(1)\n"
         "elif operation in {'wait','stop-instances','terminate-instances','create-tags'}: pass\n"
         "else: raise AssertionError(args)\n"
     )
@@ -506,6 +699,7 @@ def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path):
         "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
         "WARM_TEST_CALLS": str(calls),
         "WARM_TEST_SHA": sha,
+        "WARM_TEST_FAILURE": failure,
         "FF_WARM_AMI_SOURCE_AMI": "ami-0123456789abcdef0",
         "FF_WARM_AMI_MANIFEST": str(manifest),
     }
@@ -521,14 +715,53 @@ def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path):
         text=True,
         timeout=30,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert (result.returncode != 0) == bool(failure), result.stdout + result.stderr
     baked = json.loads(manifest.read_text())
-    assert result.stdout.splitlines()[-1] == baked["candidate_ami"]
-    assert baked["eligible"]
+    assert baked["candidate_ami"] == "ami-0aaaaaaaaaaaaaaaa"
+    if not failure:
+        assert result.stdout.splitlines()[-1] == baked["candidate_ami"]
+    assert baked["eligible"] is (not failure)
     assert baked["source_sha"] == sha
+    assert baked["dependency_recipe"] == recipe(sha)
     assert baked["image_uri"].endswith("@sha256:" + "a" * 64)
     assert len(baked["dependency_layers"]) == 3
     operations = [json.loads(line) for line in calls.read_text().splitlines()]
     assert operations[-1][:2] == ["ec2", "terminate-instances"]
     assert "i-0123" in operations[-1]
     assert not any(args[:2] == ["batch", "update-compute-environment"] for args in operations)
+
+
+@pytest.mark.parametrize(
+    "repository, flag, reason",
+    [
+        ("ff-training-cpu", "--dry-run", "only the ff-training GPU image"),
+        ("ff-training", "--dryrun", "usage:"),
+    ],
+)
+def test_invalid_bake_requests_never_launch_a_builder(tmp_path, repository, flag, reason):
+    shim = tmp_path / "aws"
+    shim.write_text(
+        '#!/bin/sh\nif [ "$2" = describe-images ]; then echo al2023-gpu; '
+        "else echo 'unexpected AWS call' >&2; exit 1; fi\n"
+    )
+    shim.chmod(0o755)
+    result = subprocess.run(
+        [
+            "bash",
+            "infra/batch/build-warm-ami.sh",
+            f"123456789012.dkr.ecr.us-east-1.amazonaws.com/{repository}:latest",
+            flag,
+        ],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "FF_WARM_AMI_SOURCE_AMI": "ami-0123456789abcdef0",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert reason in result.stderr
+    assert "unexpected AWS call" not in result.stderr

@@ -35,8 +35,8 @@ Add an **opt-in** warm pre-pulled custom AMI:
 - `infra/batch/build-warm-ami.sh <ecr-image-uri[:tag]>` builds an AMI **from**
   the latest ECS-GPU-optimized AMI (same NVIDIA driver + ECS agent + Docker
   lineage) with the training image's layers pre-pulled into the container store,
-  via SSM Run Command on a short-lived builder instance. `--dry-run` prints the
-  plan. It prints the new AMI id.
+  via SSM Run Command on a short-lived CPU builder. `--dry-run` prints the
+  plan. A completed bake emits the new AMI id and manifest.
 - Follow the [operator workflow](../../infra/batch/WARM_AMI.md) for paired
   measurements and activation. The controller pins a numeric launch-template
   version for the GPU environment, preserving all other template settings.
@@ -49,15 +49,17 @@ limited to application code can reuse cached dependencies.
 
 ## Consequences
 
-- Up to ~120 s/host off the cold-start; since the six fan-out hosts cold-start in
-  parallel, ~120 s off the *critical path* (~20-25 % of the production wall).
+- A faster image pull can come with slower training on a newly booted host.
+  Require separate paired execution, pipeline and end-to-end timings on each
+  GPU family. The [September smoke evidence](../../todo/validation/warm-ami-2026-09.json)
+  illustrates this risk and remains ineligible for activation.
 - The intended change adds cached layers without changing training code or
   numerical settings. A new source AMI can still change driver/runtime behavior;
   require the measured correctness gate before activation.
 - Keep the candidate AMI, numeric template and activation receipt for recovery.
   Only the GPU environment changes. The c8a CPU fleet is untouched.
-- Composes with the already-shipped image-shrink (§2d) and ECR pull-through cache
-  (§2c) — it removes the residual pull those leave.
+- The controller checks the GPU torch and common dependency layers. CPU-only
+  torch changes leave the GPU recipe unchanged.
 
 ## Rejected Alternatives
 
@@ -75,6 +77,10 @@ limited to application code can reuse cached dependencies.
   existing AL2023 ECS-GPU lineage.
 
 ## Changelog
+
+- 2026-12-26 · Bind bakes to the GPU digest and split dependency manifests.
+  Also require no median increase in first-job execution or pipeline time
+  for either GPU family. Keep live activation gated on a passing full canary.
 
 - 2026-12-25 · Make the measured controller the sole activation path, require
   runtime and artifact evidence for every position, and verify cleanup job

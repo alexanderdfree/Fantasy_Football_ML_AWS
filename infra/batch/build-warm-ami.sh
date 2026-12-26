@@ -1,20 +1,11 @@
 #!/usr/bin/env bash
 # Build a warm pre-pulled GPU AMI for the AWS Batch training fleet.
 #
-# WHY: on a cold Spot host the largest *controllable* slice of the ~258 s
-# cold-start is the ~122 s training-image pull (decompress + extract to the
-# container store), re-paid on every fresh host. Production training is
-# orchestration-bound, not GPU-bound — so the highest-leverage training-time win
-# is killing that pull, not optimizing the ~1-min GPU step. This bakes the
-# training image's layers into a custom AMI built FROM the latest ECS-GPU-
-# optimized AMI, so a fresh host boots with the layers already in the container
-# store and the ECS agent's pull finds them cached.
+# Bake the training image into a custom AMI based on the latest ECS GPU image.
+# Compare pull, pipeline, execution and total time on new hosts before rollout.
 #
-# REBUILD CADENCE: rebuild only when the image's *base* layers change (the
-# torch / CUDA pin or requirements.txt). The app-code layer drifts on every
-# src/** push, but a stale app layer costs only the small app-delta pull — the
-# heavy base layers (the ~1 GB torch wheel) stay cached on the AMI. So this is a
-# rare, manual rebuild, not a per-push step.
+# Rebuild when the recommended ECS GPU AMI or GPU dependency layers change.
+# App-only updates can reuse the cached dependency layers.
 #
 # SOCI is NOT this: SOCI lazy-loading was removed 2026-06-07 because the ECS
 # agent ignores the snapshotter on ECS-managed EC2 (Fargate-only). A warm AMI
@@ -44,14 +35,14 @@ IMAGE_URI="${1:-}"
 DRY_RUN=0
 [ "${2:-}" = "--dry-run" ] && DRY_RUN=1
 
-if [ -z "$IMAGE_URI" ]; then
+if [ -z "$IMAGE_URI" ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$DRY_RUN" = 0 ]; }; then
   echo "usage: $0 <ecr-image-uri[:tag]> [--dry-run]" >&2
   exit 2
 fi
 
 # Reuse the Batch fleet's identity by default so the AMI is GPU/ECS-compatible
 # and the builder can pull from the same ECR repo.
-BUILDER_TYPE="${FF_WARM_AMI_BUILDER_TYPE:-g6.xlarge}"
+BUILDER_TYPE="${FF_WARM_AMI_BUILDER_TYPE:-m7a.large}"
 INSTANCE_PROFILE="${FF_WARM_AMI_INSTANCE_PROFILE:-ecsInstanceRole}"
 SG_NAME="${FF_WARM_AMI_SG_NAME:-ff-batch-sg}"
 # Latest ECS GPU-optimized Amazon Linux 2023 AMI (matches the Batch lineage:
@@ -102,6 +93,10 @@ else
   ECR_REPOSITORY="${IMAGE_PATH%:*}"
   IMAGE_SELECTOR="imageTag=${IMAGE_PATH##*:}"
 fi
+if [ "$ECR_REPOSITORY" != ff-training ]; then
+  echo "ERROR: only the ff-training GPU image is eligible for a warm bake" >&2
+  exit 1
+fi
 IMAGE_DIGEST="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
   --image-ids "$IMAGE_SELECTOR" --region "$REGION" --query 'imageDetails[0].imageDigest' --output text)"
 if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -116,20 +111,12 @@ import json,re,sys
 tags=[v for v in json.load(sys.stdin) if re.fullmatch(r"[0-9a-f]{40}", v)]
 if len(tags) != 1: raise SystemExit("Image needs one unambiguous source-SHA tag")
 print(tags[0])')"
-# The final two filesystem layers are the application and source stamp. Fail
-# closed if the selected image recipe changes that layout; otherwise an old
-# dependency layer could be mislabeled as fresh.
-DEPENDENCY_RECIPE="$(python3 - "$SOURCE_SHA" <<'PY'
-import hashlib, subprocess, sys
-def read(path):
-    return subprocess.check_output(['git', 'show', sys.argv[1] + ':' + path])
-dockerfile = read('src/batch/Dockerfile.train')
-before, separator, after = dockerfile.partition(b'COPY src/ src/')
-instructions = [line.strip().split(b' ', 1)[0] for line in after.splitlines()
-                if line.strip() and not line.lstrip().startswith(b'#')]
-if not separator or instructions != [b'ARG', b'RUN', b'ENTRYPOINT']:
-    raise SystemExit('Training image layout changed; review the dependency boundary')
-print(hashlib.sha256(before + read('src/batch/requirements.txt')).hexdigest())
+# Share the exact Dockerfile layer boundary with freshness and activation.
+DEPENDENCY_RECIPE="$(python3 - "$(dirname "$0")" "$SOURCE_SHA" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from warm_ami import recipe
+print(recipe(sys.argv[2]))
 PY
 )"
 log "source ECS-GPU AMI: $SOURCE_AMI"
@@ -325,8 +312,7 @@ if len(layers) < 3:
 # Dockerfile.train ends with COPY src and the baked source-SHA layer.
 dependency_layers = layers[:-2]
 manifest.update(image_layers=layers, dependency_layers=dependency_layers,
-                dependency_fingerprint=hashlib.sha256(json.dumps(dependency_layers).encode()).hexdigest(),
-                eligible=True)
+                dependency_fingerprint=hashlib.sha256(json.dumps(dependency_layers).encode()).hexdigest())
 path.write_text(json.dumps(manifest, indent=2) + '\n')
 PY
 rm -f "$PULL_OUTPUT"
@@ -359,6 +345,20 @@ aws ec2 create-tags \
          "Key=ff-baked-image,Value=$IMAGE_URI" \
          "Key=ff-purpose,Value=warm-ami" \
   --region "$REGION" >/dev/null
+
+# Keep the recovery record ineligible on a failed wait, interrupted bake or
+# tagging error. The controller also checks availability and tags live.
+python3 - "$MANIFEST_OUT" "$AMI_ID" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+manifest = json.loads(path.read_text())
+if manifest["candidate_ami"] != sys.argv[2]:
+    raise SystemExit("The bake manifest was replaced while waiting for the AMI")
+manifest["eligible"] = True
+temp = path.with_name(path.name + ".tmp")
+temp.write_text(json.dumps(manifest, indent=2) + "\n")
+temp.replace(path)
+PY
 
 log "manifest: $MANIFEST_OUT"
 log "done. AMI ready (canary validation is required before activation):"

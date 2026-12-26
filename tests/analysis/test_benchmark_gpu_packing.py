@@ -1,0 +1,246 @@
+"""CPU-only contract checks for the offline packing diagnostic."""
+
+import json
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from src.analysis import benchmark_gpu_packing as bench
+from src.shared.position import Position
+
+pytestmark = pytest.mark.unit
+
+
+def test_plan_covers_every_position_once_per_width(capsys):
+    assert bench.main(["--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["branch"] == "nn"
+    assert plan["seeds"] == [42, 43, 44]
+    assert set(plan["packs"]) == {"1", "2", "3", "6"}
+    for width, packs in plan["packs"].items():
+        assert all(len(pack) == int(width) for pack in packs)
+        assert sorted(pos for pack in packs for pos in pack) == sorted(Position.values())
+
+
+@pytest.mark.parametrize("flags", ["--widths 2 3", "--seeds 1 1", "--positions K DST --widths 1 3"])
+def test_invalid_grid(flags):
+    with pytest.raises(SystemExit, match="2"):
+        bench.main(["--dry-run", *flags.split()])
+
+
+def test_mps_requires_own_pid_and_concurrent_clients(monkeypatch):
+    snapshot = SimpleNamespace(stdout=f"PID ID SERVER DEVICE\n{os.getpid()} 0 3 GPU\n")
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **kw: snapshot)
+    with pytest.raises(RuntimeError, match="concurrent"):
+        bench._check_mps(2, timeout=0)
+    snapshot.stdout += f"{os.getpid() + 1} 1 3 GPU\n"
+    bench._check_mps(2, timeout=0)
+
+
+@pytest.mark.parametrize("position", Position.values())
+@pytest.mark.parametrize("branch", ["full", "nn"])
+def test_native_loaders_use_private_outputs(monkeypatch, tmp_path, position, branch):
+    import pandas as pd
+
+    from src.shared import registry
+    from src.shared.training import MultiHeadTrainer
+    from src.training.context import current_context
+
+    monkeypatch.setattr(pd, "read_parquet", lambda path: path.name)
+    monkeypatch.setattr(MultiHeadTrainer, "train", lambda self: None)
+
+    def fit(*frames, seed, config, context):
+        assert not context.reuse_results
+        assert seed == context.seed == 123 and context == current_context()
+        assert context.output_root.is_dir()
+        assert frames == (
+            () if position in {"K", "DST"} else ("train.parquet", "val.parquet", "test.parquet")
+        )
+        if branch == "nn":
+            assert config["_artifact_branch"] == "nn" and not config["train_ridge"]
+        else:
+            assert config is None
+        trainer = SimpleNamespace(
+            _graphed=True, _graphed_step=True, _graphed_opt=True, _graphed_val=True, _amp_dtype=None
+        )
+        MultiHeadTrainer.train(trainer)
+        trainer._graphed = position != "K"
+        MultiHeadTrainer.train(trainer)
+        return {
+            "data_id": "abc",
+            "phase_seconds": {"prepare_data": 1.0},
+            "execution": context.metadata(device="cuda:0"),
+            **{
+                f"{m}_metrics": {"total": {"mae": 1.0, "rmse": 2.0}}
+                for m in ("nn", "attn_nn", "ridge", "lgbm")
+            },
+        }
+
+    monkeypatch.setattr(registry, "get_runner", lambda pos: fit)
+    with bench.isolated_outputs(str(tmp_path), seed=123) as ctx:
+        result = bench._fit(position, branch, ctx)
+    assert not ctx.output_root.exists()
+    assert result["captures"][1]["model"] == (position != "K")
+    assert ("ridge/total/mae" in result["metrics"]) == (branch == "full")
+
+
+def _cell(pos, value=2.0):
+    return dict(
+        position=pos, data_id="input", metrics={"nn/total/mae": value}, captures=["step"], ok=True
+    )
+
+
+def test_report_paired_deltas_with_mixed_launch_order(tmp_path, monkeypatch):
+    from src.artifacts import source
+
+    monkeypatch.setattr(source, "image_source_sha", lambda: "a" * 40)
+    monkeypatch.setattr(bench, "_preflight", lambda w: ("test", [0, 1]))
+
+    def measure(positions, seed, args, cores):
+        w = len(positions)
+        return dict(
+            seed=seed,
+            width=w,
+            wall_s=3 + w,
+            ok=True,
+            cells=[_cell(p, seed + 0.1 * w) for p in positions],
+        )
+
+    monkeypatch.setattr(bench, "_run_pack", measure)
+    (tmp_path / "raw").mkdir()
+    dest = tmp_path / "run"
+    argv = [
+        "--positions",
+        "QB",
+        "DST",
+        "--seeds",
+        "1",
+        "2",
+        "3",
+        "--widths",
+        "1",
+        "2",
+        "--data-root",
+        str(tmp_path),
+        "--output",
+        str(dest),
+    ]
+    assert bench.main(argv) == 0
+    report = json.loads((dest / "report.json").read_text())
+    assert report["ok"]
+    assert report["source"] == "a" * 40
+    assert [p["width"] for p in report["packs"]] == [1, 1, 2, 2, 1, 1, 1, 1, 2]
+    assert report["comparison"]["1"]["timings"]["1"] == {"gpu_seconds": 8, "slowest_pack_s": 4}
+    assert report["comparison"]["2"]["timings"]["1"] == {"gpu_seconds": 5, "slowest_pack_s": 5}
+    metrics = report["comparison"]["2"]["metrics"]["DST"]["nn/total/mae"]
+    assert metrics["paired_delta_mean"] == pytest.approx(0.1)
+    assert metrics["paired_delta_sd"] == pytest.approx(0)
+    with pytest.raises(SystemExit, match="2"):
+        bench.main(argv)
+
+
+def test_rejects_mid_run_raw_data_drift(tmp_path, monkeypatch):
+    from src.artifacts import source
+
+    monkeypatch.setattr(source, "image_source_sha", lambda: "a" * 40)
+    monkeypatch.setattr(bench, "_preflight", lambda w: ("test", [0]))
+
+    def measure(positions, seed, args, cores):
+        (args.data_root / "raw" / "late.parquet").write_bytes(b"changed")
+        return dict(seed=seed, width=1, wall_s=1, ok=True, cells=[_cell(positions[0])])
+
+    monkeypatch.setattr(bench, "_run_pack", measure)
+    (tmp_path / "raw").mkdir()
+    dest = tmp_path / "run"
+    with pytest.raises(ValueError, match="inputs or splits changed"):
+        bench.main(
+            [
+                "--positions",
+                "K",
+                "--seeds",
+                "42",
+                "--widths",
+                "1",
+                "--data-root",
+                str(tmp_path),
+                "--output",
+                str(dest),
+            ]
+        )
+    assert not json.loads((dest / "report.json").read_text())["ok"]
+
+
+def test_preflight_rejects_ram_overcommit(monkeypatch):
+    import torch
+
+    from src.shared import platform_detect
+    from src.tuning import tune_nn
+
+    gpu = SimpleNamespace(
+        backend="cuda", os="Linux", is_wsl=False, gpu_name="L4", compute_capability=(8, 9)
+    )
+    monkeypatch.setattr(platform_detect, "detect_platform", lambda: gpu)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *a, **kw: "GPU 0 L4\n")
+    monkeypatch.setattr(tune_nn, "_cgroup_memory_limit_bytes", lambda: 4 * 1024**3)
+    with pytest.raises(RuntimeError, match="memory limit"):
+        bench._preflight(6)
+
+
+@pytest.mark.parametrize(
+    "mismatch", [dict(captures=["fallback"]), dict(data_id="other"), dict(metrics={})]
+)
+def test_unmatched_regimes_rejected(mismatch):
+    packs = [dict(width=w, seed=42, cells=[_cell("RB")], wall_s=3) for w in (1, 2)]
+    packs[1]["cells"][0].update(mismatch)
+    with pytest.raises(ValueError, match="changed"):
+        bench._summary(packs, SimpleNamespace(widths=[1, 2], positions=["RB"], seeds=[42]))
+
+
+@pytest.mark.parametrize("positions", [["K"], ["WR", "K"]])
+def test_pack_uses_spawn_and_cleans_up_on_worker_failure(tmp_path, monkeypatch, positions):
+    from src.batch import train
+    from src.shared import core_pool
+    from src.tuning import tune_nn
+
+    done = []
+
+    @contextmanager
+    def daemon(enabled):
+        assert enabled == (len(positions) > 1)
+        yield
+        done.append("daemon")
+
+    def sidecar(path):
+        Path(path).write_text("timestamp,gpu,bw,memory\nnow,30,0,512\n")
+        return "sampler"
+
+    def execute(tasks, fn, **kw):
+        assert kw["environment"]["FF_FRESH"] == "1"
+        assert kw["environment"]["OMP_NUM_THREADS"] == "1"
+        assert kw["max_workers"] >= 2
+        assert [t[0] for t in tasks] == positions
+        rows = [kw["on_error"](tasks[0], RuntimeError("worker exited"))]
+        rows.extend(_cell(p) for p in positions[1:])
+        for i, row in enumerate(rows):
+            kw["on_result"](i, row)
+        return rows
+
+    monkeypatch.setattr(bench, "run_tasks", execute)
+    monkeypatch.setattr(tune_nn, "_NvidiaMPS", daemon)
+    monkeypatch.setattr(
+        core_pool,
+        "start_coordinator",
+        lambda *a: ("addr", lambda n: None, lambda: done.append("cores")),
+    )
+    monkeypatch.setattr(train, "_start_nvidia_smi_sidecar", sidecar)
+    monkeypatch.setattr(train, "_stop_nvidia_smi_sidecar", done.append)
+    pack = bench._run_pack(
+        positions, 42, SimpleNamespace(output=tmp_path, branch="nn", data_root=tmp_path), [0, 1]
+    )
+    assert done == ["daemon", "sampler", "cores"]
+    assert not pack["ok"] and len(pack["cells"]) == len(positions)
+    assert pack["gpu"]["mem_peak_gb"] == 0.5

@@ -1,0 +1,354 @@
+"""Measure concurrent production positions on one isolated Linux NVIDIA GPU.
+
+    python -m src.analysis.benchmark_gpu_packing --dry-run
+    python -m src.analysis.benchmark_gpu_packing --positions RB --seeds 42 --widths 1 --output /tmp/one
+    python -m src.analysis.benchmark_gpu_packing --output /tmp/packed
+
+Run against an already materialized release. Default to the split NN workload.
+Use --branch full to include Ridge and LightGBM in every arm. Each pack runs on
+the same host in turn, with fresh spawned workers sharing a GPU via NVIDIA MPS.
+Width one measures an isolated process without MPS. Summed pack time measures
+GPU-seconds on this host. The slowest pack is a projection for parallel hosts,
+excluding provisioning, data hydration, merge and publication. Neither is a
+measurement of production Batch turnaround. No model or history is published.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import statistics
+import subprocess
+import tempfile
+import time
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from src.shared.position import Position
+from src.tuning._execution import isolated_outputs, run_tasks
+
+
+def _groups(positions, width):
+    # Distribute the expensive positions among different hosts.
+    hosts = len(positions) // width
+    return [positions[i::hosts] for i in range(hosts)]
+
+
+def _check_mps(width, timeout=60):
+    """Validate simultaneous membership. CUDA can silently run outside MPS."""
+    deadline = time.monotonic() + timeout
+    while True:
+        snapshot = subprocess.run(
+            ["nvidia-cuda-mps-control"],
+            input="ps\n",
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout
+        # The same PID namespace hosts the daemon and the spawned clients.
+        clients = {
+            int(line.split()[0])
+            for line in snapshot.splitlines()
+            if line.strip() and line.split()[0].isdigit()
+        }
+        if os.getpid() in clients and len(clients) == width:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Could not verify {width} concurrent MPS clients")
+        time.sleep(0.2)
+
+
+def _fit(position, branch, context):
+    import pandas as pd
+
+    from src.batch.train import _branch_config
+    from src.shared.registry import accepts_dataframes, get_runner
+    from src.shared.training import MultiHeadTrainer
+
+    frames = ()
+    if accepts_dataframes(position):
+        # Match Batch's explicit frame injection. K and DST have native loaders.
+        from src.data.release import SPLIT_NAMES
+
+        frames = tuple(pd.read_parquet(context.splits_dir / name) for name in SPLIT_NAMES)
+    config = _branch_config(position, branch) if branch == "nn" else None
+    captures = []
+    train = MultiHeadTrainer.train
+
+    def observed(trainer, *args, **kwargs):
+        history = train(trainer, *args, **kwargs)
+        # Capture eligibility alone cannot detect a fallback. Observe only
+        # after training, once per model, never in the hot path.
+        captures.append(
+            {
+                "trainer": type(trainer).__name__,
+                "model": trainer._graphed,
+                "step": trainer._graphed_step is not None,
+                "optimizer": trainer._graphed_opt is not None,
+                "validation": trainer._graphed_val is not None,
+                "amp": str(trainer._amp_dtype),
+            }
+        )
+        return history
+
+    with patch.object(MultiHeadTrainer, "train", observed):
+        result = get_runner(position)(*frames, seed=context.seed, context=context, config=config)
+    execution = result["execution"]
+    if not str(execution["device"]).startswith("cuda") or len(captures) != 2:
+        raise RuntimeError("Expected fresh base and attention CUDA fits")
+    models = ("nn", "attn_nn") if branch == "nn" else ("nn", "attn_nn", "ridge", "lgbm")
+    metrics = {
+        f"{model}/{target}/{key}": float(values[key])
+        for model in models
+        for target, values in result[f"{model}_metrics"].items()
+        for key in ("mae", "rmse")
+    }
+    if not all(f"{model}/total/mae" in metrics for model in models) or not all(
+        math.isfinite(v) for v in metrics.values()
+    ):
+        raise ValueError("Missing or non-finite training metrics")
+    return {
+        "data_id": result["data_id"],
+        "execution": execution,
+        "captures": captures,
+        "metrics": metrics,
+        "phase_seconds": result["phase_seconds"],
+    }
+
+
+def _worker(task):
+    position, width, seed, branch, data, log = task
+    with log.open("w") as stream, redirect_stdout(stream), redirect_stderr(stream):
+        import torch
+
+        from src.data.release import require_cached_sources
+        from src.tuning.resource_probe import ResourceProbe
+
+        probe = ResourceProbe().start()
+        try:
+            torch.empty(1, device="cuda")  # establish a client before querying MPS
+            if width > 1:
+                _check_mps(width)
+            with (
+                isolated_outputs(str(data), seed=seed) as ctx,
+                require_cached_sources(ctx.raw_root),
+            ):
+                result = _fit(position, branch, ctx)
+                torch.cuda.synchronize()
+        finally:
+            resources = probe.stop()
+        return {"position": position, "ok": True, "resources": resources, **result}
+
+
+def _run_pack(positions, seed, args, cores):
+    from src.batch.train import _start_nvidia_smi_sidecar, _stop_nvidia_smi_sidecar
+    from src.scripts.analyze_gpu_profile import _read_profile_csv, _stats
+    from src.shared.core_pool import start_coordinator
+    from src.tuning.ab_harness import _init_spec_worker
+    from src.tuning.tune_nn import _NvidiaMPS
+
+    width = len(positions)
+    dest = args.output / f"seed-{seed}" / f"{width}-{'-'.join(positions)}"
+    dest.mkdir(parents=True)
+    profile = dest / "gpu.csv"
+    tasks = [
+        (pos, width, seed, args.branch, args.data_root, dest / f"{pos}.log") for pos in positions
+    ]
+    env = {
+        "FF_DEVICE": "cuda",
+        "FF_FRESH": "1",
+        "FF_FEATURE_CACHE_DISABLE": "1",
+        "FF_RESULT_CACHE_BUCKET": "",
+        "FF_CACHE_DIR": str(args.data_root / "raw"),
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        if width == 1:
+            # Keep the control arm off even a pre-existing default daemon.
+            env["CUDA_MPS_PIPE_DIRECTORY"] = tmp
+        addr, set_active, stop = start_coordinator(cores, tmp)
+        active = width
+
+        def finished(_index, _row):
+            nonlocal active
+            active -= 1
+            set_active(active)
+
+        try:
+            set_active(width)
+            sidecar = _start_nvidia_smi_sidecar(str(profile))
+            if sidecar is None:
+                raise RuntimeError("nvidia-smi sampling is required")
+            try:
+                start = time.monotonic()
+                with _NvidiaMPS(enabled=width > 1):
+                    rows = run_tasks(
+                        tasks,
+                        _worker,
+                        # The harness executes inline with max_workers=1.
+                        # Force spawn even for the lone control task.
+                        max_workers=max(2, width),
+                        environment=env,
+                        initializer=_init_spec_worker,
+                        initargs=(cores, 0, addr),
+                        on_result=finished,
+                        on_error=lambda task, exc: {
+                            "position": task[0],
+                            "ok": False,
+                            "error": repr(exc),
+                        },
+                    )
+                elapsed = time.monotonic() - start
+            finally:
+                _stop_nvidia_smi_sidecar(sidecar)
+        finally:
+            stop()
+    stats = _stats(_read_profile_csv(profile))
+    return {
+        "seed": seed,
+        "width": width,
+        "wall_s": elapsed,
+        "gpu": stats,
+        "cells": rows,
+        "ok": bool(stats["n_samples"]) and all(row["ok"] for row in rows),
+    }
+
+
+def _summary(packs, args):
+    """Compare only like-for-like fresh fits. Preserve paired seed variation."""
+    cells = {(p["width"], row["position"], p["seed"]): row for p in packs for row in p["cells"]}
+    summary = {}
+    for width in args.widths:
+        groups = {}
+        for seed in args.seeds:
+            times = [p["wall_s"] for p in packs if (p["width"], p["seed"]) == (width, seed)]
+            groups[seed] = {"gpu_seconds": sum(times), "slowest_pack_s": max(times)}
+        comparisons = {}
+        for pos in args.positions:
+            reference = [cells[1, pos, seed] for seed in args.seeds]
+            candidates = [cells[width, pos, seed] for seed in args.seeds]
+            first = reference[0]
+            for row in reference + candidates:
+                if (
+                    row["data_id"] != first["data_id"]
+                    or row["captures"] != first["captures"]
+                    or row["metrics"].keys() != first["metrics"].keys()
+                ):
+                    raise ValueError(f"{pos} input, graph regime or metric set changed")
+            comparisons[pos] = {}
+            for metric in first["metrics"]:
+                base = [r["metrics"][metric] for r in reference]
+                deltas = [r["metrics"][metric] - v for r, v in zip(candidates, base, strict=True)]
+                comparisons[pos][metric] = {
+                    "baseline_mean": statistics.mean(base),
+                    "baseline_sd": statistics.stdev(base) if len(base) > 1 else None,
+                    "paired_delta_mean": statistics.mean(deltas),
+                    "paired_delta_sd": statistics.stdev(deltas) if len(base) > 1 else None,
+                    "max_abs_delta": max(map(abs, deltas)),
+                }
+        summary[width] = {"timings": groups, "metrics": comparisons}
+    return summary
+
+
+def _preflight(width):
+    import torch
+
+    from src.benchmarking.parallel_train import physical_cores
+    from src.shared.platform_detect import detect_platform
+    from src.tuning.tune_nn import (
+        _cgroup_memory_limit_bytes,
+        _is_batch_mps_gpu_linux,
+        _ram_safe_n_jobs,
+    )
+
+    info = detect_platform()
+    if not _is_batch_mps_gpu_linux(info) or torch.cuda.device_count() != 1:
+        raise RuntimeError("Use a dedicated native Linux host with one L4 or A10G class GPU")
+    # nvidia-smi can see devices hidden from PyTorch.
+    devices = subprocess.check_output(["nvidia-smi", "-L"], text=True)
+    if len(devices.splitlines()) != 1:
+        raise RuntimeError("The device-wide sampler requires exactly one visible GPU")
+    limit, reason = _ram_safe_n_jobs(width, _cgroup_memory_limit_bytes())
+    if limit < width:
+        raise RuntimeError(reason)
+    available = os.sched_getaffinity(0)
+    cores = sorted(set(physical_cores()) & available) or sorted(available)
+    return info.summary(), cores
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--positions",
+        nargs="+",
+        type=str.upper,
+        choices=Position.values(),
+        default=["WR", "RB", "TE", "QB", "DST", "K"],
+    )
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
+    parser.add_argument("--widths", type=int, nargs="+", choices=(1, 2, 3, 6), default=[1, 2, 3, 6])
+    parser.add_argument("--branch", choices=("nn", "full"), default="nn")
+    parser.add_argument("--data-root", type=Path, default=Path("data"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if any(len(v) != len(set(v)) for v in (args.positions, args.seeds, args.widths)):
+        parser.error("Duplicate positions, seeds or widths")
+    if args.widths[0] != 1 or any(len(args.positions) % w for w in args.widths):
+        parser.error("Start with width 1 and use widths dividing the position count")
+    plan = {width: _groups(args.positions, width) for width in args.widths}
+    if args.dry_run:
+        print(json.dumps({"packs": plan, "seeds": args.seeds, "branch": args.branch}))
+        return 0
+    if args.output is None or args.output.exists():
+        parser.error("Specify a new --output directory")
+    args.data_root = args.data_root.resolve()
+    if not (args.data_root / "raw").is_dir():
+        parser.error("Expected a materialized --data-root with cached raw inputs")
+    from src.artifacts.source import image_source_sha
+    from src.training.context import RunContext
+    from src.training.reuse_identity import data_identity
+
+    platform, cores = _preflight(max(args.widths))
+    args.output.mkdir(parents=True)
+    # Check the actual bytes outside timed windows, including raw kick/defense
+    # histories. A release marker alone cannot detect modified local inputs.
+    context = RunContext(output_root=args.output, data_root=args.data_root)
+    report = {
+        "platform": platform,
+        "cores": cores,
+        "source": image_source_sha(),
+        "data": data_identity(context),
+        "branch": args.branch,
+        "packs": [],
+        "ok": False,
+    }
+    out = args.output / "report.json"
+    for index, seed in enumerate(args.seeds):
+        # Rotate arm order across seeds to spread host warm-up effects.
+        start = index % len(args.widths)
+        for width in args.widths[start:] + args.widths[:start]:
+            for positions in plan[width]:
+                pack = _run_pack(positions, seed, args, cores)
+                report["packs"].append(pack)
+                out.write_text(json.dumps(report, allow_nan=False))
+                print(f"{seed} {positions} {pack['wall_s']:.2f}s ok={pack['ok']}", flush=True)
+                if not pack["ok"]:
+                    return 1
+                if data_identity(context) != report["data"]:
+                    raise ValueError("Raw inputs or splits changed during benchmark")
+    report["comparison"] = _summary(report["packs"], args)
+    report["ok"] = True  # measurement completion, never a promotion verdict
+    out.write_text(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

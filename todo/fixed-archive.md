@@ -24,6 +24,9 @@
 ### [FIXED] Experiment reuse missed runtime replacements and leaked command settings
 [Read the incident record](fixed-archive/experiment-inputs-2026-12.md).
 
+### [FIXED] A superseded automatic Batch run repeated a newer training fleet
+[Read the incident record](fixed-archive/batch-overlapping-producer-wait-2026-12.md).
+
 ### [FIXED] Mid-week completed games froze upcoming refreshes and Week 16 live source gaps degraded coverage
 [Read the incident record](fixed-archive/live-midweek-inactives-coverage-2026-12.md).
 

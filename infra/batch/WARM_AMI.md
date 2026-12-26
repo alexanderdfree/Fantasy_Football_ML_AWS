@@ -4,7 +4,12 @@ The bake pins an available x86_64 AL2023 ECS GPU source AMI and an ECR image
 digest. It disables ECS on the temporary builder, pulls the image, verifies its
 layers, removes registry credentials and builder registration state, then
 snapshots the stopped host. The builder is terminated on success or failure.
-A CPU builder is sufficient for pulling; GPU behavior is checked in the canary.
+The default CPU builder pulls the GPU image. Both training images can share
+a source SHA, so the bake accepts only the `ff-training` repository and the
+controller verifies the GPU digest for that SHA.
+The manifest stays ineligible until the AMI is available and tagged. The
+`check` command verifies the live source and candidate images, tags and
+GPU digest before comparing the current base image and dependency layers.
 
 ```sh
 FF_WARM_AMI_BUILDER_TYPE=m7a.large FF_WARM_AMI_MANIFEST=bake.json \
@@ -44,21 +49,36 @@ Activation requires all of the following on each GPU family:
   with matching position, source revision and data release in the receipt.
 - Identical reported model and cohort metrics within small floating-point
   tolerance, with finite MAE/RMSE and all six positions represented.
-- At least 60 seconds median paired image-pull savings and no regression in
-  median total turnaround.
+- At least 60 seconds of median paired image-pull savings. For the first RB
+  job on each cold host, the median paired savings must also be nonnegative
+  for each of total turnaround, Batch execution and the training pipeline.
 - Matching current dependency recipe and ECR dependency-layer digests.
 
-The one-pair smoke validates infrastructure and RB metric parity; it can never
-authorize activation. `--smoke-instance g5.xlarge` selects A10G for this bounded
+The one-pair smoke validates infrastructure, timing availability and RB
+metric parity. It cannot authorize activation. `--smoke-instance g5.xlarge` selects A10G for this bounded
 check; the full gate still requires both GPU families. A missing dataset, insufficient Spot capacity, missing
 timing evidence or failed metric comparison leaves the current fleet unchanged.
 Use `--data-release` for an explicit compatible private release when current
 main has no published matching producer snapshot. Never relabel old inputs.
 
+The [September smoke](../../todo/validation/warm-ami-2026-09.json) saw a
+shorter pull but slower pipeline on A10G before Spot reclamation. To
+investigate, compare each cold/warm pair's `jobs.RB.lifecycle` with
+`jobs.RB.metrics.phase_seconds` in the canary file. Use `jobs.RB.log_stream`
+in the Batch log group to compare the `batch_resources` CPU, memory and disk
+counters on images with that instrumentation. Execution includes process
+startup and upload. The pipeline is a subset. Do not add those timings.
+An incomplete or slower run cannot justify a switch. The default workflow
+does not change volume settings or enable paid snapshot acceleration.
+
 Remove the retired `FF_BATCH_AMI_ID` override from setup invocations. Use the
 controller for activation and retain the original activation receipt for rollback.
 Activation requires an idle valid fleet, creates a numeric launch-template
 version that preserves existing settings, and changes only its AMI selection.
+The controller checks the non-image template settings against the measured
+canary and rejects competing `computeResources.imageId` or
+`ec2Configuration[].imageIdOverride` values before and after activation.
+Repeat the canary after a template change.
 It preserves purchase mode, minimum/maximum capacity, instance types and network
 settings. If the active template uses `$Latest`, the controller creates a separate
 template to preserve the prior selection until the update.
@@ -66,7 +86,10 @@ Running jobs are never deliberately terminated by activation; the Batch update
 policy allows existing work to finish. See [infrastructure updates](https://docs.aws.amazon.com/batch/latest/userguide/infrastructure-updates.html).
 
 Canary cleanup checks ownership tags before terminating its unfinished jobs or
-deleting its queues, environments and launch templates. If a controller or CI
+deleting its queues, environments and launch templates. Its temporary job
+definition survives between pairs. Both final cleanup and explicit recovery
+check the active definition's family and run tags before deregistering it.
+If a controller or CI
 runner is interrupted, download its latest state and run:
 
 ```sh
@@ -75,6 +98,7 @@ python infra/batch/warm_ami.py cleanup --input canary.json
 
 Keep the previous AMI while the candidate is in service so rollback remains
 available. `check` compares dependency layers rather than only application
-source: code-only image rebuilds can reuse the baked dependencies; requirements,
-CUDA/base image or Docker dependency-layer changes require a new bake and canary.
+source. Code-only image rebuilds can reuse the baked dependencies. Changes to
+the GPU torch and common pins, the base image or the Docker dependency layers
+require a new bake and canary.
 No scheduled rebuild or permanent warm pool is enabled by this workflow.

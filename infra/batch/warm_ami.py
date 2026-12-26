@@ -49,6 +49,8 @@ def save(path, value, *, strict=True):
 
 
 def recipe(sha):
+    """Fingerprint the inputs to the GPU layers, excluding the two code layers."""
+
     def read(name):
         return subprocess.check_output(["git", "-C", str(ROOT), "show", f"{sha}:{name}"])
 
@@ -60,7 +62,20 @@ def recipe(sha):
     ]
     if not separator or instructions != [b"ARG", b"RUN", b"ENTRYPOINT"]:
         raise ValueError("Training image layout changed; review the dependency boundary")
-    return hashlib.sha256(before + read("src/batch/requirements.txt")).hexdigest()
+    if b"COPY src/batch/requirements.txt " in before:
+        # Keep the identity of pre-split bakes readable. The new Dockerfile
+        # hashes differently even when the combined list of pins is unchanged.
+        return hashlib.sha256(before + read("src/batch/requirements.txt")).hexdigest()
+    if not (
+        b"COPY src/batch/requirements-torch-${TRAIN_DEVICE}.txt " in before
+        and b"COPY src/batch/requirements-common.txt " in before
+    ):
+        raise ValueError("Unrecognized GPU dependency inputs")
+    digest = hashlib.sha256(before)
+    for filename in ("requirements-torch-gpu.txt", "requirements-common.txt"):
+        digest.update(filename.encode() + b"\0")
+        digest.update(hashlib.sha256(read("src/batch/" + filename)).digest())
+    return digest.hexdigest()
 
 
 def layers(ecr, image):
@@ -74,8 +89,8 @@ def layers(ecr, image):
     if len(manifests) != 1:
         raise ValueError("Image digest is unavailable or has inconsistent manifests")
     manifest = json.loads(manifests.pop())
-    if "layers" not in manifest:
-        raise ValueError("Expected a single linux/amd64 training image")
+    if len(manifest.get("layers", [])) < 3:
+        raise ValueError("Expected a single training image with dependency, code and stamp layers")
     return [layer["digest"] for layer in manifest["layers"]]
 
 
@@ -140,9 +155,27 @@ def template(ec2, resources):
     ]
 
 
+def template_identity(data):
+    """Bind non-AMI settings even when a template uses a mutable version alias."""
+    settings = {k: v for k, v in data.items() if k != "ImageId"}
+    return hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def check_template_ami(resources):
+    if resources.get("imageId") or any(
+        row.get("imageIdOverride") for row in resources.get("ec2Configuration", [])
+    ):
+        raise ValueError("A compute-resource AMI override would mask the launch template")
+
+
 def validate_bake(bake, aws):
+    from src.scripts.resolve_training_image import resolve_ec2
+
     if bake.get("eligible") is not True:
         raise ValueError("Bake has no verified resident-layer evidence")
+    # Both CPU and GPU definitions can carry the same source SHA.
+    if resolve_ec2(aws["ecr"], bake["source_sha"])["image_uri"] != bake["image_uri"]:
+        raise ValueError("Bake does not match the pinned GPU training image")
     rows = aws["ec2"].describe_images(ImageIds=[bake["source_ami"], bake["candidate_ami"]])[
         "Images"
     ]
@@ -179,6 +212,8 @@ def wait_until(read, ready, timeout, label, *, allow_invalid=False):
 def create_resources(aws, baseline, bake, name, instance_type, arm, state, path):
     ec2, batch = aws["ec2"], aws["batch"]
     _, data = template(ec2, baseline["computeResources"])
+    if template_identity(data) != state["template_identity"]:
+        raise ValueError("Launch-template settings changed during the canary")
     data = {**data, "ImageId": bake["candidate_ami"] if arm == "warm" else bake["source_ami"]}
     owned = {"name": name, "arm": arm, "instance_type": instance_type, "jobs": {}}
     state["resources"].append(owned)
@@ -265,14 +300,19 @@ def job_definition(aws, bake, state, path):
         for item in properties.get("environment", [])
         if not item["name"].startswith(("FF_", "S3_DATA_PREFIX"))
     ]
+    # Recover a lost registration response by unique family and ownership tags.
+    state["registration_pending"] = True
+    save(path, state)
     response = aws["batch"].register_job_definition(
         jobDefinitionName=state["id"],
         type="container",
         containerProperties=properties,
         platformCapabilities=["EC2"],
         retryStrategy={"attempts": 1},
+        tags={"ff-purpose": "warm-ami-canary", "ff-warm-ami-run": state["id"]},
     )
     state["job_definition"] = response["jobDefinitionArn"]
+    state["registration_pending"] = False
     save(path, state)
     return {
         "image_sha": bake["source_sha"],
@@ -362,7 +402,7 @@ def lifecycle(aws, owned, job):
     }
     if job.get("startedAt"):
         result["container_start_seconds"] = job["startedAt"] / 1000 - pull_end
-    if job.get("stoppedAt"):
+    if job.get("stoppedAt") and job.get("startedAt"):
         result.update(
             total_seconds=(job["stoppedAt"] - job["createdAt"]) / 1000,
             execution_seconds=(job["stoppedAt"] - job["startedAt"]) / 1000,
@@ -391,6 +431,8 @@ def wait_jobs(aws, state, path, arms, timeout):
         for owned, pos, row in pending:
             job = jobs[row["job_id"]]
             row["status"] = job["status"]
+            if stream := job.get("container", {}).get("logStreamName"):
+                row["log_stream"] = stream
             row["lifecycle"] = {**row.get("lifecycle", {}), **lifecycle(aws, owned, job)}
             if job.get("stoppedAt") and job.get("startedAt"):
                 row["lifecycle"].update(
@@ -469,10 +511,30 @@ def valid_metrics(metrics):
     )
 
 
+def _cold_start_times(row):
+    """Only compare first jobs on fresh hosts. No inference from total time."""
+    lifecycle_data = row.get("lifecycle", {})
+    phases = row.get("metrics", {}).get("phase_seconds", {})
+    times = {
+        "pull": lifecycle_data.get("pull_seconds"),
+        "total": lifecycle_data.get("total_seconds"),
+        "execution": lifecycle_data.get("execution_seconds"),
+        "pipeline": phases.get("run_pipeline") if isinstance(phases, dict) else None,
+    }
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in times.values()):
+        return None
+    if not (0 < times["pipeline"] <= times["execution"] <= times["total"]):
+        return None
+    if times["pull"] > times["total"]:
+        return None
+    return times
+
+
 def assess(state):
     errors, timings, seen_hosts = [], {}, set()
     for kind in TYPES:
-        deltas, total_deltas, covered = [], [], set()
+        savings = {name: [] for name in ("pull", "total", "execution", "pipeline")}
+        covered = set()
         for pair in range(3):
             trials = [
                 r for r in state["resources"] if r["instance_type"] == kind and r["pair"] == pair
@@ -497,6 +559,8 @@ def assess(state):
                         or metrics.get("position") != pos
                         or not metrics.get("git_sha")
                         or metrics["git_sha"] != state["bake"]["source_sha"]
+                        or not metrics.get("image_id")
+                        or metrics["image_id"] != state["bake"]["image_uri"]
                         or not metrics.get("dataset_id")
                         or metrics["dataset_id"] != state["dataset_id"]
                     ):
@@ -508,23 +572,12 @@ def assess(state):
                     errors.append(f"{kind}/{pair}/{arm}: cold host was absent or reused")
                 seen_hosts.add(host)
             cold, warm = arms["cold"]["jobs"], arms["warm"]["jobs"]
-            if all(
-                all(
-                    type(rows.get("RB", {}).get("lifecycle", {}).get(field)) in (int, float)
-                    and math.isfinite(rows["RB"]["lifecycle"][field])
-                    and rows["RB"]["lifecycle"][field] >= 0
-                    for field in ("pull_seconds", "total_seconds")
-                )
-                for rows in (cold, warm)
-            ):
-                deltas.append(
-                    cold["RB"]["lifecycle"]["pull_seconds"]
-                    - warm["RB"]["lifecycle"]["pull_seconds"]
-                )
-                total_deltas.append(
-                    cold["RB"]["lifecycle"]["total_seconds"]
-                    - warm["RB"]["lifecycle"]["total_seconds"]
-                )
+            a, b = (_cold_start_times(rows.get("RB", {})) for rows in (cold, warm))
+            if a is None or b is None:
+                errors.append(f"{kind}/{pair}: incomplete or invalid RB timing evidence")
+            else:
+                for key in savings:
+                    savings[key].append(a[key] - b[key])
             for pos in cold.keys() | warm.keys():
                 a, b = cold.get(pos, {}).get("metrics", {}), warm.get(pos, {}).get("metrics", {})
                 if (
@@ -537,14 +590,15 @@ def assess(state):
                     covered.add(pos)
         if covered != set(POSITIONS):
             errors.append(f"{kind}: incomplete six-position comparison")
-        if len(deltas) != 3 or statistics.median(deltas) < 60:
-            errors.append(f"{kind}: median pull saving below 60 seconds or fewer than three pairs")
-        if len(total_deltas) != 3 or statistics.median(total_deltas) < 0:
-            errors.append(f"{kind}: total turnaround did not improve")
-        timings[kind] = {
-            "paired_pull_savings_seconds": deltas,
-            "paired_total_savings_seconds": total_deltas,
-        }
+        # A shorter image pull can hide slower execution from a cold snapshot.
+        # Require the gains to survive each independent timing comparison.
+        for key, deltas in savings.items():
+            threshold = 60 if key == "pull" else 0
+            if len(deltas) != 3 or statistics.median(deltas) < threshold:
+                errors.append(
+                    f"{kind}: median {key} saving below {threshold} seconds or fewer than three pairs"
+                )
+        timings[kind] = {f"paired_{key}_savings_seconds": deltas for key, deltas in savings.items()}
     return {"passed": not errors, "errors": errors, "timings": timings}
 
 
@@ -657,6 +711,37 @@ def cleanup(aws, state, path):
         save(path, state, strict=False)
 
 
+def cleanup_run(aws, state, path):
+    """Final cleanup, including an interrupted registration or failed fleet teardown."""
+    try:
+        cleanup(aws, state, path)
+    finally:
+        if state.get("job_definition") or state.get("registration_pending"):
+            deregister_owned_definition(aws["batch"], state)
+            state["definition_cleaned"] = True
+            save(path, state, strict=False)
+
+
+def deregister_owned_definition(batch, state):
+    arn = state.get("job_definition")
+    request = (
+        {"jobDefinitions": [arn]} if arn else {"jobDefinitionName": state["id"], "status": "ACTIVE"}
+    )
+    definitions = batch.describe_job_definitions(**request)["jobDefinitions"]
+    for row in definitions:
+        if row["status"] != "ACTIVE":
+            continue
+        tags = row.get("tags", {})
+        if (
+            (arn and row["jobDefinitionArn"] != arn)
+            or row["jobDefinitionName"] != state["id"]
+            or tags.get("ff-warm-ami-run") != state["id"]
+            or tags.get("ff-purpose") != "warm-ami-canary"
+        ):
+            raise ValueError("Refusing to deregister an unowned canary definition")
+        batch.deregister_job_definition(jobDefinition=row["jobDefinitionArn"])
+
+
 def smoke_assessment(state, instance_type):
     full = assess(state)
     errors = [
@@ -667,17 +752,7 @@ def smoke_assessment(state, instance_type):
     rows = [r for r in state["resources"] if r["instance_type"] == instance_type and r["pair"] == 0]
     if len(rows) != 2:
         errors.append("Smoke requires exactly one cold/warm pair")
-    for row in rows:
-        timing = row["jobs"].get("RB", {}).get("lifecycle", {})
-        if any(
-            not isinstance(timing.get(field), (int, float))
-            or isinstance(timing[field], bool)
-            or not math.isfinite(timing[field])
-            or timing[field] < 0
-            for field in ("pull_seconds", "total_seconds")
-        ):
-            errors.append("Smoke has incomplete pull/turnaround measurements")
-    return {"passed": not errors, "errors": errors}
+    return {"passed": not errors, "errors": errors, "timings": full["timings"][instance_type]}
 
 
 def canary(aws, bake, path, bucket, dataset_id, timeout, smoke=False, smoke_instance=TYPES[0]):
@@ -690,6 +765,8 @@ def canary(aws, bake, path, bucket, dataset_id, timeout, smoke=False, smoke_inst
     baseline = compute_environment(aws["batch"], "ff-gpu-spot")
     if baseline["computeResources"]["type"] != "SPOT" or baseline["status"] != "VALID":
         raise ValueError("The live fleet must be a valid Spot environment")
+    check_template_ami(baseline["computeResources"])
+    _, template_data = template(aws["ec2"], baseline["computeResources"])
     expected = producer_hashes_at_revision(bake["source_sha"])
     selected, release = (
         resolve_release(aws["s3"], bucket, release_id=dataset_id)
@@ -705,6 +782,7 @@ def canary(aws, bake, path, bucket, dataset_id, timeout, smoke=False, smoke_inst
         "bucket": bucket,
         "dataset_id": selected,
         "baseline": baseline,
+        "template_identity": template_identity(template_data),
         "resources": [],
         "smoke": smoke,
     }
@@ -732,11 +810,9 @@ def canary(aws, bake, path, bucket, dataset_id, timeout, smoke=False, smoke_inst
         if smoke:
             state["smoke_assessment"] = smoke_assessment(state, smoke_instance)
         save(path, state)
-        print(json.dumps(state["assessment"], indent=2))
+        print(json.dumps(state["smoke_assessment" if smoke else "assessment"], indent=2))
     finally:
-        cleanup(aws, state, path)
-        if state.get("job_definition"):
-            aws["batch"].deregister_job_definition(jobDefinition=state["job_definition"])
+        cleanup_run(aws, state, path)
     passed = state["smoke_assessment"]["passed"] if smoke else state["assessment"]["passed"]
     return 0 if passed else 1
 
@@ -752,6 +828,7 @@ def activate(aws, evidence, output, rollback=False):
         raise RuntimeError(
             "GPU jobs are running; leave them undisturbed and retry after they finish"
         )
+    check_template_ami(current["computeResources"])
     previous, data = template(ec2, current["computeResources"])
     if rollback:
         if evidence.get("rollback") is not False:
@@ -767,11 +844,8 @@ def activate(aws, evidence, output, rollback=False):
         validate_bake(evidence["bake"], aws)
         if not freshness(evidence["bake"], aws["ecr"], ssm=aws["ssm"])["fresh"]:
             raise ValueError("Base AMI or training dependencies changed; rebuild and canary first")
-        if any(
-            row.get("imageIdOverride")
-            for row in current["computeResources"].get("ec2Configuration", [])
-        ):
-            raise ValueError("A compute-resource AMI override would mask the launch template")
+        if template_identity(data) != evidence.get("template_identity"):
+            raise ValueError("Launch-template settings differ from the measured canary")
         # Adding a version to a live $Latest template would change its
         # resolved target before the receipt is saved or Batch is updated.
         live_version = current["computeResources"].get("launchTemplate", {}).get("version")
@@ -829,8 +903,16 @@ def activate(aws, evidence, output, rollback=False):
     for key in ("type", "minvCpus", "maxvCpus", "instanceTypes", "subnets", "securityGroupIds"):
         if final["computeResources"][key] != current["computeResources"][key]:
             raise RuntimeError(f"Unexpected capacity/network drift during activation: {key}")
+    check_template_ami(final["computeResources"])
     if not selected(final):
         raise RuntimeError("Batch did not select the pinned launch-template version")
+    if not rollback:
+        _, installed = template(ec2, final["computeResources"])
+        if (
+            installed.get("ImageId") != evidence["bake"]["candidate_ami"]
+            or template_identity(installed) != evidence["template_identity"]
+        ):
+            raise RuntimeError("Activated template does not match the measured AMI and settings")
     receipt["verified"] = True
     save(output, receipt)
 
@@ -883,6 +965,7 @@ def main(argv=None):
 
         _UPLOAD_STATE = upload
     if args.action == "check":
+        validate_bake(value, aws)
         result = freshness(value, aws["ecr"], args.image_sha, ssm=aws["ssm"])
         print(json.dumps(result, indent=2))
         return 0 if result["fresh"] else 1
@@ -898,7 +981,7 @@ def main(argv=None):
             args.smoke_instance,
         )
     if args.action == "cleanup":
-        cleanup(aws, value, args.input)
+        cleanup_run(aws, value, args.input)
     else:
         activate(aws, value, args.output, rollback=args.action == "rollback")
     return 0
