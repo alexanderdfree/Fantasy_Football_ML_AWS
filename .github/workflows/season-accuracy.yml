@@ -55,6 +55,7 @@ jobs:
         env:
           FF_MODEL_S3_BUCKET: ${{ secrets.S3_BUCKET }}
           FF_MODEL_S3_PREFIX: models
+          FF_ROSTER_MODE: ${{ vars.FF_ROSTER_MODE || 'off' }}
         run: |
           [[ "$FF_MODEL_S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
           python -m src.analysis.season_accuracy --publish

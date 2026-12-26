@@ -14,9 +14,8 @@ from urllib.parse import urlencode
 import numpy as np
 import pandas as pd
 
-from src.data import nfl_source
+from src.data import espn_live, nfl_source
 from src.data.external_sources import QBR_FEATURE_COLUMNS, bridge_qbr_to_gsis
-from src.data import espn_live
 
 _QBR_URL = "https://site.web.api.espn.com/apis/fitt/v3/sports/football/nfl/qbr"
 _KEYS = ["player_id", "season", "week"]
@@ -81,7 +80,11 @@ def _parse_qbr(payload: dict, season: int, week: int) -> pd.DataFrame:
 
 
 def recover_qbr(
-    current: pd.DataFrame, schedules: pd.DataFrame, season: int
+    current: pd.DataFrame,
+    schedules: pd.DataFrame,
+    season: int,
+    *,
+    player_ids: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Fill missing live QB QBR/points-added using validated completed games.
 
@@ -181,7 +184,7 @@ def recover_qbr(
         raw = pd.concat(frames, ignore_index=True)
         if not raw.empty:
             try:
-                ids = nfl_source.player_ids()
+                ids = player_ids if player_ids is not None else nfl_source.player_ids()
                 # The normal bridge drops game_id. Carry it through by group
                 # so an otherwise valid QBR from the wrong game cannot fill a
                 # player's actual weekly observation after the identity join.

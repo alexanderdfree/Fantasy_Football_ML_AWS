@@ -51,6 +51,17 @@ Player details and breakdowns load on demand. [Upcoming projections](src/lib/upc
 and [training runs](src/views/History.jsx) revalidate independently so a failed
 refresh can leave the last successful data visible.
 
+### NFL rosters
+
+With `FF_ROSTER_MODE=active` and `FF_MODEL_S3_BUCKET` set, the dashboard adds
+[NFL rosters](src/views/Rosters.jsx) under Players at `#rosters`. The regular
+Flask entry point and each Gunicorn worker poll S3 once a minute. The read-only
+`/api/rosters` endpoint uses the last verified directory in memory. A failed
+refresh leaves that directory visible with a warning. An empty cache returns
+503, and a directory over four hours old carries a stale warning even if its
+download succeeded. The browser searches and filters locally. Historical
+statistics and next-game projections load independently.
+
 ## Shared API contract
 
 [api.js](src/api.js) passes version headers and responses to the

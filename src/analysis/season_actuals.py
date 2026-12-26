@@ -233,7 +233,7 @@ def _defense_results(games, teams, pbp):
     )
 
 
-def load_actuals(season: int, schedule: pd.DataFrame) -> pd.DataFrame:
+def load_actuals(season: int, schedule: pd.DataFrame, *, roster_frames=None) -> pd.DataFrame:
     """Score only completed regular-season games represented in the stat feeds.
 
     Missing player or team results remain absent from this lookup, including
@@ -254,9 +254,19 @@ def load_actuals(season: int, schedule: pd.DataFrame) -> pd.DataFrame:
         teams = submit(nfl_source.team_week_stats_release, season)
         pbp = submit(nfl_source.pbp_data, [season], _PLAY_COLUMNS)
         snaps = submit(nfl_source.snap_counts, [season])
-        rosters = submit(nfl_source.rosters, [season])
-        weekly_rosters = submit(nfl_source.rosters_weekly, [season])
-        ids = submit(nfl_source.player_ids)
+        if roster_frames is None:
+            rosters = submit(nfl_source.rosters, [season])
+            weekly_rosters = submit(nfl_source.rosters_weekly, [season])
+            ids = submit(nfl_source.player_ids)
+
+    # Resolve postgame appearances using the season's weekly records. The
+    # current active roster cannot reconstruct traded or released players.
+    if roster_frames is None:
+        roster_inputs = (rosters.result(), weekly_rosters.result(), ids.result())
+    else:
+        roster_inputs = tuple(
+            roster_frames[name] for name in ("seasonal_rosters", "weekly_rosters", "crosswalk")
+        )
 
     def regular(source):
         frame = source.result()
@@ -286,9 +296,7 @@ def load_actuals(season: int, schedule: pd.DataFrame) -> pd.DataFrame:
         on=snap_key,
         validate="many_to_one",
     )
-    results = _player_results(
-        players, rejected, appearances, rosters.result(), weekly_rosters.result(), ids.result()
-    )
+    results = _player_results(players, rejected, appearances, *roster_inputs)
     stats, _ = verified_matchups(teams, "team")
     plays = regular(pbp)
     for side in ("home_team", "away_team"):

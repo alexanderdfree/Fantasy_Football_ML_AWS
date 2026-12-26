@@ -134,6 +134,7 @@ def post_fork(server, worker):
         from src.serving.app import app
         from src.serving.state import core as serving_core
 
+        app.extensions["ffp_rosters"].start(stop)
         while not stop.is_set():
             try:
                 with app.app_context():

@@ -2316,3 +2316,24 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
     color: var(--text-primary);
     font-variant-numeric: tabular-nums;
 }
+
+/* NFL directory rows describe membership, independent of historical detail. */
+.roster-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.roster-filters + .results-info { margin-bottom: 0; }
+.roster-filters .pill { margin-left: auto; }
+.table-container:has(.roster-table) { scroll-margin-top: calc(var(--header-height, 68px) + 10px); }
+.roster-table tbody tr { cursor: default; }
+.roster-details { display: none; }
+.roster-filters + .results-info, .roster-details { color: var(--text-secondary); }
+@media (max-width: 768px) {
+    .header-right:has(.search-box):not(:has(.scoring-toggle)) { width: 100%; gap: 8px; }
+    .header-right:not(:has(.scoring-toggle)) .search-box { flex: 1; min-width: 0; }
+    .roster-filters { gap: 8px; }
+    .roster-filters select { padding: 7px 26px 7px 8px; }
+    .roster-table td:first-child { white-space: normal; overflow-wrap: anywhere; }
+    .roster-table :is(td, th):nth-child(n+4), .roster-key { display: none; }
+    .roster-details { display: block; margin-top: 4px; font-size: 12px; font-weight: 400; }
+}
+@media (max-width: 366px) {
+    .roster-filters .pill { width: 100%; }
+}

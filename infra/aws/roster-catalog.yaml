@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Optional Athena tables for reproducible queries by NFL roster release ID
+Parameters:
+  ArtifactBucket:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]'
+  DatabaseName:
+    Type: String
+    Default: football_rosters
+    AllowedPattern: '[a-z][a-z0-9_]{0,254}'
+Resources:
+  Database:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: {Ref: 'AWS::AccountId'}
+      DatabaseInput:
+        Name: {Ref: DatabaseName}
+  Rosters:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: {Ref: 'AWS::AccountId'}
+      DatabaseName: {Ref: Database}
+      TableInput:
+        Name: rosters
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: 'true'
+          projection.release_id.type: injected
+          storage.location.template:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/${!release_id}/rosters/'
+        PartitionKeys:
+          - {Name: release_id, Type: string}
+        StorageDescriptor:
+          Location:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/'
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: espn_id, Type: string}
+            - {Name: player_id, Type: string}
+            - {Name: name, Type: string}
+            - {Name: team, Type: string}
+            - {Name: position, Type: string}
+            - {Name: status, Type: string}
+            - {Name: injury_status, Type: string}
+            - {Name: inactive, Type: boolean}
+            - {Name: depth_rank, Type: double}
+            - {Name: modeled_roster_member, Type: boolean}
+            - {Name: season, Type: bigint}
+            - {Name: week, Type: bigint}
+  Transactions:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: {Ref: 'AWS::AccountId'}
+      DatabaseName: {Ref: Database}
+      TableInput:
+        Name: transactions
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: 'true'
+          projection.release_id.type: injected
+          storage.location.template:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/${!release_id}/transactions/'
+        PartitionKeys:
+          - {Name: release_id, Type: string}
+        StorageDescriptor:
+          Location:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/'
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: observed_at, Type: string}
+            - {Name: espn_id, Type: string}
+            - {Name: player_id, Type: string}
+            - {Name: previous_team, Type: string}
+            - {Name: team, Type: string}
+            - {Name: previous_status, Type: string}
+            - {Name: status, Type: string}
+  Players:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: {Ref: 'AWS::AccountId'}
+      DatabaseName: {Ref: Database}
+      TableInput:
+        Name: players
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: 'true'
+          projection.release_id.type: injected
+          storage.location.template:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/${!release_id}/players/'
+        PartitionKeys:
+          - {Name: release_id, Type: string}
+        StorageDescriptor:
+          Location:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/'
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: espn_id, Type: string}
+            - {Name: player_id, Type: string}
+            - {Name: name, Type: string}
+            - {Name: position, Type: string}
+            - {Name: birth_date, Type: string}
+  PlayerIds:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: {Ref: 'AWS::AccountId'}
+      DatabaseName: {Ref: Database}
+      TableInput:
+        Name: player_ids
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: 'true'
+          projection.release_id.type: injected
+          storage.location.template:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/${!release_id}/player_ids/'
+        PartitionKeys:
+          - {Name: release_id, Type: string}
+        StorageDescriptor:
+          Location:
+            Fn::Sub: 's3://${ArtifactBucket}/football/releases/'
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: espn_id, Type: string}
+            - {Name: player_id, Type: string}

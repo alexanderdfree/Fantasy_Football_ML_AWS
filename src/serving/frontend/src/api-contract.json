@@ -18,6 +18,7 @@
   "endpoints": {
     "/api/comparison": "comparison",
     "/api/predictions": "predictions",
+    "/api/rosters": "rosters",
     "/api/snapshot": "snapshot",
     "/api/upcoming_week": [
       "upcoming_available",
@@ -38,6 +39,15 @@
       "players": "array",
       "scoring": "string",
       "total": "integer"
+    },
+    "rosters": {
+      "as_of": "string",
+      "players": "array",
+      "refresh_failed": "boolean",
+      "release_id": "string",
+      "season": "integer",
+      "stale": "boolean",
+      "week": "integer"
     },
     "snapshot": {
       "degraded_positions": "array",

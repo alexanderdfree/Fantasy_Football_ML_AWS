@@ -1,0 +1,32 @@
+{
+  "season": 2026,
+  "week": 6,
+  "release_id": "demo-release",
+  "as_of": "2026-10-18T16:00:00+00:00",
+  "stale": true,
+  "refresh_failed": false,
+  "players": [
+    {
+      "player_id": "00-1234567",
+      "espn_id": "102",
+      "team": "BUF",
+      "position": "WR",
+      "name": "Taylor West",
+      "status": "offense",
+      "injury_status": "Out",
+      "depth_rank": 2.0,
+      "inactive": true
+    },
+    {
+      "player_id": null,
+      "espn_id": "223",
+      "team": "LA",
+      "position": "LB",
+      "name": "Casey Lee",
+      "status": "practiceSquad",
+      "injury_status": null,
+      "depth_rank": null,
+      "inactive": null
+    }
+  ]
+}

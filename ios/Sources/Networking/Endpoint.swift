@@ -20,6 +20,8 @@ struct Endpoint: Equatable {
     }
 
     // MARK: Static routes
+    static let contract = Endpoint(path: "api/contract")
+    static let rosters = Endpoint(path: "api/rosters")
     static let snapshot = Endpoint(path: "api/snapshot")
     static let upcomingWeek = Endpoint(path: "api/upcoming_week")
     static let modelArchitecture = Endpoint(path: "api/model_architecture")

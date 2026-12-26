@@ -307,7 +307,11 @@ def _source_observation(source: dict, season: int, week: int, games: dict) -> di
 
 
 def recover_snap_counts(
-    current: pd.DataFrame, schedules: pd.DataFrame, season: int
+    current: pd.DataFrame,
+    schedules: pd.DataFrame,
+    season: int,
+    *,
+    player_ids: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Fill only missing offensive shares for uniquely bound completed live games."""
     result = current.copy()
@@ -416,7 +420,7 @@ def recover_snap_counts(
         )
         return finish()
     try:
-        bridge = _id_bridge(nfl_source.player_ids())
+        bridge = _id_bridge(player_ids if player_ids is not None else nfl_source.player_ids())
     except Exception as exc:  # optional provider/identity boundary
         metadata["errors"].append({"week": None, "error": str(exc)[:300]})
         return finish()

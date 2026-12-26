@@ -519,3 +519,66 @@ def test_unknown_practice_uses_filtered_training_mean(monkeypatch):
     monkeypatch.setattr(frames, "build_position_features", capture)
     with pytest.raises(StopAfterPreparation):
         frames.prepare_position_frame("QB", train, train.iloc[:0], test, reg)
+
+
+def test_pinned_history_primes_disposable_inputs_and_recovery_lookups(monkeypatch, history_inputs):
+    from src.data.identity import bridge_snap_counts, load_player_metadata
+
+    _, schedule = history_inputs()
+    monkeypatch.setattr(
+        live.nfl_source, "player_metadata", lambda: pytest.fail("unpinned player lookup")
+    )
+    tables = {
+        "crosswalk": pd.DataFrame({"pfr_id": ["p"], "espn_id": ["e"], "gsis_id": ["g"]}),
+        "weekly_rosters": pd.DataFrame({"player_id": ["week"]}),
+        "seasonal_rosters": pd.DataFrame(
+            {"player_id": ["season"], "team": ["SEA"], "season": [2026]}
+        ),
+        "player_metadata": pd.DataFrame(
+            {
+                "gsis_id": ["season"],
+                "display_name": ["Named Player"],
+                "last_name": ["Player"],
+                "common_first_name": ["Alternate"],
+            }
+        ),
+    }
+    load = live.load_raw_data
+    checks = []
+
+    def checked_load(seasons, cache_dir):
+        if seasons == [2026]:
+            for key, filename in (
+                ("weekly_rosters", "rosters_weekly_2026_2026.parquet"),
+                ("seasonal_rosters", "rosters_2026_2026.parquet"),
+                ("crosswalk", "player_id_bridge_v2.parquet"),
+            ):
+                pd.testing.assert_frame_equal(
+                    pd.read_parquet(f"{cache_dir}/{filename}"), tables[key]
+                )
+                checks.append(key)
+            # A missed PFR ID goes through the actual team-season alias lookup.
+            snaps = pd.DataFrame(
+                {
+                    "team": ["SEA"],
+                    "season": [2026],
+                    "player": ["Alternate Player"],
+                    "pfr_player_id": ["unmapped"],
+                }
+            )
+            args = snaps, tables["crosswalk"], tables["seasonal_rosters"], pd.DataFrame()
+            assert bridge_snap_counts(*args)["gsis_id"].isna().all()
+            names = load_player_metadata(cache_dir)
+            assert bridge_snap_counts(*args, names)["gsis_id"].tolist() == ["season"]
+        return load(seasons, cache_dir=cache_dir)
+
+    def recover(frame, *args, player_ids):
+        assert player_ids is tables["crosswalk"]
+        checks.append("recovery")
+        return frame, {}
+
+    monkeypatch.setattr(live, "load_raw_data", checked_load)
+    monkeypatch.setattr(live.live_snap_counts, "recover_snap_counts", recover)
+    monkeypatch.setattr(live.live_qbr, "recover_qbr", recover)
+    live._load_history(2026, 6, schedule, tables)
+    assert checks == ["weekly_rosters", "seasonal_rosters", "crosswalk", "recovery", "recovery"]

@@ -6,6 +6,7 @@ No general cross-position model is used.
 
 import os
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -22,6 +23,7 @@ if __name__ == "__main__" and not __package__:
 # don't reach for the simpler-looking module-level call.
 from src.artifacts.snapshot_state import DEFAULT_STATE, ServingState
 from src.contracts.api import install_api_contract
+from src.serving.rosters import RosterCache
 from src.serving.routes import app as routes
 from src.serving.state import ALLOW_RUNTIME_INFERENCE, install_snapshot_context
 
@@ -49,10 +51,11 @@ def create_app(*, serving_state=None, config=None):
     owner = serving_state if serving_state is not None else ServingState()
     owner.allow_runtime_inference = application.config["ALLOW_RUNTIME_INFERENCE"]
     application.extensions["ffp_state"] = owner
+    application.extensions["ffp_rosters"] = RosterCache()
     application.register_blueprint(routes)
     application.register_error_handler(Exception, handle_api_error)
     install_snapshot_context(application)
-    install_api_contract(application)
+    install_api_contract(application, rosters_enabled=application.extensions["ffp_rosters"].enabled)
     return application
 
 
@@ -61,4 +64,5 @@ app = create_app(serving_state=DEFAULT_STATE)
 
 if __name__ == "__main__":
     debug = os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes")
+    app.extensions["ffp_rosters"].start(threading.Event())
     app.run(debug=debug, host="127.0.0.1", port=5050, use_reloader=False)

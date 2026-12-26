@@ -14,6 +14,7 @@ import { Header } from "./Header.jsx";
 import { Navigation, PageLink, PageIcon, hashForView } from "./Navigation.jsx";
 import { PlayerModal } from "./PlayerModal.jsx";
 import { NextWeekView } from "./views/NextWeek.jsx";
+import { RostersView } from "./views/Rosters.jsx";
 import { SeasonLeadersView } from "./views/SeasonLeaders.jsx";
 import { ModelPerformanceView } from "./views/ModelPerformance.jsx";
 import { SeasonAccuracyView } from "./views/SeasonAccuracy.jsx";
@@ -90,6 +91,13 @@ const GROUPS = [
         },
     ] },
 ];
+if (document.documentElement.dataset.rosters === "enabled") {
+    GROUPS[0].pages.push({
+        id: "rosters", title: "NFL rosters", View: RostersView,
+        description: "Find players by name, team or position, including players without a projection this week.",
+        related: "homepage",
+    });
+}
 const PAGES = new Map(GROUPS.flatMap(({ pages }) => pages.map((page) => [page.id, page])));
 
 function viewFromHash(hash) {
@@ -211,7 +219,7 @@ export function App() {
                 }}
                 scoring={page.scoring ? scoring : null}
                 onScoring={onScoring}
-                search={playerPage ? searchInput : null}
+                search={playerPage || view === "rosters" ? searchInput : null}
                 onSearch={onSearch}
             />
             <div className="dashboard-layout">

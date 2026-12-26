@@ -157,6 +157,31 @@ def espn_crosswalk_aliases() -> dict[str, tuple[str, str | None]]:
     return _espn_to_crosswalk_alias or {}
 
 
+def player_id_maps(ids: pd.DataFrame) -> tuple[dict[str, str], dict[str, tuple[str, str | None]]]:
+    """Resolve one captured crosswalk without reading or mutating the process cache."""
+    mapping: dict[str, str] = {}
+    aliases: dict[str, tuple[str, str | None]] = {}
+    espn_col = ids.get("espn_id", [])
+    gsis_col = ids.get("gsis_id", [])
+    name_col = ids.get("name", [])
+    dob_col = ids.get("birthdate", [])
+    for espn_id, gsis_id in zip(espn_col, gsis_col, strict=False):
+        key = _norm_espn_id(espn_id)
+        gsis = None if gsis_id is None else str(gsis_id).strip()
+        if key and gsis and gsis.lower() not in ("nan", "none", "<na>"):
+            mapping[key] = gsis
+    if len(name_col):
+        dob_iter = dob_col if len(dob_col) == len(espn_col) else [None] * len(espn_col)
+        for espn_id, raw_name, raw_dob in zip(espn_col, name_col, dob_iter, strict=False):
+            key = _norm_espn_id(espn_id)
+            name_str = None if raw_name is None else str(raw_name).strip()
+            if not key or not name_str or name_str.lower() in ("nan", "none", "<na>"):
+                continue
+            dob_val = roster_identity._birth_date(raw_dob)
+            aliases[key] = (name_str, dob_val.isoformat() if dob_val is not None else None)
+    return mapping, aliases
+
+
 def espn_to_gsis_map() -> dict[str, str]:
     """Build (once) the ESPN-athlete-id -> nflverse ``player_id`` (gsis) map.
 
@@ -171,30 +196,11 @@ def espn_to_gsis_map() -> dict[str, str]:
     with _crosswalk_lock:
         if _espn_to_gsis is not None:
             return _espn_to_gsis
-        mapping: dict[str, str] = {}
-        aliases: dict[str, tuple[str, str | None]] = {}
         try:
-            ids = nfl_source.player_ids()
-            espn_col = ids.get("espn_id", [])
-            gsis_col = ids.get("gsis_id", [])
-            name_col = ids.get("name", [])
-            dob_col = ids.get("birthdate", [])
-            for espn_id, gsis_id in zip(espn_col, gsis_col, strict=False):
-                key = _norm_espn_id(espn_id)
-                gsis = None if gsis_id is None else str(gsis_id).strip()
-                if key and gsis and gsis.lower() not in ("nan", "none", "<na>"):
-                    mapping[key] = gsis
-            if len(name_col):
-                dob_iter = dob_col if len(dob_col) == len(espn_col) else [None] * len(espn_col)
-                for espn_id, raw_name, raw_dob in zip(espn_col, name_col, dob_iter, strict=False):
-                    key = _norm_espn_id(espn_id)
-                    name_str = None if raw_name is None else str(raw_name).strip()
-                    if not key or not name_str or name_str.lower() in ("nan", "none", "<na>"):
-                        continue
-                    dob_val = roster_identity._birth_date(raw_dob)
-                    aliases[key] = (name_str, dob_val.isoformat() if dob_val is not None else None)
+            mapping, aliases = player_id_maps(nfl_source.player_ids())
         except Exception as e:  # noqa: BLE001 - network/data boundary
             print(f"[espn_live] player-id crosswalk build failed: {e!r}")
+            mapping, aliases = {}, {}
         _espn_to_gsis = mapping
         _espn_to_crosswalk_alias = aliases
         return _espn_to_gsis
@@ -574,6 +580,8 @@ def fetch_active_rosters(
     week: int | None = None,
     rosters_df: pd.DataFrame | None = None,
     official_roster_verifier=None,
+    payloads: dict[str, dict] | None = None,
+    id_maps: tuple[dict[str, str], dict[str, tuple[str, str | None]]] | None = None,
 ) -> pd.DataFrame:
     """Fetch active skill-position rosters for the given teams.
 
@@ -585,8 +593,9 @@ def fetch_active_rosters(
     reference must also be resolved. Unresolved identities and eligibility are
     recorded in ``attrs['source_metadata']``, never silently treated as complete.
     """
-    crosswalk = espn_to_gsis_map()
-    crosswalk_aliases = espn_crosswalk_aliases()
+    crosswalk, crosswalk_aliases = (
+        id_maps if id_maps is not None else (espn_to_gsis_map(), espn_crosswalk_aliases())
+    )
     reference = roster_identity.current_rosters(rosters_df, season, week)
     rows: list[dict] = []
     unresolved = []
@@ -598,7 +607,11 @@ def fetch_active_rosters(
     def fetch_roster(team_id):
         team_code = team_id_to_code[team_id]
         try:
-            payload = _get_json(f"{_ESPN_BASE}/teams/{team_id}/roster")
+            payload = (
+                payloads[team_id]
+                if payloads is not None
+                else _get_json(f"{_ESPN_BASE}/teams/{team_id}/roster")
+            )
         except Exception as e:  # noqa: BLE001 - network boundary
             print(f"[espn_live] roster fetch failed for team {team_id}: {e!r}")
             return team_code, None
@@ -697,6 +710,24 @@ def fetch_active_rosters(
     return result
 
 
+def fetch_depth_charts(season: int, team_id_to_code: dict[str, str]) -> dict:
+    """Retain the season and source document alongside each normalized chart."""
+
+    def fetch_chart(team_id):
+        for yr in (season, season - 1):
+            try:
+                payload = _get_json(f"{_CORE_BASE}/seasons/{yr}/teams/{team_id}/depthcharts")
+            except Exception as e:  # noqa: BLE001 - network boundary
+                print(f"[espn_live] depthchart fetch failed for team {team_id} ({yr}): {e!r}")
+                continue
+            entries = _parse_depthchart(payload)
+            if entries:
+                return team_id, (yr, payload, entries)
+        return team_id, (None, None, [])
+
+    return dict(_fetch_teams(team_id_to_code, fetch_chart))
+
+
 def fetch_depth_chart_ranks(
     season: int,
     team_id_to_code: dict[str, str],
@@ -717,19 +748,7 @@ def fetch_depth_chart_ranks(
     crosswalk = id_map if id_map is not None else espn_to_gsis_map()
     ranks: dict[str, float] = {}
 
-    def fetch_chart(team_id):
-        for yr in (season, season - 1):
-            try:
-                payload = _get_json(f"{_CORE_BASE}/seasons/{yr}/teams/{team_id}/depthcharts")
-            except Exception as e:  # noqa: BLE001 - network boundary
-                print(f"[espn_live] depthchart fetch failed for team {team_id} ({yr}): {e!r}")
-                continue
-            entries = _parse_depthchart(payload)
-            if entries:
-                return team_id, yr, entries
-        return team_id, None, []
-
-    for team_id, yr, entries in _fetch_teams(team_id_to_code, fetch_chart):
+    for team_id, (yr, _, entries) in fetch_depth_charts(season, team_id_to_code).items():
         team_ranks: dict[str, float] = {}
         for e in entries:
             gsis = crosswalk.get(e["espn_id"])
@@ -929,6 +948,7 @@ def fetch_injury_report(
     *,
     now: datetime | None = None,
     id_map: dict[str, str] | None = None,
+    payload: dict | None = None,
 ) -> InjuryReport:
     """One validated snapshot for Out exclusions, vacancies and game status.
 
@@ -936,7 +956,8 @@ def fetch_injury_report(
     scheduled team. A missing/old/partial feed is not an empty injury list.
     """
     url = f"{_ESPN_BASE}/injuries"
-    payload = _get_json(url)
+    if payload is None:
+        payload = _get_json(url)
     now = now or datetime.now(UTC)
     if payload.get("status") != "success" or (payload.get("season") or {}).get("year") != season:
         raise ValueError("ESPN injury report did not confirm the requested season")

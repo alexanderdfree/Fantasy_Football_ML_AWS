@@ -52,19 +52,17 @@ def test_two_small_workflows_wait_for_workers_and_verify_publication():
             if state["Type"] == "Task":
                 assert state["Resource"] != "arn:aws:states:::ecs:runTask"
     weekly = resources["WeeklyWorkflow"]["Properties"]["Definition"]["States"]
-    assert (
-        weekly["BeginInference"]["Parameters"]["Payload"]["request"]["expected_mode.$"]
-        == "$.activation.value.mode"
-    )
+    assert weekly["VerifyActivation"]["Next"] == "PrepareInference"
+    assert weekly["PrepareInference"]["Next"] == "BeginInference"
+    assert weekly["PrepareInference"]["ResultPath"] == "$.inference_request"
+    request = weekly["PrepareInference"]["Parameters"]
+    assert request["expected_mode.$"] == "$.activation.value.mode"
     assert weekly["Prepare"]["Next"] == "Activate"
     assert weekly["Activate"]["Next"] == "VerifyActivation"
     assert weekly["Activate"]["Catch"][0]["Next"] == "Rollback"
     assert any("States.TaskFailed" in r["ErrorEquals"] for r in weekly["Activate"]["Retry"])
     assert weekly["VerifyActivation"]["Catch"][0]["Next"] == "Rollback"
-    assert (
-        weekly["BeginInference"]["Parameters"]["Payload"]["request"]["expected_data_release.$"]
-        == "$.activation.value.data_release"
-    )
+    assert request["expected_data_release.$"] == "$.activation.value.data_release"
 
 
 def test_default_stack_is_shadow_and_schedules_are_disabled():
@@ -95,6 +93,60 @@ def test_only_active_control_can_conditionally_create_forecast_archive_entries()
     assert condition == "Active" and fallback == {"Ref": "AWS::NoValue"}
     assert allow["Action"] == ["s3:PutObject"]
     assert allow["Condition"]["StringEquals"] == {"s3:if-none-match": "*"}
+
+
+def test_roster_branch_runs_before_inference_and_promotion_is_controller_only():
+    doc = template()
+    resources = doc["Resources"]
+    assert doc["Parameters"]["RosterMode"]["Default"] == "off"
+    assert doc["Parameters"]["EnableGameDayRosters"]["Default"] == "false"
+    assert doc["Conditions"]["RosterPublishing"]["Fn::And"] == [
+        {"Condition": "Active"},
+        {"Fn::Equals": [{"Ref": "RosterMode"}, "active"]},
+    ]
+    assert resources["Control"]["Properties"]["Environment"]["Variables"]["FF_ROSTER_MODE"] == {
+        "Ref": "RosterMode"
+    }
+    schedule = resources["GameDayRosterSchedule"]["Properties"]
+    assert schedule["State"]["Fn::If"][0] == "ExtraRosterRuns"
+    assert doc["Conditions"]["ExtraRosterRuns"]["Fn::And"] == [
+        {"Condition": "Enabled"},
+        {"Condition": "RosterPublishing"},
+        {"Fn::Equals": [{"Ref": "EnableGameDayRosters"}, "true"]},
+    ]
+    assert json.loads(schedule["Target"]["Input"])["roster_only"] is True
+    assert json.loads(schedule["Target"]["Input"])["game_day"] is True
+    for workflow, next_step in [
+        ("InferenceWorkflow", "Begin"),
+        ("WeeklyWorkflow", "BeginInference"),
+    ]:
+        states = resources[workflow]["Properties"]["Definition"]["States"]
+        assert states["Verify"]["Next"] == "Continue"
+        assert states["Continue"]["Choices"][0]["Next"] == "ResumeRoster"
+        assert states["ResumeRoster"]["Parameters"] == {"resume_run_id.$": "$.run.value.run_id"}
+        assert states["ResumeRoster"]["ResultPath"] == "$.inference_request"
+        assert states["ResumeRoster"]["Next"] == next_step
+        assert states[next_step]["Parameters"]["Payload"]["request.$"] == "$.inference_request"
+        assert states["Continue"]["Default"] == "Done"
+    inference = resources["InferenceWorkflow"]["Properties"]["Definition"]["States"]
+    assert (
+        inference["PrepareInference"]["Parameters"]["inference_request.$"] == "$$.Execution.Input"
+    )
+    assert inference["PrepareInference"]["Next"] == "Begin"
+    assert inference["Begin"]["Next"] == "CheckWindow"
+    assert inference["CheckWindow"]["Default"] == "Infer"
+    assert inference["CheckWindow"]["Choices"][0]["Next"] == "Done"
+    assert inference["Continue"]["Choices"][0]["And"][1]["BooleanEquals"] is False
+    for role in ("InferenceRole", "ControlRole"):
+        policies = resources[role]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        guarded = next(
+            s["Fn::If"] for s in policies if s.get("Fn::If", [None])[0] == "RosterPublishing"
+        )
+        assert guarded[1]["Action"] == ["s3:PutObject"]
+        assert ("football/current.json" in json.dumps(policies)) == (role == "ControlRole")
+        if role == "InferenceRole":
+            assert "football/releases/*" in json.dumps(guarded)
+            assert guarded[1]["Condition"]["StringEquals"]["s3:if-none-match"] == "*"
 
 
 def test_activation_has_time_and_permissions_for_the_canonical_rollout():
@@ -137,6 +189,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from src.maintenance.control import handler
 from src.artifacts.forecast_archive import archive_publication
+from src.artifacts.roster_release import current_manifest, promote
 from src.scripts.advance_data_release import advance_release
 assert not any(n in sys.modules for n in ('torch','pandas','pyarrow','nflreadpy'))
 print('control import OK')

@@ -40,6 +40,7 @@ env:
   S3_BUCKET: ${{ secrets.S3_BUCKET }}
   FF_MODEL_S3_BUCKET: ${{ secrets.S3_BUCKET }}
   FF_MODEL_S3_PREFIX: models
+  FF_ROSTER_MODE: ${{ vars.FF_ROSTER_MODE || 'off' }}
   # uv otherwise refuses the PyTorch CPU index for multi-registry transitive
   # deps (mirrors tests.yml / refresh-splits.yml).
   UV_INDEX_STRATEGY: unsafe-best-match
@@ -83,6 +84,15 @@ jobs:
         # the full pipeline (load_raw_data + build_features) and NN inference, so
         # torch is required (matches refresh-splits.yml).
         run: uv pip install --system -r requirements-dev.txt
+
+      # Publish before waiting on models or historical data. A failed rehearsal
+      # must not interfere with the existing forecast publisher.
+      - name: Build the league roster release
+        if: env.FF_ROSTER_MODE != 'off'
+        continue-on-error: ${{ env.FF_ROSTER_MODE == 'shadow' }}
+        env:
+          NFLREADPY_CACHE: "off"
+        run: python -m src.prediction.publish_rosters
 
       - name: Pin compatible data for the offline artifact builder
         timeout-minutes: 62

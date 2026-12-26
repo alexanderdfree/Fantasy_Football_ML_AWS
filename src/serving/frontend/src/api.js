@@ -2,8 +2,8 @@
  * fixed contract shared with src/serving/routes.py — do not rename fields here. */
 import { contract, validateAPIResponse } from "./api-contract.js";
 
-export async function fetchJSON(url) {
-    const resp = await fetch(url);
+export async function fetchJSON(url, options) {
+    const resp = await fetch(url, options);
     if (!resp.ok) {
         // Preserve the HTTP status on the thrown error so callers can tell an
         // expected 404 (e.g. /api/player for a rookie with no backtest history)

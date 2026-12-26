@@ -60,6 +60,11 @@ the app requests predictions for the selected scoring format. Failed refreshes
 leave [cached data](Sources/Persistence/SnapshotCache.swift) marked stale.
 Request generations prevent late responses from replacing a newer selection.
 
+[NFL Rosters](Sources/Views/More/RostersView.swift) appears under More when
+`/api/contract` advertises `rosters_enabled`. The app reads `/api/rosters` on
+open and pull-to-refresh. It shows team membership even when a player has no
+projection or verified NFL ID. Search and filters run locally.
+
 ## Tests
 
 From the repository root, use the [same script as CI](scripts/test.sh) to

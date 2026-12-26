@@ -162,6 +162,7 @@ jobs:
           image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
           environment-variables: |
             BENCHMARK_REPO_SLUG=${{ github.repository }}
+            FF_ROSTER_MODE=${{ vars.FF_ROSTER_MODE || 'off' }}
 
       - name: Acquire maintenance publication lease
         if: vars.FF_MAINTENANCE_LOCK_TABLE != ''

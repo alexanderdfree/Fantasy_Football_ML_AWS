@@ -44,6 +44,15 @@ ENVELOPES = {
     "comparison": {"scoring": "string", "model_source": "string", "subsets": "object"},
     "upcoming_available": {"available": "boolean", "scoring": "object"},
     "upcoming_unavailable": {"available": "boolean", "reason": "string"},
+    "rosters": {
+        "release_id": "string",
+        "as_of": "string",
+        "season": "integer",
+        "week": "integer",
+        "players": "array",
+        "stale": "boolean",
+        "refresh_failed": "boolean",
+    },
     "warming": {"status": "string"},
     "error": {"error": "string"},
 }
@@ -65,6 +74,7 @@ API_CONTRACT = {
     "envelopes": ENVELOPES,
     "endpoints": {
         "/api/snapshot": "snapshot",
+        "/api/rosters": "rosters",
         "/api/predictions": "predictions",
         "/api/comparison": "comparison",
         "/api/upcoming_week": ["upcoming_available", "upcoming_unavailable", "warming"],
@@ -118,6 +128,24 @@ def validate_response(path: str, payload: object, status_code: int = 200) -> Non
     for field, kind in ENVELOPES[envelope].items():
         if type(payload.get(field)) is not kinds[kind]:
             raise ContractError(f"{envelope}.{field} must be {kind}")
+    if envelope == "rosters":
+        if not payload["players"]:
+            raise ContractError("Roster directory cannot be empty")
+        for player in payload["players"]:
+            required = ("espn_id", "team", "name", "position", "status")
+            if not isinstance(player, dict) or any(
+                not isinstance(player.get(key), str) or not player[key].strip() for key in required
+            ):
+                raise ContractError("Invalid roster identity")
+            for key in ("injury_status", "player_id"):
+                if player.get(key) is not None and not isinstance(player[key], str):
+                    raise ContractError(f"Invalid roster {key}")
+            if player.get("inactive") is not None and not isinstance(player["inactive"], bool):
+                raise ContractError("Invalid roster inactive status")
+            rank = player.get("depth_rank")
+            if rank is not None and (type(rank) not in (int, float) or not math.isfinite(rank)):
+                raise ContractError("Invalid roster depth rank")
+        return
     rows = []
     if envelope in ("snapshot", "upcoming_available"):
         for scoring in SCORING_FORMATS:
@@ -145,14 +173,15 @@ def validate_response(path: str, payload: object, status_code: int = 200) -> Non
                 raise ContractError(f"players[{index}].{field} must be finite or null")
 
 
-def install_api_contract(app) -> None:
+def install_api_contract(app, *, rosters_enabled=False) -> None:
     """Install contract discovery and headers on an independently created app."""
     from flask import jsonify, request
 
     if app.extensions.get("ffp_api_contract"):
         return
     app.extensions["ffp_api_contract"] = CONTRACT_VERSION
-    app.add_url_rule("/api/contract", "api_contract", lambda: jsonify(API_CONTRACT))
+    discovery = {**API_CONTRACT, "rosters_enabled": True} if rosters_enabled else API_CONTRACT
+    app.add_url_rule("/api/contract", "api_contract", lambda: jsonify(discovery))
 
     @app.after_request
     def contract_header(response):

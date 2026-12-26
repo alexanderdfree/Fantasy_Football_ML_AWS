@@ -36,6 +36,16 @@ export function validateAPIResponse(url, payload, version = null) {
     if (["predictions", "comparison"].includes(envelope) && !contract.scoring_formats.includes(payload.scoring)) {
         throw new Error(`Unknown scoring format: ${payload.scoring}`);
     }
+    if (envelope === "rosters") {
+        if (!Number.isFinite(Date.parse(payload.as_of)) || !payload.players.length
+            || payload.players.some((p) => !p || ["espn_id", "team", "name", "position", "status"].some(
+                (field) => typeof p[field] !== "string" || !p[field],
+            ) || (p.injury_status != null && typeof p.injury_status !== "string")
+                || (p.depth_rank != null && !Number.isFinite(p.depth_rank))
+                || (p.inactive != null && typeof p.inactive !== "boolean"))) {
+            throw new Error("Invalid roster directory");
+        }
+    }
     let rows = envelope === "predictions" ? payload.players : [];
     if (["snapshot", "upcoming_available"].includes(envelope)) {
         rows = contract.scoring_formats.flatMap((format) => {
