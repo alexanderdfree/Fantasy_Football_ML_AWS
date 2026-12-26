@@ -25,6 +25,7 @@ def _report():
         "kickoff": "2026-09-10T00:20:00Z",
         "generated_at": "2026-09-09T23:25:00Z",
         "published_at": "2026-09-09T23:30:00Z",
+        "sha256": "a" * 64,
         "n": 1,
         "projected": 2,
     }
@@ -79,7 +80,18 @@ def test_missing_and_malformed_report_do_not_expose_internals(client, tmp_path, 
 
 @pytest.mark.parametrize(
     "failure",
-    ["clock", "score", "shape", "coverage", "pregame", "oversize", "game", "count", "status"],
+    [
+        "clock",
+        "score",
+        "shape",
+        "coverage",
+        "pregame",
+        "oversize",
+        "game",
+        "count",
+        "status",
+        "position",
+    ],
 )
 def test_bad_updates_never_replace_valid_copy(client, tmp_path, monkeypatch, failure):
     monkeypatch.setattr(tracker, "_REFRESH_SECONDS", 0)
@@ -103,6 +115,10 @@ def test_bad_updates_never_replace_valid_copy(client, tmp_path, monkeypatch, fai
         standard["weeks"][0]["games"][0]["game_id"] = "other"
     elif failure == "count":
         standard["summary"]["ALL"]["projected"] = 3
+    elif failure == "position":
+        scores = standard["summary"]
+        scores["WR"], scores["TE"] = scores["TE"], scores["WR"]
+        standard["weeks"][0]["by_position"] = scores
     elif failure == "status":
         standard["weeks"][0]["games"][0]["status"] = "pending_results"
     else:

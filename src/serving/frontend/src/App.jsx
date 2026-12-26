@@ -41,7 +41,7 @@ const GROUPS = [
     { label: "Accuracy", pages: [
         {
             id: "season-accuracy", title: "2026 season tracker", View: SeasonAccuracyView,
-            description: "See how the forecasts published before kickoff held up against actual fantasy scores in the 2026 regular season.",
+            description: "Compare pregame forecasts with points earned from the stats each position predicts during the 2026 regular season.",
             scoring: true, related: "model-guide",
         },
         {

@@ -80,12 +80,13 @@ def _validate_game(game):
         _utc(game[k]) if game.get(k) is not None else None
         for k in ("kickoff", "published_at", "generated_at")
     )
-    if game["status"] == "graded" and not (
+    if game["projected"] and not (
         game["completed"]
-        and game["n"]
         and kickoff
         and published
         and generated
+        and isinstance(game.get("sha256"), str)
+        and len(game["sha256"]) == 64
         and published < kickoff
         and generated < kickoff
     ):
@@ -112,13 +113,12 @@ def decode_report(body: bytes) -> dict:
             ):
                 raise ValueError("Incompatible season tracker")
             _validate_stats(report["summary"])
-            seen = set()
+            counts = {}
             games = {}
             for week in report["weeks"]:
                 number = week["week"]
-                if type(number) is not int or not 1 <= number <= 18 or number in seen:
+                if type(number) is not int or not 1 <= number <= 18 or number in counts:
                     raise ValueError("Invalid tracker week")
-                seen.add(number)
                 if not isinstance(week["games"], list):
                     raise ValueError("Invalid tracker games")
                 for game in week["games"]:
@@ -128,13 +128,17 @@ def decode_report(body: bytes) -> dict:
                     games[game["game_id"]] = (number, game)
                 _validate_stats(week["by_position"])
                 _check_totals(week["by_position"]["ALL"], week["games"])
+                counts[number] = tuple(
+                    (week["by_position"][p]["n"], week["by_position"][p]["projected"])
+                    for p in POSITIONS
+                )
             for pos in POSITIONS:
                 _check_totals(
                     report["summary"][pos], [w["by_position"][pos] for w in report["weeks"]]
                 )
-            if coverage is not None and games != coverage:
-                raise ValueError("Scoring formats cover different games")
-            coverage = games
+            if coverage is not None and (games, counts) != coverage:
+                raise ValueError("Scoring formats cover different games or position groups")
+            coverage = games, counts
         return data
     except (KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise ValueError("Malformed season tracker") from exc

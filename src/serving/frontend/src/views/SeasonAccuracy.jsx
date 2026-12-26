@@ -217,7 +217,7 @@ export function SeasonAccuracyView({ scoring, theme }) {
                     <span><strong>{graded} / {completed}</strong> completed games graded across all positions</span>
                 </div>
                 {partial.map(w => (
-                    <p className="season-partial" key={w.week}>Week {w.week} is partial. {w.games.filter(g => g.status === "graded").length} of {w.games.length} games have grades.</p>
+                    <p className="season-partial" key={w.week}>Week {w.week} is partial · {w.games.filter(g => g.status === "graded").length} of {w.games.length} games graded</p>
                 ))}
             </section>
             <div className="season-heading">
@@ -240,7 +240,8 @@ export function SeasonAccuracyView({ scoring, theme }) {
             <details className="season-method">
                 <summary>How are forecasts graded?</summary>
                 <p>Each game uses the last forecast published to the production feed before its scheduled kickoff. A browser may have fetched that update later. The forecast file ID is the start of its SHA-256 digest. Model versions can change over the season.</p>
-                <p>All four models use the same player-weeks with observed results and complete projections. We compare full fantasy points in the selected scoring format. Every graded player-week counts equally in the season totals.</p>
+                <p>All four models use the same player-weeks with observed results and complete projections. Every graded player-week counts equally in the season totals.</p>
+                <p>Actual points use only the stats each position forecasts. For example, a receiver’s rushing yards are excluded. Defense scores include scoreboard points allowed. Your scoring format determines the value of receptions.</p>
                 <p>Projected counts include published rows for completed games. Missing rows, including kicker and defense forecasts absent early in Week 1, are excluded. Missing results stay ungraded. Dashes indicate unavailable data. Expert comparisons use different scoring components and appear separately.</p>
             </details>
         </section>

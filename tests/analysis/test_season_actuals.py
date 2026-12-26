@@ -32,7 +32,7 @@ def schedule(monkeypatch):
             "away_score",
             "game_type",
         ],
-    ).assign(season=2026)
+    ).assign(season=2026, overtime=0)
     monkeypatch.setattr(nfl_source, "schedules", lambda seasons: games)
     return tracker.load_schedule(2026)
 
@@ -103,12 +103,16 @@ def sources(monkeypatch):
     rosters = pd.DataFrame(
         {"player_id": ["b", "t", "inactive", "absent"], "position": ["RB", "TE", "TE", "RB"]}
     ).assign(season=2026)
+    weekly_rosters = pd.DataFrame(
+        columns=["player_id", "position", "team", "season", "week", "game_type"]
+    )
     snaps = pd.DataFrame(
         {
+            "game_id": ["played", "played", "pending"],
             "pfr_player_id": ["t", "inactive", "absent"],
             "offense_snaps": [3, 0, 1],
             "team": ["SEA", "SEA", "BUF"],
-            "opponent": ["LA", "LA", "CLE"],
+            "opponent": ["STL", "LA", "CLE"],
         }
     ).assign(season=2026, week=1, game_type="REG")
     ids = pd.DataFrame({"pfr_id": rosters.player_id, "gsis_id": rosters.player_id})
@@ -124,24 +128,36 @@ def sources(monkeypatch):
         fg_blocked=1,
         pat_blocked=1,
     )
-    pbp = pd.DataFrame([dict.fromkeys(PBP_COLUMNS, 0)]).assign(
+    pbp = pd.DataFrame([dict.fromkeys(PBP_COLUMNS, 0)] * 4).assign(
         **key,
         home_team="SEA",
         away_team="LA",
-        posteam="LA",
-        defteam="SEA",
-        td_team="SEA",
-        touchdown=1,
-        punt_attempt=1,
-        punt_blocked=1,
+        play_id=[10, 20, 30, 40],
+        qtr=[1, 2, 3, 4],
+        play_type=["punt", "pass", "run", "pass"],
+        posteam=["LA", "SEA", "LA", "SEA"],
+        defteam=["SEA", "LA", "SEA", "LA"],
+        td_team=["SEA", None, None, None],
+        touchdown=[1, 0, 0, 0],
+        punt_attempt=[1, 0, 0, 0],
+        punt_blocked=[1, 0, 0, 0],
+        desc=["Punt", "Pass", "Run", "Pass"],
     )
+    pbp.loc[4] = {
+        **key,
+        "home_team": "SEA",
+        "away_team": "LA",
+        "qtr": 4,
+        "play_id": 50,
+        "desc": " end game ",
+    }
     fixtures = dict(
         weekly_data=weekly,
         team_week_stats_release=teams,
         pbp_data=pbp,
         snap_counts=snaps,
         rosters=rosters,
-        rosters_weekly=rosters,
+        rosters_weekly=weekly_rosters,
         player_ids=ids,
     )
     for name, frame in fixtures.items():
@@ -197,6 +213,89 @@ def test_missing_observations_never_become_scores(schedule, sources):
 
 
 def test_missing_pbp_leaves_defenses_ungraded(schedule, sources):
-    sources["pbp_data"].drop(index=0, inplace=True)
+    pbp = sources["pbp_data"]
+    pbp.drop(index=pbp.index, inplace=True)
     scores = tracker.load_actuals(2026, schedule)
     assert set(scores.player_id) == {"q", "b", "w", "t", "k"}
+
+
+def test_week_specific_roles_apply_to_stat_and_snap_only_rows(schedule, sources):
+    roster = sources["rosters_weekly"]
+    # Week 1 was a different position than the end-of-season roster. Other
+    # weeks and another team's designation for the same player cannot win.
+    for player, role in (("b", "TE"), ("t", "RB")):
+        roster.loc[len(roster)] = [player, "QB", "DEN", 2026, 1, "REG"]
+        roster.loc[len(roster)] = [player, "QB", "SEA", 2026, 2, "REG"]
+        roster.loc[len(roster)] = [player, role, "SEA", 2026, 1, "REG"]
+    result = tracker.load_actuals(2026, schedule).set_index("player_id")
+    assert result.at["b", "position"] == "TE"
+    assert result.at["b", "ppr"] == 1  # the TE score omits rushing yards
+    assert result.at["t", "position"] == "RB"
+    assert result.at["t", "ppr"] == 0
+
+
+def test_weekly_position_requires_matching_team_and_normalizes_it(schedule, sources):
+    weekly = sources["weekly_data"]
+    weekly.loc[weekly.player_id.eq("b"), "recent_team"] = "LA"
+    roster = sources["rosters_weekly"]
+    roster.loc[0] = ["b", "TE", "SEA", 2026, 1, "REG"]
+    result = tracker.load_actuals(2026, schedule).set_index("player_id")
+    assert result.at["b", "position"] == "RB"  # seasonal fallback
+    roster.loc[0, "team"] = "STL"
+    result = tracker.load_actuals(2026, schedule).set_index("player_id")
+    assert result.at["b", "position"] == "TE"
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [("game_id", "pending"), ("opponent", "CLE"), ("week", 2), ("team", "BUF")],
+)
+def test_snap_only_zero_requires_completed_matchup(schedule, sources, field, bad_value):
+    sources["snap_counts"].loc[0, field] = bad_value
+    assert "t" not in set(tracker.load_actuals(2026, schedule).player_id)
+
+
+def test_missing_event_flags_and_incomplete_pbp_cannot_create_zero_events(schedule, sources):
+    pbp = sources["pbp_data"]
+    pbp.loc[0, "punt_blocked"] = np.nan
+    assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+    pbp.loc[0, "punt_blocked"] = 1
+    pbp.drop(index=3, inplace=True)  # early, partial PBP release
+    assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+    pbp.drop(index=[1, 2], inplace=True)
+    pbp.loc[0, "play_type"] = None
+    pbp.loc[0, ["posteam", "defteam", "touchdown", "punt_attempt", "punt_blocked"]] = None
+    assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+
+
+def test_no_touchdowns_or_blocks_is_observed_with_play_coverage(schedule, sources):
+    pbp = sources["pbp_data"]
+    pbp["touchdown"] = pbp["punt_blocked"] = 0
+    result = tracker.load_actuals(2026, schedule).set_index("player_id")
+    assert result.at["SEA", "ppr"] == 29
+    pbp.drop(columns="touchdown", inplace=True)
+    assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("desc", "END QUARTER"), ("desc", None), ("game_id", "other"), ("play_id", 35)],
+)
+def test_four_quarters_without_a_matching_terminal_marker_are_pending(
+    schedule, sources, field, value
+):
+    sources["pbp_data"].loc[4, field] = value
+    scores = tracker.load_actuals(2026, schedule)
+    assert set(scores.position) == {"QB", "RB", "WR", "TE", "K"}
+
+
+def test_overtime_needs_actual_overtime_plays_and_end_marker(schedule, sources):
+    schedule.loc[schedule.game_id.eq("played"), "overtime"] = 1
+    pbp = sources["pbp_data"]
+    assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+    pbp.loc[4, "qtr"] = 5
+    assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+    pbp.loc[5] = pbp.loc[3].copy()
+    pbp.loc[5, ["qtr", "play_id"]] = [5, 45]
+    scores = tracker.load_actuals(2026, schedule)
+    assert set(scores.loc[scores.position.eq("DST"), "team"]) == {"SEA", "LA"}

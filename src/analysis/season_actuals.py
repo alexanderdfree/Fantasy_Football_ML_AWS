@@ -28,6 +28,7 @@ from src.shared.comparison_scoring import comparison_actuals, score_actual_compo
 _FORMATS = ("ppr", "half_ppr", "standard")
 _IDENTITY = ["week", "team", "position", "player_id"]
 _GAME = ["season", "week", "game_id"]
+_PLAY_COLUMNS = (*PBP_COLUMNS, "qtr", "desc")
 _TEAMS = schedule_team_code_normalization()
 
 
@@ -61,22 +62,39 @@ def _team_games(completed):
     return pd.concat(sides, ignore_index=True)
 
 
-def _player_results(weekly, snaps, rosters, ids):
-    # Recover a missing zero-stat game only when offensive snaps and an actual
-    # game in the weekly release establish participation (same as load_raw_data).
+def _player_results(weekly, snaps, seasonal, weekly_rosters, ids):
     weekly = weekly.loc[valid_player_ids(weekly.player_id)].copy()
-    roster_pos = rosters.loc[
-        valid_player_ids(rosters.player_id), ["player_id", "season", "position"]
-    ].drop_duplicates(["player_id", "season"])
-    # Match load_raw_data's offensive position override, including fullbacks
-    # listed as RB and two-way players credited to another weekly position.
-    weekly = weekly.merge(
-        roster_pos, on=["season", "player_id"], how="left", suffixes=("_weekly", "")
-    )
-    weekly["position"] = weekly["position"].fillna(weekly.pop("position_weekly"))
+    weekly_rosters = weekly_rosters.loc[weekly_rosters.game_type.eq("REG")].copy()
+    weekly_rosters["team"] = weekly_rosters.team.replace(_TEAMS)
+    rosters = pd.concat([seasonal, weekly_rosters], ignore_index=True)
     bridged = bridge_snap_counts(snaps, ids, rosters, weekly)
-    played = restore_offensive_appearances(weekly, bridged, roster_pos)
-    played = played.rename(columns={"recent_team": "team"})
+
+    # The participation helper needs a season-level list of possible offensive
+    # players. Use it only for eligibility, never to assign a game position.
+    season_key = ["season", "player_id"]
+    candidates = rosters.loc[
+        rosters.position.isin(POSITION_TARGET_MAP), [*season_key, "position"]
+    ].drop_duplicates(season_key)
+    played = restore_offensive_appearances(
+        weekly.rename(columns={"position": "stat_position"}), bridged, candidates
+    ).rename(columns={"recent_team": "team"})
+
+    # Resolve ordinary and snap-only appearances alike. A later position change
+    # must not move a prior result to a different model's scoring components.
+    week_key = [*season_key, "week", "team"]
+    played = played.merge(
+        weekly_rosters[[*week_key, "position"]].drop_duplicates(),
+        on=week_key,
+        how="left",
+        validate="many_to_one",
+    ).merge(
+        seasonal[[*season_key, "position"]].drop_duplicates(season_key),
+        on=season_key,
+        how="left",
+        validate="many_to_one",
+        suffixes=("", "_season"),
+    )
+    played["position"] = played.position.fillna(played.position_season).fillna(played.stat_position)
     fumbles = ["sack_fumbles_lost", "rushing_fumbles_lost", "receiving_fumbles_lost"]
     played["fumbles_lost"] = played.reindex(columns=fumbles).sum(axis=1, min_count=3)
     results = []
@@ -98,6 +116,56 @@ def _player_results(weekly, snaps, rosters, ids):
         score = comparison_actuals(targets, "K")
         results.append(kicks[_IDENTITY].assign(**dict.fromkeys(_FORMATS, score)))
     return results
+
+
+def _observed_plays(pbp):
+    # Game headers and administrative rows alone are not evidence of zero
+    # touchdowns or blocked punts. Require both teams on observable plays and
+    # coverage through all four quarters before counting events for this game.
+    if not set(_PLAY_COLUMNS).issubset(pbp):
+        return pd.DataFrame(columns=_PLAY_COLUMNS)
+    # Four quarters can still be a truncated feed. Require the provider's
+    # final marker for this matchup, after its last observed play. Sudden
+    # death can leave time on the clock, so a zero clock is not a substitute.
+    terminal = pbp.loc[
+        pbp.desc.astype("string").str.strip().str.upper().eq("END GAME")
+        & pbp.play_id.eq(pbp.groupby("game_id").play_id.transform("max"))
+    ]
+    if "overtime" in terminal:
+        terminal = terminal.loc[terminal.overtime.isna() | terminal.qtr.eq(4 + terminal.overtime)]
+    indicators = [
+        "touchdown",
+        "punt_blocked",
+        "punt_attempt",
+        "kickoff_attempt",
+        "field_goal_attempt",
+        "extra_point_attempt",
+        "two_point_attempt",
+    ]
+    plays = pbp.loc[
+        pbp.play_type.notna() & pbp.play_type.ne("no_play") & pbp[indicators].notna().any(axis=1)
+    ]
+    valid = (
+        plays.play_id.notna()
+        & plays[indicators].isin([0, 1]).all(axis=1)
+        & (
+            (plays.posteam.eq(plays.home_team) & plays.defteam.eq(plays.away_team))
+            | (plays.posteam.eq(plays.away_team) & plays.defteam.eq(plays.home_team))
+        )
+        & (
+            plays.touchdown.eq(0)
+            | plays.td_team.eq(plays.home_team)
+            | plays.td_team.eq(plays.away_team)
+        )
+    )
+    by_game = plays.groupby("game_id")
+    eligible = (
+        valid.fillna(False).groupby(plays.game_id).all()
+        & by_game.posteam.nunique().eq(2)
+        & plays.qtr.where(plays.qtr.isin([1, 2, 3, 4])).groupby(plays.game_id).nunique().eq(4)
+        & by_game.qtr.max().eq(terminal.groupby("game_id").qtr.max())
+    )
+    return plays.loc[plays.game_id.isin(eligible[eligible].index)]
 
 
 def _defense_results(games, teams, pbp):
@@ -127,7 +195,7 @@ def _defense_results(games, teams, pbp):
         on=opp_keys,
         validate="one_to_one",
     )
-    events = aggregate_dst_scoring_events(pbp)
+    events = aggregate_dst_scoring_events(_observed_plays(pbp))
     frame = frame.merge(events, on=["season", "week", "team"], validate="one_to_one")
     frame["def_blocked_kicks"] = frame.blocks + frame.def_punt_blocks
     # The published D/ST totals include scoreboard points allowed. They are
@@ -160,7 +228,7 @@ def load_actuals(season: int, schedule: pd.DataFrame) -> pd.DataFrame:
 
         weekly = submit(nfl_source.weekly_data, [season])
         teams = submit(nfl_source.team_week_stats_release, season)
-        pbp = submit(nfl_source.pbp_data, [season], PBP_COLUMNS)
+        pbp = submit(nfl_source.pbp_data, [season], _PLAY_COLUMNS)
         snaps = submit(nfl_source.snap_counts, [season])
         rosters = submit(nfl_source.rosters, [season])
         weekly_rosters = submit(nfl_source.rosters_weekly, [season])
@@ -179,11 +247,27 @@ def load_actuals(season: int, schedule: pd.DataFrame) -> pd.DataFrame:
         on=[*_GAME, "recent_team"],
         validate="many_to_one",
     )
-    roster_data = pd.concat([rosters.result(), weekly_rosters.result()], ignore_index=True)
-    results = _player_results(players, snaps.result(), roster_data, ids.result())
+    snap_key = [*_GAME, "team", "opponent"]
+    appearances = snaps.result().copy()
+    for column in ("team", "opponent"):
+        appearances[column] = appearances[column].replace(_TEAMS)
+    appearances = appearances.merge(
+        games.rename(columns={"opponent_team": "opponent"})[snap_key],
+        on=snap_key,
+        validate="many_to_one",
+    )
+    results = _player_results(
+        players, appearances, rosters.result(), weekly_rosters.result(), ids.result()
+    )
     stats = observed(teams)
     stats["team"] = stats.team.replace(_TEAMS)
-    results.append(_defense_results(games, stats, observed(pbp)))
+    plays = observed(pbp)
+    for side in ("home_team", "away_team"):
+        plays[side] = plays[side].replace(_TEAMS)
+    game_key = [*_GAME, "home_team", "away_team"]
+    periods = completed.reindex(columns=[*game_key, "overtime"])
+    plays = plays.merge(periods, on=game_key, validate="many_to_one")
+    results.append(_defense_results(games, stats, plays))
     actuals = pd.concat(results, ignore_index=True).dropna(subset=list(_FORMATS))
     if actuals.duplicated(_IDENTITY).any():
         raise ValueError("Duplicate player-week in season actuals")

@@ -235,28 +235,50 @@ def test_common_rows_real_zero_pending_and_weighted_season_totals():
 
 
 def test_conditional_publication_preserves_last_good_games():
-    schedule = pd.DataFrame([game(week, START + week * DAY) for week in range(1, 19)])
-    pubs = {START + DAY: publication(player("a", 0))}
+    # 32 teams with one bye apiece over 18 weeks, including NE at SEA in week 1.
+    schedule = pd.DataFrame(
+        [
+            game(
+                week, START + week * DAY, home=f"H{i}" if i else "SEA", away=f"A{i}" if i else "NE"
+            )
+            for week in range(1, 19)
+            for i in range(16)
+            if week != i + 2
+        ]
+    )
+    pubs = {START + DAY: publication(player("a", 0), player("b", 1, team="A1", opponent="H1"))}
     data, _ = tracker.build_report(schedule, actuals((1, "a", "NE", 0)), pubs, START + 3 * DAY)
     body = json.dumps(data).encode()
     s3 = Mock()
     s3.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+    incomplete = json.loads(body)
+    for report in incomplete.values():
+        report["weeks"][-1]["games"].pop()
+    with pytest.raises(ValueError, match="incomplete NFL schedule"):
+        tracker.publish(s3, "bucket", "key", json.dumps(incomplete).encode())
+    s3.put_object.assert_not_called()
     tracker.publish(s3, "bucket", "key", body)
     assert s3.put_object.call_args.kwargs["IfNoneMatch"] == "*"
     s3.get_object.side_effect = None
-    for mode in ("changed", "partial", "older", "good"):
+    for mode in ("changed", "pending", "partial", "older", "matchup", "good"):
         old = json.loads(body)
         for item in old.values():
             if mode != "older":
                 item["as_of"] = START.isoformat()
             if mode == "changed":
                 item["weeks"][0]["games"][0]["sha256"] = "b" * 64
+            if mode == "pending":
+                pending = item["weeks"][0]["games"][1]
+                assert pending["status"] == "pending_results"
+                pending["sha256"] = "c" * 64
+            if mode == "matchup":
+                item["weeks"][-1]["games"][0]["away_team"] = "other"
             if mode == "partial":
                 # A game can remain graded despite the loss of all but one player.
                 item["weeks"][0]["games"][0].update(n=20, projected=20)
                 for groups in (item["summary"], item["weeks"][0]["by_position"]):
                     for position in ("WR", "ALL"):
-                        groups[position].update(n=20, projected=20)
+                        groups[position].update(n=20, projected=21)
         s3.get_object.return_value = {
             "Body": io.BytesIO(json.dumps(old).encode()),
             "ETag": "previous",

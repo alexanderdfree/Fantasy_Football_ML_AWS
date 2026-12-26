@@ -13,7 +13,7 @@ import json
 import os
 import tempfile
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -246,20 +246,34 @@ def build_report(schedule, actuals, publications, as_of):
     return reports, rows
 
 
-def _graded_games(report):
+def _recorded_games(report):
+    """Pin the same pregame file even while a game's actuals are pending."""
     return {
         game["game_id"]: game
         for week in report["weeks"]
         for game in week["games"]
-        if game["status"] == "graded"
+        if game["projected"]
     }
+
+
+def _fixtures(report):
+    return Counter(
+        (game["away_team"], game["home_team"]) for week in report["weeks"] for game in week["games"]
+    )
 
 
 def publish(s3, bucket, key, body):
     """One conditional write. Never silently replace or lose a graded forecast."""
     report = decode_report(body)["ppr"]
-    graded = _graded_games(report)
-    if not graded or len(report["weeks"]) != 18:
+    recorded = _recorded_games(report)
+    fixtures = _fixtures(report)
+    appearances = Counter(team for pair in fixtures.elements() for team in pair)
+    if (
+        not report["summary"]["ALL"]["n"]
+        or len(report["weeks"]) != 18
+        or len(appearances) != 32
+        or set(appearances.values()) != {17}
+    ):
         raise ValueError("No graded games or incomplete NFL schedule")
     try:
         previous = s3.get_object(Bucket=bucket, Key=key)
@@ -272,9 +286,16 @@ def publish(s3, bucket, key, body):
             old = decode_report(stream.read())["ppr"]
         if _as_utc(old["as_of"]) >= _as_utc(report["as_of"]):
             raise ValueError("Refusing to publish an older tracker")
-        for game_id, prior in _graded_games(old).items():
-            current = graded.get(game_id)
-            if current is None or prior["sha256"] != current["sha256"] or current["n"] < prior["n"]:
+        if _fixtures(old) != fixtures:
+            raise ValueError("Season matchups changed, verify the schedule before replacing it")
+        for game_id, prior in _recorded_games(old).items():
+            current = recorded.get(game_id)
+            if (
+                current is None
+                or prior["sha256"] != current["sha256"]
+                or prior["published_at"] != current["published_at"]
+                or current["n"] < prior["n"]
+            ):
                 raise ValueError(f"{game_id} lost results or changed its publication")
         condition = {"IfMatch": previous["ETag"]}
     s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", **condition)
@@ -315,8 +336,9 @@ def main():
         handle.write(body)
     os.replace(handle.name, args.output)
     summary = reports["ppr"]["summary"]["ALL"]
+    graded_count = sum(g["n"] > 0 for g in _recorded_games(reports["ppr"]).values())
     print(
-        f"{len(_graded_games(reports['ppr']))}/{len(played)} games graded, "
+        f"{graded_count}/{len(played)} games graded, "
         f"{summary['n']}/{summary['projected']} player-weeks matched. Wrote {args.output}"
     )
     if args.publish:
