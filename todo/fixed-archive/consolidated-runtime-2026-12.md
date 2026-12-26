@@ -2,7 +2,8 @@
 
 **File(s)**  `src/benchmarking/parallel_train.py`, `src/shared/models.py`,
 `src/prediction/historical.py`, `src/batch/launch.py` and
-`src/scripts/wait_data_release.py`. The baseline was `e7be5987`. See the
+`src/scripts/wait_data_release.py`. The baseline was `e7be5987`. Implementation commits included
+`4df0ca0b`, `6edb7c0c` and `ceb1983e`. See the
 regression cases in `tests/test_parallel_train.py`, `tests/test_app_inflight_refresh.py`,
 `tests/batch/test_download_artifact_integrity.py` and
 `tests/scripts/test_wait_data_release.py`.
