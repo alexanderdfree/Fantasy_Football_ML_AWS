@@ -94,7 +94,10 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
     pid = next(iter(identities))
     # An exempt/reserve player can remain in ESPN's offense group. A fallback
     # requires corroborated active eligibility; don't silently add that player.
-    statuses = {str(row.get("status", "UNKNOWN")) for row in candidates}
+    # The birthday identifies a player. It cannot resolve contradictory
+    # eligibility on another weekly row for that same team, position and ID.
+    same_player = group.loc[group["player_id"].eq(pid)]
+    statuses = set(same_player["status"].astype(str)) if "status" in same_player else {"UNKNOWN"}
     if statuses != {"ACT"}:
         return None, "eligibility_unconfirmed:" + ",".join(sorted(statuses))
     return pid, "weekly_roster_name_dob"
