@@ -159,6 +159,44 @@ def test_image_pull_savings_cannot_hide_cold_execution_regressions(slower):
     assert times[f"paired_{slower}_savings_seconds"] == [-6] * 3
 
 
+def test_branch_canary_uses_explicit_template_but_only_the_verified_gpu_executable(tmp_path):
+    from infra.batch.warm_ami import job_definition
+
+    batch, s3 = Mock(), Mock()
+    source = {
+        "jobDefinitionName": "ff-training-job",
+        "revision": 42,
+        "status": "ACTIVE",
+        "jobDefinitionArn": "arn:ff-training-job:42",
+        "containerProperties": {
+            "image": "gpu:" + "b" * 40,
+            "memory": 15000,
+            "environment": [{"name": "FF_MODEL_S3_PREFIX", "value": "models"}],
+        },
+    }
+    batch.describe_job_definitions.return_value = {"jobDefinitions": [source]}
+    batch.register_job_definition.return_value = {"jobDefinitionArn": "arn:ff-ami-test:1"}
+    state = {"id": "ff-ami-test", "bucket": "test"}
+    bake = paired_evidence()["bake"]
+    binding = job_definition(
+        {"batch": batch, "s3": s3}, bake, state, tmp_path / "state.json", template_revision=42
+    )
+    s3.get_object.assert_not_called()
+    assert state["template_definition"] == "arn:ff-training-job:42"
+    kwargs = batch.register_job_definition.call_args.kwargs
+    assert kwargs["jobDefinitionName"] == state["id"]
+    assert kwargs["containerProperties"] == {
+        "memory": 15000,
+        "image": bake["image_uri"],
+        "environment": [],
+    }
+    assert binding["image_sha"] == bake["source_sha"]
+    assert binding["gpu_definition"] == "arn:ff-ami-test:1"
+    assert binding["gpu_image"] == bake["image_uri"]
+    with pytest.raises(ValueError, match="positive"):
+        job_definition({}, bake, state, tmp_path / "state.json", template_revision=0)
+
+
 def test_numeric_template_version_preserves_existing_userdata():
     from infra.batch.warm_ami import template
 

@@ -32,6 +32,13 @@ Canaries checkpoint their controller state to
 S3 before creating or submitting work. A local operator can enable the same
 recovery journal with `--checkpoint-prefix experiments/warm-ami/control/<id>`.
 
+Branch builds intentionally skip production job registration. For a local
+branch canary, add `--template-revision N` to pin the worker settings of an
+active `ff-training-job:N`. The controller records that exact template and
+registers only a temporary canary definition with the verified branch GPU
+digest. It never writes a production revision mapping. Without this option,
+canaries require the bake's exact source revision mapping.
+
 Canaries create temporary **Spot** environments and queues derived from the
 current GPU fleet's network, instance role and launch-template settings. Each
 arm is capped at one 4-vCPU instance, with zero minimum capacity. Stock and warm

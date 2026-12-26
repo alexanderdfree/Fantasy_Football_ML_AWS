@@ -284,12 +284,24 @@ def create_resources(aws, baseline, bake, name, instance_type, arm, state, path)
     return owned
 
 
-def job_definition(aws, bake, state, path):
+def job_definition(aws, bake, state, path, *, template_revision=None):
     from src.scripts.resolve_training_image import resolve_batch
 
+    # A branch build publishes immutable ECR tags but must never advance the
+    # production definition family or SHA-to-revision mappings. An explicitly
+    # pinned revision contributes only its worker settings. validate_bake()
+    # bound the executable to the branch's actual GPU digest before this step.
+    if template_revision is not None and template_revision < 1:
+        raise ValueError("The canary template must be a positive ff-training-job revision")
     bound = resolve_batch(
-        aws["batch"], aws["s3"], state["bucket"], sha=bake["source_sha"], include_definition=True
+        aws["batch"],
+        aws["s3"],
+        state["bucket"],
+        sha=bake["source_sha"] if template_revision is None else "",
+        revision=str(template_revision) if template_revision is not None else "",
+        include_definition=True,
     )
+    state["template_definition"] = bound["job_definition"]
     original = aws["batch"].describe_job_definitions(jobDefinitions=[bound["job_definition"]])[
         "jobDefinitions"
     ][0]
@@ -766,7 +778,18 @@ def smoke_assessment(state, instance_type):
     return {"passed": not errors, "errors": errors, "timings": full["timings"][instance_type]}
 
 
-def canary(aws, bake, path, bucket, dataset_id, timeout, smoke=False, smoke_instance=TYPES[0]):
+def canary(
+    aws,
+    bake,
+    path,
+    bucket,
+    dataset_id,
+    timeout,
+    smoke=False,
+    smoke_instance=TYPES[0],
+    *,
+    template_revision=None,
+):
     from src.data.release import resolve_compatible_release, resolve_release
     from src.scripts.wait_data_release import producer_hashes_at_revision
 
@@ -799,7 +822,7 @@ def canary(aws, bake, path, bucket, dataset_id, timeout, smoke=False, smoke_inst
     }
     save(path, state)
     try:
-        binding = job_definition(aws, bake, state, path)
+        binding = job_definition(aws, bake, state, path, template_revision=template_revision)
         for kind in (smoke_instance,) if smoke else TYPES:
             for pair in range(1 if smoke else 3):
                 arms = []
@@ -1002,10 +1025,19 @@ def main(argv=None):
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--smoke-instance", choices=TYPES, default=TYPES[0])
     parser.add_argument(
+        "--template-revision",
+        type=int,
+        help="For a branch canary only, copy worker settings from this ff-training-job revision",
+    )
+    parser.add_argument(
         "--checkpoint-prefix",
         help="Optional experiments/warm-ami/ S3 prefix for controller recovery",
     )
     args = parser.parse_args(argv)
+    if args.template_revision is not None and (
+        args.action != "canary" or args.template_revision < 1
+    ):
+        parser.error("--template-revision requires canary and a positive revision")
     value = json.loads(args.input.read_text())
     if args.action == "assess":
         print(json.dumps(assess(value), indent=2))
@@ -1049,6 +1081,7 @@ def main(argv=None):
             args.timeout,
             args.smoke,
             args.smoke_instance,
+            template_revision=args.template_revision,
         )
     if args.action == "cleanup":
         cleanup_run(aws, value, args.input)
