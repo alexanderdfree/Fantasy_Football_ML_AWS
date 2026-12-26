@@ -59,8 +59,8 @@ path = os.path.normcase(os.path.realpath(os.path.join(sys.argv[1], sys.argv[2]))
 print(path.replace(os.sep, "/"))' "$1" "$2"
 }
 
-# Read one edited path per line. Resolve relative paths from the provider's
-# event directory, but format only physical files within the active checkout.
+# Accept path arguments directly, or read a provider's line-oriented patch list.
+# Resolve from the event directory and stay inside the active checkout.
 agent_hooks_format_python() {
   local root cwd="$2" py parent checkout ruff="" file abs seen=""
   py="$(agent_hooks_find_python)" || return 0
@@ -80,7 +80,13 @@ agent_hooks_format_python() {
   done
   [ -n "$ruff" ] || ruff="$(command -v ruff)" || return 0
 
-  while IFS= read -r file; do
+  shift 2
+  if [ "$#" -eq 0 ]; then
+    while IFS= read -r file; do
+      set -- "$@" "$file"
+    done
+  fi
+  for file in "$@"; do
     [[ "$file" == *.py ]] || continue
     abs="$(agent_hooks_abs_path "$cwd" "$file" "$py")" || continue
     [[ "$abs" == "$root"/* && -f "$abs" ]] || continue

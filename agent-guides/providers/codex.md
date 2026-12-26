@@ -17,7 +17,7 @@ Codex loads project hooks from `.codex/hooks.json` when the project is trusted. 
 - `.codex/hooks/ruff-format.sh` formats touched Python files after `apply_patch`.
 - `.codex/hooks/pre-pr.sh` wraps the repo's existing `.claude/hooks/pre-pr.sh` with `CLAUDE_PROJECT_DIR` set to the Codex project root, so the deterministic PR gate stays single-sourced.
 - `.codex/hooks/post-pr-create.sh` emits a compact pointer to the prompt-backed post-PR review/CI/merge workflow after `gh pr create`; the workflow runs `scripts/codex-review-quiet.sh` so Codex/plugin loader warnings do not flood the chat context.
-- `.codex/hooks/post-pr-merge.sh` verifies that GitHub merged the worktree HEAD into `main` before invoking the [shared parent refresh and split promotion guards](../../scripts/agent-hooks-lib.sh). It skips dirty or non-main checkouts for refresh and skips sealed datasets, symlinks and superseded merges for split promotion.
+- `.codex/hooks/post-pr-merge.sh` verifies that GitHub merged the worktree HEAD into `main` before invoking the [shared parent refresh and split promotion guards](../../scripts/agent-hooks-lib.sh). It refreshes only a clean parent on `main`. Split promotion skips superseded merges, a symlinked `data/splits` in the merging worktree, and sealed releases in either checkout.
 - `.codex/hooks/memory-sync-stop.sh` runs a best-effort `scripts/agent-memory-sync.sh all push` on `Stop`, pushing changed local Claude/Codex/Gemini memory trees to their separate S3 prefixes.
 
 Known limitation: Codex hooks are guardrails, not a complete enforcement boundary. They cover `apply_patch`, simple Bash hook events, and MCP calls that Codex exposes to hooks; they do not reliably intercept every possible shell-side file write. Keep using `apply_patch` for edits.
