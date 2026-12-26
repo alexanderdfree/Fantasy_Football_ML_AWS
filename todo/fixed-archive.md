@@ -1,5 +1,8 @@
 # Fixed archive — index
 
+### [FIXED] Synthetic feature tests could fetch team statistics
+[Read the incident record](fixed-archive/local-feature-test-inputs.md).
+
 ### [FIXED] Python 3.15 slice constants disabled exact experiment reuse
 [Read the incident record](fixed-archive/python-slice-reuse-2026-12.md).
 

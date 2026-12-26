@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.scripts import scope_positions  # noqa: E402
+from src.scripts import local_checks, scope_positions  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -665,7 +665,7 @@ class TestComputeTestShards:
     ],
 )
 def test_workflow_shard_paths_collect_the_detected_suite(
-    tmp_path, changed_path, shard, expected_files
+    tmp_path, monkeypatch, changed_path, shard, expected_files
 ):
     """Execute the CI resolver and collect its shell-expanded paths on a tiny test tree."""
     assert scope_positions.compute_test_shards([changed_path]) == [shard]
@@ -706,6 +706,16 @@ def test_workflow_shard_paths_collect_the_detected_suite(
         timeout=30,
     )
     outputs = dict(line.split("=", 1) for line in output_path.read_text().splitlines())
+    # The local command must select the same paths as the workflow. Python
+    # expands the serving glob itself because it never invokes a shell.
+    monkeypatch.chdir(tmp_path)
+    expected_args = []
+    for arg in shlex.split(outputs["paths"]):
+        if arg == "tests/test_app*.py":
+            expected_args.extend(sorted(p.as_posix() for p in Path("tests").glob("test_app*.py")))
+        else:
+            expected_args.append(arg)
+    assert local_checks.pytest_paths([shard]) == expected_args
     # The CI Run Tests step lets bash expand the resolver's paths, including the
     # top-level app glob and shared shard ignore options. Exercise that behavior.
     collected = subprocess.run(

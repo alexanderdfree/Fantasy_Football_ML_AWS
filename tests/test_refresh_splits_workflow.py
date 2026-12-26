@@ -345,7 +345,7 @@ def test_recovery_step_closes_stale_splits_issue_on_success():
     assert "gh issue create" not in (close_step.get("run", "") or "")
 
 
-def test_build_position_features_raises_on_missing_whitelist_cols():
+def test_build_position_features_raises_on_missing_whitelist_cols(monkeypatch):
     """``build_position_features`` must raise ``KeyError`` when feature_cols
     references a column that the upstream pipeline didn't produce. Pre-fix
     behaviour silently back-filled the missing cols with constant zero and
@@ -360,6 +360,11 @@ def test_build_position_features_raises_on_missing_whitelist_cols():
 
     from src.shared.feature_build import build_position_features
 
+    # Exercise the missing-column check without fetching nflverse team stats
+    # for each split. The merge supports a schedule-only input.
+    monkeypatch.setattr(
+        "src.shared.team_box_score.load_team_week_stats", lambda seasons, cache_dir: pd.DataFrame()
+    )
     df = pd.DataFrame(
         {
             "season": [2024] * 4,

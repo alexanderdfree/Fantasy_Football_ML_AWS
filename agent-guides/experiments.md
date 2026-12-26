@@ -16,9 +16,13 @@ Commands live in [SETUP.md](../SETUP.md). Shortcuts:
   Use `--no-sync` for a [local-only benchmark](operations.md#dashboard-history).
 - `python -m src.rb.run_pipeline` runs one full position. Substitute the
   lowercase position package as needed.
+- `python -m src.scripts.local_checks` runs Ruff and the [affected unit tests](../SETUP.md#run-tests).
+  Use `--dry-run` to inspect selection and `--full` for all Python unit tests.
+  Set `FF_PRE_PR_TIMINGS=1` in the hook environment to see the slowest tests
+  and the time spent on each pre-PR check.
 - `pytest -m unit tests/test_agent_context.py` is an example targeted check.
   `pytest -m unit` runs all unit tests. The full `pytest` suite needs
-  `data/splits/*.parquet`. Pytest uses xdist by default.
+  `data/splits/*.parquet`. Pytest uses xdist by default for multi-file runs.
   [pytest-fair.sh](../scripts/pytest-fair.sh) shares CPU across concurrent
   runs where systemd user scopes are available.
 - `ruff check .` and `ruff format --check .` match CI.

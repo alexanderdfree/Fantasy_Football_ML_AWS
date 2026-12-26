@@ -50,12 +50,18 @@ _PRIOR_SEASON_COLS = {
 }
 
 
-def _build_fixture(tiny_dataset: pd.DataFrame) -> pd.DataFrame:
-    """Compute targets + features on the session dataset and return a copy."""
-    df = tiny_dataset.copy()
-    df = compute_targets(df)
+@pytest.fixture(scope="module")
+def _prepared_dst_frame(tiny_dataset: pd.DataFrame) -> pd.DataFrame:
+    """Compute the same four seasons of targets and features once per module."""
+    df = compute_targets(tiny_dataset.copy())
     compute_features(df)
     return df
+
+
+@pytest.fixture
+def dst_frame(_prepared_dst_frame: pd.DataFrame) -> pd.DataFrame:
+    """Isolate each contract check from mutations by other tests."""
+    return _prepared_dst_frame.copy()
 
 
 @pytest.mark.unit
@@ -86,24 +92,22 @@ class TestDSTFeatureContract:
         # Every stat in the list is off_*-prefixed (catches a partial revert).
         assert all(s.startswith("off_") for s in POSITION_CONFIG.opp_attn_history_stats)
 
-    def test_specific_features_populated_after_compute(self, tiny_dataset):
+    def test_specific_features_populated_after_compute(self, dst_frame):
         """All rolling/EWMA/trend features land on the frame."""
-        df = _build_fixture(tiny_dataset)
         for col in SPECIFIC_FEATURES:
-            assert col in df.columns, (
+            assert col in dst_frame.columns, (
                 f"compute_features did not emit '{col}' — "
                 "either the feature was renamed or the computation was dropped"
             )
 
-    def test_specific_features_are_numeric(self, tiny_dataset):
+    def test_specific_features_are_numeric(self, dst_frame):
         """Scaler requires float-castable columns."""
-        df = _build_fixture(tiny_dataset)
         for col in SPECIFIC_FEATURES:
-            assert pd.api.types.is_numeric_dtype(df[col]), (
-                f"'{col}' dtype={df[col].dtype} — expected numeric"
+            assert pd.api.types.is_numeric_dtype(dst_frame[col]), (
+                f"'{col}' dtype={dst_frame[col].dtype} — expected numeric"
             )
 
-    def test_specific_features_finite_and_within_nan_ceiling(self, tiny_dataset):
+    def test_specific_features_finite_and_within_nan_ceiling(self, dst_frame):
         """Rolling/EWMA features must be finite and respect NaN ceilings.
 
         Every column in SPECIFIC_FEATURES comes out of ``.fillna(0)`` inside
@@ -112,10 +116,9 @@ class TestDSTFeatureContract:
         CONTEXTUAL_FEATURES and are not iterated here — they're covered by
         ``test_prior_season_features_present_after_compute`` below.
         """
-        df = _build_fixture(tiny_dataset)
 
         for col in SPECIFIC_FEATURES:
-            series = df[col]
+            series = dst_frame[col]
             # No infinities
             assert not np.isinf(series.astype(float)).any(), (
                 f"'{col}' contains +/-inf — indicates unguarded division"
@@ -124,23 +127,21 @@ class TestDSTFeatureContract:
             nan_frac = series.isna().mean()
             assert nan_frac <= 0.0, f"'{col}' NaN fraction {nan_frac:.3f} exceeds ceiling 0.0"
 
-    def test_prior_season_features_present_after_compute(self, tiny_dataset):
+    def test_prior_season_features_present_after_compute(self, dst_frame):
         """Prior-season features should be emitted for all seasons >= second."""
-        df = _build_fixture(tiny_dataset)
         for col in _PRIOR_SEASON_COLS:
-            assert col in df.columns
+            assert col in dst_frame.columns
         # Second season onward should be populated (merge worked)
-        second_plus = df[df["season"] > df["season"].min()]
+        second_plus = dst_frame[dst_frame["season"] > dst_frame["season"].min()]
         for col in _PRIOR_SEASON_COLS:
             missing_frac = second_plus[col].isna().mean()
             assert missing_frac < 0.1, (
                 f"'{col}' NaN fraction {missing_frac:.3f} in seasons>=2 — merge likely broken"
             )
 
-    def test_compute_drops_temp_columns(self, tiny_dataset):
+    def test_compute_drops_temp_columns(self, dst_frame):
         """``_dst_total_pts`` / ``_turnovers`` are scratch — must not leak."""
-        df = _build_fixture(tiny_dataset)
-        leaked = [c for c in df.columns if c.startswith("_")]
+        leaked = [c for c in dst_frame.columns if c.startswith("_")]
         assert leaked == [], f"Temp columns leaked out of compute_features: {leaked}"
 
     @pytest.mark.parametrize(
@@ -153,11 +154,10 @@ class TestDSTFeatureContract:
             "def_safeties",
         ],
     )
-    def test_raw_defensive_columns_nonnegative(self, tiny_dataset, col):
+    def test_raw_defensive_columns_nonnegative(self, dst_frame, col):
         """Upstream columns must be non-null and >= 0 across all seasons."""
-        df = _build_fixture(tiny_dataset)
-        assert col in df.columns, f"expected {col} on the DST frame"
-        series = df[col]
+        assert col in dst_frame.columns, f"expected {col} on the DST frame"
+        series = dst_frame[col]
         assert series.isna().sum() == 0, f"{col} has nulls"
         assert (series >= 0).all(), f"{col} has negative values"
 
@@ -171,20 +171,18 @@ class TestDSTFeatureContract:
             "yards_allowed_ewma",
         ],
     )
-    def test_new_rolling_features_finite(self, tiny_dataset, col):
+    def test_new_rolling_features_finite(self, dst_frame, col):
         """New rolling features (Unit 2) must be finite and non-null."""
-        df = _build_fixture(tiny_dataset)
-        assert col in df.columns, f"{col} missing from DST frame"
-        series = df[col].astype(float)
+        assert col in dst_frame.columns, f"{col} missing from DST frame"
+        series = dst_frame[col].astype(float)
         assert series.isna().sum() == 0, f"{col} has nulls"
         assert np.isfinite(series.to_numpy()).all(), f"{col} has non-finite values"
 
-    def test_add_features_is_identity(self, tiny_dataset):
+    def test_add_features_is_identity(self, dst_frame):
         """``add_specific_features`` is a no-op by design — assert invariant."""
-        df = _build_fixture(tiny_dataset)
-        train = df[df["season"] == 2022].copy()
-        val = df[df["season"] == 2023].copy()
-        test = df[df["season"] == 2024].copy()
+        train = dst_frame[dst_frame["season"] == 2022].copy()
+        val = dst_frame[dst_frame["season"] == 2023].copy()
+        test = dst_frame[dst_frame["season"] == 2024].copy()
         out_train, out_val, out_test = add_specific_features(train, val, test)
         # Identity — same object references
         assert out_train is train
@@ -194,13 +192,12 @@ class TestDSTFeatureContract:
         assert list(out_train.columns) == list(train.columns)
         assert len(out_train) == len(train)
 
-    def test_fill_dst_nans_produces_finite_columns(self, tiny_dataset):
+    def test_fill_dst_nans_produces_finite_columns(self, dst_frame):
         """After fill_nans, every feature column must be finite."""
-        df = _build_fixture(tiny_dataset)
         # Fake a pipeline split
-        train = df[df["season"] == 2022].copy()
-        val = df[df["season"] == 2023].copy()
-        test = df[df["season"] == 2024].copy()
+        train = dst_frame[dst_frame["season"] == 2022].copy()
+        val = dst_frame[dst_frame["season"] == 2023].copy()
+        test = dst_frame[dst_frame["season"] == 2024].copy()
         # Inject some NaNs on purpose, in a column that is produced by
         # compute_features so fill_nans has something to work with.
         for split in (val, test):

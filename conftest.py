@@ -73,6 +73,21 @@ _MARKERS = (
 )
 
 
+@pytest.hookimpl(tryfirst=True, optionalhook=True)
+def pytest_xdist_auto_num_workers(config):
+    """A single file under loadfile can only use one worker. Avoid starting the pool."""
+    if (
+        config.option.numprocesses == "auto"
+        and config.option.dist == "loadfile"
+        and not os.environ.get("CI")
+        and "PYTEST_XDIST_AUTO_NUM_WORKERS" not in os.environ
+        and len(config.args) == 1
+        and (config.invocation_params.dir / config.args[0].split("::", 1)[0]).is_file()
+    ):
+        return 0
+    return None  # Let xdist choose the worker count.
+
+
 def pytest_configure(config):
     """Register markers as a backup to pyproject.toml + cap torch threads.
 
@@ -95,6 +110,11 @@ def pytest_configure(config):
         "markers",
         "xdist_group(name): assign tests to an xdist worker group (pytest-xdist).",
     )
+
+    # The xdist controller only schedules work. Each worker runs this hook
+    # with numprocesses cleared, so the cap still precedes test collection.
+    if getattr(config.option, "numprocesses", None) and not config.option.collectonly:
+        return
 
     try:
         import torch

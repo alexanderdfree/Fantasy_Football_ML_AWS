@@ -471,9 +471,32 @@ vendored separately. Serving and Python tests use the committed bundle.
 
 ## Run tests
 
-Start with a targeted subset, then expand to the relevant suite. Run
-[data preparation](#first-time-data-pull-and-split) before the full suite
-so tests requiring real splits can execute.
+From the project root, preview or run the checks for your changes.
+
+```bash
+python -m src.scripts.local_checks --dry-run
+python -m src.scripts.local_checks
+python -m src.scripts.local_checks --full
+```
+
+The [local runner](src/scripts/local_checks.py) runs Ruff first, stops on
+failure and prints elapsed times. It uses the [CI test selector](src/scripts/scope_positions.py)
+for commits since the merge base with `origin/main` (override with `--base REF`),
+staged and unstaged edits, and untracked files. It runs the selected **unit**
+tests together and reports the 25 slowest durations. A position change selects
+that position. Shared model code, unknown paths, a clean tree or `--full`
+select every Python unit test. Documentation changes usually need
+only Ruff. Agent guidance also gets link and metadata checks.
+
+Frontend source or bundle changes run Node unit tests. Contract changes
+check the generated API file and run the wire contract tests. If Git cannot
+resolve the base or list changes, the runner includes all of these checks.
+Follow the [frontend build steps](#frontend-build-dashboard-ui) for bundle changes.
+
+Use this for iteration. The pre-PR gate still requires the full unit suite
+and applicable benchmark evidence. For targeted tests or the full suite,
+run pytest directly. Run [data preparation](#first-time-data-pull-and-split)
+before the full suite so tests requiring real splits can execute.
 
 ```bash
 python -m pytest tests/rb/ -m unit
@@ -482,7 +505,9 @@ python -m pytest
 ```
 
 [pytest configuration](pyproject.toml) defines markers and enables xdist with
-`-n auto --dist=loadfile`. In a shared Bash environment, use
+`-n auto --dist=loadfile`. A single local file or test ID runs in process
+because only one worker could run that file. A numeric `-n` or
+`PYTEST_XDIST_AUTO_NUM_WORKERS` overrides this choice. In a shared Bash environment, use
 `scripts/pytest-fair.sh -m unit` for CPU sharing via systemd when available.
 The wrapper falls back to plain pytest elsewhere.
 
