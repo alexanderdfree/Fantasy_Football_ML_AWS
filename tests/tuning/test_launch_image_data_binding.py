@@ -67,6 +67,23 @@ def configure(monkeypatch, name):
 
 
 @pytest.mark.parametrize("scope", ["full", "history"])
+def test_v4_worker_only_supports_positions_without_reception_studies(monkeypatch, scope):
+    module, batch, _, _, _ = configure(monkeypatch, "launch_tune")
+    lookup = module.subprocess.check_output
+    lookup.return_value = lookup.return_value.replace(b"_RECEPTION_ROOTS", b"_NO_RECEPTION_ROOTS")
+    module._check_image_study_root(IMAGE_A, scope, ["QB"])
+    monkeypatch.setattr(
+        sys, "argv", ["launch_tune", "--positions", "QB", "RB", "--scope", scope, "--wait", "false"]
+    )
+    pin = MagicMock()
+    monkeypatch.setattr(module, "pin_data_release", pin)
+    with pytest.raises(ValueError, match=module.study_root("RB", scope)):
+        module.main()
+    pin.assert_not_called()
+    batch.submit_job.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", ["full", "history"])
 def test_old_worker_cannot_resume_a_previous_torch_study(monkeypatch, scope):
     module, batch, _, _, _ = configure(monkeypatch, "launch_tune")
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--scope", scope])

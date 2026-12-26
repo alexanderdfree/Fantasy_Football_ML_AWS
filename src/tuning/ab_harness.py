@@ -261,6 +261,10 @@ def resolve_spec(
     bad = [p for p in pos if p not in ALL_POSITIONS]
     if bad:
         raise ValueError(f"unknown positions {bad}; valid: {ALL_POSITIONS}")
+    supported = getattr(spec, "SUPPORTED_POSITIONS", ALL_POSITIONS)
+    unsupported = [p for p in pos if p not in supported]
+    if unsupported:
+        raise ValueError(f"Unsupported positions {unsupported} for {dotted}; valid: {supported}")
     sds = [
         int(s) for s in (seeds or getattr(spec, "SEEDS", None) or default_seeds or DEFAULT_SEEDS)
     ]

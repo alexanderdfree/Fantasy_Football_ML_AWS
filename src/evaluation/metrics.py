@@ -29,11 +29,26 @@ def prediction_columns(df: pd.DataFrame) -> dict[str, str]:
     return available_models(df, {"Season Avg": "pred_baseline", **MODEL_COLUMNS})
 
 
+def metric_arrays(y_true, y_pred):
+    """Widen extreme host arrays before squaring or summing residuals.
+
+    For inputs bounded by M, both the residual and the centered observation
+    are bounded by 2M. Keep normal metrics in their original precision.
+    """
+    observed, forecast = np.asarray(y_true), np.asarray(y_pred)
+    # A mixed label/prediction pair can still reduce in FP32 in sklearn.
+    if np.float32 in (observed.dtype, forecast.dtype) and observed.size and forecast.size:
+        limit = np.sqrt(float(np.finfo(np.float32).max) / observed.size) / 2
+        if np.max(np.abs(forecast)) >= limit or np.max(np.abs(observed)) >= limit:
+            return observed.astype(np.float64), forecast.astype(np.float64)
+    return observed, forecast
+
+
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
     # r2_score emits UndefinedMetricWarning when n<2; tiny e2e smoke tests can
     # hit that path via single-sample per-target slices, so skip it explicitly.
-    y_true_arr = np.asarray(y_true)
-    r2 = r2_score(y_true, y_pred) if y_true_arr.size >= 2 else float("nan")
+    y_true, y_pred = metric_arrays(y_true, y_pred)
+    r2 = r2_score(y_true, y_pred) if y_true.size >= 2 else float("nan")
     return {
         "mae": mean_absolute_error(y_true, y_pred),
         "rmse": root_mean_squared_error(y_true, y_pred),

@@ -561,6 +561,8 @@ def predict_stacked(template, params, buffers, test_capture: dict, device) -> li
     Returns one ``{key: np.ndarray}`` dict per member — the same contract as
     ``MultiHeadNetWithHistory.predict_numpy``.
     """
+    from src.shared.neural_net import history_predictions_numpy
+
     X_static, X_history, history_mask, X_opp, opp_mask = test_capture["args"]
     template.eval()
     feats = [
@@ -581,7 +583,7 @@ def predict_stacked(template, params, buffers, test_capture: dict, device) -> li
     n_members = next(iter(stacked.values())).shape[0]
     out = []
     for i in range(n_members):
-        out.append({k: v[i].cpu().numpy() for k, v in stacked.items()})
+        out.append(history_predictions_numpy({k: v[i] for k, v in stacked.items()}))
     template.train()
     return out
 

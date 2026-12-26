@@ -4,7 +4,7 @@ Two arms on production configurations through the shared isolated A/B harness.
 ``legacy`` reports ``sigmoid(gate) * mu`` (the pre-correction law);
 ``expectation_only`` reports ``sigmoid(gate) * E[Y | Y > 0]`` via
 ``nn_correct_ztnb_mean=True``. Only RB/WR/TE carry a ``hurdle_negbin``
-reception head, so the arms are identical elsewhere. The full 2x2 grid
+reception head and support this experiment. The full 2x2 grid
 (inheritance magnitude scaling x expectation, plus ``both``) lives in #1575's
 version of this module; the magnitude arms set component 1's
 ``nn_magnitude_features``, which this branch does not carry.
@@ -20,15 +20,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
 
-from src.analysis.artifact_eval import build_test_df_from_artifacts
-from src.data.split import read_splits
-from src.shared.artifact_integrity import unwrap_state_dict
 from src.shared.comparison_scoring import comparison_actuals
 from src.shared.evaluation_cohorts import load_reference, reference_selection, regular_season_rows
 from src.shared.registry import get_config, get_inference_spec
@@ -36,6 +33,7 @@ from src.training.context import RunContext, current_context
 from src.tuning.ab_harness import Variant, ab_main, default_metric_fn, run_ab
 
 POSITIONS = ["RB", "WR", "TE"]
+SUPPORTED_POSITIONS = tuple(POSITIONS)
 SEEDS = [42, 123, 7]
 BASELINE = "legacy"
 SUPPORTS_STACKED = False  # The observer requires per-head saved attention artifacts.
@@ -44,6 +42,8 @@ _ARM = "unset"
 
 def _recipe(config, arm, expectation):
     global _ARM
+    if "receptions" not in (config.get("gated_targets") or ()):
+        raise ValueError("The reception experiment requires a gated RB, WR or TE reception head")
     _ARM = arm
     config["nn_correct_ztnb_mean"] = expectation
     return config
@@ -64,7 +64,7 @@ VARIANTS = [
 
 
 def _metrics(frame, col):
-    error = frame[col].to_numpy() - frame.fantasy_points.to_numpy()
+    error = frame[col].to_numpy(dtype=float) - frame.fantasy_points.to_numpy(dtype=float)
     return {
         "n": len(frame),
         "mae": float(np.abs(error).mean()),
@@ -75,13 +75,16 @@ def _metrics(frame, col):
 
 def _check_mean_versions(state_dict, config, arm):
     """Require the requested law on each saved gate, including unchanged TDs."""
+    from src.shared.position_config import effective_head_losses
+
     if arm not in {"legacy", "expectation_only"}:
         raise AssertionError(f"Unknown expectation arm: {arm}")
+    losses = effective_head_losses(config)
     expected = {
         f"heads.{target}._ztnb_mean_version": int(
-            arm == "expectation_only" and config["head_losses"].get(target) == "hurdle_negbin"
+            arm == "expectation_only" and losses.get(target) == "hurdle_negbin"
         )
-        for target in config["gated_targets"]
+        for target in config.get("gated_targets") or ()
     }
     versions = {
         key: value.item() for key, value in state_dict.items() if key.endswith("_ztnb_mean_version")
@@ -92,6 +95,14 @@ def _check_mean_versions(state_dict, config, arm):
 
 
 def metric_fn(result, position):
+    # The Batch launcher resolves spec metadata without the training image.
+    import torch
+
+    from src.analysis.artifact_eval import build_test_df_from_artifacts
+    from src.data.split import read_splits
+    from src.shared.artifact_integrity import unwrap_state_dict
+    from src.shared.pipeline import _nn_device
+
     context = current_context() or RunContext.defaults()
     frame = regular_season_rows(result["test_df"]).copy()
     frame["fantasy_points"] = comparison_actuals(frame, position)
@@ -124,14 +135,22 @@ def metric_fn(result, position):
         weights_only=True,
     )
     state_dict, _ = unwrap_state_dict(checkpoint)
-    versions = _check_mean_versions(state_dict, get_config(position), _ARM)
+    config = getattr(result, "recipe", None) or get_config(position)
+    versions = _check_mean_versions(state_dict, config, _ARM)
     out["ztnb_mean_versions"] = versions
 
     # Reconstruct the just-saved artifacts with the same loaders/factories
     # used by serving; saved legacy modes must override current new defaults.
     splits = read_splits(context.splits_dir)
     # A prediction-cache hit would skip loading the cell's saved model entirely.
-    restored = build_test_df_from_artifacts(position, *splits, model_dir=str(model_dir), fresh=True)
+    device = (result.get("execution") or {}).get("device")
+    restored = build_test_df_from_artifacts(
+        position,
+        *splits,
+        model_dir=str(model_dir),
+        fresh=True,
+        device=torch.device(device) if device else _nn_device(),
+    )
     keys = ["player_id", "season", "week"]
     restored = restored.set_index(keys).loc[pd.MultiIndex.from_frame(frame[keys])]
     out["inference_parity"] = {}
@@ -166,29 +185,38 @@ def metric_fn(result, position):
     return out
 
 
-if __name__ == "__main__":
-    import sys
-
-    if "--list" in sys.argv:
-        raise SystemExit(ab_main(__spec__.name))
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if "--list" in argv:
+        return ab_main(__spec__.name, argv)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--positions", nargs="+", default=POSITIONS)
+    parser.add_argument(
+        "--positions", nargs="+", type=str.upper, choices=SUPPORTED_POSITIONS, default=POSITIONS
+    )
     parser.add_argument("--seeds", nargs="+", type=int, default=SEEDS)
     parser.add_argument("--only", nargs="+", default=None)
     parser.add_argument("--fresh", action="store_true", help="Bypass exact fit reuse")
-    parser.add_argument("-j", type=int, default=2)
-    args = parser.parse_args()
+    parser.add_argument("-j", "--jobs", type=int)
+    parser.add_argument("--sequential", action="store_true")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"])
+    args = parser.parse_args(argv)
+    if args.device:
+        os.environ["FF_DEVICE"] = args.device
     aggregate = run_ab(
         __spec__.name,
         positions=args.positions,
         seeds=args.seeds,
         only=args.only,
-        jobs=args.j,
+        jobs=args.jobs,
+        sequential=args.sequential,
         fresh=args.fresh,
         stacked_seeds=False,
     )
     if folder := os.environ.get("FF_FIX_AB_OUTPUT"):
         Path(folder).mkdir(parents=True, exist_ok=True)
         (Path(folder) / "aggregate.json").write_text(json.dumps(aggregate, indent=2))
-    if aggregate["failed"]:
-        raise SystemExit(1)
+    return int(bool(aggregate["failed"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,9 @@
 """No-fit contracts for the eager expectation comparison observer."""
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -12,6 +15,65 @@ from src.training.context import RunContext, use_context
 from src.tuning import ab_inheritance_reception as spec
 
 pytestmark = pytest.mark.unit
+
+
+def test_batch_launcher_can_resolve_spec_without_training_dependencies():
+    code = """
+import sys
+for name in ('torch', 'sklearn', 'pyarrow', 'lightgbm', 'optuna', 'scipy', 'nflreadpy', 'polars'):
+    sys.modules[name] = None
+from src.tuning.launch_ab import resolve_spec
+resolved = resolve_spec('src.tuning.ab_inheritance_reception')
+assert resolved.positions == ['RB', 'WR', 'TE']
+assert list(resolved.variants) == ['legacy', 'expectation_only']
+"""
+    subprocess.run(
+        [sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2], check=True
+    )
+
+
+@pytest.mark.parametrize("position", ["QB", "K", "DST"])
+def test_incompatible_positions_rejected_before_submission_or_fit(position):
+    from src.tuning.launch_ab import resolve_spec
+
+    with pytest.raises(ValueError, match="Unsupported positions"):
+        resolve_spec(spec.__name__, positions=["WR", position])
+    with pytest.raises(ValueError, match="requires a gated"):
+        spec.legacy(dict(spec.get_config(position)))
+    # Other experiments can still override their default grid.
+    assert resolve_spec("src.tuning.ab_example", positions=[position]).positions == [position]
+
+
+def test_saved_version_check_respects_poisson_target_override():
+    config = dict(spec.get_config("RB"), poisson_targets=["receptions"])
+    markers = {
+        f"heads.{target}._ztnb_mean_version": torch.tensor(0) for target in config["gated_targets"]
+    }
+    spec._check_mean_versions(markers, config, "expectation_only")
+    markers["heads.receptions._ztnb_mean_version"] = torch.tensor(1)
+    with pytest.raises(AssertionError, match="expectation versions"):
+        spec._check_mean_versions(markers, config, "expectation_only")
+
+
+@pytest.mark.parametrize("options,jobs", [([], 1), (["-j", "2"], 2)])
+def test_list_and_execution_agree_on_concurrency(tmp_path, monkeypatch, capsys, options, jobs):
+    from src.tuning import ab_harness
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("FF_AB_JOBS", "1")
+    monkeypatch.delenv("FF_FIX_AB_OUTPUT", raising=False)
+    monkeypatch.setattr("src.shared.utils.cuda_enabled", lambda: False)
+    workers = []
+    monkeypatch.setattr(ab_harness, "run_sequential", lambda *args: workers.append(1) or [])
+    monkeypatch.setattr(
+        ab_harness, "run_parallel", lambda spec, units, n, *args: workers.append(n) or []
+    )
+    args = ["--positions", "WR", "--seeds", "42", *options]
+    assert spec.main([*args, "--list"]) == 0
+    assert f"2 cells, -j {jobs}" in capsys.readouterr().out
+    assert spec.main(args) == 0
+    assert workers == [jobs]
 
 
 def _certified_frame(total):
@@ -47,11 +109,15 @@ def test_certified_actuals_reach_metrics_instead_of_zero_filled_targets(monkeypa
         spec.metric_fn({"test_df": _certified_frame(12.5)}, "WR")
 
 
-def test_cached_fit_preserves_cell_identity_and_reloads_saved_models(tmp_path, monkeypatch):
+@pytest.mark.parametrize("device", ["cpu", "mps", "cuda:0"])
+def test_cached_fit_preserves_cell_identity_and_reloads_saved_models(tmp_path, monkeypatch, device):
     # A cache hit skips seed_everything. The process seed could be the previous
     # cell's, and a cached prediction cannot prove the copied models reload.
     context = RunContext(tmp_path / "outputs", tmp_path / "data", seed=123)
     monkeypatch.setattr(torch, "initial_seed", lambda: 42)
+    monkeypatch.setenv("FF_DEVICE", device.split(":")[0])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: device != "mps")
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: device == "mps")
     monkeypatch.setenv("FF_FIX_AB_OUTPUT", str(tmp_path / "evidence"))
     monkeypatch.setattr(spec, "_ARM", "legacy")
     frame = _certified_frame(12.5).assign(player_id="wr1", inherited_opportunity=1.0)
@@ -77,12 +143,17 @@ def test_cached_fit_preserves_cell_identity_and_reloads_saved_models(tmp_path, m
         reload_options.append(kwargs)
         return frame.copy()
 
-    monkeypatch.setattr(spec, "build_test_df_from_artifacts", reconstruct)
+    monkeypatch.setattr("src.analysis.artifact_eval.build_test_df_from_artifacts", reconstruct)
     reuse = {"cache_hit": True, "reused_from": "original-fit", "fresh_training": False}
     cohorts = {"elite_top24": {"status": "unavailable", "reason": "prior_season_scores_missing"}}
     with use_context(context):
-        spec.metric_fn({"test_df": frame, "reuse": reuse, "cohorts": cohorts}, "WR")
-    assert reload_options == [{"model_dir": str(model_dir), "fresh": True}]
+        result = {"test_df": frame, "reuse": reuse, "cohorts": cohorts}
+        if device == "cuda:0":
+            result["execution"] = {"device": device}
+        spec.metric_fn(result, "WR")
+    assert reload_options == [
+        {"model_dir": str(model_dir), "fresh": True, "device": torch.device(device)}
+    ]
     files = tmp_path / "evidence"
     assert (files / "WR_legacy_123.parquet").is_file()
     report = json.loads((files / "WR_legacy_123.json").read_text())

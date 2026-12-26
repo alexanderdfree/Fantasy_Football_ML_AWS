@@ -236,3 +236,23 @@ def test_main_writes_merged_and_summary(tmp_path, monkeypatch):
     text = summary.read_text()
     assert "| QB |" in text
     assert "| RB |" in text
+
+
+def test_default_collection_separates_reception_laws_and_accepts_historical_versions(
+    monkeypatch, tmp_path
+):
+    versions = []
+    monkeypatch.delenv("TUNE_NN_STORAGE_VERSION", raising=False)
+    monkeypatch.setattr(
+        aggregate_results,
+        "_download_from_s3",
+        lambda bucket, positions, dest, version: versions.append(version) or [],
+    )
+    monkeypatch.chdir(tmp_path)
+    args = ["aggregate_results", "--bucket", "test", "--positions", "QB", "WR"]
+    monkeypatch.setattr("sys.argv", args)
+    aggregate_results.main()
+    legacy = "scheduler_v4_fp_rmse_ppr_v1"
+    monkeypatch.setattr("sys.argv", [*args, "--search-space-version", legacy])
+    aggregate_results.main()
+    assert versions == [{"QB": legacy, "WR": "scheduler_v5_fp_rmse_ppr_v1"}, legacy]
