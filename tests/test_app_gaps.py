@@ -68,6 +68,10 @@ def _make_k_df(n: int = 6) -> pd.DataFrame:
             "pat_points": np.linspace(0, 3, n),
             "fg_misses": np.zeros(n),
             "xp_misses": np.zeros(n),
+            # Legacy K bundles derive context medians from the original
+            # training slate before the nested attention branch runs.
+            "total_line": np.linspace(38, 48, n),
+            "implied_team_total": np.linspace(19, 24, n),
             "fantasy_points": np.linspace(5, 15, n),
             "static_feat": np.ones(n),
         }
@@ -445,12 +449,16 @@ def test_load_k_splits_delegates_to_k_data_helpers(monkeypatch):
     k_df = pd.DataFrame({"player_id": ["K1"], "season": [2024], "week": [1]})
     kicks_df = pd.DataFrame({"player_id": ["K1"], "kick_distance": [40.0]})
 
-    monkeypatch.setattr(core.k_data, "load_data", lambda: k_df)
+    def load(*, impute_context):
+        assert impute_context is False
+        return k_df
+
+    monkeypatch.setattr(core.k_data, "load_data", load)
     monkeypatch.setattr(core.k_data, "load_kicks", lambda df: kicks_df)
     monkeypatch.setattr(
         core.k_data,
         "season_split",
-        lambda df: (df.iloc[:0], df.iloc[:0], df),
+        lambda df, *, filter_training: (df.iloc[:0], df.iloc[:0], df),
     )
     monkeypatch.setattr(core.k_features, "compute_features", lambda df: None)
 
@@ -476,8 +484,9 @@ def test_load_dst_splits_filters_by_season(monkeypatch):
     )
 
     # DST data + features live on module aliases after PR2's collision cleanup.
-    def build_data(*, allow_scoring_fetch):
+    def build_data(*, allow_scoring_fetch, impute_context):
         assert allow_scoring_fetch is False
+        assert impute_context is False
         return dst_df
 
     monkeypatch.setattr(core.dst_data, "build_data", build_data)

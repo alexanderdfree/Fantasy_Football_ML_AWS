@@ -297,6 +297,8 @@ def finish(s3, dynamo, ecs, settings, run_id):
 
 
 def publish_forecast(s3, bucket, result):
+    from src.artifacts import forecast_archive
+
     body = verified_blob(s3, bucket, result["forecast"])
     payload = json.loads(body)
     key = "models/predictions_cache/upcoming_week.json"
@@ -306,6 +308,10 @@ def publish_forecast(s3, bucket, result):
         raise ValueError("Staged forecast expired; start a fresh inference execution")
     if old and timestamp(old.get("inputs_fetched_at", old["generated_at"])) > new_time:
         raise RuntimeError("A newer forecast is already published")
+    evidence = None
+    if payload.get("available"):
+        evidence = json.loads(verified_blob(s3, bucket, result["forecast_evidence"]))
+        forecast_archive.verify_pair(evidence, payload)
     s3.put_object(
         Bucket=bucket,
         Key=key,
@@ -313,13 +319,18 @@ def publish_forecast(s3, bucket, result):
         ContentType="application/json",
         **({"IfMatch": etag} if etag else {"IfNoneMatch": "*"}),
     )
-    return {
+    receipt = {
         "run_id": result["run_id"],
         "mode": "active",
         "kind": "inference",
         "published_at": now_iso(),
         "data_release": result["request"]["data_release"],
     }
+    if evidence is not None:
+        receipt["forecast_archive"] = forecast_archive.archive_publication(
+            evidence, bucket=bucket, s3=s3
+        )
+    return receipt
 
 
 def activate_data(s3, ecs, settings, result):

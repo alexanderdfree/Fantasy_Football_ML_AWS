@@ -5,13 +5,14 @@ Downstream consumers read from the exported ``POSITION_CONFIG`` exclusively.
 attention-pipeline tests import them by name.
 """
 
+from src.config import K_FIRST_SEASON, SEASONS
 from src.shared.position_config import (
     PositionConfig,
     alpha_grid,
 )
 
 # === K Seasons (post-PAT rule change: 2015+) ===
-_SEASONS = list(range(2015, 2026))  # 2015-2025
+_SEASONS = [s for s in SEASONS if s >= K_FIRST_SEASON]
 _MIN_GAMES = 4
 
 # 4 non-negative raw-value heads. Total fantasy points = sum with signs

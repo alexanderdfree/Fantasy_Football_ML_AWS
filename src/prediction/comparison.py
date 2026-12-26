@@ -214,7 +214,11 @@ def comparison_tables(results, scoring="ppr", *, reference=None):
                 "actual_basis": ACTUAL_BASIS,
                 "scoring_components": list(scoring_components(pos)),
                 "excluded_sources": EXCLUDED_SOURCES.get(pos, {}),
-                "status": "available" if len(common) else "unavailable",
+                "status": (
+                    selection_meta.get(name, {}).get("status", "available")
+                    if len(common)
+                    else "unavailable"
+                ),
                 "n": int(len(common)),
                 "cohort_n": int(len(cohort)),
                 "sources": list(columns),

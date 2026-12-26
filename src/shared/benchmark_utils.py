@@ -119,6 +119,34 @@ def _top12_value(result: dict, ranking_key: str) -> float | None:
     return None if rate is None else round(rate, 3)
 
 
+def _attach_cohort_metrics(summary: dict) -> None:
+    """Retain shared-component coverage and signed errors across local and Batch runs.
+
+    Older Batch entries may have no observation counts. A missing count cannot
+    be inferred from the number of test rows because truth may be unavailable.
+    """
+    from src.contracts.api import SERVED_MODEL
+    from src.evaluation import MODELS
+
+    summary["served_model"] = SERVED_MODEL[summary["position"]]
+    cohorts = summary["cohorts"]
+    observed = cohorts.get("all", {})
+    summary["shared_actual_basis"] = observed.get("actual_basis")
+    ranked = cohorts.get("weekly_actual_top24", {}).get("models", {})
+    for model, column in MODELS.items():
+        prefix = column.removeprefix("pred_").removesuffix("_total")
+        if f"{prefix}_mae" not in summary:
+            continue
+        paired = observed.get("models", {}).get(model, {})
+        for key in ("n", "n_weeks", "missing"):
+            summary[f"{prefix}_{key}"] = paired.get(key)
+        # Flat history fields preserve the legacy configured-target metrics.
+        # D/ST omits the points-allowed tier from the shared-component report.
+        for key in ("mae", "rmse", "bias", "r2"):
+            summary[f"{prefix}_shared_{key}"] = paired.get(key)
+        summary[f"{prefix}_top24_lineup_regret"] = ranked.get(model, {}).get("lineup_regret")
+
+
 def summarize_pipeline_result(position: str, result: dict) -> dict:
     """Extract a flat summary row from a position pipeline result dict.
 
@@ -159,6 +187,7 @@ def summarize_pipeline_result(position: str, result: dict) -> dict:
     from src.shared.evaluation_cohorts import build_cohorts
 
     summary["cohorts"] = result.get("cohorts") or build_cohorts(position, result.get("test_df"))
+    _attach_cohort_metrics(summary)
     from src.evaluation.records import record_for_result
     from src.shared.aggregate_targets import DST_TARGETS, K_TARGETS, POSITION_TARGET_MAP
 

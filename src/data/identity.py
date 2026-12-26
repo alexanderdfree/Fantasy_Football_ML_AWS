@@ -164,6 +164,28 @@ def valid_player_ids(values: pd.Series) -> pd.Series:
     return values.notna() & ~values.astype(str).str.strip().str.lower().isin(_MISSING_IDS)
 
 
+def require_unique_games(frame: pd.DataFrame, *, entity: str = "player_id") -> None:
+    """Validate the time index before using a previous row as a previous game.
+
+    No team or position in a player's key: a trade must never create two
+    observations for the same player-week. Season and week must sort numerically.
+    """
+    if frame.empty:
+        return
+    keys = [entity, "season", "week"]
+    if not valid_player_ids(frame[entity]).all():
+        raise ValueError(f"Invalid {entity} in game history")
+    for col in ("season", "week"):
+        values = frame[col]
+        numbers = pd.to_numeric(values, errors="coerce")
+        if numbers.isna().any() or not values.eq(numbers).all() or numbers.mod(1).ne(0).any():
+            raise ValueError(f"Expected numeric integer {col} in game history")
+    duplicated = frame.duplicated(keys)
+    if duplicated.any():
+        sample = frame.loc[duplicated, keys].head(3).to_dict("records")
+        raise ValueError(f"Duplicate game keys {keys} would leak current-week results: {sample}")
+
+
 def load_player_id_bridge(cache_dir: str) -> pd.DataFrame:
     """Cache the crosswalk with the training inputs instead of fetching it per run."""
     from src.data.release import assert_source_fetch_allowed

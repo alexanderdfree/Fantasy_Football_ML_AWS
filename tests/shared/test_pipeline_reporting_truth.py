@@ -346,7 +346,10 @@ def test_tuned_lgbm_reports_both_models_on_matching_truth(monkeypatch, position,
     frame, truth, cfg = _case(position)
     before = frame.copy(deep=True)
     x = np.arange(64, dtype=np.float32).reshape(-1, 2)
-    monkeypatch.setattr(tune_lgbm.pd, "read_parquet", lambda *a, **kw: frame)
+    development = pd.concat([frame.assign(season=y) for y in (2021, 2022, 2023)], ignore_index=True)
+    monkeypatch.setattr(
+        tune_lgbm.search_protocol, "search_frame", lambda pos, cfg, year: (development, cfg)
+    )
     monkeypatch.setattr(
         tune_lgbm,
         "_prepare_position_data",

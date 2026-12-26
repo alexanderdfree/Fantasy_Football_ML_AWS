@@ -10,9 +10,10 @@ markers so the existing log-extraction tooling (modeled on
 ``src/tuning/tune_lgbm.py``'s convention) keeps working.
 
 Usage:
-    python -m src.tuning.aggregate_results                    # uses $FF_S3_BUCKET or $S3_BUCKET
-    python -m src.tuning.aggregate_results --bucket my-bucket
-    python -m src.tuning.aggregate_results --positions QB RB  # subset
+    # Remote downloads require FF_S3_BUCKET, S3_BUCKET or --bucket.
+    # Set FF_TUNE_RUN_ID for a workflow dispatch or FF_DATA_RELEASE for a pinned study.
+    python -m src.tuning.aggregate_results --batch-cuda-graph true --origin 2022
+    python -m src.tuning.aggregate_results --positions QB RB --search-space-version VERSION
     python -m src.tuning.aggregate_results --no-s3 --local-dir ./local-runs
         # for testing without S3 — reads tune_nn_*_results.json files locally.
 """
@@ -22,15 +23,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from src.tuning import search_protocol  # noqa: E402
 from src.tuning.tune_nn_storage import (  # noqa: E402
-    SEARCH_SPACE_VERSION,
     resolve_batch_storage_versions,
     s3_key_prefix,
-    s3_prefix,
+    verify_search_result,
 )
 
 ALL_TUNABLE_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
@@ -87,14 +89,7 @@ def _collect_local_files(local_dir: str, positions: list[str]) -> list[str]:
 
 
 def _merge_results(paths: list[str]) -> dict:
-    """Merge per-position results dicts into one. Later files win on duplicates
-    (shouldn't happen — each file is one position by construction).
-
-    Malformed inputs (truncated S3 download, partial write, list-instead-of-
-    dict shape) are warned about and skipped rather than aborting the whole
-    aggregator. One Spot failure mid-upload shouldn't block the rest of the
-    positions' results from making it into the merged JSON / GITHUB_STEP_SUMMARY.
-    """
+    """Reject misplaced entries and diagnose unreadable files before the coverage check."""
     merged: dict = {}
     for path in paths:
         try:
@@ -106,10 +101,10 @@ def _merge_results(paths: list[str]) -> dict:
         if not isinstance(data, dict):
             print(f"[aggregate] WARNING: skipping {path}: top-level is not a dict")
             continue
-        for pos, entry in data.items():
-            if pos in merged:
-                print(f"[aggregate] WARNING: duplicate entry for {pos} in {path} — overwriting")
-            merged[pos] = entry
+        pos = os.path.basename(path).removeprefix("tune_nn_").removesuffix("_results.json").upper()
+        if set(data) != {pos} or not isinstance(data[pos], dict) or pos in merged:
+            raise ValueError(f"Expected exactly one tuning result for {pos} in {path}")
+        merged[pos] = data[pos]
     return merged
 
 
@@ -158,19 +153,14 @@ def main():
         "--bucket",
         type=str.strip,
         default=os.environ.get("FF_S3_BUCKET", "").strip() or os.environ.get("S3_BUCKET", ""),
-        help=(
-            "S3 bucket holding the per-position results.json under "
-            f"{s3_prefix(SEARCH_SPACE_VERSION)}/{{pos}}/ "
-            "(default: $FF_S3_BUCKET or $S3_BUCKET)"
-        ),
+        help="S3 bucket holding the per-position tuning results (default: $FF_S3_BUCKET or $S3_BUCKET)",
     )
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument(
         "--search-space-version",
-        default=os.environ.get("TUNE_NN_STORAGE_VERSION", SEARCH_SPACE_VERSION),
         help=(
-            "Storage namespace under tune_nn/ to aggregate; explicit historical "
-            "names remain supported. Use --batch-cuda-graph to match current Batch defaults."
+            "Explicit study namespace under tune_nn/. Historical collections require "
+            "their original namespace and cannot specify a development origin."
         ),
     )
     storage.add_argument(
@@ -197,24 +187,58 @@ def main():
         default=None,
         help="Optional path to also write the markdown summary (e.g. $GITHUB_STEP_SUMMARY).",
     )
+    search_protocol.add_origin_argument(parser)
+    parser.set_defaults(origin=None)
     args = parser.parse_args()
-
+    requested = args.origin or os.environ.get("FF_TUNE_ORIGIN")
+    version = args.search_space_version
+    historical = bool(version and "_dev" not in version and "/" not in version)
+    if not version and args.batch_cuda_graph is None and not os.environ.get("FF_TUNE_RUN_ID"):
+        version = os.environ.get("TUNE_NN_STORAGE_VERSION")
+    tagged = re.search(r"_dev(\d{4})_[0-9a-f]{24}$", version or "")
+    if version and not historical and not tagged:
+        parser.error("Use a versioned development study or explicitly name a historical namespace")
+    if historical and requested:
+        parser.error("Cannot request a development origin with a historical namespace")
+    origin = search_protocol.validate_origin(
+        int(requested or (tagged[1] if tagged else search_protocol.DEFAULT_ORIGIN))
+    )
+    release = os.environ.get("FF_DATA_RELEASE")
     positions = [p.upper() for p in args.positions]
-
+    expected = dict.fromkeys(positions, version)
     if args.no_s3:
         paths = _collect_local_files(args.local_dir, positions)
     else:
         if not args.bucket:
             parser.error("Set FF_S3_BUCKET or S3_BUCKET or supply --bucket for remote downloads")
-        versions = args.search_space_version
-        if args.batch_cuda_graph is not None:
-            versions = resolve_batch_storage_versions(
+        if version:
+            versions = version
+        elif run := os.environ.get("FF_TUNE_RUN_ID"):
+            versions = f"runs/{run}"
+        elif release and release != "legacy":
+            versions = expected = resolve_batch_storage_versions(
                 positions,
-                cuda_graph=args.batch_cuda_graph.strip().lower() in {"1", "true", "yes", "on"},
+                cuda_graph=(args.batch_cuda_graph or "true").strip().lower()
+                in {"1", "true", "yes", "on"},
+                release=release,
+                origin=origin,
             )
+        else:
+            parser.error("Set FF_TUNE_RUN_ID or FF_DATA_RELEASE, or name a --search-space-version")
         paths = _download_from_s3(args.bucket, positions, args.local_dir, versions)
 
     merged = _merge_results(paths)
+    if set(merged) != set(positions) or len(paths) != len(positions):
+        raise ValueError(
+            f"Incomplete tuning results: requested {positions}, received {sorted(merged)}"
+        )
+    for pos, entry in merged.items():
+        if historical:
+            recorded = entry.get("storage_version", None if args.no_s3 else version)
+            if entry.get("search_protocol") is not None or recorded != version:
+                raise ValueError("Result does not match the requested historical namespace")
+            continue
+        release = verify_search_result(entry, origin=origin, release=release, version=expected[pos])
 
     # Atomic write so a crash mid-render can't leave a half-written file
     # consumed by downstream tooling.

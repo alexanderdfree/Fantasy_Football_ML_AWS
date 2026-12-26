@@ -804,6 +804,7 @@ class MultiHeadTrainer:
         use_amp=False,
         selection_metric="weighted_mae",
         allow_cuda_graph=True,
+        refit=False,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -838,6 +839,7 @@ class MultiHeadTrainer:
         # exception propagates and stops training. Default ``None`` keeps the
         # base behaviour for every other caller.
         self.epoch_callback = epoch_callback
+        self.refit = refit
         self.best_val_metric = float("inf")
         self.best_model_state = None
         self.epochs_without_improvement = 0
@@ -1130,7 +1132,27 @@ class MultiHeadTrainer:
         self.model = self._capture(self.model, sample_args)
         self._graphed = True
 
+    def _advance_epoch_schedule(self, validation_loss):
+        if self.scheduler_per_batch:
+            return
+        if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+            self.scheduler.step(validation_loss)
+        else:
+            self.scheduler.step()
+        # A captured AdamW reads a baked LR tensor. Mirror any scheduler
+        # rebind into that tensor before the next epoch's replays.
+        if self._graphed_opt is not None:
+            self._graphed_opt.refresh_lr_from_scheduler()
+
     def train(self, train_loader, val_loader, n_epochs) -> dict:
+        refit = self.refit
+        if refit:
+            if val_loader is not None or self.epoch_callback is not None:
+                raise ValueError("A fixed NN refit cannot use validation or pruning")
+            if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                raise ValueError("A plateau scheduler requires a separate validation set")
+            if type(n_epochs) is not int or n_epochs < 1:
+                raise ValueError("Invalid fixed NN refit budget")
         empty_training_error = (
             "Training loader produced no batches; provide more training rows or "
             "use a smaller batch size when drop_last=True."
@@ -1158,8 +1180,8 @@ class MultiHeadTrainer:
         # drift. Unset / non-positive → normal early-stopping behaviour.
         _fixed_raw = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()
         _fixed_n = int(_fixed_raw) if _fixed_raw.isdigit() and int(_fixed_raw) > 0 else 0
-        _fixed_epochs = _fixed_n > 0
-        if _fixed_epochs:
+        _fixed_epochs = refit or _fixed_n > 0
+        if _fixed_n and not refit:
             n_epochs = _fixed_n
         history = {
             k: []
@@ -1308,6 +1330,16 @@ class MultiHeadTrainer:
             # Single end-of-epoch sync (forces accumulator off-GPU).
             avg_train_loss = (epoch_train_loss / n_train_batches).item()
             history["train_loss"].append(avg_train_loss)
+
+            if refit:
+                if not np.isfinite(avg_train_loss):
+                    raise FloatingPointError("Non-finite training loss during refit")
+                self._advance_epoch_schedule(None)
+                history["epoch_sec"].append(time.perf_counter() - _epoch_t0)
+                history["peak_mem_gb"].append(
+                    torch.cuda.max_memory_allocated(self.device) / 1024**3 if _cuda else 0.0
+                )
+                continue
 
             # --- Validation pass ---
             self.model.eval()
@@ -1470,18 +1502,7 @@ class MultiHeadTrainer:
             history["peak_mem_gb"].append(_peak_mem_gb)
 
             # --- LR Scheduler ---
-            if not self.scheduler_per_batch:
-                if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-                    self.scheduler.step(avg_val_loss)
-                else:
-                    self.scheduler.step()
-                # A3 LOAD-BEARING: capturable AdamW's LR is a baked device
-                # tensor. A per-epoch scheduler.step() may rebind
-                # param_group['lr'] to a NEW object → replays would read a STALE
-                # LR. Write the fresh value INTO the baked tensor in place so the
-                # next epoch's replays use the current LR (no-op when A3 is off).
-                if self._graphed_opt is not None:
-                    self._graphed_opt.refresh_lr_from_scheduler()
+            self._advance_epoch_schedule(avg_val_loss)
 
             # --- Early stopping and checkpoint selection (``selection_metric``;
             # default loss-weighted MAE, strict ``<`` improvement) ---
@@ -1520,6 +1541,17 @@ class MultiHeadTrainer:
             if not _fixed_epochs and self.best_model_state is not None:
                 self.model.load_state_dict(self.best_model_state)
 
+        if refit:
+            self.model.eval()
+            history["checkpoint_selection"] = {
+                "metric": "fixed_refit",
+                "epoch": n_epochs,
+                "fixed_epochs": True,
+                "score": None,
+                "validation_curve": [],
+                "validation_metrics": {},
+            }
+            return history
         selected_epoch = len(history["val_selection_metric"]) if _fixed_epochs else self.best_epoch
         history["checkpoint_selection"] = {
             "metric": self.selection_metric,

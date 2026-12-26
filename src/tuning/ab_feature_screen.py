@@ -6,6 +6,8 @@ map comes from the position configs because the runtime cfg has already
 flattened those categories (#1172). The extended and sub-family screens
 disable PCA, whereas this screen keeps the production setting throughout.
 
+The scored year is a development origin selected by FF_DEVELOPMENT_SEASON.
+
     python -m src.tuning.ab_feature_screen --list
     python -m src.tuning.launch_ab --spec src.tuning.ab_feature_screen
     python -m src.tuning.ab_feature_screen --positions WR --no-stacked-seeds

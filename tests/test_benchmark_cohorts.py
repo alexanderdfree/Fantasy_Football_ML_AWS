@@ -56,7 +56,16 @@ def _frame(**overrides) -> pd.DataFrame:
 def test_block_masks_and_bias():
     block = build_cohorts("QB", _frame())
     assert set(block) == {
+        "all",
         "week1",
+        "weeks_1_4",
+        "weeks_5_14",
+        "weeks_15_18",
+        "rookie",
+        "changing_teams",
+        "newly_promoted",
+        "unseen_in_fit",
+        "weekly_depth_starters",
         "returning",
         "questionable",
         "inheritor",
@@ -77,11 +86,12 @@ def test_block_masks_and_bias():
     assert set(block["week1"]["models"]) == {"Ridge", "NN", "Attention NN", "LightGBM"}
 
 
-def test_missing_column_omits_cohort_only():
+def test_missing_column_reports_an_unavailable_cohort_only():
     df = _frame().drop(columns=["inherited_opportunity", "is_returning_from_absence"])
     block = build_cohorts("RB", df)
-    assert "inheritor" not in block
-    assert "returning" not in block
+    assert block["inheritor"]["status"] == "unavailable"
+    assert block["returning"]["status"] == "unavailable"
+    assert block["returning"]["n"] is None
     assert block["week1"]["n"] == 2
 
 

@@ -255,6 +255,18 @@ to the corrected primary metric without rerunning their evaluation.
   code that produced them. Live comparison still requires matching rows,
   components and source eligibility.
 
+- 2026-12-26 — Rank the full prior-season player pool before matching the
+  scored slate. Retired and absent players keep their places. Carry observed
+  depth starters through training and rolling reports before rank imputation.
+  Unknown ranks make coverage partial. Report early, middle and closing weeks,
+  rookie and fit-history availability, team changes, returning players and
+  promotions with explicit missing data. Freeze the model and pregame cohorts
+  for each archived live publication. Compare identical games at 48 hours,
+  24 hours, 90 minutes and the last eligible instant before kickoff. Paired
+  week-block intervals in the [training-policy campaign](0001-temporal-split.md)
+  measure within-season variation across policies. Expert verdicts retain the
+  player-clustered rule above.
+
 - 2026-09-25 — Headline the served model: the row verdict grades `SERVED_MODEL`
   (ADR-0003 head selection) against the best expert, with the best-of-four gap
   as context; `top12`, `top30` and `weekly_reference_top24` carry no verdict;

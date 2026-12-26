@@ -27,15 +27,18 @@ def native_sources(monkeypatch):
         importlib.import_module(f"src.{code}.run_pipeline")
         monkeypatch.setattr(f"src.{code}.targets.compute_targets", lambda frame: frame)
         monkeypatch.setattr(f"src.{code}.features.compute_features", lambda frame: None)
-    frame = pd.DataFrame({"season": [TRAIN_SEASONS[-1], VAL_SEASONS[0], TEST_SEASONS[0]]})
+    frame = pd.DataFrame(
+        {
+            "season": [TRAIN_SEASONS[-1], VAL_SEASONS[0], TEST_SEASONS[0]],
+            "player_id": "P",
+            "week": 1,
+        }
+    )
     load = Mock(return_value=frame)
     kicks = pd.DataFrame({"kick_distance": [33.0]})
     monkeypatch.setattr(dst, "build_data", load)
     monkeypatch.setattr(kicker, "load_data", load)
     monkeypatch.setattr(kicker, "load_kicks", Mock(return_value=kicks))
-    monkeypatch.setattr(
-        kicker, "season_split", lambda frame: tuple(frame.iloc[[i]] for i in range(3))
-    )
     return load, kicks
 
 
@@ -60,7 +63,8 @@ def test_cli_dispatch(monkeypatch, native_sources, position, options):
         assert cfg["nn_epochs"] == module.CONFIG["nn_epochs"]
     if position in ("K", "DST"):
         load, kicks = native_sources
-        load.assert_called_once_with(**({"impute_context": False} if cv else {}))
+        load.assert_called_once_with(impute_context=False)
+        # Even the one-game kicker season belongs to inner validation.
         assert frames[0].season.tolist() == [TRAIN_SEASONS[-1], *(VAL_SEASONS if cv else [])]
         if not cv:
             assert frames[1].season.tolist() == VAL_SEASONS
@@ -99,7 +103,7 @@ def test_runner_overrides_do_not_mutate_config(monkeypatch, native_sources, posi
     pos, cfg, *frames, seed = runner.call_args.args
     assert pos == position and seed == 7 and custom == original
     assert cfg["attn_max_games"] == 5
-    if native and cv:
+    if native:
         assert cfg["fill_nans_fn"].keywords["fill_nans_fn"] is original["fill_nans_fn"]
     if position == "K":
         assert cfg["attn_history_builder_fn"].keywords["max_games"] == 5

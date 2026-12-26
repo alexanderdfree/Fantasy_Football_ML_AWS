@@ -91,6 +91,7 @@ def _record(s3, bucket, run_id, name, body, content_type):
 
 
 def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run):
+    from src.artifacts import forecast_archive
     from src.data.release import download_release
     from src.maintenance.readiness import live_checks
 
@@ -101,6 +102,7 @@ def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run)
         FF_DATA_RELEASE=request["data_release"],
         FF_DEVICE="cpu",
         FF_MODEL_S3_BUCKET="",
+        FF_STAGE_FORECAST_EVIDENCE="1",
         GITHUB_SHA=request["source_sha"],
         NFLREADPY_CACHE="off",
     )
@@ -108,6 +110,12 @@ def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run)
     # job's validated publication stage has permission to advance production.
     run([sys.executable, "-m", "src.prediction.upcoming"], env=env, check=True)
     payload = json.loads((root / "data/serving_cache/upcoming_week.json").read_text())
+    evidence = None
+    if payload.get("available"):
+        evidence = json.loads(
+            (root / "data/serving_cache" / forecast_archive.STAGE_FILE).read_text()
+        )
+        forecast_archive.verify_pair(evidence, payload)
     payload["maintenance"] = {
         "run_id": request["run_id"],
         "data_release": request["data_release"],
@@ -126,8 +134,20 @@ def produce_forecast(s3, bucket, request, *, root=Path("."), run=subprocess.run)
         canonical_bytes(payload),
         "application/json",
     )
+    if evidence is not None:
+        # Preserve the maintenance identity added to the exact public payload.
+        evidence["forecast"] = payload
+        evidence = _record(
+            s3,
+            bucket,
+            request["run_id"],
+            forecast_archive.STAGE_FILE,
+            canonical_bytes(evidence),
+            "application/json",
+        )
     return {
         "forecast": artifact,
+        "forecast_evidence": evidence,
         "live_source_checks": checked,
         "generated_at": payload["generated_at"],
         "inputs_fetched_at": payload.get("inputs_fetched_at", payload["generated_at"]),

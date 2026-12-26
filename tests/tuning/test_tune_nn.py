@@ -686,7 +686,7 @@ def test_mps_context_noop_when_disabled(monkeypatch):
 
 @pytest.mark.parametrize("pos", ["QB", "RB", "WR", "TE", "K", "DST"])
 def test_objective_returns_min_of_captured_val_losses(monkeypatch, pos):
-    """Stub get_runner so it invokes the epoch_callback with a known
+    """Stub _search_runner so it invokes the epoch_callback with a known
     trajectory; verify the objective returns min(losses) without touching
     real data. Parametrized across all six positions to confirm K/DST went
     from rejected (pre-PR-3) to first-class once their run() signatures
@@ -704,7 +704,7 @@ def test_objective_returns_min_of_captured_val_losses(monkeypatch, pos):
         return {"attn_history": {"val_fantasy_rmse_ppr": [5.0]}}
 
     base_cfg = {"train_attention_nn": True}
-    monkeypatch.setattr(tune_nn, "get_runner", lambda _pos: fake_runner)
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
 
     study = optuna.create_study(direction="minimize")
     objective = tune_nn._make_objective(pos, base_cfg, seed=42)
@@ -721,7 +721,7 @@ def test_objective_validates_overrides_before_training(monkeypatch):
     bad_overrides["nn_head_hidden"] = 0
 
     monkeypatch.setattr(tune_nn, "_sample_overrides", lambda trial, *a, **k: bad_overrides)
-    monkeypatch.setattr(tune_nn, "get_runner", lambda pos: fail_runner)
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fail_runner)
 
     study = optuna.create_study(direction="minimize")
     objective = tune_nn._make_objective("QB", {"train_attention_nn": True}, seed=42)
@@ -757,7 +757,7 @@ def test_objective_maps_sampled_scheduler_lr_to_attention_override(
 
     base_cfg = {"train_attention_nn": True, "scheduler_type": scheduler_type, attn_key: base_value}
     monkeypatch.setattr(tune_nn, "_sample_overrides", lambda trial, *a, **k: dict(overrides))
-    monkeypatch.setattr(tune_nn, "get_runner", lambda pos: fake_runner)
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
 
     study = optuna.create_study(direction="minimize")
     objective = tune_nn._make_objective("QB", base_cfg, seed=42)
@@ -780,7 +780,7 @@ def test_objective_propagates_pruned_trial(monkeypatch):
         return {"attn_history": {"val_fantasy_rmse_ppr": [0.9]}}
 
     base_cfg = {"train_attention_nn": True}
-    monkeypatch.setattr(tune_nn, "get_runner", lambda pos: fake_runner)
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
 
     # Pruner that prunes every trial after the first epoch report. The simplest
     # way to force this deterministically is a custom pruner.
@@ -807,7 +807,7 @@ def test_objective_falls_back_to_attn_history_when_callback_unused(monkeypatch):
         return {"attn_history": {"val_fantasy_rmse_ppr": [2.0, 1.5, 1.1]}}
 
     base_cfg = {"train_attention_nn": True}
-    monkeypatch.setattr(tune_nn, "get_runner", lambda pos: fake_runner)
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
 
     study = optuna.create_study(direction="minimize")
     objective = tune_nn._make_objective("QB", base_cfg, seed=42)
@@ -824,7 +824,7 @@ def test_objective_raises_when_no_val_loss_anywhere(monkeypatch):
         return {}  # No attn_history, no callback fire.
 
     base_cfg = {"train_attention_nn": True}
-    monkeypatch.setattr(tune_nn, "get_runner", lambda pos: fake_runner)
+    monkeypatch.setattr(tune_nn, "_search_runner", lambda *_: fake_runner)
 
     study = optuna.create_study(direction="minimize")
     objective = tune_nn._make_objective("QB", base_cfg, seed=42)
@@ -1130,6 +1130,8 @@ def test_stacked_objective_reports_mean_trajectory_and_returns_min(monkeypatch):
     seen: dict = {}
 
     def fake_capture(position, seeds, base_cfg, *, frames=None, memo=None):
+        assert frames == ("train", "val", None)
+        assert base_cfg["experimental_options"]["fit_without_score"]
         seen["position"] = position
         seen["seeds"] = list(seeds)
         seen["memo_is_trial_memo"] = memo is tune_nn._TRIAL_DATA_MEMO
@@ -1146,6 +1148,9 @@ def test_stacked_objective_reports_mean_trajectory_and_returns_min(monkeypatch):
 
     monkeypatch.setattr("src.tuning.ab_ensemble_seeds.capture_seeds", fake_capture)
     monkeypatch.setattr("src.tuning.ab_ensemble_seeds.train_stacked", fake_train)
+    monkeypatch.setattr(
+        tune_nn.search_protocol, "search_folds", lambda *a, **kw: ([(0, "train", "val")], {})
+    )
 
     objective = tune_nn._make_objective("RB", {}, 42, stacked_n=4, stacked_epochs=3)
     study = optuna.create_study(direction="minimize")

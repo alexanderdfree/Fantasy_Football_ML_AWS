@@ -131,6 +131,7 @@ def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
 VARIANTS = [
     Variant(
         f"origin{season}_{arm}",
+        retrospective_origin=season,
         cfg_mutator=add_static_features(FEATURE_COLS) if arm == "e2" else None,
         frame_injector=_make_injector(season, with_e2=arm == "e2"),
         label=f"rolling origin {season}: {label}",

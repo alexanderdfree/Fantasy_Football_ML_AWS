@@ -1,7 +1,15 @@
 import os
 
-# === Data ===
-SEASONS = list(range(2012, 2026))  # load 2012 for prior-season/rolling CONTEXT only
+# === Historical data and evaluation calendar ===
+# SEASONS governs the immutable data release. Live ingestion uses this boundary
+# to distinguish an archived year from the current season.
+CONTEXT_SEASON = 2012
+K_FIRST_SEASON = 2015  # post-PAT-rule era
+DEVELOPMENT_SEASONS = [2022, 2023]
+CONFIRMATION_SEASONS = [2024, 2025]  # retrospective, previously seen by developers
+PROSPECTIVE_START_SEASON = 2026  # only timestamped pregame forecasts qualify
+PROSPECTIVE_FULL_SEASON = 2027
+SEASONS = list(range(CONTEXT_SEASON, CONFIRMATION_SEASONS[-1] + 1))
 POSITIONS = ["QB", "RB", "WR", "TE", "K", "DST"]
 MIN_GAMES_PER_SEASON = 6
 # Raw nflverse cache dir. FF_CACHE_DIR overrides (the usual env-var-override
@@ -34,22 +42,18 @@ SCORING_PPR = {**_BASE_SCORING, "receptions": 1.0}
 # Default (full PPR) — backwards compatible
 SCORING = SCORING_PPR
 
-# === Split ===
-TRAIN_SEASONS = list(range(2013, 2024))
-VAL_SEASONS = [2024]
-TEST_SEASONS = [2025]
+# === Legacy single split for regression checks ===
+TEST_SEASONS = [CONFIRMATION_SEASONS[-1]]
+VAL_SEASONS = [TEST_SEASONS[0] - 1]
+TRAIN_SEASONS = list(range(CONTEXT_SEASON + 1, VAL_SEASONS[0]))
 
 # === Cross-Validation (expanding window) ===
-CV_VAL_SEASONS = [2021, 2022, 2023, 2024]
+CV_VAL_SEASONS = [s - 1 for s in DEVELOPMENT_SEASONS + CONFIRMATION_SEASONS]
 
 # === Rolling-origin (walk-forward) multi-season TEST evaluation ===
-# Each test season T is scored by a model trained on [min_train .. T-2], val =
-# T-1, test = T. The final origin (test=2025) is byte-identical to the
-# production single split (TRAIN_SEASONS / VAL_SEASONS / TEST_SEASONS above), so
-# a rolling-origin run reproduces the headline number and adds A/B origins for a
-# mean±std. Distinct from the rejected K-fold-over-seasons (D1): every origin
-# trains strictly on the past, preserving the deployment-mirror.
-ROLLING_ORIGIN_TEST_SEASONS = [2023, 2024, 2025]
+# Each scoring season T follows fit through T−2 and validation on T−1.
+# The final expanding origin matches the standard single-split calendar.
+ROLLING_ORIGIN_TEST_SEASONS = DEVELOPMENT_SEASONS + CONFIRMATION_SEASONS
 
 # === Features: Rolling ===
 ROLLING_WINDOWS = [3, 5, 8]

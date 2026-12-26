@@ -17,6 +17,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -46,6 +47,8 @@ def collect_global_config():
         "train_seasons": config.TRAIN_SEASONS,
         "val_seasons": config.VAL_SEASONS,
         "test_seasons": config.TEST_SEASONS,
+        "development_seasons": config.DEVELOPMENT_SEASONS,
+        "retrospective_confirmation_seasons": config.CONFIRMATION_SEASONS,
         "nn_epochs": config.NN_EPOCHS,
         "nn_batch_size": config.NN_BATCH_SIZE,
         "nn_patience": config.NN_PATIENCE,
@@ -131,25 +134,15 @@ def _significance_block(result):
     return compact_significance(boot)
 
 
-def _slice_origin(df, test_season, min_train_season=None):
-    """Season-slice a self-loaded (K/DST) frame into (train, val, test) for one origin.
+_RO_METRICS = ("rmse", "mae", "bias", "r2", "top12", "top24_lineup_regret")
 
-    Mirrors ``rolling_origin_folds`` but without the skill-split ``season_type`` /
-    ``snap_pct`` handling (K/DST team/kicker frames carry neither). The train
-    floor defaults to production's first train season (``TRAIN_SEASONS[0]``, 2013)
-    so the final origin reproduces the production split rather than silently
-    training on the context-only 2012 season.
-    """
-    if min_train_season is None:
-        from src.config import TRAIN_SEASONS
 
-        min_train_season = TRAIN_SEASONS[0]
-    val_season = test_season - 1
-    train_seasons = list(range(min_train_season, val_season))
-    tr = df[df["season"].isin(train_seasons)].copy()
-    va = df[df["season"] == val_season].copy()
-    te = df[df["season"] == test_season].copy()
-    return tr, va, te
+def _slice_origin(df, test_season, min_train_season=None, *, position=None):
+    """Apply the shared calendar to a native regular-season K or D/ST frame."""
+    from src.data.split import origin_seasons
+
+    partitions = origin_seasons(test_season, position=position, min_train_season=min_train_season)
+    return tuple(df[df["season"].isin(seasons)].copy() for seasons in partitions)
 
 
 def _rolling_origin_inputs(position):
@@ -173,8 +166,10 @@ def _rolling_origin_inputs(position):
     from src.shared.position_data import native_frame_and_config
     from src.shared.registry import get_config
 
-    full_df, cfg = native_frame_and_config(position, get_config(position), cross_validation=True)
-    origins = [(ts, *_slice_origin(full_df, ts)) for ts in ROLLING_ORIGIN_TEST_SEASONS]
+    full_df, cfg = native_frame_and_config(position, get_config(position))
+    origins = [
+        (ts, *_slice_origin(full_df, ts, position=position)) for ts in ROLLING_ORIGIN_TEST_SEASONS
+    ]
     return origins, cfg
 
 
@@ -203,57 +198,146 @@ def _score_origin(position, train_df, val_df, test_df, cfg, seed=42):
                 from src.shared.pipeline import run_pipeline
 
                 result = run_pipeline(position, cfg, train_df, val_df, test_df, seed)
-    return summarize_pipeline_result(position, result)
+    summary = summarize_pipeline_result(position, result)
+    summary["seed"] = seed
+    prepared = getattr(result, "prepared", None)
+    if prepared is not None:
+        summary["split_counts"] = {
+            name: {int(y): int(n) for y, n in frame.groupby("season").size().items()}
+            for name, frame in (
+                ("train", prepared.train),
+                ("validation", prepared.val),
+                ("score", prepared.test),
+            )
+        }
+    return summary
 
 
 def _mean_std(xs):
     import statistics
 
-    vals = [x for x in xs if x is not None]
-    if not vals:
+    # Never average a different set of seasons for each metric.
+    if not xs or any(x is None or not math.isfinite(x) for x in xs):
         return None, None
-    mean = round(statistics.mean(vals), 4)
-    std = round(statistics.stdev(vals), 4) if len(vals) >= 2 else 0.0
+    mean = round(statistics.mean(xs), 4)
+    std = round(statistics.stdev(xs), 4) if len(xs) >= 2 else 0.0
     return mean, std
 
 
-def _aggregate_rolling_origin(per_origin):
-    """Build the additive ``rolling_origin`` block from ``[(test_season, summary), ...]``.
-
-    Aggregates per-model MAE/R2/top-12 as mean±std across origins (only for models
-    present in every origin) and records each origin's flat per-model numbers.
-    """
-    summaries = [s for _, s in per_origin]
+def _season_statistics(rows):
+    """Use every season once. Counts describe coverage and never act as weights."""
     aggregate = {}
-    for m in MODEL_SOURCES:
-        if not all(f"{m}_mae" in s for s in summaries):
+    for model in MODEL_SOURCES:
+        if not all(f"{model}_mae" in row for row in rows):
             continue
-        mae_mean, mae_std = _mean_std([s.get(f"{m}_mae") for s in summaries])
-        r2_mean, r2_std = _mean_std([s.get(f"{m}_r2") for s in summaries])
-        top_mean, top_std = _mean_std([s.get(f"{m}_top12") for s in summaries])
-        aggregate[m] = {
-            "mae_mean": mae_mean,
-            "mae_std": mae_std,
-            "r2_mean": r2_mean,
-            "r2_std": r2_std,
-            "top12_mean": top_mean,
-            "top12_std": top_std,
-        }
+        stats = {}
+        for metric in _RO_METRICS:
+            values = [row.get(f"{model}_{metric}") for row in rows]
+            stats[f"{metric}_mean"], stats[f"{metric}_std"] = _mean_std(values)
+            if metric in ("mae", "rmse"):
+                worst = None
+                if stats[f"{metric}_mean"] is not None:
+                    worst = rows[values.index(max(values))]["test_season"]
+                stats[f"worst_{metric}_season"] = worst
+        counts = [row.get(f"{model}_n") for row in rows]
+        stats["n"] = sum(counts) if None not in counts else None
+        aggregate[model] = stats
+    return aggregate
+
+
+def _origin_role(season):
+    """Historical replays alone can never establish a prospective result."""
+    from src.config import CONFIRMATION_SEASONS, DEVELOPMENT_SEASONS
+
+    if season in DEVELOPMENT_SEASONS:
+        return "development"
+    if season in CONFIRMATION_SEASONS:
+        return "retrospective_confirmation"
+    return "historical_replay"
+
+
+def _aggregate_rolling_origin(per_origin):
+    """Summarize a frozen baseline by origin, phase and across all scored seasons.
+
+    The pooled summary is descriptive. Keep the two phases visible so a
+    development result cannot be mistaken for a confirmation experiment.
+    """
+    from src.contracts.api import SERVED_MODEL
+    from src.data.split import origin_seasons
+
+    if not per_origin or len({year for year, _ in per_origin}) != len(per_origin):
+        raise ValueError("Rolling reports require distinct scoring seasons")
+    position = per_origin[0][1]["position"]
+    if any(s["position"] != position for _, s in per_origin):
+        raise ValueError("Cannot combine different positions in one rolling report")
+    if len({s.get("shared_actual_basis") for _, s in per_origin}) != 1:
+        raise ValueError("Cannot combine different scoring definitions in one rolling report")
+    served = SERVED_MODEL[position]
     per_origin_rows = []
-    for ts, s in per_origin:
-        row = {"test_season": ts}
+    for ts, s in sorted(per_origin):
+        train, val, _ = origin_seasons(ts, position=position)
+        row = {
+            "test_season": ts,
+            "train_seasons": train,
+            "val_seasons": val,
+            "role": _origin_role(ts),
+            "seed": s.get("seed"),
+            "evaluation_record": s.get("evaluation_record"),
+            "actual_basis": s.get("shared_actual_basis"),
+        }
+        if "split_counts" in s:
+            counts = s["split_counts"]
+            for name, years in (("train", train), ("validation", val), ("score", [ts])):
+                # Parallel workers pass these maps through JSON (string keys).
+                if sorted(map(int, counts[name])) != years:
+                    raise ValueError(f"{position} {ts} missing or unexpected {name} seasons")
+            row["split_counts"] = counts
         if "cohorts" in s:
             row["cohorts"] = s["cohorts"]
+        row["incomplete_cohorts"] = [
+            name
+            for name in ("weekly_depth_starters", "elite_top24", "weekly_reference_top24")
+            if (s.get("cohorts") or {}).get(name, {}).get("status") != "available"
+        ]
         for m in MODEL_SOURCES:
-            for suff in ("mae", "r2", "top12"):
+            for suff in (*_RO_METRICS, "n", "n_weeks", "missing"):
                 key = f"{m}_{suff}"
-                if key in s:
-                    row[key] = s[key]
+                # Keep legacy flat History keys separate from ADR-0024 comparisons.
+                # A missing shared total never falls back to the full score.
+                source = (
+                    f"{m}_shared_{suff}"
+                    if "shared_actual_basis" in s and suff in ("mae", "rmse", "r2", "bias")
+                    else key
+                )
+                if source in s:
+                    value = s[source]
+                    row[key] = value if value is not None and math.isfinite(value) else None
         per_origin_rows.append(row)
+    phases = {}
+    for role in dict.fromkeys(row["role"] for row in per_origin_rows):
+        rows = [row for row in per_origin_rows if row["role"] == role]
+        phases[role] = {
+            "test_seasons": [row["test_season"] for row in rows],
+            "aggregate": _season_statistics(rows),
+        }
     return {
-        "test_seasons": [ts for ts, _ in per_origin],
+        "test_seasons": [row["test_season"] for row in per_origin_rows],
         "n_origins": len(per_origin),
-        "aggregate": aggregate,
+        "served_model": served,
+        "incomplete_served_seasons": [
+            row["test_season"]
+            for row in per_origin_rows
+            if row.get(f"{served}_rmse") is None
+            or row.get(f"{served}_mae") is None
+            or not row.get(f"{served}_n")
+            or row.get(f"{served}_missing") != 0
+            or row.get(f"{served}_n_weeks") != (18 if row["test_season"] >= 2021 else 17)
+            or row.get("cohorts", {}).get("all", {}).get("actual_rows_unavailable", 0) > 0
+        ],
+        "weighting": "equal_season",
+        "prospective": False,
+        "aggregate": _season_statistics(per_origin_rows),
+        "by_role": phases,
         "per_origin": per_origin_rows,
     }
 
@@ -291,7 +375,9 @@ def finalize_rolling_origin(position, per_origin):
     from src.config import TEST_SEASONS
 
     prod_season = TEST_SEASONS[0]
-    final = next((dict(s) for ts, s in per_origin if ts == prod_season), dict(per_origin[-1][1]))
+    final = next((dict(s) for ts, s in per_origin if ts == prod_season), None)
+    if final is None or final["position"] != position:
+        raise ValueError(f"Missing {position} regression origin {prod_season}")
     final["rolling_origin"] = _aggregate_rolling_origin(per_origin)
     return final
 
@@ -319,18 +405,37 @@ def run_rolling_origin(position):
 
 
 def _print_rolling_origin_table(summaries):
+    def fmt(value):
+        return f"{value:.4f}" if value is not None else "—"
+
     print(f"\n{'=' * 72}")
-    print("Rolling-Origin TEST metrics (MAE mean +/- std across origins)")
+    print("Historical walk-forward baseline (equal-season mean +/- season SD)")
     print("=" * 72)
     for s in summaries:
         ro = s.get("rolling_origin")
         if not ro:
             continue
-        seasons = ",".join(str(x) for x in ro["test_seasons"])
-        print(f"\n{s['position']} — {ro['n_origins']} origins (test seasons {seasons}):")
+        served = ro["served_model"]
+        print(f"\n{s['position']} — {ro['n_origins']} seasons, served model {served}")
+        for row in ro["per_origin"]:
+            incomplete = row["test_season"] in ro["incomplete_served_seasons"]
+            n = row.get(f"{served}_n")
+            print(
+                f"  {row['test_season']} {row['role']:<28} "
+                f"RMSE {fmt(row.get(f'{served}_rmse'))}  "
+                f"MAE {fmt(row.get(f'{served}_mae'))}  "
+                f"bias {fmt(row.get(f'{served}_bias'))}  "
+                f"n={n if n is not None else '—'}"
+                + ("  [incomplete coverage]" if incomplete else "")
+            )
+            if row["incomplete_cohorts"]:
+                print("    Incomplete cohorts — " + ", ".join(row["incomplete_cohorts"]))
         for model, agg in ro["aggregate"].items():
-            std = agg["mae_std"] if agg["mae_std"] is not None else 0.0
-            print(f"    {model:<12} MAE {agg['mae_mean']:>7.3f} +/- {std:<6.3f}")
+            print(
+                f"    {model:<12} RMSE {fmt(agg['rmse_mean'])} +/- {fmt(agg['rmse_std'])}  "
+                f"MAE {fmt(agg['mae_mean'])} +/- {fmt(agg['mae_std'])}  "
+                f"worst RMSE season {agg['worst_rmse_season'] or '—'}"
+            )
     print("=" * 72)
 
 
@@ -346,7 +451,9 @@ def _record_and_sync(
     """Publish one local history entry, omitting partial or stale training evidence."""
     if rolling_origin:
         _print_rolling_origin_table(summaries)
-    print_comparison_table(summaries, header="MAE Comparison (test set)", show_time=True)
+    print_comparison_table(
+        summaries, header="MAE comparison (historical regression)", show_time=True
+    )
     with open(RESULTS_FILE, "w") as f:
         json.dump(summaries, f, indent=2)
     print(f"\nResults saved to {RESULTS_FILE}")
@@ -358,6 +465,7 @@ def _record_and_sync(
         "timestamp": now,
         "git_hash": git_hash,
         "note": note,
+        "purpose": "historical_walk_forward" if rolling_origin else "historical_regression",
         "positions": positions,
         "config": {
             "global": collect_global_config(),
@@ -406,9 +514,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rolling-origin",
         action="store_true",
-        help="Walk-forward multi-season TEST eval over ROLLING_ORIGIN_TEST_SEASONS (train "
-        "[..T-2] / val T-1 / test T per origin); reports per-model MAE/R2/top-12 as mean±std. "
-        "~N_origins x the single-split cost — headline eval, not per-PR.",
+        help="Historical baseline by development and retrospective confirmation season "
+        "(train through T-2, validate T-1, score T). Reports equal-season RMSE, MAE, "
+        "bias, ranking and coverage. The default single split is a regression check.",
     )
     parser.add_argument(
         "-j",

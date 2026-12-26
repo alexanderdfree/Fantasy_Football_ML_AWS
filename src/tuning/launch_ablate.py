@@ -75,6 +75,11 @@ from src.tuning.ab_batch import (
 )
 from src.tuning.ab_harness import Cell
 from src.tuning.ablation_runner import AblationResult  # noqa: E402
+from src.tuning.development import (  # noqa: E402
+    development_split,
+    recorded_development_split,
+    require_split,
+)
 
 # Reuse launch_ab's job-definition cloning + manifest plumbing verbatim — the
 # image-swap / ff-ab-job-clone story is identical for both Batch ablation paths.
@@ -90,7 +95,7 @@ from src.tuning.launch_ab import (  # noqa: E402
     submit_experiment,
     write_run_manifest,
 )
-from src.tuning.launch_tune import wait_for_positions
+from src.tuning.launch_tune import check_screen_protocol, wait_for_positions
 
 # Project floor for small NN deltas (single-seed overall-MAE is noise); the eager
 # runner has no Optuna-style default, so default to the 8-seed set.
@@ -143,6 +148,7 @@ def collect_results(
     s3_prefix,
     run_id,
     s3_client,
+    expected_split: dict | None = None,
 ) -> dict[str, list[AblationResult]]:
     """Download every expected cell JSON into a per-position AblationResult list;
     a missing one becomes an error result so the report surfaces the gap instead
@@ -155,6 +161,8 @@ def collect_results(
     )
     by_pos = {pos: [] for pos in positions}
     for cell, row in zip(cells, rows, strict=True):
+        if not row.get("error"):
+            require_split(row.get("metadata") or {}, expected=expected_split)
         by_pos[cell.position].append(
             AblationResult(
                 cell.position,
@@ -284,6 +292,7 @@ def main() -> None:
 
     bucket = launch_bucket(required=not args.dry_run)
     s3 = None
+    expected_split = None
     if args.collect_only:
         if not args.run_id:
             raise SystemExit("--collect-only requires --run-id")
@@ -293,6 +302,7 @@ def main() -> None:
                 s3, bucket=bucket, s3_prefix=args.s3_prefix, run_id=args.run_id
             )
             if manifest:
+                expected_split = recorded_development_split(manifest.get("evaluation_split"))
                 # The manifest is authoritative for the grid (this invocation may
                 # have used different overrides than the submitting one).
                 args.mod = manifest.get("mod") or args.mod
@@ -331,7 +341,9 @@ def main() -> None:
         return
 
     if args.collect_only:
+        print(f"Collecting eager ablation results for {expected_split or development_split()}")
         by_pos = collect_results(
+            expected_split=expected_split,
             positions=positions,
             variants=variants,
             seeds=seeds,
@@ -360,6 +372,7 @@ def main() -> None:
     if binding["image_sha"] != image_sha:
         raise RuntimeError("Resolved ablation job image differs from the requested source SHA")
     job_definition = binding["job_definition"]
+    check_screen_protocol(binding["image_sha"])
     pin_data_release(s3, source_ref=binding["image_sha"])
 
     print(f"Submitting {len(positions)} eager-ablation jobs (run_id={run_id}): {positions}")
@@ -386,6 +399,7 @@ def main() -> None:
         manifest={
             "schema_version": 1,
             "mod": args.mod,
+            "evaluation_split": development_split(),
             "positions": positions,
             "seeds": seeds,
             "only": args.only,

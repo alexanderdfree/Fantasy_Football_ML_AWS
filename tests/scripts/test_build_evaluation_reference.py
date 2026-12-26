@@ -1,5 +1,8 @@
 """Reference artifacts contain a complete pregame slate, never outcome-selected rows."""
 
+import json
+import sys
+
 import pandas as pd
 import pytest
 
@@ -145,3 +148,43 @@ def test_loaders_receive_only_supported_seasons():
     calls.clear()
     assert builder.build_reference([2012], rotowire_loader=load, espn_loader=load).empty
     assert calls == []
+
+
+def test_preflight_is_read_only_and_checks_each_season_and_recipe(tmp_path, monkeypatch, capsys):
+    from src.shared import evaluation_cohorts as cohorts
+
+    monkeypatch.setattr(cohorts, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(builder, "write_reference", lambda *a, **kw: pytest.fail("preflight wrote"))
+    rows = pd.DataFrame(
+        {
+            "season": 2023,
+            "position": "WR",
+            "reference_rank": list(range(1, 25)) * 18,
+            "reference_version": REFERENCE_VERSION,
+            "player_id": [str(i) for i in range(24)] * 18,
+            "week": [week for week in range(1, 19) for _ in range(24)],
+        }
+    )
+    pd.concat(
+        [
+            rows.assign(season=2022, reference_version="earlier_recipe"),
+            rows,
+            rows.iloc[:-25].assign(season=2024),
+        ]
+    ).to_parquet(cohorts.reference_path())
+    args = ["builder", "--preflight", "--positions", "WR", "--seasons"]
+    monkeypatch.setattr(sys, "argv", [*args, "2022", "2023", "2024", "2025"])
+    with pytest.raises(SystemExit) as exc:
+        builder.main()
+    assert exc.value.code == 1
+    wrong, valid, partial, absent = json.loads(capsys.readouterr().out)
+    assert wrong["reason"] == "reference_version_mismatch"
+    assert wrong["available_versions"] == ["earlier_recipe"]
+    assert valid["status"] == "available" and valid["reference_n"] == 24 * 18
+    assert partial["status"] == "partial"
+    assert partial["missing_weeks"] == [[2024, 18]]
+    assert partial["short_slates"] == [[2024, 17]]
+    assert absent["reason"] == "no_reference_for_evaluation_seasons"
+    monkeypatch.setattr(sys, "argv", [*args, "2023"])
+    builder.main()
+    assert json.loads(capsys.readouterr().out) == [valid]

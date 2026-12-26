@@ -11,6 +11,7 @@ from src.config import MIN_GAMES_PER_SEASON
 from src.contracts.api import MODEL_SOURCES, SCORING_FORMATS
 from src.contracts.serialization import _actual_col
 from src.prediction.bundle import ModelBundle, bundled_families, canonical_json
+from src.prediction.forward import check_forecast_scope
 from src.prediction.predictor import Predictor
 from src.shared.aggregate_targets import TARGET_UNITS, predictions_to_fantasy_points
 from src.shared.feature_build import build_position_features
@@ -48,6 +49,23 @@ def prepare_position_frame(position, train, val, test, spec, *, fitted_state=Non
         train = spec["compute_targets_fn"](train)
         val = spec["compute_targets_fn"](val)
         test = spec["compute_targets_fn"](test)
+    elif fitted_state is None or "native_context_fills" not in fitted_state:
+        # Old bundles and bare weights predate persisted native context.
+        # Reproduce the legacy historical-loader fill before training eligibility
+        # and schedule merges. K's upcoming skeleton previously reached the
+        # ordinary feature-mean fallback directly.
+        if position == "K":
+            from src.k.data import context_fills
+        else:
+            from src.dst.data import context_fills
+
+        values = context_fills(train)
+        train, val = train.fillna(values), val.fillna(values)
+        if position == "K" and "_is_upcoming" in test:
+            past = ~test["_is_upcoming"].eq(True)
+            test.loc[past, list(values)] = test.loc[past, list(values)].fillna(values)
+        else:
+            test = test.fillna(values)
     full_train = train
     minimum = spec.get("min_games_per_season")
     if minimum is None:
@@ -134,6 +152,7 @@ def predict_position(
         for family, predictor in loaded.items()
         if predictor.bundle is not None
     }
+    check_forecast_scope(spec, bundles, test)
     fitted_state = None
     preparation = dict(spec)
     if bundles:

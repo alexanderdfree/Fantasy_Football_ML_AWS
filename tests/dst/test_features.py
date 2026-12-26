@@ -49,6 +49,11 @@ FEATURE_COLS = [
 
 @pytest.mark.unit
 class TestComputeDSTFeatures:
+    def test_rejects_duplicate_team_week_before_rolling(self, make_team_games):
+        df = make_team_games()
+        with pytest.raises(ValueError, match="Duplicate game keys"):
+            compute_features(pd.concat([df, df.iloc[[0]]], ignore_index=True))
+
     def test_all_rolling_features_created(self, make_team_games):
         df = make_team_games()
         compute_features(df)

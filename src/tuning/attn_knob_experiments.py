@@ -3,8 +3,8 @@
 Run repeated Optuna studies over eight attention-only knobs with
     python -m src.tuning.attn_knob_experiments fanova --position RB
 
-These are post-hoc test-MAE diagnostics. Confirm on held-out data before
-selecting a production config. For the Plackett–Burman screen use
+The historical attn_test_mae key records the scored development year.
+Freeze candidates before confirmation. For the Plackett–Burman screen use
     python -m src.tuning.ab_knob_doe --positions RB --no-stacked-seeds
 """
 
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from optuna.importance import FanovaImportanceEvaluator
 
 from src.shared.core_pool import lease_cores
+from src.tuning.development import development_split
 from src.tuning.history import append_tuning_run
 
 DEFAULT_SEEDS = (42, 43, 44)
@@ -108,7 +109,8 @@ def _parse_seeds(raw: str) -> list[int]:
 
 
 def _load_position(position: str):
-    from src.shared.registry import get_config, get_runner
+    from src.shared.registry import get_config
+    from src.tuning.development import get_runner
 
     return get_config(position.upper()), get_runner(position.upper())
 
@@ -335,6 +337,7 @@ def main(argv: list[str] | None = None) -> None:
         ridge_sentinel=args.ridge_sentinel,
         n_jobs=args.n_jobs,
     )
+    results["evaluation_split"] = development_split()
     print(results)
     if not args.no_history:
         append_tuning_run(
@@ -342,7 +345,7 @@ def main(argv: list[str] | None = None) -> None:
             {position: results},
             n_trials=args.n_trials,
             positions=[position],
-            note="Issue #720 attention-knob experiment runner; test-MAE research diagnostic.",
+            note="Issue #720 attention-knob development MAE diagnostic.",
         )
 
 

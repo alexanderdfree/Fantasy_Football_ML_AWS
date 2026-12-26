@@ -72,7 +72,12 @@ def test_depth_chart_starters_ignore_outcomes_and_forecasts():
 
     base = frame().assign(depth_chart_rank=[1.0, 2.0, -1.0, np.nan, 1.0] * 6)
     mask, meta = depth_chart_starters(base, "WR")
-    assert meta == {"status": "available", "selection_basis": "pregame_depth_chart_rank_1"}
+    assert meta == {
+        "status": "partial",
+        "selection_basis": "pregame_depth_chart_rank_1",
+        "unknown_membership": 12,
+    }
+    assert mask.isna().sum() == 12
     assert mask.sum() == 12
     changed = base.assign(fantasy_points=-base.fantasy_points, pred_ridge_total=0.0)
     assert depth_chart_starters(changed, "WR")[0].equals(mask)
@@ -107,6 +112,33 @@ def test_prior_importance_and_elite_selection_use_only_the_prior_season():
     assert elite_selection(changed, 24)[0].equals(mask)
     empty, meta = elite_selection(current, 24)
     assert not empty.any() and meta["reason"] == "prior_season_scores_missing"
+
+
+def test_elite_rank_precedes_current_season_participation_and_retains_ties():
+    from src.shared.evaluation_cohorts import PRIOR_RANK_COLUMN, prior_season_standings
+
+    # All tied. The first two by player ID never return, so p24 and p25
+    # cannot be substituted for them. Do not count any postseason scores.
+    prior = frame(26).assign(season=2024, receiving_yards=10.0)
+    prior = pd.concat([prior, prior.iloc[[-1]].assign(week=19, receiving_yards=999)])
+    current = frame(26).iloc[2:].copy()
+    standings = prior_season_standings(current, [prior], "WR")
+    assert standings[PRIOR_RANK_COLUMN].tolist() == list(range(3, 27))
+    block = build_cohorts("WR", current, prior_frames=(prior,), reference=reference())
+    assert block["elite_top24"]["n"] == 22
+    assert block["elite_top24"]["selected_players"] == 22
+    assert block["elite_top24"]["models"]["Ridge"]["mae"] == 1
+
+
+def test_unobserved_depth_is_distinct_from_backup_and_keeps_partial_coverage():
+    data = frame(4).assign(depth_chart_rank=1, depth_chart_rank_raw=[1, 2, -1, np.nan])
+    block = build_cohorts("WR", data, reference=reference())["weekly_depth_starters"]
+    assert block["status"] == "partial" and block["unknown_membership"] == 2
+    assert block["n"] == 1
+    blank = data.assign(depth_chart_rank_raw=-1)
+    missing = build_cohorts("WR", blank, reference=reference())["weekly_depth_starters"]
+    assert missing["status"] == "unavailable" and missing["unknown_membership"] == 4
+    assert missing["n"] is None
 
 
 def test_missing_actuals_do_not_promote_reference_rank_25():
@@ -258,3 +290,86 @@ def test_rolling_origin_serialization_retains_each_origins_cohorts():
     rows = [(year, {"position": "WR", "ridge_mae": 1, "cohorts": cohort}) for year in (2024, 2025)]
     result = json.loads(json.dumps(finalize_rolling_origin("WR", rows)))
     assert all(row["cohorts"] == cohort for row in result["rolling_origin"]["per_origin"])
+
+
+def test_time_slices_and_per_model_coverage_leave_missing_predictions_ungraded():
+    data = frame(7).assign(week=[1, 4, 5, 14, 15, 18, 19])
+    data.loc[1, "pred_ridge_total"] = np.nan
+    data.loc[5, "pred_ridge_total"] = np.inf
+    block = build_cohorts("WR", data, reference=reference())
+    assert block["all"]["n"] == block["all"]["n_weeks"] == 6
+    assert [block[key]["n"] for key in ("weeks_1_4", "weeks_5_14", "weeks_15_18")] == [2, 2, 2]
+    assert block["all"]["models"]["Ridge"] == {
+        "n": 4,
+        "n_weeks": 4,
+        "missing": 2,
+        "rmse": 1.0,
+        "mae": 1.0,
+        "r2": round(1 - 4 / 8.75, 4),
+        "bias": 1.0,
+    }
+    assert block["all"]["models"]["NN"]["n"] == 6
+    json.dumps(block, allow_nan=False)
+
+
+def test_cohorts_distinguish_rookies_from_unseen_ids_including_a_short_season_veteran(tmp_path):
+    from src.config import SEASONS
+
+    data = frame(4).assign(is_rookie=1)
+    players = data[["player_id", "season"]].assign(
+        entry_year=[2020, 2024, None, None], rookie_year=[None, None, 2025, None]
+    )
+    players.to_parquet(tmp_path / f"rosters_{SEASONS[0]}_{SEASONS[-1]}.parquet")
+    fit = frame(1).assign(season=2023)
+    val = frame(2).assign(season=2024)
+    block = build_cohorts(
+        "WR", data, prior_frames=(fit, val), reference=reference(), reference_dir=tmp_path
+    )
+    assert block["unseen_in_fit"]["n"] == 3
+    assert block["rookie"]["n"] == 1
+    assert block["rookie"]["unknown_membership"] == 1
+    assert block["rookie"]["status"] == "partial"
+    refitted = build_cohorts(
+        "WR", data, prior_frames=(val, val), reference=reference(), reference_dir=tmp_path
+    )
+    assert refitted["unseen_in_fit"]["n"] == 2
+    assert refitted["rookie"]["cohort_hash"] == block["rookie"]["cohort_hash"]
+    assert build_cohorts("WR", data, reference_dir=tmp_path)["unseen_in_fit"]["n"] is None
+
+
+def test_transitions_use_chronology_and_observed_ranks_before_truth_filtering():
+    data = frame(7).assign(
+        player_id="repeat",
+        week=[2, 1, 3, 7, 6, 5, 4],
+        recent_team=["KC", "KC", "KC", "BUF", "BUF", "BUF", "KC"],
+        depth_chart_rank=1,
+        depth_chart_rank_raw=[1, 2, 1, 1, -1, 1, 2],
+        actual_projected_total=[np.nan, 1, 2, 3, 4, 5, 6],
+    )
+    data.loc[1, "depth_chart_rank"] = 2
+    block = build_cohorts("WR", data, reference=reference())
+    assert block["all"]["n"] == 6
+    assert block["weekly_depth_starters"]["n"] == 3
+    # Week 2 had no truth and Week 3 was already a starter. Week 5 changed
+    # team, and Week 7 follows an unknown rank. None establishes promotion.
+    assert block["newly_promoted"]["n"] == 0
+    assert block["changing_teams"]["n"] == 1
+    data.loc[0, "actual_projected_total"] = 0
+    block = build_cohorts("WR", data, reference=reference())
+    assert block["newly_promoted"]["n"] == 1
+    assert block["weekly_depth_starters"]["n"] == 4
+
+
+def test_elite_membership_is_selected_before_losing_current_unavailable_actuals():
+    data = frame(25)
+    data.loc[24, "receptions"] = np.nan
+    cohort = build_cohorts("WR", data, reference=reference())["elite_top24"]
+    assert cohort["selected_players"] == 24
+    assert cohort["n"] == 23
+
+
+def test_native_units_report_depth_without_offense_metadata():
+    k = build_cohorts("K", frame(10).assign(position="K"), reference=reference())
+    assert k["weekly_depth_starters"]["n"] == 10
+    assert k["weekly_depth_starters"]["selection_basis"] == "one_unit_per_team_game"
+    assert k["newly_promoted"]["status"] == "unavailable"

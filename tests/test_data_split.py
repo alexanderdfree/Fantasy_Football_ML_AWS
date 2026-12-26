@@ -13,7 +13,13 @@ import pytest
 
 from src.config import TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
 from src.data import split
-from src.data.split import expanding_window_folds, read_splits, rolling_origin_folds, temporal_split
+from src.data.split import (
+    expanding_window_folds,
+    origin_seasons,
+    read_splits,
+    rolling_origin_folds,
+    temporal_split,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -41,9 +47,8 @@ def _sample_df():
 def test_temporal_split_uses_defaults(tmp_path, monkeypatch, _sample_df):
     """No season overrides → uses TRAIN/VAL/TEST_SEASONS defaults."""
     monkeypatch.setattr(split, "SPLITS_DIR", str(tmp_path))
-    # Defaults are TRAIN=range(2012, 2024), VAL=[2024], TEST=[2025].
     train, val, test = temporal_split(_sample_df)
-    assert set(train["season"].unique()) <= set(range(2012, 2024))
+    assert set(train["season"].unique()) <= set(TRAIN_SEASONS)
     assert set(val["season"].unique()) == {2024}
     assert set(test["season"].unique()) == {2025}
     # Parquets land on disk.
@@ -90,10 +95,10 @@ def test_temporal_split_raises_on_season_overlap(tmp_path, monkeypatch, _sample_
 
 def test_expanding_window_folds_default_val_seasons(_sample_df):
     """Default CV_VAL_SEASONS = [2021, 2022, 2023, 2024]; each fold trains on
-    all prior seasons from min_train_season (default 2012)."""
+    all prior training seasons (default start 2013)."""
     folds = expanding_window_folds(_sample_df)
     assert len(folds) == 4
-    # First fold: train covers 2020-2020 (only season >=2012 in our sample), val=2021
+    # First fold: train covers 2020, val=2021
     _, train0, val0 = folds[0]
     assert set(val0["season"].unique()) == {2021}
     # Last fold: val=2024
@@ -142,11 +147,11 @@ def test_snap_imputation_fits_train_only(tmp_path, monkeypatch, splitter):
 
 
 def test_rolling_origin_folds_default_boundaries(_sample_df):
-    """Default ROLLING_ORIGIN_TEST_SEASONS = [2023, 2024, 2025]; each origin has
+    """Default ROLLING_ORIGIN_TEST_SEASONS = [2022, 2023, 2024, 2025]; each origin has
     train [..T-2], val T-1, test T, with disjoint season sets."""
     folds = rolling_origin_folds(_sample_df)
-    assert len(folds) == 3
-    expected_test = [2023, 2024, 2025]
+    assert len(folds) == 4
+    expected_test = [2022, 2023, 2024, 2025]
     for (_i, train, val, test), t in zip(folds, expected_test, strict=True):
         assert set(test["season"].unique()) == {t}
         assert set(val["season"].unique()) == {t - 1}
@@ -174,6 +179,64 @@ def test_rolling_origin_folds_custom_test_seasons(_sample_df):
     assert set(train["season"].unique()) == {2021, 2022}
     assert set(val["season"].unique()) == {2023}
     assert set(test["season"].unique()) == {2024}
+
+
+@pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
+def test_selection_and_refit_respect_position_calendar(position):
+    from src import config
+
+    assert config.DEVELOPMENT_SEASONS == [2022, 2023]
+    assert config.CONFIRMATION_SEASONS == [2024, 2025]
+    assert max(config.SEASONS) < config.PROSPECTIVE_START_SEASON == 2026
+    assert config.PROSPECTIVE_FULL_SEASON == 2027
+    for year in config.ROLLING_ORIGIN_TEST_SEASONS:
+        first = 2015 if position == "K" else 2013
+        assert origin_seasons(year, position=position) == (
+            list(range(first, year - 1)),
+            [year - 1],
+            [year],
+        )
+        assert origin_seasons(year, position=position, window=6, refit=True) == (
+            list(range(year - 6, year)),
+            [],
+            [year],
+        )
+    assert origin_seasons(2025, position=position, window=6)[0] == list(range(2018, 2024))
+
+
+def test_folds_do_not_fit_on_context_even_when_loaded(_sample_df):
+    frame = pd.concat([_sample_df, _sample_df.loc[_sample_df.season.eq(2020)].assign(season=2012)])
+    assert all(2012 not in set(train.season) for _, train, _ in expanding_window_folds(frame))
+    assert all(2012 not in set(train.season) for _, train, _, _ in rolling_origin_folds(frame))
+    _, train, val, test = rolling_origin_folds(frame, [2025], window=2)[0]
+    assert set(train.season) == {2022, 2023}
+    assert set(val.season) == {2024}
+    assert set(test.season) == {2025}
+
+
+@pytest.mark.parametrize("window", [0, -1, 2.5, True])
+def test_invalid_window_rejected(window):
+    with pytest.raises(ValueError, match="window"):
+        origin_seasons(2025, window=window)
+
+
+def test_bad_partitions_rejected_before_publication(tmp_path, monkeypatch, _sample_df):
+    monkeypatch.setattr(split, "SPLITS_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="ordered"):
+        temporal_split(_sample_df, [2021], [2020], [2022])
+    with pytest.raises(ValueError, match="context-only"):
+        temporal_split(_sample_df, [2012, 2020], [2021], [2022])
+    with pytest.raises(ValueError, match="missing regular-season"):
+        temporal_split(_sample_df, [2021], [2022], [2026])
+    with pytest.raises(ValueError, match="Missing train"):
+        rolling_origin_folds(_sample_df, [2026])
+    with pytest.raises(ValueError, match="Missing train"):
+        expanding_window_folds(_sample_df, [2020])
+    duplicated = pd.concat([_sample_df, _sample_df.iloc[:1]])
+    for fn in (temporal_split, rolling_origin_folds, expanding_window_folds):
+        with pytest.raises(ValueError, match="Duplicate game keys"):
+            fn(duplicated)
+    assert not list(tmp_path.glob("*.parquet"))
 
 
 def test_rolling_origin_folds_raises_when_no_train_seasons(_sample_df):

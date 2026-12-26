@@ -8,6 +8,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
+from dataclasses import replace
 from typing import Literal
 
 import matplotlib
@@ -57,7 +58,6 @@ from src.shared.feature_build import (
 )
 from src.shared.models import (
     LightGBMMultiTarget,
-    RidgeModel,
     RidgeMultiTarget,
     SeasonAverageBaseline,
     TabPFNMultiTarget,
@@ -84,6 +84,7 @@ from src.training.context import (
 )
 from src.training.contracts import PreparedDataset, training_result
 from src.training.effects import save_artifacts, save_figures
+from src.training.ridge_folds import LinearFold, LinearFoldSource, expanding_indices
 
 
 def _resolve_nn_log_every(cfg):
@@ -240,7 +241,9 @@ def _scale_xs(
     if flag_range is None:
         # Preserve main's fit_transform path exactly while the experiment is off.
         scaled = [scale_and_clip(scaler, X_arrays[0], fit=True)]
-        scaled.extend(scale_and_clip(scaler, X) for X in X_arrays[1:])
+        # A validation-free refit or a selection run without a scored
+        # season retains the empty partition's shape for history builders.
+        scaled.extend(scale_and_clip(scaler, X) if len(X) else X for X in X_arrays[1:])
         return scaler, scaled
 
     if feature_cols is None:
@@ -257,7 +260,7 @@ def _scale_xs(
             "columns — the knob would be a silent no-op."
         )
     print(f"  Bounded-flag scaling (range={flag_range}) applied to: {touched}")
-    scaled = [scale_and_clip(scaler, X) for X in X_arrays]
+    scaled = [scale_and_clip(scaler, X) if len(X) else X for X in X_arrays]
     return scaler, scaled
 
 
@@ -342,6 +345,7 @@ def _run_nn_training(
         gate_weight=cfg.get("attn_gate_weight", 1.0) if attention else 1.0,
         gated_targets=cfg.get("gated_targets") if attention else None,
     )
+    budget = cfg.get("refit_budget")
     trainer = MultiHeadTrainer(
         model=model,
         optimizer=optimizer,
@@ -358,7 +362,13 @@ def _run_nn_training(
         allow_cuda_graph=attention != "nested",
         selection_metric=cfg.get("nn_selection_metric", "weighted_mae"),
         use_amp=cfg.get("nn_use_amp", False),
+        **({"refit": True} if budget is not None else {}),
     )
+    if budget is not None:
+        # Recreate the original schedule with the new loader length. OneCycle
+        # must keep its original horizon, then stop at the selected prefix.
+        family = "attn_nn" if attention else "nn"
+        return trainer.train(train_loader, None, n_epochs=budget[family])
     return trainer.train(train_loader, val_loader, n_epochs=cfg["nn_epochs"])
 
 
@@ -377,32 +387,14 @@ def _build_expanding_cv_folds(split_values, n_folds):
     Returns:
         List of (train_indices, val_indices) tuples.
     """
-    unique_periods = sorted(np.unique(split_values))
-    val_periods = unique_periods[-n_folds:]
-
-    folds = []
-    for val_period in val_periods:
-        train_mask = split_values < val_period
-        val_mask = split_values == val_period
-        if train_mask.sum() == 0 or val_mask.sum() == 0:
-            continue
-        folds.append((np.where(train_mask)[0], np.where(val_mask)[0]))
-    return folds
+    return expanding_indices(split_values, n_folds)
 
 
-def _eval_alpha_cv(X, y, folds, alpha, pca_n_components=None):
-    """Evaluate a single Ridge alpha across CV folds, returning mean MAE."""
-    maes = []
-    for train_idx, val_idx in folds:
-        model = RidgeModel(alpha=alpha, pca_n_components=pca_n_components)
-        model.fit(X[train_idx], y[train_idx])
-        # Unconditional >=0 clamp is safe: every position's raw-stat targets are
-        # non-negative (all six set nn_non_negative_targets=set(_TARGETS)), so no
-        # signed head is wrongly truncated here today. Gate on the non-negative
-        # set only if a position ever adds a signed target (#351 F13).
-        preds = np.maximum(model.predict(X[val_idx]), 0)
-        maes.append(np.mean(np.abs(preds - y[val_idx])))
-    return np.mean(maes)
+def _eval_alpha_cv(bases, target, alpha):
+    """Mean per-period MAE on each fold's own training-only projection."""
+    return np.mean(
+        [np.mean(np.abs(f.predict_ridge(target, alpha) - f.y_val[target])) for f in bases]
+    )
 
 
 def _tune_ridge_alphas_cv(
@@ -417,6 +409,7 @@ def _tune_ridge_alphas_cv(
     n_jobs=-1,
     cfg=None,
     selection_info=None,
+    fold_source=None,
 ):
     """Per-target Ridge alpha tuning with expanding-window CV.
 
@@ -441,7 +434,13 @@ def _tune_ridge_alphas_cv(
 
     Returns dict mapping each target name to its optimal alpha.
     """
-    folds = _build_expanding_cv_folds(split_values, n_cv_folds)
+    # Frame-based callers always supply a source. Index slicing is only for
+    # callers with standalone arrays and no data-dependent preprocessing.
+    folds = (
+        fold_source.folds
+        if fold_source is not None
+        else _build_expanding_cv_folds(split_values, n_cv_folds)
+    )
     if cfg is not None and cfg.get("ridge_selection_metric", "raw_mae") == "fantasy_rmse_ppr":
         from src.shared.model_selection import tune_ridge_ppr
 
@@ -459,15 +458,25 @@ def _tune_ridge_alphas_cv(
         )
     if cfg is not None and cfg.get("ridge_selection_metric", "raw_mae") != "raw_mae":
         raise ValueError("Unknown Ridge selection metric")
+    if fold_source is None:
+        folds = [
+            LinearFold(
+                X_train[tr],
+                X_train[va],
+                {t: y_train_dict[t][tr] for t in targets},
+                {t: y_train_dict[t][va] for t in targets},
+            )
+            for tr, va in folds
+        ]
+    bases = [fold.ridge_basis(pca_n_components) for fold in folds]
     best_alphas = {}
 
     for target in targets:
-        y = y_train_dict[target]
         grid = list(alpha_grids[target])
 
         # --- Pass 1: coarse search ---
         coarse_maes = Parallel(n_jobs=n_jobs, prefer="threads")(
-            delayed(_eval_alpha_cv)(X_train, y, folds, alpha, pca_n_components) for alpha in grid
+            delayed(_eval_alpha_cv)(bases, target, alpha) for alpha in grid
         )
         best_idx = int(np.argmin(coarse_maes))
         best_mae = float(coarse_maes[best_idx])
@@ -479,8 +488,7 @@ def _tune_ridge_alphas_cv(
             center = np.log10(best_alpha)
             fine_grid = list(np.logspace(center - log_step, center + log_step, refine_points))
             fine_maes = Parallel(n_jobs=n_jobs, prefer="threads")(
-                delayed(_eval_alpha_cv)(X_train, y, folds, alpha, pca_n_components)
-                for alpha in fine_grid
+                delayed(_eval_alpha_cv)(bases, target, alpha) for alpha in fine_grid
             )
             fine_best = int(np.argmin(fine_maes))
             if fine_maes[fine_best] < best_mae:
@@ -699,6 +707,8 @@ def _train_nn(prepared, cfg, seed, *, validation=False):
         cfg=cfg,
         targets=targets,
     )
+    if not validation and prepared.y_test is None:
+        return model, scaler, None, None, history
     preds = model.predict_numpy(scaled[-1], device)
     truth = prepared.y_val if validation else prepared.y_test
     return model, scaler, preds, compute_target_metrics(truth, preds, targets), history
@@ -862,6 +872,8 @@ def _train_attention_holdout(
         targets=targets,
         attention=structure,
     )
+    if prepared.y_test is None:
+        return model, scaler, None, None, history, columns
     if structure == "nested":
         kicks, outer, inner, *game = test
         predictions = model.predict_numpy(x_test, kicks, outer, inner, device, *game)
@@ -928,7 +940,7 @@ def _build_tabpfn(targets, cfg, seed):
     )
 
 
-def _select_ridge(prepared, cfg):
+def _select_ridge(prepared, cfg, fold_source):
     """Tune linear heads on the same PCA basis and folds used for fitting."""
     special = set(cfg.get("two_stage_targets", {})) | set(cfg.get("classification_targets", {}))
     targets = [t for t in cfg["targets"] if t not in special]
@@ -948,6 +960,7 @@ def _select_ridge(prepared, cfg):
             n_jobs=jobs,
             cfg=cfg,
             selection_info=selection,
+            fold_source=fold_source,
         )
     return alphas, selection
 
@@ -968,13 +981,21 @@ def _fit_ridge(prepared, cfg, alphas):
 def _fit_lightgbm(prepared, cfg, seed):
     with lease_cores("lgbm", default=None) as jobs:
         model = _build_lgbm(cfg["targets"], cfg, seed, jobs)
-        model.fit(
-            prepared.X_train,
-            prepared.y_train,
-            prepared.X_val,
-            prepared.y_val,
-            feature_names=list(prepared.feature_columns),
-        )
+        if (budget := cfg.get("refit_budget")) is not None:
+            model.fit(
+                prepared.X_train,
+                prepared.y_train,
+                feature_names=list(prepared.feature_columns),
+                fixed_iterations=budget["lgbm"],
+            )
+        else:
+            model.fit(
+                prepared.X_train,
+                prepared.y_train,
+                prepared.X_val,
+                prepared.y_val,
+                feature_names=list(prepared.feature_columns),
+            )
     return model
 
 
@@ -1069,7 +1090,12 @@ def _reporting_cohorts(position, report_frame, *, prior_frames):
     """Keep pre-fill availability visible in every mergeable cohort record."""
     regular = regular_season_rows(report_frame)
     available = regular["actual_projected_total"].notna()
-    cohorts = build_cohorts(position, regular[available], prior_frames=prior_frames)
+    # Compute transitions and pregame membership on the original chronology.
+    # Dropping a missing label first can turn a continuing starter into a
+    # newly promoted one or promote the next player into an elite cohort.
+    cohorts = build_cohorts(
+        position, regular if available.any() else regular.iloc[:0], prior_frames=prior_frames
+    )
     for cohort in cohorts.values():
         cohort["evaluation_rows_total"] = int(len(regular))
         cohort["actual_rows_unavailable"] = int((~available).sum())
@@ -1169,6 +1195,14 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
     phase_seconds: dict[str, float] = {}
 
     # --- Load data ---
+    fit_without_score = cfg.get("fit_without_score", False)
+    if fit_without_score:
+        if train_df is None or val_df is None or test_df is not None:
+            raise ValueError("An unscored fit requires explicit train and validation frames only")
+        if cfg.get("train_tabpfn"):
+            raise ValueError("Unscored fits support Ridge, LightGBM and the two NN families")
+        if context.reuse_results:
+            raise ValueError("An unscored fit cannot replay scored results")
     # Per-worker trial-data memo (tune-only: src/tuning/tune_nn.py injects the
     # dict post-deepcopy; absent everywhere else). Even an in-process
     # feature-cache LRU hit still pays the per-trial parquet re-read and frame
@@ -1218,6 +1252,22 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
                     "prepared": prepared,
                 }
 
+    source = LinearFoldSource(position, cfg, train_df, _prepare_position_data)
+    if frames_from_disk and memo is not None and cfg.get("train_ridge", True):
+        # Keep the unfiltered inner partitions behind the outer memo's guard.
+        key = ("linear_folds", position)
+        identity = (
+            prepared.data_id,
+            splits_identity,
+            cfg.get("cv_split_column", "season"),
+            cfg.get("ridge_cv_folds", 4),
+        )
+        cached = memo.get(key)
+        if cached is not None and cached[0] == identity:
+            source = cached[1]
+        else:
+            memo[key] = identity, source
+
     return _fit_holdout(
         position,
         cfg,
@@ -1226,6 +1276,7 @@ def run_pipeline(position, cfg, train_df=None, val_df=None, test_df=None, seed=4
         seed,
         context,
         phase_seconds=phase_seconds,
+        fold_source=source,
     )
 
 
@@ -1239,7 +1290,7 @@ def _fit_holdout(
     *,
     phase_seconds=None,
     cv_metrics=None,
-    ridge_choice=None,
+    fold_source,
 ):
     """One final fit, backtest and artifact writer for holdout, CV and split jobs."""
     cv = cv_metrics is not None
@@ -1247,41 +1298,56 @@ def _fit_holdout(
     output_dir = str(context.output_dir(pos))
     feature_cols = list(prepared.feature_columns)
     print(f"  Feature matrix shape: {prepared.X_train.shape}")
-    report_test = _reporting_frame(prepared.test, cfg, prepared.y_test, position=pos)
-    baseline_preds, baseline_metrics = _reporting_baseline(report_test)
-    print(f"  Season Avg Baseline MAE: {baseline_metrics['total']['mae']:.3f}")
+    fit_without_score = cfg.get("fit_without_score", False)
+    model_data = prepared
+    if fit_without_score:
+        # Supply only empty shapes for the shared history builders. Preserve
+        # the original dataset's missing test partition for provenance.
+        model_data = replace(prepared, X_test=prepared.X_val[:0], test=prepared.val.iloc[:0])
+        frames = (frames[0], frames[1], frames[1].iloc[:0])
+    else:
+        report_test = _reporting_frame(prepared.test, cfg, prepared.y_test, position=pos)
+        baseline_preds, baseline_metrics = _reporting_baseline(report_test)
+        print(f"  Season Avg Baseline MAE: {baseline_metrics['total']['mae']:.3f}")
+        # Preserve short-season players in the prior-year elite cohort when
+        # validation becomes part of the refit's training window.
+        prior = prepared.val
+        if cfg.get("refit_budget") is not None:
+            previous = frames[0].loc[frames[0]["season"].eq(frames[0]["season"].max())].copy()
+            prior = cfg["compute_targets_fn"](cfg["filter_fn"](previous))
 
     def score(model, **kwargs):
         preds = model.predict(prepared.X_test, **kwargs)
         return preds, compute_target_metrics(prepared.y_test, preds, targets)
 
     def fit_cpu():
-        ridge = lgbm = None
+        ridge = lgbm = alphas = None
         scores = {}
         if cv or cfg.get("train_ridge", True):
-            choice = ridge_choice
-            if choice is None:
+            if (budget := cfg.get("refit_budget")) is not None:
+                alphas, selection = budget["ridge"], {}
+            else:
                 with timed("ridge_tune", store=phase_seconds):
-                    choice = _select_ridge(prepared, cfg)
-            alphas, selection = choice
+                    alphas, selection = _select_ridge(prepared, cfg, fold_source)
             with timed("ridge_fit", store=phase_seconds):
                 ridge = _fit_ridge(prepared, cfg, alphas)
                 ridge.selection_info = selection or None
-                scores["ridge"] = score(ridge)
+                if not fit_without_score:
+                    scores["ridge"] = score(ridge)
         clamp = cfg.get("nn_non_negative_targets")
         if cfg.get("train_lightgbm", False):
             with timed("lgbm_train", store=phase_seconds):
                 lgbm = _fit_lightgbm(prepared, cfg, seed)
-                scores["lgbm"] = score(lgbm, non_negative_targets=clamp)
+                if not fit_without_score:
+                    scores["lgbm"] = score(lgbm, non_negative_targets=clamp)
         if not cv and cfg.get("train_tabpfn", False):
             with timed("tabpfn_train", store=phase_seconds):
                 tabpfn = _build_tabpfn(targets, cfg, seed)
                 tabpfn.fit(prepared.X_train, prepared.y_train, feature_names=feature_cols)
                 scores["tabpfn"] = score(tabpfn, non_negative_targets=clamp)
-        return ridge, lgbm, scores
+        return ridge, lgbm, scores, alphas
 
-    # The two independent branches overlap on ordinary runs. CV uses its preselected
-    # alphas and keeps the final fit sequential, as in the fold loop.
+    # Ordinary runs overlap independent branches. CV keeps the final fit sequential.
     model = scaler = history = attention = attn_scaler = attn_history = None
     attn_columns = ()
     outputs = dict.fromkeys(("ridge", "nn", "attn_nn", "lgbm", "tabpfn"), (None, None))
@@ -1292,51 +1358,63 @@ def _fit_holdout(
         else nullcontext() as executor,
     ):
         if cv:
-            ridge, lgbm, scores = fit_cpu()
+            ridge, lgbm, scores, alphas = fit_cpu()
         else:
             future = executor.submit(copy_context().run, fit_cpu)
         if cv or cfg.get("train_base_nn", True):
             with timed("nn_train", store=phase_seconds):
-                model, scaler, preds, metrics, history = _train_nn(prepared, cfg, seed)
+                model, scaler, preds, metrics, history = _train_nn(model_data, cfg, seed)
                 outputs["nn"] = preds, metrics
         if cfg.get("train_attention_nn", False):
             with timed("attn_nn_train", store=phase_seconds):
                 attention, attn_scaler, preds, metrics, attn_history, attn_columns = (
-                    _train_attention_holdout(pos, cfg, seed, prepared, frames)
+                    _train_attention_holdout(pos, cfg, seed, model_data, frames)
                 )
                 outputs["attn_nn"] = preds, metrics
         if not cv:
-            ridge, lgbm, scores = future.result()
+            ridge, lgbm, scores, alphas = future.result()
     outputs.update(scores)
     models = {"ridge": ridge, "nn": model, "attn_nn": attention, "lgbm": lgbm}
-    result = _report_predictions(
-        pos,
-        cfg,
-        report_test,
-        outputs,
-        baseline_preds,
-        baseline_metrics,
-        cv=cv,
-        phase_seconds=phase_seconds,
-    )
-    result.update(
-        ridge_selection=getattr(ridge, "selection_info", None),
-        history=history,
-        cohorts=_reporting_cohorts(pos, report_test, prior_frames=(prepared.train, prepared.val)),
-    )
-    if cv:
-        result.update(cv_metrics=cv_metrics, best_cv_alphas=ridge_choice[0])
+    if fit_without_score:
+        result = {
+            "history": history,
+            "attn_history": attn_history,
+            "phase_seconds": phase_seconds,
+            "per_target_preds": {},
+        }
     else:
-        result["phase_seconds"] = phase_seconds
-        if attention is not None:
-            result["attn_history"] = attn_history
-    if lgbm is not None or not cv:
-        result["lgbm_selection"] = getattr(lgbm, "selection_info", None)
+        result = _report_predictions(
+            pos,
+            cfg,
+            report_test,
+            outputs,
+            baseline_preds,
+            baseline_metrics,
+            cv=cv,
+            phase_seconds=phase_seconds,
+        )
+        result.update(
+            ridge_selection=getattr(ridge, "selection_info", None),
+            history=history,
+            cohorts=_reporting_cohorts(pos, report_test, prior_frames=(prepared.train, prior)),
+        )
+        if cv:
+            result.update(cv_metrics=cv_metrics, best_cv_alphas=alphas)
+        else:
+            result["phase_seconds"] = phase_seconds
+            if attention is not None:
+                result["attn_history"] = attn_history
+        if lgbm is not None or not cv:
+            result["lgbm_selection"] = getattr(lgbm, "selection_info", None)
 
     full = "sim_results" in result
     branch = cfg.get("_artifact_branch")
     bundle_ids = {}
-    if full or branch in {"cpu", "nn"}:
+    if (
+        full
+        or branch in {"cpu", "nn"}
+        or cfg.get("train_refit_policy", {}).get("role") == "forward"
+    ):
         if branch == "cpu" and ridge is None:
             raise RuntimeError("CPU split branch did not train Ridge artifacts")
         if branch == "nn" and (model is None or scaler is None):
@@ -1377,9 +1455,9 @@ def _fit_holdout(
 def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, context=None):
     """Run expanding-window cross-validation, then final holdout evaluation.
 
-    CV folds determine best Ridge alpha and report multi-season metrics for
-    both Ridge and NN.  After CV, retrains on all pre-test data and evaluates
-    on the holdout test set.
+    Each expanding fold selects its own Ridge alphas. NN and LightGBM use
+    their validation fold for early stopping and report diagnostic metrics.
+    The final fit follows the ordinary train/validation/test contract.
 
     Args:
         position: Position abbreviation (e.g. "QB")
@@ -1410,17 +1488,6 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
     print(f"{'=' * 60}")
     folds = expanding_window_folds(full_df)
 
-    # --- Tune Ridge alphas once on full training data ---
-    print("\nTuning Ridge alphas on full training data...")
-    alpha_train_df = full_df[full_df["season"].isin(TRAIN_SEASONS)].copy()
-    alpha_val_df = full_df[full_df["season"].isin(VAL_SEASONS)].copy()
-    alpha_data = _prepare_position_data(
-        position,
-        cfg,
-        alpha_train_df,
-        alpha_val_df,
-    )
-    ridge_choice = _select_ridge(alpha_data, cfg)
     fold_metrics = {"ridge": [], "nn": []}
     if cfg.get("train_lightgbm", False):
         fold_metrics["lgbm"] = []
@@ -1429,7 +1496,9 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         print(f"\n--- Fold {fold_idx + 1} ---")
         seed_everything(seed)
         fold = _prepare_position_data(position, cfg, fold_train_df, fold_val_df)
-        ridge = _fit_ridge(fold, cfg, ridge_choice[0])
+        source = LinearFoldSource(position, cfg, fold_train_df, _prepare_position_data)
+        alphas, _ = _select_ridge(fold, cfg, source)
+        ridge = _fit_ridge(fold, cfg, alphas)
         fold_metrics["ridge"].append(
             compute_target_metrics(fold.y_val, ridge.predict(fold.X_val), targets)
         )
@@ -1466,7 +1535,11 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
             f"{m['r2_mean']:>8.3f} +/- {m['r2_std']:<8.3f}"
         )
 
-    frames = (alpha_train_df, alpha_val_df, test_df)
+    frames = (
+        full_df[full_df["season"].isin(TRAIN_SEASONS)].copy(),
+        full_df[full_df["season"].isin(VAL_SEASONS)].copy(),
+        test_df,
+    )
     prepared = _prepare_position_data(position, cfg, *frames)
     return _fit_holdout(
         position,
@@ -1476,5 +1549,5 @@ def run_cv_pipeline(position, cfg, full_df=None, test_df=None, seed=42, *, conte
         seed,
         context,
         cv_metrics=cv_metrics,
-        ridge_choice=ridge_choice,
+        fold_source=LinearFoldSource(position, cfg, frames[0], _prepare_position_data),
     )

@@ -51,8 +51,8 @@ from datetime import UTC, datetime
 
 import torch
 
-from src.config import ROLLING_ORIGIN_TEST_SEASONS
-from src.data.split import read_featured_frame, rolling_origin_folds
+from src.config import DEVELOPMENT_SEASONS, ROLLING_ORIGIN_TEST_SEASONS, SPLITS_DIR
+from src.data.split import read_featured_frame, read_split, rolling_origin_folds
 from src.shared.pipeline import (
     _prepare_position_data,
     _train_attention_holdout,
@@ -86,6 +86,11 @@ def _configure_runtime_env():
     os.environ.setdefault("FF_FEATURE_CACHE_DISABLE", "1")
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(var, "8")
+
+
+def _load_full_featured_frame(*, retrospective: bool):
+    """Restrict ordinary screens to the training parquet."""
+    return read_featured_frame() if retrospective else read_split(f"{SPLITS_DIR}/train.parquet")
 
 
 def _state_to_cpu(model) -> dict:
@@ -316,8 +321,10 @@ def main(argv=None):
         "--test-seasons",
         nargs="+",
         type=int,
-        default=list(ROLLING_ORIGIN_TEST_SEASONS),
-        help="Walk-forward test (origin) seasons, ascending. Each origin trains "
+        default=list(DEVELOPMENT_SEASONS),
+        choices=ROLLING_ORIGIN_TEST_SEASONS,
+        help="Development years by default. Explicitly including a confirmation year "
+        "produces a retrospective report. Each origin trains "
         "on [min..T-2], val T-1, test T.",
     )
     parser.add_argument(
@@ -353,7 +360,8 @@ def main(argv=None):
     # Set runtime env only now — after validation (so the error path never
     # mutates a caller's/pytest's env) and before any training/feature work.
     _configure_runtime_env()
-    full_df = read_featured_frame()
+    retrospective = bool(set(test_seasons) - set(DEVELOPMENT_SEASONS))
+    full_df = _load_full_featured_frame(retrospective=retrospective)
 
     os.makedirs(args.out_dir, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S")
@@ -365,6 +373,7 @@ def main(argv=None):
         "positions": positions,
         "seeds": args.seeds,
         "test_seasons": test_seasons,
+        "role": "retrospective" if retrospective else "development",
         "epochs_warm": args.epochs_warm,
         "arms": args.arms,
         "env": {

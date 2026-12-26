@@ -22,7 +22,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from typing import Any
 
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import get_config
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -33,6 +33,7 @@ from src.tuning.ablation_runner import (
     paired_deltas,
     run_experiment,
 )
+from src.tuning.development import get_runner
 
 ABLATION_NAME = "batch_lr_attention"
 BASELINE = "baseline"

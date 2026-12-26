@@ -31,6 +31,7 @@ from src.tuning.ablate_scheduler_type import (  # noqa: E402
     SHORT,
     print_cross_position,
 )
+from src.tuning.development import require_split  # noqa: E402
 
 DEFAULT_POSITIONS = ["QB", "RB", "WR", "TE", "K", "DST"]
 RESULT_PREFIX = "ablate_scheduler"
@@ -110,6 +111,7 @@ def main(argv=None) -> None:
         result = _download(args.bucket, pos, args.local_dir, s3)
         if result is None:
             continue
+        require_split(result)
         merged[pos.upper()] = result
         if "summary" in result:
             summaries.append(result["summary"])

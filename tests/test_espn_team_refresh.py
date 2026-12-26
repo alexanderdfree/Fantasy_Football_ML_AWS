@@ -62,6 +62,10 @@ def test_charts_overlap_with_fallback_only_for_missing_team(monkeypatch):
         return {"items": [{"positions": {"wr": {"athletes": [entry]}}}]}
 
     monkeypatch.setattr(espn_live, "_get_json", get)
-    ranks = espn_live.fetch_depth_chart_ranks(2026, {"1": "ATL", "2": "BUF"}, id_map={"10": "00-A"})
+    observed = {}
+    ranks = espn_live.fetch_depth_chart_ranks(
+        2026, {"1": "ATL", "2": "BUF"}, id_map={"10": "00-A"}, observed=observed
+    )
     assert sorted(calls) == [("1", "2026"), ("2", "2025"), ("2", "2026")]
     assert ranks == {"00-A": 2.0}
+    assert observed == {("ATL", "WR", "00-A"): 1.0}

@@ -243,6 +243,25 @@ def _minimal_df(n: int = 3) -> pd.DataFrame:
 
 @pytest.mark.unit
 class TestBuildPositionFeatures:
+    def test_starter_selection_uses_raw_depth_even_when_training_mean_is_one(self):
+        from src.shared.evaluation_cohorts import depth_chart_starters
+
+        cfg = _make_cfg(["feat_a"])
+        _, val, test = build_position_features(
+            _minimal_df().assign(depth_chart_rank=1.0),
+            _minimal_df().assign(depth_chart_rank=[-1.0, 1.0, np.nan]),
+            _minimal_df().assign(depth_chart_rank=[1.0, -1.0, 2.0]),
+            cfg,
+            ["feat_a", "depth_chart_rank"],
+        )
+        assert test["depth_chart_rank"].tolist() == [1.0, 1.0, 2.0]
+        test_mask, test_meta = depth_chart_starters(test, "WR")
+        val_mask, val_meta = depth_chart_starters(val, "WR")
+        assert test_mask.fillna(False).tolist() == [True, False, False]
+        assert val_mask.fillna(False).tolist() == [False, True, False]
+        assert test_meta["unknown_membership"] == 1
+        assert val_meta["unknown_membership"] == 2
+
     def test_three_splits_populated(self):
         cfg = _make_cfg(["feat_a"])
         pos_train, pos_val, pos_test = build_position_features(

@@ -61,6 +61,34 @@ def _prepared_origin():
     return _prepare_position_data("DST", cfg, train, val, test)
 
 
+def test_inner_ridge_imputation_cannot_see_later_train_scores(native_sources):
+    from src.dst.run_pipeline import CONFIG
+    from src.shared.pipeline import _prepare_position_data
+    from src.shared.position_data import provide_native_dataset
+    from src.training.ridge_folds import LinearFoldSource
+
+    def opener_inputs():
+        (train, _, _), cfg = provide_native_dataset("DST", {**CONFIG, "ridge_cv_folds": 3})
+        source = LinearFoldSource("DST", cfg, train, _prepare_position_data)
+        # First fold trains on 2019–20 and validates on 2021. The ordinary
+        # outer training set extends through 2023.
+        fold = source.folds[0]
+        col = cfg["get_feature_columns_fn"]().index("opp_scoring_L3")
+        expected = fold.y_train["points_allowed"].mean()
+        openers = train.loc[train.season.eq(2021), "week"].eq(1)
+        np.testing.assert_allclose(fold.X_val[openers.to_numpy(), col], expected)
+        return fold.X_train[:, col]
+
+    current, schedules = native_sources
+    original = opener_inputs()
+    changed = schedules.copy()
+    changed.loc[changed.season.eq(2023), ["home_score", "away_score"]] += 10
+    current["schedules"] = changed
+    np.testing.assert_array_equal(original, opener_inputs())
+    changed.loc[changed.season.eq(2020), ["home_score", "away_score"]] += 10
+    assert not np.array_equal(original, opener_inputs())
+
+
 def test_rolling_origin_prepared_inputs_ignore_holdout_scores(native_sources):
     current, schedules = native_sources
     baseline = _prepared_origin()
@@ -123,8 +151,18 @@ def test_native_cv_defers_context_until_each_train_partition(native_sources, mon
 
 def test_lgbm_cv_uses_deferred_native_context(native_sources, monkeypatch):
     from src.dst.run_pipeline import CONFIG
+    from src.shared import position_data
     from src.tuning import tune_lgbm
 
+    raw, bound = position_data.native_frame_and_config("DST", CONFIG)
+    start = raw[raw.season.eq(2019)]
+    rows = pd.concat([*(start.assign(season=y) for y in range(2016, 2019)), raw], ignore_index=True)
+
+    def provide(position, cfg, *, through):
+        assert position == "DST" and through == 2021
+        return rows, bound
+
+    monkeypatch.setattr(position_data, "native_frame_and_config", provide)
     real_prepare = tune_lgbm._prepare_position_data
     seen = []
 
@@ -137,6 +175,8 @@ def test_lgbm_cv_uses_deferred_native_context(native_sources, monkeypatch):
     monkeypatch.setattr(tune_lgbm, "_prepare_position_data", inspect_prepare)
     folds, _ = tune_lgbm._prepare_cv_folds("DST", CONFIG)
     assert len(folds) == len(seen) == 4
+    assert [int(fold.val.season.iloc[0]) for fold in seen] == [2017, 2018, 2019, 2020]
+    assert [int(fold.test.season.iloc[0]) for fold in seen] == [2018, 2019, 2020, 2021]
 
 
 def test_default_context_fill_matches_explicit_production_train(native_sources):

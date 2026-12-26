@@ -2220,7 +2220,8 @@
           },
           "status": "available",
           "winner": "models"
-        }
+        },
+        "unknown_membership": 0
       },
       "RB": {
         "actual_basis": "shared_projected_components_v2",
@@ -2374,7 +2375,8 @@
           },
           "status": "available",
           "winner": "models"
-        }
+        },
+        "unknown_membership": 0
       },
       "TE": {
         "actual_basis": "shared_projected_components_v2",
@@ -2538,7 +2540,8 @@
           },
           "status": "available",
           "winner": "models"
-        }
+        },
+        "unknown_membership": 0
       }
     },
     "weekly_reference_top24": {
@@ -2592,16 +2595,27 @@
           "nflcom": "NFL.com does not supply matching field-goal yardage and miss projections."
         },
         "missing_reference_weeks": 0,
+        "missing_weeks": [],
         "n": 6,
         "reference_hash": "df5008c2147e9a58b3efa46a4baa32b25cea757d71f2be24feb64e30fbe9185f",
         "reference_n": 6,
-        "reference_status": "available",
+        "reference_status": "partial",
         "reference_version": "shared_components_v4",
         "scoring_components": [
           "fg_yard_points",
           "pat_points",
           "fg_misses",
           "xp_misses"
+        ],
+        "short_slates": [
+          [
+            2025,
+            1
+          ],
+          [
+            2025,
+            2
+          ]
         ],
         "source_n": {
           "attn_nn": 6,
@@ -2617,7 +2631,7 @@
           "lgbm",
           "espn"
         ],
-        "status": "available",
+        "status": "partial",
         "unavailable_sources": [
           "rotowire"
         ],
@@ -2633,10 +2647,11 @@
           "nflcom": "NFL.com reproduces RotoWire's projection series, and its archive was captured before the final injury report in 10 of 18 2025 weeks, so it is not graded as an independent expert."
         },
         "missing_reference_weeks": 0,
+        "missing_weeks": [],
         "n": 6,
         "reference_hash": "2532e5d71f9e208683b9bd483f1f67910c0c4b99f23fc1273dcdbdfc63f23b40",
         "reference_n": 6,
-        "reference_status": "available",
+        "reference_status": "partial",
         "reference_version": "shared_components_v4",
         "scoring_components": [
           "passing_yards",
@@ -2645,6 +2660,16 @@
           "rushing_tds",
           "interceptions",
           "fumbles_lost"
+        ],
+        "short_slates": [
+          [
+            2025,
+            1
+          ],
+          [
+            2025,
+            2
+          ]
         ],
         "source_n": {
           "attn_nn": 6,
@@ -2662,7 +2687,7 @@
           "rotowire",
           "espn"
         ],
-        "status": "available",
+        "status": "partial",
         "unavailable_sources": [],
         "uncertainty": {
           "reason": "selected_by_graded_forecast",
@@ -2676,10 +2701,11 @@
           "nflcom": "NFL.com reproduces RotoWire's projection series, and its archive was captured before the final injury report in 10 of 18 2025 weeks, so it is not graded as an independent expert."
         },
         "missing_reference_weeks": 0,
+        "missing_weeks": [],
         "n": 5,
         "reference_hash": "1a389320477e474b63491cc7aa9b10b8948c7939318e32cfcd712bcbab63b070",
         "reference_n": 6,
-        "reference_status": "available",
+        "reference_status": "partial",
         "reference_version": "shared_components_v4",
         "scoring_components": [
           "rushing_tds",
@@ -2688,6 +2714,16 @@
           "receiving_yards",
           "receptions",
           "fumbles_lost"
+        ],
+        "short_slates": [
+          [
+            2025,
+            1
+          ],
+          [
+            2025,
+            2
+          ]
         ],
         "source_n": {
           "attn_nn": 6,
@@ -2705,7 +2741,7 @@
           "rotowire",
           "espn"
         ],
-        "status": "available",
+        "status": "partial",
         "unavailable_sources": [],
         "uncertainty": {
           "reason": "selected_by_graded_forecast",
@@ -2731,6 +2767,12 @@
           "nflcom": "NFL.com reproduces RotoWire's projection series, and its archive was captured before the final injury report in 10 of 18 2025 weeks, so it is not graded as an independent expert."
         },
         "missing_reference_weeks": 1,
+        "missing_weeks": [
+          [
+            2025,
+            2
+          ]
+        ],
         "n": 3,
         "reference_hash": "89f7d6574d7727c480e1158fb78f51853da1099c8e525fdb687b319ab71c5598",
         "reference_n": 3,
@@ -2741,6 +2783,12 @@
           "receiving_yards",
           "receptions",
           "fumbles_lost"
+        ],
+        "short_slates": [
+          [
+            2025,
+            1
+          ]
         ],
         "source_n": {
           "attn_nn": 3,

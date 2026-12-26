@@ -41,7 +41,8 @@ class RidgeModel:
         self.pca_n_components = pca_n_components
         self.pca = None
 
-    def fit(self, X_train: np.ndarray, y_train: np.ndarray) -> None:
+    def fit_basis(self, X_train: np.ndarray) -> np.ndarray:
+        """Fit this training partition's projection once for the entire alpha grid."""
         # Run StandardScaler -> PCA -> Ridge natively in float64. The incoming X
         # is float32 (pipeline.py casts the splits to float32), but sklearn's
         # PCA upcasts to float64 internally for the SVD and downcasts the
@@ -60,15 +61,21 @@ class RidgeModel:
             # Re-fit with no PCA: drop any stale PCA from a prior load/fit so
             # predict() doesn't apply a transform trained on different data.
             self.pca = None
-        self.model.fit(X_scaled, y_train)
+        return X_scaled
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
+    def transform_basis(self, X: np.ndarray) -> np.ndarray:
         # Match fit(): float64 end-to-end through scaler -> PCA -> Ridge.
         X = np.asarray(X, dtype=np.float64)
         X_scaled = self.scaler.transform(X)
         if self.pca is not None:
             X_scaled = self.pca.transform(X_scaled)
-        return self.model.predict(X_scaled)
+        return X_scaled
+
+    def fit(self, X_train: np.ndarray, y_train: np.ndarray) -> None:
+        self.model.fit(self.fit_basis(X_train), y_train)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self.model.predict(self.transform_basis(X))
 
     def get_feature_importance(self, feature_names: list[str]) -> pd.Series:
         if self.pca is not None:
@@ -486,6 +493,14 @@ class RidgeMultiTarget:
         for name, model in self._models.items():
             model.fit(X_train, y_train_dict[name])
 
+    def selected_alphas(self) -> dict[str, float]:
+        """Only vanilla Ridge heads have a CV-selected regularization strength."""
+        return {
+            name: float(head.model.alpha)
+            for name, head in self._models.items()
+            if isinstance(head, RidgeModel)
+        }
+
     def predict(self, X: np.ndarray) -> dict:
         """Returns dict of per-target predictions."""
         preds = {}
@@ -617,10 +632,39 @@ class LightGBMMultiTarget:
         self._models = {name: lgb.LGBMRegressor(**self._params) for name in target_names}
         self._feature_names = None
 
-    def fit(self, X_train, y_train_dict, X_val=None, y_val_dict=None, feature_names=None):
+    def tree_budget(self) -> dict[str, int]:
+        """Freeze exactly the prefixes used for prediction by either selector."""
+        return {
+            name: int(
+                self.selected_iterations.get(name)
+                or model.best_iteration_
+                or model.booster_.current_iteration()
+            )
+            for name, model in self._models.items()
+        }
+
+    def fit(
+        self,
+        X_train,
+        y_train_dict,
+        X_val=None,
+        y_val_dict=None,
+        feature_names=None,
+        *,
+        fixed_iterations=None,
+    ):
+        was_fixed = (self.selection_info or {}).get("metric") == "fixed_refit"
         self.selected_iterations = {}
         self.selection_info = None
-        joint = self.selection_metric == "fantasy_rmse_ppr"
+        if fixed_iterations is not None:
+            if X_val is not None or y_val_dict is not None:
+                raise ValueError("A fixed LightGBM refit cannot consume validation data")
+            if set(fixed_iterations) != set(self.target_names) or any(
+                type(count) is not int or count < 1 or count > self._params["n_estimators"]
+                for count in fixed_iterations.values()
+            ):
+                raise ValueError("Invalid fixed LightGBM tree budget")
+        joint = fixed_iterations is None and self.selection_metric == "fantasy_rmse_ppr"
         if joint:
             from src.shared.model_selection import selection_position
 
@@ -659,9 +703,13 @@ class LightGBMMultiTarget:
         # Joint selection uses the configured tree budget; a head-local stop
         # could otherwise discard a prefix useful to the combined prediction.
         callbacks = [lgb.log_evaluation(0)]
-        if not joint:
+        if not joint and fixed_iterations is None:
             callbacks.insert(0, lgb.early_stopping(30, verbose=False))
         for name, model in self._models.items():
+            if fixed_iterations is not None:
+                model.set_params(n_estimators=fixed_iterations[name])
+            elif was_fixed:
+                model.set_params(n_estimators=self._params["n_estimators"])
             if X_val is not None and y_val_dict is not None:
                 model.fit(
                     X_train,
@@ -674,6 +722,15 @@ class LightGBMMultiTarget:
                 model.fit(X_train, y_train_dict[name])
         if joint:
             self._select_ppr_iterations(X_val, y_val_dict)
+        elif fixed_iterations is not None:
+            # A constant target can exhaust useful splits before the cap.
+            # Preserve the effective tree count in the saved selection metadata.
+            self.selected_iterations = self.tree_budget()
+            self.selection_info = {
+                "metric": "fixed_refit",
+                "budget": dict(fixed_iterations),
+                "iterations": dict(self.selected_iterations),
+            }
 
     def _prefix_predictions(self, name, X):
         """Yield every trained prefix in linear tree work and bounded memory."""

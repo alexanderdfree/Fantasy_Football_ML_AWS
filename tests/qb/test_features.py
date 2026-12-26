@@ -185,6 +185,25 @@ class TestComputeQBRates:
         # 60 / 660 = 0.0909
         assert pytest.approx(week3["qb_rushing_share_L3"].iloc[0], abs=0.01) == 60 / 660
 
+    def test_short_debut_season_still_counts_toward_veteran_history(self):
+        train = _make_player_games("starter", 2022, 7)
+        full = pd.concat([train, _make_player_games("backup", 2023, 1)], ignore_index=True)
+        val = _make_player_games("backup", 2024, 2)
+        test = _make_player_games("rookie", 2025, 1)
+        _, val, test = add_specific_features(train, val, test, full_train=full)
+        assert val.rookie_early.tolist() == [0.0, 0.0]
+        assert val.season_starts_to_date.tolist() == [0.0, 1.0]
+        assert test.rookie_early.tolist() == [1.0]
+
+    def test_observed_debut_before_window_is_preserved(self):
+        train = _make_player_games("starter", 2022, 7).assign(history_debut=True)
+        val = _make_player_games("returning", 2023, 2).assign(history_debut=False)
+        test = _make_player_games("rookie", 2024, 1).assign(history_debut=True)
+        train, val, test = add_specific_features(train, val, test)
+        assert train.rookie_early.sum() == 3.0
+        assert val.rookie_early.sum() == 0.0
+        assert test.rookie_early.sum() == 1.0
+
     def test_rookie_phase_features_are_split_aware(self):
         train = pd.concat(
             [

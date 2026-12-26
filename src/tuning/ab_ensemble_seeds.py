@@ -199,6 +199,8 @@ def capture_attention_construction(captures: list, test_capture: dict):
                 stack = getattr(_CAPTURE_LOCAL, "stack", ())
                 if not stack:
                     return state["train"](self, train_loader, val_loader, n_epochs)
+                if getattr(self, "refit", False):
+                    raise ValueError("Final refitting requires the eager trainer")
                 own_captures, _ = stack[-1]
                 own_captures.append(
                     {
@@ -289,6 +291,10 @@ def capture_seeds(
         raise SystemExit(f"ensemble mode supports {ENSEMBLE_POSITIONS}, got {position}")
 
     runner = get_runner(position)
+    if frames is None:
+        from src.tuning.development import general_frames
+
+        frames = general_frames()
     captures: list = []
     test_capture: dict = {}
     if memo is None:
@@ -307,11 +313,14 @@ def capture_seeds(
             cfg["train_lightgbm"] = False
             cfg["train_base_nn"] = False
             cfg["trial_data_memo"] = memo  # reuse prepared frames across seed captures
-            if frames is not None:
-                train_df, val_df, test_df = frames
-                runner(train_df.copy(), val_df.copy(), test_df.copy(), seed=s, config=cfg)
-            else:
-                runner(seed=s, config=cfg)
+            train_df, val_df, test_df = frames
+            runner(
+                train_df.copy(),
+                val_df.copy(),
+                test_df.copy() if test_df is not None else None,
+                seed=s,
+                config=cfg,
+            )
     if len(captures) != len(seeds):
         raise RuntimeError(
             f"expected {len(seeds)} captured trainers, got {len(captures)} — "
@@ -830,7 +839,7 @@ def run_eager_arm(position: str, seeds: list[int], memo: dict) -> list[float]:
     pipeline's own train-phase timer, so data prep (memoized, identical to the
     stacked arm) is excluded exactly as ``stacked_train_sec`` excludes it.
     """
-    from src.shared.registry import get_runner
+    from src.tuning.development import get_runner
 
     runner = get_runner(position)
     per_seed: list[float] = []

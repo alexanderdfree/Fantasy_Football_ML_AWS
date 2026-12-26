@@ -19,6 +19,11 @@ name: Retune NN on Batch (Spot)
 on:
   workflow_dispatch:
     inputs:
+      origin:
+        description: "Development year (inner validation is two years earlier)"
+        type: choice
+        options: ["2022", "2023"]
+        default: "2023"
       positions:
         description: "Space-separated positions to tune (subset of QB RB WR TE K DST)"
         default: "QB RB WR TE K DST"
@@ -48,6 +53,10 @@ concurrency:
 env:
   AWS_REGION: ${{ vars.AWS_REGION }}
   S3_BUCKET: ${{ secrets.S3_BUCKET }}
+  FF_TUNE_ORIGIN: ${{ inputs.origin }}
+  # Re-running failed matrix jobs updates just those positions. Retain the
+  # other successful publications from this dispatch, never a previous run.
+  FF_TUNE_RUN_ID: ${{ github.run_id }}
 
 permissions:
   contents: read
@@ -109,8 +118,7 @@ jobs:
     needs: parse
     runs-on: ubuntu-latest
     strategy:
-      # Independent positions — one Spot failure shouldn't cancel the rest.
-      # The aggregator runs unconditionally and collates what made it to S3.
+      # Keep successful positions available for a failed-job retry.
       fail-fast: false
       matrix:
         position: ${{ fromJson(needs.parse.outputs.matrix) }}
@@ -161,20 +169,17 @@ jobs:
           ATTEMPT_TIMEOUT_SECONDS: ${{ github.event.inputs.attempt_timeout_seconds }}
         run: |
           set -eu
-          ARGS="--positions $POS --n-trials $N_TRIALS --parallel-backend auto --n-jobs $MPS_WORKERS --cuda-graph $CUDA_GRAPH --attempt-timeout $ATTEMPT_TIMEOUT_SECONDS"
+          ARGS=(--positions "$POS" --n-trials "$N_TRIALS" --parallel-backend auto --n-jobs "$MPS_WORKERS" --cuda-graph "$CUDA_GRAPH" --attempt-timeout "$ATTEMPT_TIMEOUT_SECONDS")
           if [ -n "$TIMEOUT_SECONDS" ]; then
-            ARGS="$ARGS --timeout $TIMEOUT_SECONDS"
+            ARGS+=(--timeout "$TIMEOUT_SECONDS")
           fi
-          echo "launch_tune args: $ARGS"
-          python -m src.tuning.launch_tune $ARGS
+          echo "launch_tune args: ${ARGS[*]}"
+          python -m src.tuning.launch_tune "${ARGS[@]}"
 
   aggregate:
     needs: [parse, submit]
     runs-on: ubuntu-latest
-    # always(): aggregate even if some positions failed, so the operator
-    # can still see the winners from the rest. The aggregator skips missing
-    # per-position files with a warning instead of erroring.
-    if: always() && needs.parse.result == 'success'
+    # Only publish a complete collection after all matrix jobs succeed.
     timeout-minutes: 10
     permissions:
       contents: read
@@ -208,16 +213,11 @@ jobs:
         run: |
           set -eu
           mkdir -p tune_results
-          # $POSITIONS is intentionally unquoted — argparse `nargs="+"` needs
-          # the values as separate argv entries (e.g. "QB" "RB" "WR"), and
-          # the parse step already trimmed/normalised whitespace + rejected
-          # empty input. Quoting would pass the whole space-delimited string
-          # as a single argv entry and trip choices validation.
-          # --batch-cuda-graph collects the per-position namespaces the submit
-          # job actually wrote (flat positions stack by default; K/DST keep
-          # eager graphs) instead of a hard-coded scheduler_* name.
+          read -r -a positions <<< "$POSITIONS"
+          # FF_TUNE_RUN_ID selects this dispatch's published results even
+          # when a newer release has appeared between launch and collection.
           python -m src.tuning.aggregate_results \
-            --positions $POSITIONS \
+            --positions "${positions[@]}" \
             --bucket "$S3_BUCKET" \
             --batch-cuda-graph "$CUDA_GRAPH" \
             --local-dir ./tune_results \
@@ -229,4 +229,4 @@ jobs:
         with:
           name: tune_nn_results
           path: tune_nn_results.json
-          if-no-files-found: warn
+          if-no-files-found: error

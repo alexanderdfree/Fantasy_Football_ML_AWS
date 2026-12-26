@@ -102,31 +102,29 @@ def test_execute_job_keeps_orchestration_metadata_out_of_typed_recipe(
 
     job = abl.build_jobs([position], [42], [variant], abl._execute_ridge_pca_job)[0]
     pca_n = abl.VARIANTS[variant]
-    frames = {name: pd.DataFrame({"holdout": [name]}) for name in ("train", "val", "test")}
-    monkeypatch.setattr(pd, "read_parquet", lambda path: frames[Path(path).stem])
     calls = []
 
-    def typed_runner(*, train_df, val_df, test_df, seed, config):
+    def typed_runner(*, seed, config):
         recipe = resolve_recipe(position, config)
         assert isinstance(recipe, ResolvedRecipe)
         assert "_job_pca_n" not in recipe
         assert recipe["ridge_pca_components"] == pca_n
         assert recipe["train_ridge"] is True and recipe["train_base_nn"] is False
-        assert train_df is frames["train"] and seed == 42
-        if not calls:
-            # Val-as-test scores validation once: Ridge fits on train only.
-            assert val_df.empty and list(val_df.columns) == list(frames["val"].columns)
-        else:
-            assert val_df is frames["val"]
-        calls.append(test_df["holdout"].iloc[0])
+        assert seed == 42
         return {
-            "ridge_metrics": {"total": {"mae": 1.0 if calls[-1] == "val" else 2.0}},
+            "ridge_metrics": {"total": {"mae": float(len(calls))}},
             "phase_seconds": {"ridge_train": 0.25},
         }
 
-    monkeypatch.setattr(abl, "get_runner", lambda requested: typed_runner)
+    def runner(requested, *, origin):
+        assert requested == position
+        calls.append(origin)
+        return typed_runner
+
+    monkeypatch.setattr(abl, "get_runner", runner)
     result = abl._execute_ridge_pca_job(job)
-    assert calls == ["val", "test"]
+    assert calls == [2022, 2023]
+    assert result["metadata"]["evaluation_split"] == {"role": "development", "seasons": calls}
     assert result["metrics"] == {"val_mae": 1.0, "test_mae": 2.0, "pca_n": pca_n}
     assert result["metadata"]["pca_n"] == pca_n
     assert "_job_pca_n" not in job.base_cfg
@@ -241,71 +239,53 @@ def test_ridge_table_preserves_observed_seed_std(capsys):
 
 @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
 def test_ridge_job_uses_native_frames_and_preserves_holdouts_and_seed(monkeypatch, position):
-    from pathlib import Path
-
     import src.shared.pipeline as pipeline
-    import src.shared.position_data as position_data
     from src.tuning.ablation_runner import AblationJob
 
-    train = pd.DataFrame({"season": [2023], "identity": ["train"]})
-    val = pd.DataFrame({"season": [2024], "identity": ["val"]})
-    test = pd.DataFrame({"season": [2025], "identity": ["test"]})
-    frames = {"train": train, "val": val, "test": test}
+    source = pd.DataFrame({"season": range(2020, 2026), "season_type": ["REG"] * 6})
+    native_calls = []
 
     def history_builder(*args):
         return None
 
-    native_cfg = {"attn_history_builder_fn": history_builder} if position == "K" else {}
-    native_calls = []
+    def native_loader(pos, cfg, *, through):
+        assert pos == position
+        assert through == 2022 + len(native_calls)
+        native_calls.append(position)
+        return source, {**cfg, "attn_history_builder_fn": history_builder}
 
-    def native_loader(pos):
-        native_calls.append(pos)
-        return (train, val, test), native_cfg
-
-    monkeypatch.setattr(position_data, "prepare_native_ablation", native_loader)
+    if position in ("K", "DST"):
+        monkeypatch.setattr("src.shared.position_data.native_frame_and_config", native_loader)
 
     def read_frame(path):
-        assert position not in ("K", "DST"), "native positions must not read shared skill splits"
-        return frames[Path(path).stem]
+        assert position not in ("K", "DST")
+        assert Path(path).stem == "train"
+        return source
 
-    monkeypatch.setattr(pd, "read_parquet", read_frame)
+    monkeypatch.setattr("src.data.split.read_split", read_frame)
     calls = []
 
-    def evaluate(*, train_df, val_df, test_df, seed, config):
-        calls.append((train_df, val_df, test_df, seed, config))
-        return {"ridge_metrics": {"total": {"mae": 1.0 if test_df is val else 2.0}}}
-
-    def native_pipeline(pos, cfg, **kwargs):
-        assert pos == position
-        return evaluate(**kwargs, config=cfg)
-
-    monkeypatch.setattr(pipeline, "run_pipeline", native_pipeline)
-
-    def runner(pos):
-        assert pos not in ("K", "DST"), "native public runner cannot accept supplied frames"
-        return evaluate
-
-    monkeypatch.setattr(abl, "get_runner", runner)
-    job = AblationJob(position, 17, "none", abl._execute_ridge_pca_job, _base_cfg(), {})
-    result = abl._execute_ridge_pca_job(job)
-    assert result["metrics"]["val_mae"] == 1.0
-    assert result["metrics"]["test_mae"] == 2.0
-    assert len(calls) == 2
-    for index, (tr, va, te, seed, cfg) in enumerate(calls):
-        assert tr is train
-        if index == 0:
-            assert va.empty
-            assert list(va.columns) == list(val.columns)
-        else:
-            assert va is val
-        assert te is (val if index == 0 else test)
-        assert seed == 17
+    def evaluate(pos, cfg, tr, va, te, seed, *, context):
+        assert position == pos
+        assert context.seed == seed == 17
         assert cfg["train_ridge"] is True
         assert cfg["train_base_nn"] is False
         assert cfg["ridge_pca_components"] is None
         if position == "K":
             assert cfg["attn_history_builder_fn"] is history_builder
-    assert native_calls == ([position] if position in ("K", "DST") else [])
+        calls.append([f.season.tolist() for f in (tr, va, te)])
+        return {"ridge_metrics": {"total": {"mae": float(len(calls))}}}
+
+    monkeypatch.setattr(pipeline, "run_pipeline", evaluate)
+    job = AblationJob(position, 17, "none", abl._execute_ridge_pca_job, _base_cfg(), {})
+    result = abl._execute_ridge_pca_job(job)
+    assert result["metrics"]["val_mae"] == 1.0
+    assert result["metrics"]["test_mae"] == 2.0
+    assert calls == [
+        [[2020], [2021], [2022]],
+        [[2020, 2021], [2022], [2023]],
+    ]
+    assert native_calls == ([position, position] if position in ("K", "DST") else [])
 
 
 @pytest.mark.parametrize(
@@ -327,33 +307,31 @@ def test_validation_scoring_preserves_cross_split_history(monkeypatch, position,
             return _generate_season(year, year, n_players=1, n_weeks=3)
         return _build_player_games(season=year, n_weeks=3)
 
-    train, val, test = (make(year) for year in (2023, 2024, 2025))
-    frames = {"train": train, "val": val, "test": test}
-    original = {name: frame.copy(deep=True) for name, frame in frames.items()}
+    import src.shared.pipeline as pipeline
+
+    frames = [make(year).assign(season_type="REG") for year in range(2020, 2024)]
+    source = pd.concat(frames, ignore_index=True)
+    original = source.copy(deep=True)
     cfg = dict(get_config(position))
 
     def prepare(tr, va, te):
         prepared = features.add_specific_features(tr.copy(), va.copy(), te.copy())
         return features.fill_nans(*prepared, cfg["specific_features"])
 
-    canonical = prepare(train, val, test)
     calls = []
 
-    def run(*, train_df, val_df, test_df, seed, config):
+    def run(pos, config, train_df, val_df, test_df, seed, *, context):
         calls.append(prepare(train_df, val_df, test_df))
         assert config["ridge_pca_components"] == 30
         assert config["ridge_alpha_grids"] == cfg["ridge_alpha_grids"]
         assert config.get("ridge_cv_folds", 4) == cfg.get("ridge_cv_folds", 4)
         return {"ridge_metrics": {"total": {"mae": 1.0}}}
 
-    monkeypatch.setattr(pd, "read_parquet", lambda path: frames[Path(path).stem])
-    monkeypatch.setattr(abl, "get_runner", lambda pos: run)
+    monkeypatch.setattr("src.data.split.read_split", lambda path: source)
+    monkeypatch.setattr(pipeline, "run_pipeline", run)
     job = AblationJob(position, 42, "pca30", abl._execute_ridge_pca_job, cfg, {})
     abl._execute_ridge_pca_job(job)
-    # Validation is scored with one copy of its player-weeks, so the model sees
-    # precisely the history that the ordinary pipeline's validation frame sees.
-    pd.testing.assert_series_equal(calls[0][2][history_column], canonical[1][history_column])
-    pd.testing.assert_frame_equal(calls[0][0], canonical[0])
-    pd.testing.assert_frame_equal(calls[1][2], canonical[2])
-    for name, frame in frames.items():
-        pd.testing.assert_frame_equal(frame, original[name])
+    # The 2022 scoring frame becomes the next validation frame. Neither
+    # evaluation may duplicate a game inside the cross-season history.
+    pd.testing.assert_series_equal(calls[0][2][history_column], calls[1][1][history_column])
+    pd.testing.assert_frame_equal(source, original)

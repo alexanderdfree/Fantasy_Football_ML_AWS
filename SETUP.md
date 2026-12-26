@@ -186,8 +186,8 @@ coverage, builds features with injury and roster context, writes
 `train.parquet`, `val.parquet` and `test.parquet`, and prepares K, DST and
 the shared evaluation reference. It seals the inputs in
 `data/splits/release-inputs.json` without uploading them.
-[Season configuration](src/config.py) reserves 2012 for context, trains on
-2013–2023, validates on 2024 and tests on 2025.
+The [regression split](src/config.py) reserves 2012 for context, trains on
+2013–2023 (2015–2023 for K), validates on 2024 and scores 2025.
 
 ### Reproduce a published release
 
@@ -203,6 +203,89 @@ The downloader verifies checksums and writes `data/raw/.release.json`.
 Treat these inputs as immutable. If a required source is missing or incompatible,
 select a compatible release or build in a fresh directory. Avoid mixing live
 downloads with a pinned release. See [ADR-0026](docs/adr/0026-coherent-training-data-releases.md).
+
+## Compare training policies
+
+Keep the 2025 single-split benchmark for regression checks. For ordinary
+experiments select a development season with `FF_DEVELOPMENT_SEASON` (2022 or
+2023, default 2023). The NN and LightGBM search CLIs accept `--origin 2022`
+or `--origin 2023`. For a scored year T, search uses only data through T−2.
+Keep T−1 for selecting the final checkpoint or tree count. Both tuners isolate
+resumed studies by data, development origin, split recipe, objective and seed
+settings. Set the A/B year in the launcher environment. Earlier, unversioned
+screen results cannot seed a new selection round. See
+[ADR-0001](docs/adr/0001-temporal-split.md) for the different roles of these years.
+
+Use a matching sealed data release. On an unpinned producer, prepare optional
+historical references with `python -m src.scripts.build_evaluation_reference
+--seasons 2022 2023 2024 2025` before the final `python -m src.data.build`.
+Check each origin's coverage before interpreting protected cohorts. Incomplete
+coverage remains visible and cannot satisfy a promotion gate requiring that cohort.
+
+```bash
+python -m src.scripts.build_evaluation_reference --preflight --seasons 2022 2023 2024 2025
+run=analysis_output/season-policy-01
+python -m src.tuning.season_campaign development --output "$run" --dry-run
+python -m src.tuning.season_campaign smoke --output "$run"
+python -m src.tuning.season_campaign development --output "$run"
+```
+
+The smoke runs one real six-season refit cell. The default development grid has
+108 cells across six positions, two scored seasons, three seeds and three
+policies. `baseline` fits through T−2. `refit` includes T−1 after selection.
+`refit6` limits each fit to its six most recent complete seasons, keeping older
+feature context. Use `--positions QB` and `--seeds 42` consistently for a smaller
+diagnostic. Limit concurrency with `--jobs`. Each cell has its own log and
+prediction evidence. Development and confirmation use temporary model outputs.
+
+Inspect `development.json` before choosing a candidate. Freeze one choice
+once per directory and record the printed ID. The following example uses
+`refit`; the other candidate is `refit6`.
+
+```bash
+python -m src.tuning.season_campaign freeze --candidate refit --output "$run"
+python -m src.tuning.season_campaign confirmation --frozen-id "$FROZEN_ID" --output "$run"
+```
+
+Confirmation replays the same policy on 2024 and 2025. The paired report
+uses the served model, equal season weights, PPR RMSE, MAE, bias and ranking
+results. Inspect the raw season deltas, seed dispersion, week-block intervals
+and `coverage_complete`. No command promotes a candidate. Existing
+[repair requirements](todo/model-default-repair/README.md) remain separate.
+
+To prepare a candidate for future forecasts only, run
+`python -m src.tuning.season_campaign forward --frozen-id "$FROZEN_ID" --output "$run"`
+after confirmation. It uses the first declared seed, selects on the last
+completed season and refits through that season without a score frame.
+For the offline upcoming builder, set `FF_FORWARD_MANIFEST` to the absolute path
+of a trusted, complete six-position `forward.json` from this run. Keep the
+manifest and its model files together at their original paths. Historical
+evaluation continues to use its original model directories. Leave the variable
+unset for the ordinary forecast path.
+
+## Evaluate prospective forecasts
+
+Record the serving policy ID from the first qualifying live archive before
+outcomes are known. This `policy_id` binds the pregame implementation and
+bundles. The campaign's `FROZEN_ID` identifies a separate training decision.
+Keep an independent timestamped record of the choice. Use only
+immutable live publications for that policy. The archive directory contains
+the original content-addressed JSON records under the forecast archive prefix.
+Final observations require `season`, `week`, `season_type` or `game_type`,
+`position`, `team`, `player_id`, timezone-aware `kickoff`, nullable boolean
+`played` and the observed raw target components. Include known nonparticipants.
+Unknown availability and missing component observations must stay null.
+
+```bash
+python -m src.analysis.forecast_cutoffs --archive-dir analysis_output/forecast_archive \
+  --season 2027 --policy-id "$POLICY_ID" --actuals analysis_output/final.parquet \
+  --output analysis_output/forecast-cutoffs.json
+```
+
+This evaluates the latest eligible publication for each team-game at 48 hours,
+24 hours, 90 minutes and strictly before kickoff. Report available forecasts,
+nonparticipants, missed starters and missing observations alongside error.
+Local snapshots and historical reconstructions cannot enter this record.
 
 ## Run benchmarks
 

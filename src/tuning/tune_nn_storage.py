@@ -5,6 +5,8 @@ share the same S3/local naming contract without importing ``src.tuning.tune_nn``
 and pulling in Optuna.
 """
 
+from src.tuning.search_protocol import DEFAULT_ORIGIN, study_protocol, study_version
+
 # Optuna scores are in ``OBJECTIVE_METRIC`` units: every trial optimizes
 # validation PPR fantasy-point RMSE, so both scope roots carry the
 # ``_fp_rmse_ppr_v1`` objective suffix and never resume a combined-loss study
@@ -103,6 +105,9 @@ def resolve_batch_storage_versions(
     stacked_seeds: int | None = None,
     stacked_epochs: int = 30,
     scope: str = "full",
+    origin: int = DEFAULT_ORIGIN,
+    release: str | None = None,
+    seed: int = 42,
 ) -> dict[str, str]:
     """Resolve launch_tune namespaces, including eager K/DST fallback jobs."""
     width = DEFAULT_STACKED_SEEDS if stacked_seeds is None else stacked_seeds
@@ -117,8 +122,40 @@ def resolve_batch_storage_versions(
             full_graph=cuda_graph_full and not stacked,
             root=SCOPE_ROOTS[scope],
         )
-        versions[pos] = version + (f"_ens{pos_width}x{stacked_epochs}" if stacked else "")
+        profile = version + (f"_ens{pos_width}x{stacked_epochs}" if stacked else "")
+        if release:
+            protocol = nn_protocol(origin, release, seed, pos_width)
+            profile = study_version(profile, protocol)
+        versions[pos] = profile
     return versions
+
+
+def nn_protocol(origin, release, seed, width):
+    return study_protocol(origin, release, folds=1, seeds=range(seed, seed + max(1, width)))
+
+
+def verify_search_result(entry, *, origin, release=None, version=None):
+    """Check the persisted protocol against the request and its storage identity."""
+    from src.orchestration.datasets import require_id
+
+    protocol = entry.get("search_protocol")
+    if not isinstance(protocol, dict):
+        raise ValueError("Missing development search protocol")
+    dataset = require_id(protocol.get("dataset_id"), "tuning release")
+    if release and release != dataset:
+        raise ValueError("Unexpected tuning data release")
+    seeds = protocol.get("seeds")
+    if not isinstance(seeds, list) or not seeds or not all(type(s) is int for s in seeds):
+        raise ValueError("Invalid tuning seeds")
+    if protocol != nn_protocol(origin, dataset, seeds[0], len(seeds)):
+        raise ValueError(f"Expected the development search protocol for origin {origin}")
+    stored = entry.get("storage_version", "")
+    profile = stored.rpartition("_dev")[0]
+    if not profile or stored != study_version(profile, protocol) or (version and version != stored):
+        raise ValueError("Unexpected development storage version")
+    if entry.get("objective_metric") != OBJECTIVE_METRIC or entry.get("scoring_format") != "ppr":
+        raise ValueError("Unexpected tuning objective or scoring format")
+    return dataset
 
 
 def study_name(pos: str, version: str = SEARCH_SPACE_VERSION) -> str:

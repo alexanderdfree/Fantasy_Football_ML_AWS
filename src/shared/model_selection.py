@@ -4,6 +4,7 @@ import numpy as np
 from joblib import Parallel, delayed
 
 from src.shared.aggregate_targets import infer_position, predictions_to_fantasy_points
+from src.training.ridge_folds import LinearFold
 
 
 def selection_position(targets):
@@ -28,7 +29,12 @@ def _ridge_candidate_predictions(X, y, folds, target, alpha, cfg, pca_n_componen
     from src.shared.models import RidgeMultiTarget
 
     predictions = []
-    for train, val in folds:
+    for fold in folds:
+        if isinstance(fold, LinearFold):
+            x_fit, x_val, y_fit = fold.X_train, fold.X_val, fold.y_train[target]
+        else:
+            train, val = fold
+            x_fit, x_val, y_fit = X[train], X[val], y[target][train]
         model = RidgeMultiTarget(
             [target],
             alpha={target: alpha},
@@ -37,8 +43,8 @@ def _ridge_candidate_predictions(X, y, folds, target, alpha, cfg, pca_n_componen
             pca_n_components=pca_n_components,
             non_negative_targets=cfg.get("nn_non_negative_targets"),
         )
-        model.fit(X[train], {target: y[target][train]})
-        predictions.append(model.predict(X[val])[target])
+        model.fit(x_fit, {target: y_fit})
+        predictions.append(model.predict(x_val)[target])
     return target, alpha, predictions
 
 
@@ -66,15 +72,35 @@ def tune_ridge_ppr(
         raise ValueError("Ridge PPR selection requires at least one nonempty CV fold")
     all_targets = list(cfg["targets"])
     position = selection_position(all_targets)
-    truth = [{t: y[t][val] for t in all_targets} for _, val in folds]
+    if isinstance(folds[0], LinearFold):
+        truth = [fold.y_val for fold in folds]
+        bases = [fold.ridge_basis(pca_n_components) for fold in folds]
+    else:
+        truth = [{t: y[t][val] for t in all_targets} for _, val in folds]
+        bases = None
     candidates = {t: {} for t in all_targets}
     grids = {t: list(dict.fromkeys(float(a) for a in alpha_grids[t])) for t in targets}
+
+    def predict(t, alpha):
+        if bases is not None and t in grids:
+            nonnegative = cfg.get("nn_non_negative_targets")
+            return (
+                t,
+                alpha,
+                [
+                    fold.predict_ridge(
+                        t, alpha, nonnegative=nonnegative is None or t in nonnegative
+                    )
+                    for fold in bases
+                ],
+            )
+        # Ordinal and two-stage heads retain their own fitted transformations.
+        return _ridge_candidate_predictions(X, y, folds, t, alpha, cfg, pca_n_components)
 
     def add_candidates(requests):
         pending = [(t, a) for t, a in requests if a not in candidates[t]]
         fitted = Parallel(n_jobs=n_jobs, prefer="threads")(
-            delayed(_ridge_candidate_predictions)(X, y, folds, t, a, cfg, pca_n_components)
-            for t, a in pending
+            delayed(predict)(t, a) for t, a in pending
         )
         for t, a, predictions in fitted:
             candidates[t][a] = predictions

@@ -40,21 +40,26 @@ def add_specific_features(
     """
     base_train = train_df if full_train is None else full_train
 
-    # Career carries: cumulative across all seasons, shifted to prevent leakage.
-    # Must combine splits to capture cross-season history (e.g., 2024 val needs 2018-2023 carries).
-    combined = pd.concat([base_train, val_df, test_df], ignore_index=True)
-    combined = combined.sort_values(["player_id", "season", "week"])
-    combined["career_carries"] = (
-        combined.groupby("player_id")["carries"]
-        .transform(lambda x: x.fillna(0).cumsum().shift(1))
-        .fillna(0)
-    )
-    lookup = combined.groupby(["player_id", "season", "week"])["career_carries"].first()
-    for df in [base_train, val_df, test_df]:
-        keys = pd.MultiIndex.from_arrays([df["player_id"], df["season"], df["week"]])
-        df["career_carries"] = lookup.reindex(keys).values
+    frames = [base_train, val_df, test_df]
+    # The producer retains carries before the fit window. Legacy and injected
+    # inputs without this context still have their own full pre-filter rows.
+    if all("history_carries" in df for df in frames):
+        for df in frames:
+            df["career_carries"] = df["history_carries"]
+    else:
+        keys = ["player_id", "season", "week"]
+        combined = pd.concat([df[[*keys, "carries"]] for df in frames], ignore_index=True)
+        combined = combined.sort_values(keys)
+        combined["career_carries"] = (
+            combined.groupby("player_id")["carries"]
+            .transform(lambda x: x.fillna(0).cumsum().shift(1))
+            .fillna(0)
+        )
+        lookup = combined.groupby(keys)["career_carries"].first()
+        for df in frames:
+            df["career_carries"] = lookup.reindex(pd.MultiIndex.from_frame(df[keys])).values
 
-    for df in [base_train, val_df, test_df]:
+    for df in frames:
         _compute_features(df)
 
     if full_train is None:

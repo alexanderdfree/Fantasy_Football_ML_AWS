@@ -410,7 +410,9 @@ def test_fetch_depth_chart_ranks_clamps_to_three_and_maps_gsis(monkeypatch):
         "espn_to_gsis_map",
         lambda: {"100": "00-A", "101": "00-B", "102": "00-C", "103": "00-D"},
     )
-    ranks = espn_live.fetch_depth_chart_ranks(2026, {"33": "BAL"})
+    observed = {}
+    ranks = espn_live.fetch_depth_chart_ranks(2026, {"33": "BAL"}, observed=observed)
+    assert observed == {("BAL", "QB", pid): rank for pid, rank in ranks.items()}
     # Order 1/2/3 map straight; the 4th-string clamps to the nflverse [1,3] cap.
     assert ranks == {"00-A": 1.0, "00-B": 2.0, "00-C": 3.0, "00-D": 3.0}
 
@@ -426,7 +428,11 @@ def test_fetch_depth_chart_ranks_falls_back_to_prior_season(monkeypatch):
 
     monkeypatch.setattr(espn_live, "_get_json", fake_get_json)
     monkeypatch.setattr(espn_live, "espn_to_gsis_map", lambda: {"100": "00-A"})
-    assert espn_live.fetch_depth_chart_ranks(2026, {"33": "BAL"}) == {"00-A": 1.0}
+    observed = {}
+    assert espn_live.fetch_depth_chart_ranks(2026, {"33": "BAL"}, observed=observed) == {
+        "00-A": 1.0
+    }
+    assert observed == {}
 
 
 @pytest.mark.unit
@@ -664,6 +670,76 @@ def test_fetch_fantasy_projections_maps_gsis_and_shapes_frame(monkeypatch):
 
 
 @pytest.mark.unit
+def test_live_archive_captures_only_requested_projections_from_the_display_response(monkeypatch):
+    defense = _fantasy_player(
+        900, 16, [_fantasy_stat(2026, 4, 1, 1, 7.0, {"120": 18, "127": 300, "99": 3.5})]
+    )
+    defense["player"]["proTeamId"] = 14
+    payload = {
+        "players": [
+            _fantasy_player(
+                100,
+                3,
+                [
+                    _fantasy_stat(2026, 4, 0, 1, 23, {"42": 100}),
+                    _fantasy_stat(2026, 4, 1, 0, 90, {"42": 400}),
+                    _fantasy_stat(2026, 3, 1, 1, 9, {"42": "malformed"}),
+                    _fantasy_stat(2026, 4, 1, 1, 17.25, {"42": 74.1534, "53": 6.1}),
+                ],
+            ),
+            _fantasy_player(200, 5, [_fantasy_stat(2026, 4, 1, 1, 8, {"214": 57, "86": 1})]),
+            _fantasy_player(300, 1, [_fantasy_stat(2026, 4, 1, 1, 0, {"3": 0})]),
+            _fantasy_player(400, 5, [_fantasy_stat(2026, 4, 1, 1, 2, {"86": 2})]),
+            _fantasy_player(500, 5, [_fantasy_stat(2026, 4, 1, 1, 8, {"214": 33})]),
+            defense,
+        ]
+    }
+    reads = []
+
+    def get(url, **kwargs):
+        reads.append(url)
+        return payload
+
+    monkeypatch.setattr(espn_live, "_get_json", get)
+    frame = espn_live.fetch_fantasy_projections(
+        2026, 4, id_map={"100": "WR1", "200": "K1", "300": "QB1", "400": "K2"}
+    )
+    assert len(reads) == 1
+    assert frame["player_id"].tolist() == ["WR1"]
+    assert frame["espn_ppr_total"].tolist() == [17.25]
+    archived = {r["player_id"]: r for r in frame.attrs["archive_stats"]}
+    assert set(archived) == {"K1", "WR1", "LA"}
+    assert archived["WR1"]["receiving_yards"] == 74.1534
+    assert archived["K1"]["fg_yard_points"] == pytest.approx(5.7)
+    assert archived["LA"]["def_sacks"] == 3.5
+    assert all((r["season"], r["week"]) == (2026, 4) for r in archived.values())
+
+
+@pytest.mark.unit
+def test_archive_rejects_ambiguous_ids_after_the_live_crosswalk(monkeypatch):
+    payload = {
+        "players": [
+            _fantasy_player(i, 1, [_fantasy_stat(2026, 4, 1, 1, 18, {"3": 225})]) for i in (1, 2)
+        ]
+    }
+    monkeypatch.setattr(espn_live, "_get_json", lambda *args, **kwargs: payload)
+    frame = espn_live.fetch_fantasy_projections(2026, 4, id_map={"1": "QB1", "2": "QB1"})
+    assert frame.attrs["archive_stats"] == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_component", ["unavailable", float("nan")])
+def test_unusable_espn_raw_stats_preserve_display_without_grading(monkeypatch, bad_component):
+    payload = {
+        "players": [_fantasy_player(1, 1, [_fantasy_stat(2026, 4, 1, 1, 18, {"3": bad_component})])]
+    }
+    monkeypatch.setattr(espn_live, "_get_json", lambda *args, **kwargs: payload)
+    frame = espn_live.fetch_fantasy_projections(2026, 4, id_map={"1": "QB1"})
+    assert frame["espn_ppr_total"].tolist() == [18]
+    assert frame.attrs["archive_stats"] == []
+
+
+@pytest.mark.unit
 def test_fetch_fantasy_projections_empty_on_failure(monkeypatch):
     def boom(url, headers=None):
         raise RuntimeError("fantasy API down")
@@ -710,6 +786,8 @@ def test_fetch_slate_handles_missing_odds(monkeypatch):
     team_rows, sched_rows = espn_live.fetch_slate(2026, 5)
 
     assert len(team_rows) == 4
+    assert team_rows.kickoff.eq("2026-10-11T17:00Z").all()
+    assert team_rows.groupby("game_id").size().tolist() == [2, 2]
     by_team = team_rows.set_index("recent_team")
     # Priced game: away side negated as before.
     assert float(by_team.loc["SEA", "spread_line"]) == 3.5

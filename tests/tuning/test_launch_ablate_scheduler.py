@@ -36,15 +36,17 @@ def test_submit_ablate_job_builds_expected_command():
     ]
 
 
-def test_submit_ablate_job_forces_eager_cuda_graph():
+def test_submit_ablate_job_forces_eager_cuda_graph(monkeypatch):
     """CUDA graphs autodetect ON for sm_80+ but are NOT numerically inert — the
     A/B must be eager (FF_CUDA_GRAPH=0) for bit-comparable scheduler deltas."""
+    monkeypatch.setenv("FF_DEVELOPMENT_SEASON", "2022")
     batch = MagicMock()
     batch.submit_job.return_value = {"jobId": "job-abc"}
     las.submit_ablate_job("RB", seeds="42", batch_client=batch)
     overrides = batch.submit_job.call_args.kwargs["containerOverrides"]
     env = {e["name"]: e["value"] for e in overrides["environment"]}
     assert env["FF_CUDA_GRAPH"] == "0"
+    assert env["FF_DEVELOPMENT_SEASON"] == "2022"
     assert env["FF_DEVICE"] == "cuda"
     assert env["S3_BUCKET"]
     assert env["S3_DATA_PREFIX"] == "data"
@@ -87,6 +89,7 @@ def test_scheduler_launcher_requires_complete_success(remote, monkeypatch, wait,
     import sys
 
     monkeypatch.setattr(sys, "argv", ["prog", "--positions", "QB", "RB", "--wait", wait])
+    monkeypatch.setattr(las, "check_screen_protocol", MagicMock())
     batch, s3 = remote
     s3.published(RECIPE_A)
 

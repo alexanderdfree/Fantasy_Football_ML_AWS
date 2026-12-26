@@ -3,6 +3,11 @@ name: Retune LGBM
 on:
   workflow_dispatch:
     inputs:
+      origin:
+        description: "Development year (search ends two years earlier)"
+        type: choice
+        options: ["2022", "2023"]
+        default: "2023"
       positions:
         description: "Space-separated positions to tune"
         default: "RB"
@@ -27,6 +32,7 @@ permissions:
 env:
   S3_BUCKET: ${{ secrets.S3_BUCKET }}
   AWS_REGION: ${{ vars.AWS_REGION }}
+  FF_TUNE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   retune:
@@ -79,6 +85,10 @@ jobs:
         env:
           IMAGE_SHA: ${{ steps.img.outputs.image_sha }}
         run: |
+          git cat-file -e "$IMAGE_SHA:src/tuning/search_protocol.py" || {
+            echo "Training image predates development-only tuning" >&2
+            exit 1
+          }
           python -m src.scripts.wait_data_release --bucket "$S3_BUCKET" \
             --revision "$IMAGE_SHA" --timeout-seconds 30 --pin-training
 
@@ -90,6 +100,7 @@ jobs:
           INPUT_N_TRIALS: ${{ github.event.inputs.n_trials }}
           INPUT_SEEDS: ${{ github.event.inputs.seeds }}
           INPUT_TIMEOUT_SEC: ${{ github.event.inputs.timeout_sec }}
+          INPUT_ORIGIN: ${{ inputs.origin }}
         run: |
           python3 infra/ec2/diagnostic.py retune-lgbm > /tmp/ssm-params.json
 
@@ -120,7 +131,7 @@ jobs:
           # ``_format_config_lines`` into the affected position's
           # ``build_position_config(...)`` call in src/{pos.lower()}/config.py.
           # (No auto-rewrite step exists; manual paste is the current flow.)
-          aws s3 cp "s3://$S3_BUCKET/tune_lgbm/tune_lgbm_results.json" \
+          aws s3 cp "s3://$S3_BUCKET/tune_lgbm/runs/$FF_TUNE_RUN_ID/tune_lgbm_results.json" \
             tune_lgbm_results.json --region "$AWS_REGION"
           echo "== tune_lgbm_results.json =="
           cat tune_lgbm_results.json

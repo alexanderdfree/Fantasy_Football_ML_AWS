@@ -129,6 +129,7 @@ def test_objective_scores_every_fold_seed_and_passes_leased_n_jobs(monkeypatch):
             calls.append({"seed": seed, "n_jobs": n_jobs, "params": params})
 
         def fit(self, X_train, y_train_dict, X_val, y_val_dict, feature_names=None):
+            assert X_val[0, 0] == -1
             return None
 
         def predict(self, X_val):
@@ -159,19 +160,23 @@ def test_objective_scores_every_fold_seed_and_passes_leased_n_jobs(monkeypatch):
     monkeypatch.setattr(tune_lgbm, "LightGBMMultiTarget", FakeLGBM)
 
     folds_data = [
-        (
+        tune_lgbm._SearchFold(
             np.array([[0.0]]),
+            np.array([[-1.0]]),
             np.array([[10.0], [10.0]]),
             {"points": np.array([0.0])},
-            {"points": np.array([0.0, 0.0])},
-            ["feature"],
-        ),
-        (
-            np.array([[0.0]]),
-            np.array([[20.0], [20.0]]),
             {"points": np.array([0.0])},
             {"points": np.array([0.0, 0.0])},
-            ["feature"],
+            ("feature",),
+        ),
+        tune_lgbm._SearchFold(
+            np.array([[0.0]]),
+            np.array([[-1.0]]),
+            np.array([[20.0], [20.0]]),
+            {"points": np.array([0.0])},
+            {"points": np.array([0.0])},
+            {"points": np.array([0.0, 0.0])},
+            ("feature",),
         ),
     ]
     trial = FakeTrial()
@@ -224,9 +229,6 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
             base = 10.0 if self.tuned else 0.0
             return {"points": np.array([base + self.seed])}
 
-    def fake_read_parquet(path):
-        return "df"
-
     def fake_prepare(pos, cfg, train_df, val_df, test_df):
         import pandas as pd
 
@@ -258,7 +260,12 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
 
     monkeypatch.setattr(tune_lgbm, "_lease_lgbm_cores", fake_lease)
     monkeypatch.setattr(tune_lgbm, "LightGBMMultiTarget", FakeLGBM)
-    monkeypatch.setattr(tune_lgbm.pd, "read_parquet", fake_read_parquet)
+    import pandas as pd
+
+    frame = pd.DataFrame({"season": [2021, 2022, 2023], "season_type": "REG"})
+    monkeypatch.setattr(
+        tune_lgbm.search_protocol, "search_frame", lambda pos, cfg, origin: (frame, cfg)
+    )
     monkeypatch.setattr(tune_lgbm, "_prepare_position_data", fake_prepare)
     monkeypatch.setattr(tune_lgbm, "compute_target_metrics", fake_target_metrics)
     monkeypatch.setattr(tune_lgbm, "compute_ranking_metrics", fake_ranking)

@@ -71,12 +71,13 @@ def _ensure_all_positions_loaded():
     _ensure_metrics()
 
 
-def _degraded_positions() -> list[str]:
+def _degraded_positions(errors=None) -> list[str]:
     """Positions with any recorded model-load error (fully failed OR partial
     per-model failure). Returned sorted so the frontend banner has a stable
     ordering across requests.
     """
-    errors = app_pkg.current_cache().get("position_load_errors", {})
+    if errors is None:
+        errors = app_pkg.current_cache().get("position_load_errors", {})
     # Snapshot the keys while parallel model loads may be recording failures.
     return sorted({key.partition("_")[0] for key in list(errors)}.intersection(_ALL_POSITIONS))
 

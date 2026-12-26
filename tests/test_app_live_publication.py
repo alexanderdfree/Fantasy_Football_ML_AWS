@@ -54,6 +54,8 @@ def builder_boundary(monkeypatch, tmp_path):
     live._write_artifact(good)
     uploads = Mock(return_value=True)
     monkeypatch.setattr(live, "upload_artifact_to_s3", uploads)
+    archived = Mock()
+    monkeypatch.setattr(live.forecast_archive, "archive_publication", archived)
     monkeypatch.setattr(espn_live, "next_unplayed_week", lambda *args: (2026, 1))
     slate = pd.DataFrame(
         {
@@ -94,6 +96,7 @@ def builder_boundary(monkeypatch, tmp_path):
     return SimpleNamespace(
         good=good,
         uploads=uploads,
+        archived=archived,
         build=build,
         roster=roster,
         schedule=schedule,
@@ -128,6 +131,7 @@ def test_verified_offseason_requires_successful_publication(
         result = live.refresh_upcoming_week_cache()
         assert result["available"] is False
         assert result["reason"] == "offseason"
+        builder_boundary.archived.assert_not_called()
     else:
         with pytest.raises(RuntimeError, match="S3 upload failed"):
             live.refresh_upcoming_week_cache()
@@ -376,6 +380,14 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     monkeypatch.setattr(live, "build_upcoming_week_frame", build)
 
     result = live.refresh_upcoming_week_cache()
+    builder_boundary.archived.assert_called_once()
+    evidence = builder_boundary.archived.call_args.args[0]
+    assert evidence["forecast"] == upcoming.read_cached_artifact()
+    archived = {item["player_id"]: item for item in evidence["players"]}
+    assert archived["00-out"]["eligible"] is False
+    assert archived["00-rb"]["eligible"] is True
+    assert archived["00-rb"]["weekly_depth_starters"] is None
+    assert archived["KC"]["weekly_depth_starters"] is True
     assert "00-out" in set(practice.call_args.kwargs["identity_roster"]["player_id"])
     assert "00-out" not in set(practice.call_args.args[2]["player_id"])
     assert (

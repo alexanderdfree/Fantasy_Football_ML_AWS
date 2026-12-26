@@ -158,6 +158,53 @@ def test_build_game_history_arrays_happy_path_unchanged():
 
 
 @pytest.mark.unit
+def test_same_game_duplicates_cannot_enter_rolling_or_attention_inputs():
+    from src.shared.feature_build import sort_player_games
+
+    df = _traded_player_frame()
+    # Even if two source records disagree on the player's team, they cannot
+    # legitimately describe two separate games in the same week.
+    duplicate = pd.concat([df, df.iloc[[0]].assign(recent_team="BUF")])
+    with pytest.raises(ValueError, match="Duplicate game keys"):
+        build_features(duplicate)
+    # Pre-engineered splits enter the shared QB, RB, WR and TE sorter directly.
+    with pytest.raises(ValueError, match="Duplicate game keys"):
+        sort_player_games(duplicate)
+    with pytest.raises(ValueError, match="Duplicate game keys"):
+        build_game_history_arrays(duplicate, ["receiving_yards"])
+    # Duplicate index labels and shuffled input order are supported.
+    valid = df.assign(receiving_yards=[26, 35, 10, 20]).iloc[[2, 1, 3, 0]]
+    valid.index = [0] * len(valid)
+    history, mask = build_game_history_arrays(valid, ["receiving_yards"])
+    assert history[0, :2, 0].tolist() == [35, 26]
+    assert mask.sum(axis=1).tolist() == [2, 1, 3, 0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("weeks", [["2", "10"], [2, None], [1, 1.5]])
+def test_history_rejects_incomplete_or_lexically_sorted_game_dates(weeks):
+    df = _traded_player_frame().iloc[:2].assign(week=weeks)
+    with pytest.raises(ValueError, match="week"):
+        build_game_history_arrays(df, ["receiving_yards"])
+
+
+@pytest.mark.unit
+def test_cross_season_context_is_strictly_prior_even_when_fit_window_changes():
+    old = _traded_player_frame().iloc[:2].assign(position="RB", season=2014, carries=[5, 7])
+    current = _traded_player_frame().iloc[:2].assign(position="RB", season=2024, carries=[8, 1])
+    debut = current.assign(player_id="P2")
+    result = build_features(pd.concat([current, old, debut], ignore_index=True))
+    bounded = result[result.season.eq(2024)].sort_values(["player_id", "week"])
+    assert bounded.history_debut.tolist() == [False, False, True, True]
+    assert bounded.history_carries.tolist() == [12, 20, 0, 8]
+    changed = build_features(
+        pd.concat([current.assign(carries=[28, 30]), old, debut], ignore_index=True)
+    )
+    p1 = changed.loc[changed.player_id.eq("P1") & changed.season.eq(2024)].sort_values("week")
+    assert p1.history_carries.tolist() == [12, 40]
+
+
+@pytest.mark.unit
 def test_snap_pct_static_lag_is_stint_aware():
     """#677: the static ``snap_pct`` (prior week's snap %) must reset at a
     mid-season team change. A traded player's first game with the new team must

@@ -480,7 +480,11 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         valid_player_ids(rosters["player_id"]), ["player_id", "season", "position"]
     ].drop_duplicates(subset=["player_id", "season"])
     weekly = weekly.merge(
-        roster_pos, on=["player_id", "season"], how="left", suffixes=("_weekly", "")
+        roster_pos,
+        on=["player_id", "season"],
+        how="left",
+        suffixes=("_weekly", ""),
+        validate="many_to_one",
     )
     if "position_weekly" in weekly.columns:
         weekly["position"] = weekly["position"].fillna(weekly["position_weekly"])
@@ -492,6 +496,7 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
             other.rename(columns={"gsis_id": "player_id"}),
             on=["player_id", "season", "week"],
             how="left",
+            validate="many_to_one",
         )
 
     try:
@@ -522,7 +527,7 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
             weekly, snap_counts, roster_pos, weekly_rosters=weekly_rosters
         )
         weekly = _attach_snap_pct(weekly, snap_counts)
-    except DataReleaseError:
+    except (DataReleaseError, pd.errors.MergeError):
         raise
     except Exception as e:
         print(f"WARNING: Snap count merge failed ({e}), snap_pct will be NaN")
@@ -558,6 +563,8 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         )
 
         weekly = merge_player_weeks(weekly, inj_agg)
+    except pd.errors.MergeError:
+        raise
     except Exception as e:
         print(f"WARNING: Injury merge failed ({e}), injury status will be neutral")
     if "practice_status" not in weekly.columns:
@@ -601,7 +608,7 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         (contracts, ["player_id", "season"], CONTRACT_FEATURE_COLUMNS, 0.0),
     ):
         if not source.empty:
-            weekly = weekly.merge(source, on=keys, how="left")
+            weekly = weekly.merge(source, on=keys, how="left", validate="many_to_one")
         for col in columns:
             if col not in weekly:
                 weekly[col] = float("nan") if default is None else default

@@ -120,6 +120,8 @@ def _diagnostic(tmp_path, workflow="ablate-rb-gate", **inputs):
         cwd=_ROOT,
         env={
             **os.environ,
+            "INPUT_ORIGIN": "2022",
+            "FF_TUNE_RUN_ID": "123-1",
             "S3_BUCKET": "example-bucket",
             "IMAGE": "registry.invalid/ff-training@sha256:" + "c" * 64,
             "IMAGE_SHA": "d" * 40,
@@ -159,6 +161,9 @@ def test_ec2_diagnostic_passes_pinned_image_and_release_to_worker(tmp_path, work
     assert (
         "--ablation rb-gate" if workflow == "ablate-rb-gate" else "-m src.tuning.tune_lgbm RB WR"
     ) in args
+    if workflow == "retune-lgbm":
+        assert "-e FF_TUNE_RUN_ID=123-1" in options
+        assert "--origin 2022" in args
 
 
 @pytest.mark.parametrize("workflow", ["ablate-rb-gate", "retune-lgbm"])
@@ -215,7 +220,18 @@ def test_lgbm_diagnostic_preserves_trial_grid_and_wait_deadline(tmp_path):
     assert "timeout=19800" in outputs.read_text()
     command = json.loads(params.read_text())["commands"][0]
     assert "flock -xn -E 99 /var/lock/ff-train.lock docker run" in command
-    assert "-m src.tuning.tune_lgbm K DST --n-trials 50 --seeds 42,43,44 --timeout 900" in command
+    assert (
+        "-m src.tuning.tune_lgbm K DST --n-trials 50 --origin 2022 --seeds 42,43,44 --timeout 900"
+        in command
+    )
+
+
+def test_lgbm_diagnostic_rejects_confirmation_before_submit(tmp_path):
+    result, params, outputs = _diagnostic(tmp_path, "retune-lgbm", INPUT_ORIGIN="2025")
+    assert result.returncode != 0
+    assert "Invalid origin" in result.stderr
+    assert not params.read_text()
+    assert not outputs.exists()
 
 
 @pytest.mark.parametrize("seed", ["-1", "1.5", "42; touch injected", "$(touch injected)", "42\n0"])

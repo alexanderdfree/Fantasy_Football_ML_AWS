@@ -3,7 +3,7 @@
 This module is ``__main__``-guarded and never imported by the rest of the
 pipeline, so a signature drift in any of the shared helpers it pulls in
 (``src.shared.pipeline._train_nn`` / ``_prepare_position_data`` /
-``_tune_ridge_alphas_cv``, ``src.shared.models.RidgeMultiTarget``,
+``_select_ridge``, ``_fit_ridge``,
 ``src.shared.feature_build.scale_and_clip``, ``src.qb.run_pipeline.CONFIG``)
 would otherwise only surface at PR-review time — ``pytest -m unit`` never
 imports the file. The 2026-05-21 ``_train_nn`` signature-change conflict
@@ -31,6 +31,39 @@ def test_diagnose_outliers_imports_cleanly():
     """
     mod = importlib.import_module("src.qb.diagnose_outliers")
     assert mod is not None
+
+
+@pytest.mark.unit
+def test_qb_diagnostic_selects_alphas_from_unfiltered_training_rows(monkeypatch):
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from src.qb import diagnose_outliers as diag
+
+    raw = pd.DataFrame({"season": [2020, 2021, 2021]})
+    filtered = raw.iloc[:2]
+    monkeypatch.setattr(diag, "read_splits", lambda: (raw, None, None))
+    monkeypatch.setattr(
+        diag,
+        "_prepare_position_data",
+        lambda *args: SimpleNamespace(train=filtered, X_train=None, y_train={}, feature_columns=[]),
+    )
+
+    class Captured(Exception):
+        pass
+
+    def inspect_tuning(prepared, cfg, fold_source):
+        assert prepared.train is filtered
+        assert fold_source.cfg is cfg
+        assert fold_source.frame is raw
+        assert fold_source.position == "QB"
+        assert fold_source.prepare is diag._prepare_position_data
+        raise Captured
+
+    monkeypatch.setattr(diag, "_select_ridge", inspect_tuning)
+    with pytest.raises(Captured):
+        diag._train_models()
 
 
 @pytest.mark.unit

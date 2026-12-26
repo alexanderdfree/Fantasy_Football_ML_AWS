@@ -40,6 +40,7 @@ from src.shared.pipeline import (
     _select_ridge,
     _train_nn,
 )
+from src.training.ridge_folds import LinearFoldSource
 
 # OUTPUT_DIR is versioned at import time with a UTC timestamp so two runs
 # (different seeds, different upstream commits, etc.) don't clobber each
@@ -97,7 +98,8 @@ def _train_models(seed=42):
     # --- Ridge ---
     cfg = CONFIG
     targets = cfg["targets"]
-    best_alphas, _ = _select_ridge(prepared, cfg)
+    folds = LinearFoldSource("QB", cfg, train_df, _prepare_position_data)
+    best_alphas, _ = _select_ridge(prepared, cfg, folds)
     print(f"Ridge alphas: {best_alphas}")
     ridge_model = _fit_ridge(prepared, cfg, best_alphas)
     ridge_preds = ridge_model.predict(prepared.X_test)

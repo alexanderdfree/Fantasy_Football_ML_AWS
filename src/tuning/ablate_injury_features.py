@@ -43,7 +43,7 @@ from typing import Any
 
 from src.analysis.cohort_analysis import SMALL_N, SUBGROUP_SPECS
 from src.evaluation.metrics import available_models, per_model_metrics
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import get_config
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
@@ -53,6 +53,7 @@ from src.tuning.ablation_runner import (
     fmt_mean_std,
     run_experiment,
 )
+from src.tuning.development import get_runner
 
 ABLATION_NAME = "injury_features"
 

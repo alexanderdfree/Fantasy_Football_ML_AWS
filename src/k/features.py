@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 
+from src.data.identity import require_unique_games
 from src.k.config import POSITION_CONFIG
 from src.shared.feature_build import (
     fill_nans_with_train_means,
@@ -29,6 +30,7 @@ def compute_features(df: pd.DataFrame) -> None:
     reflects the sorted order — same as the previous in-place mutator left
     the frame.
     """
+    require_unique_games(df)
     df_sorted = df.sort_values(["player_id", "season", "week"])
     for col in df_sorted.columns:
         df[col] = df_sorted[col].values
@@ -169,6 +171,7 @@ def build_nested_kick_history(
     if missing:
         raise KeyError(f"kicks_df missing columns: {missing}")
 
+    require_unique_games(weekly_df)
     weekly = weekly_df.reset_index(drop=True)
 
     # play_id is the secondary sort when present (per-attempt ordering within a

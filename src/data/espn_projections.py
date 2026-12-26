@@ -18,9 +18,8 @@ import numpy as np
 import pandas as pd
 
 from src.config import CACHE_DIR
-from src.data import nfl_source
+from src.data import espn_live, nfl_source
 from src.data.cache_io import atomic_write_parquet
-from src.data import espn_live
 from src.data.expert_sources import score_offensive_projections
 from src.shared.aggregate_targets import (
     DST_TARGETS,
@@ -106,8 +105,10 @@ _KEYS = ["player_id", "season", "week"]
 _COLUMNS = ["espn_id", "player_name", "position", "season", "week", *_TARGETS]
 
 
-def _normalize_season(payload: dict, season: int) -> pd.DataFrame:
-    """Decode ESPN's raw statistics without treating placeholders as forecasts."""
+def _normalize_season(
+    payload: dict, season: int, *, week_filter: int | None = None
+) -> pd.DataFrame:
+    """Decode raw projections, optionally isolating the live week before parsing stats."""
     players = payload.get("players")
     if not isinstance(players, list):
         raise ValueError("ESPN response has no players list")
@@ -130,6 +131,7 @@ def _normalize_season(payload: dict, season: int) -> pd.DataFrame:
             week = split.get("scoringPeriodId", 0)
             if (
                 split.get("seasonId") != season
+                or (week_filter is not None and week != week_filter)
                 or split.get("statSourceId") != 1
                 or split.get("statSplitTypeId") != 1
                 or not 1 <= week <= (17 if season < 2021 else 18)

@@ -101,7 +101,8 @@ def test_depth_chart_starters_use_neither_outcomes_nor_forecasts():
     data = depth_records()
     subsets, coverage, _, _ = comparison.comparison_tables(data, reference=pd.DataFrame())
     cell = coverage["weekly_depth_starters"]["WR"]
-    assert cell["status"] == "available" and cell["n"] == cell["cohort_n"] == 10
+    assert cell["status"] == "partial" and cell["n"] == cell["cohort_n"] == 10
+    assert cell["unknown_membership"] == 10
     assert cell["selection_basis"] == "pregame_depth_chart_rank_1"
     baseline = [value["n"] for value in graded(subsets["weekly_depth_starters"]["WR"]).values()]
     # Reversing every forecast and every outcome cannot move the membership.
@@ -158,6 +159,26 @@ def test_elite_cohort_is_unavailable_without_prior_season_scores():
     _, coverage, _, _ = comparison.comparison_tables(records(), reference=pd.DataFrame())
     cell = coverage["elite_top24"]["WR"]
     assert cell["status"] == "unavailable" and cell["reason"] == "prior_season_scores_missing"
+
+
+def test_historical_elite_uses_full_prior_field_before_matching_survivors():
+    from src.prediction import historical
+
+    prior = records()[["player_id", "position", "week"]].assign(
+        season=2024,
+        receiving_yards=10.0,
+        receptions=0.0,
+        receiving_tds=0.0,
+        sack_fumbles_lost=0.0,
+        rushing_fumbles_lost=0.0,
+        receiving_fumbles_lost=0.0,
+    )
+    original = records().iloc[1:].copy()
+    standings = historical._offense_prior_standings(original, prior)
+    data = original.join(standings)
+    data.loc[1, "actual_receptions"] = np.nan
+    _, coverage, _, _ = comparison.comparison_tables(data, reference=pd.DataFrame())
+    assert coverage["elite_top24"]["WR"]["n"] == 22
 
 
 def test_clear_model_advantage_under_both_metrics_is_declared():

@@ -17,11 +17,9 @@ capture. Differences vs the LightGBM tuner:
 * Search space targets the **attention NN** (architecture + optimizer + scheduler knobs).
 * Pruner is HyperbandPruner, fed by the `epoch_callback` hook on
   `MultiHeadTrainer` — kills clearly-bad trials at low epoch counts.
-* Trial objective is `min(result["attn_history"]["val_fantasy_rmse_ppr"])` — val-only, no
-  test contamination. The pipeline's `result["attn_nn_metrics"]` is test-set
-  errors and would leak into the search; we deliberately don't use them.
-* Single train/val/test split per trial (no CV). 30 trials × CV folds × full
-  NN training is too slow for laptop validation; CV is v2.
+* Trial objective is the minimum observed validation PPR RMSE trajectory.
+* For development origin T, train through T−3 and prune/select on T−2.
+  Reserve T−1 for finalist checkpointing. No score frame enters any trial.
 
 Out of scope (v1)
 -----------------
@@ -92,6 +90,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -104,7 +103,7 @@ from src.shared.core_pool import ENV_POS as _CORE_POOL_POS_ENV
 from src.shared.core_pool import lease_cores as _lease_cores
 from src.shared.core_pool import start_coordinator as _start_core_pool
 from src.shared.platform_detect import detect_platform
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import get_config
 
 # Already paid for: detect_platform imports torch at module level, so pulling
 # in the capture resolver adds no new import weight to the tune CLI.
@@ -114,10 +113,12 @@ from src.shared.utils import cuda_graph_full_enabled as _cuda_graph_full_enabled
 # Attention game-history-branch search space (``--scope history``). Dependency-
 # free (re only); safe to import at module top.
 from src.tuning import attn_history_space as _attn_hist
+from src.tuning import search_protocol
 from src.tuning._execution import ensure_data_from_s3
 from src.tuning.history import append_tuning_run
 from src.tuning.tune_nn_storage import (
     OBJECTIVE_METRIC,
+    nn_protocol,
 )
 from src.tuning.tune_nn_storage import (
     SCOPE_ROOTS as _SCOPE_ROOTS,
@@ -800,6 +801,27 @@ def _sample_overrides(
 # ---------------------------------------------------------------------------
 
 
+def _search_runner(pos, base_cfg, origin):
+    """Load unfiltered frames once per worker, including the K history binding."""
+    from src.shared.pipeline import run_pipeline
+    from src.training.context import RunContext
+
+    [(_, train, val)], bound_cfg = search_protocol.search_folds(pos, base_cfg, origin, count=1)
+
+    def run(*, seed, config):
+        cfg = {**config, "fill_nans_fn": bound_cfg["fill_nans_fn"]}
+        if pos == "K":
+            cfg["attn_history_builder_fn"] = bound_cfg["attn_history_builder_fn"]
+        context = replace(
+            RunContext.defaults(seed=seed, memo=_TRIAL_DATA_MEMO),
+            artifact_sink=None,
+            report_sink=None,
+        )
+        return run_pipeline(pos, cfg, train, val, None, seed, context=context)
+
+    return run
+
+
 def _make_objective(
     pos: str,
     base_cfg: dict,
@@ -808,6 +830,7 @@ def _make_objective(
     stacked_n: int = 0,
     stacked_epochs: int = 30,
     scope: str = _DEFAULT_SCOPE,
+    origin: int = search_protocol.DEFAULT_ORIGIN,
 ):
     """Optimize validation PPR RMSE under the eager or stacked training regime.
 
@@ -815,7 +838,10 @@ def _make_objective(
     the mean across members at each epoch under a fixed epoch budget. Keep the
     two regimes in separate studies, with the same validation and pruning rules.
     """
-    runner = get_runner(pos)
+    if stacked_n >= 2:
+        [(_, train, val)], base_cfg = search_protocol.search_folds(pos, base_cfg, origin, count=1)
+    else:
+        runner = _search_runner(pos, base_cfg, origin)
 
     def objective(trial: optuna.Trial) -> float:
         overrides = _sample_overrides(trial, scope, pos)
@@ -824,6 +850,7 @@ def _make_objective(
         cfg.update(overrides)
         cfg.update(_attention_scheduler_overrides(overrides))
         cfg["nn_selection_metric"] = OBJECTIVE_METRIC
+        cfg.setdefault("experimental_options", {})["fit_without_score"] = True
         captured: list[float] = []
 
         def epoch_callback(epoch: int, validation_rmse: float) -> None:
@@ -837,7 +864,9 @@ def _make_objective(
                 from src.tuning.ab_ensemble_seeds import capture_seeds, train_stacked
 
                 seeds = list(range(seed, seed + stacked_n))
-                captures, _ = capture_seeds(pos, seeds, base_cfg=cfg, memo=_TRIAL_DATA_MEMO)
+                captures, _ = capture_seeds(
+                    pos, seeds, base_cfg=cfg, frames=(train, val, None), memo=_TRIAL_DATA_MEMO
+                )
                 device = captures[0]["trainer"].device
                 train_stacked(captures, cfg, device, stacked_epochs, epoch_callback=epoch_callback)
             else:
@@ -1034,6 +1063,12 @@ class _S3Checkpoint:
         key = self._results_key()
         self.s3.upload_file(results_path, self.bucket, key)
         print(f"[checkpoint] uploaded s3://{self.bucket}/{key}")
+        # GitHub's matrix aggregator must not read a prior dispatch's winner
+        # after one position fails. Keep this delivery key separate from the
+        # immutable-data-specific continuation path for the study.
+        if run := os.environ.get("FF_TUNE_RUN_ID"):
+            key = f"{_s3_key_prefix(self.pos, f'runs/{run}')}/results.json"
+            self.s3.upload_file(results_path, self.bucket, key)
 
 
 def _install_sigterm_handler(checkpoint: "_S3Checkpoint") -> None:
@@ -1129,6 +1164,7 @@ def _mps_worker_entry(
     stacked_n: int = 0,
     stacked_epochs: int = 30,
     scope: str = _DEFAULT_SCOPE,
+    origin: int = search_protocol.DEFAULT_ORIGIN,
 ) -> None:
     os.environ.update(env_overrides)
     os.environ[_CORE_POOL_POS_ENV] = f"{pos}-tune-{worker_idx}"
@@ -1144,7 +1180,13 @@ def _mps_worker_entry(
     _configure_sqlite_for_parallel(db_path, sqlite_timeout)
     base_cfg = get_config(pos)
     objective = _make_objective(
-        pos, base_cfg, seed, stacked_n=stacked_n, stacked_epochs=stacked_epochs, scope=scope
+        pos,
+        base_cfg,
+        seed,
+        stacked_n=stacked_n,
+        stacked_epochs=stacked_epochs,
+        scope=scope,
+        origin=origin,
     )
 
     for iteration in itertools.count():
@@ -1188,6 +1230,7 @@ def _run_mps_optimize(
     stacked_n: int = 0,
     stacked_epochs: int = 30,
     scope: str = _DEFAULT_SCOPE,
+    origin: int = search_protocol.DEFAULT_ORIGIN,
 ) -> int:
     """Run the spawn-based MPS optimize loop.
 
@@ -1246,6 +1289,7 @@ def _run_mps_optimize(
                 stacked_n,
                 stacked_epochs,
                 scope,
+                origin,
             ),
             name=f"tune-nn-{pos.lower()}-{idx}",
         )
@@ -1438,7 +1482,9 @@ def main(argv=None):
             "src/tuning/tune_lgbm.py and src/batch/train.py)."
         ),
     )
+    search_protocol.add_origin_argument(parser)
     args = parser.parse_args(argv)
+    search_protocol.validate_origin(args.origin)
 
     positions = [p.upper() for p in args.positions]
     scope = args.scope
@@ -1523,12 +1569,22 @@ def main(argv=None):
     # Order matters: the eager-force mutates FF_CUDA_GRAPH[_FULL], and the storage
     # resolver below keys the study namespace off cuda_graph[_full]_enabled().
     _force_eager_for_concurrent_thread_trials(parallel_backend, n_jobs)
-    storage_version, cuda_graph, cuda_graph_full = _resolve_storage_version(
+    profile, cuda_graph, cuda_graph_full = _resolve_storage_version(
         parallel_backend, scope, stacked_n=stacked_n, stacked_epochs=stacked_epochs
     )
 
     if not args.print_best:
         ensure_data_from_s3()
+    try:
+        release = search_protocol.dataset_identity()
+    except FileNotFoundError:
+        if not args.print_best:
+            raise
+        for pos in positions:
+            print(f"No saved study for {pos}: specify FF_DATA_RELEASE or supply local inputs")
+        return
+    protocol = nn_protocol(args.origin, release, args.seed, stacked_n)
+    storage_version = search_protocol.study_version(profile, protocol)
 
     all_results: dict[str, dict] = {}
 
@@ -1586,14 +1642,6 @@ def main(argv=None):
         completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
         remaining = max(0, args.n_trials - completed)
 
-        objective = _make_objective(
-            pos,
-            base_cfg,
-            args.seed,
-            stacked_n=stacked_n,
-            stacked_epochs=stacked_epochs,
-            scope=scope,
-        )
         from src.tuning.resource_probe import ResourceProbe
 
         probe = ResourceProbe().start()
@@ -1636,6 +1684,7 @@ def main(argv=None):
                         stacked_n=stacked_n,
                         stacked_epochs=stacked_epochs,
                         scope=scope,
+                        origin=args.origin,
                     )
                 study = _create_or_load_study(
                     pos,
@@ -1645,6 +1694,15 @@ def main(argv=None):
                     max_resource=stacked_epochs if stacked_n else None,
                 )
             else:
+                objective = _make_objective(
+                    pos,
+                    base_cfg,
+                    args.seed,
+                    stacked_n=stacked_n,
+                    stacked_epochs=stacked_epochs,
+                    scope=scope,
+                    origin=args.origin,
+                )
                 study.optimize(
                     objective,
                     n_trials=remaining,
@@ -1684,6 +1742,7 @@ def main(argv=None):
             "trial_state_counts": state_counts,
             "scope": scope,
             "storage_version": storage_version,
+            "search_protocol": protocol,
             "parallel_backend": parallel_backend,
             "requested_parallel_backend": requested_backend,
             # Effective worker count: the MPS path may RAM-clamp the request

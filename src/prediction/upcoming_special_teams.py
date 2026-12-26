@@ -248,6 +248,8 @@ def build_defense_frame(
         schedules=schedules,
         team_stats=team_stats,
         scoring_events=before_week(scoring_events, season, week),
+        # Replay the actual model's scoring prior once its bundle is known.
+        impute_context=False,
         # The target week's scores are NaN by construction (above); keep those
         # fixtures for their spread/total/is_home/opponent/rest context (#1520).
         include_unplayed=True,
@@ -328,7 +330,7 @@ def prepare_special_teams(
     # Use the unfiltered history: training splits remove low-game-count
     # player-seasons, but those games still belong in a returning kicker's
     # cross-season rollups.
-    k_history = k_data.load_data()
+    k_history = k_data.load_data(impute_context=False)
     k_current = k_history.iloc[:0].copy()
     if not live.weekly.empty:
         k_current = k_data.load_data(
@@ -336,6 +338,7 @@ def prepare_special_teams(
             weekly=live.weekly,
             schedules=live.schedules,
             pbp=live.pbp,
+            impute_context=False,
         )
     kicker = build_kicker_frame(k_history, k_current, roster, schedules, season, week)
     fresh_kicks = (

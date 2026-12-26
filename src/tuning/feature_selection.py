@@ -55,6 +55,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.tuning import feature_selection_stage2 as fs2  # noqa: E402
+from src.tuning.development import development_split, require_split  # noqa: E402
 from src.tuning.feature_groups import (  # noqa: E402
     SKILL_POSITIONS,
     SPECIAL_POSITIONS,
@@ -139,6 +140,9 @@ def collect_run(
         )
     spec = resolve_spec(spec_dotted, positions=positions, seeds=seeds)
     results = collect_results(spec, bucket=bucket, s3_prefix=s3_prefix, run_id=run_id, s3_client=s3)
+    for result in results:
+        if result.get("ok"):
+            require_split(result)
     return spec, results
 
 
@@ -419,6 +423,7 @@ def write_report(
         "position": position,
         "spec": spec_dotted,
         "run_id": run_id,
+        "evaluation_split": development_split(),
         "seeds": seeds,
         "noise_floor": NOISE_FLOOR,
         "effects": effects,
@@ -685,11 +690,12 @@ def _load_stage1(in_dir: str, position: str) -> dict:
     path = Path(in_dir) / f"{position.lower()}.json"
     if not path.is_file():
         raise SystemExit(
-            f"[fs] Stage-1 report not found: {path}. Run Stage 1 first "
-            "(`feature_selection report ...`) or rebase on origin/main — the "
-            "todo/feature_selection/{pos}.json reports are tracked there."
+            f"[fs] Stage-1 report not found: {path}. Run the development screen and "
+            "generate its report with `feature_selection report ...` first."
         )
-    return json.loads(path.read_text())
+    payload = json.loads(path.read_text())
+    require_split(payload)
+    return payload
 
 
 def _exec_commands(commands: list[str]) -> None:
@@ -824,7 +830,9 @@ def cmd_confirm(args) -> int:
             raise SystemExit(
                 f"[fs] no Stage-2 report at {path}; run substage-report first or pass --drop."
             )
-        drop_cols = json.loads(path.read_text()).get("combined_suggested_drop_cols", [])
+        payload = json.loads(path.read_text())
+        require_split(payload)
+        drop_cols = payload.get("combined_suggested_drop_cols", [])
     else:
         drop_cols = args.drop or []
     if not drop_cols:
@@ -876,6 +884,7 @@ def cmd_confirm_report(args) -> int:
         drop_cols = args.drop
     elif args.from_stage2:
         data = json.loads((Path(args.stage2_dir) / f"{pos.lower()}.json").read_text())
+        require_split(data)
         drop_cols = data.get("combined_suggested_drop_cols", [])
     else:
         drop_cols = entry.get("drop_cols")

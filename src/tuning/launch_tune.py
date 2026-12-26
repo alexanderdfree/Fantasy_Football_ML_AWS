@@ -63,6 +63,7 @@ from src.batch.launch import (  # noqa: E402
     submit_positions,
     wait_for_jobs,
 )
+from src.tuning import search_protocol  # noqa: E402
 from src.tuning.tune_nn_storage import (  # noqa: E402
     DEFAULT_CUDA_GRAPH,
     DEFAULT_CUDA_GRAPH_FULL,
@@ -149,6 +150,7 @@ def submit_tune_job(
     scope: str = SCOPE_FULL,
     batch_client=None,
     binding: dict[str, str] | None = None,
+    origin: int = search_protocol.DEFAULT_ORIGIN,
 ) -> tuple[str, str]:
     """Submit one Batch tuning job. Returns (position, job_id).
 
@@ -177,6 +179,7 @@ def submit_tune_job(
     in a hand-built submission's command still wins over the env.
     """
     bucket = launch_bucket()
+    search_protocol.validate_origin(origin)
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
     timestamp = int(time.time())
     suffix = uuid.uuid4().hex[:6]
@@ -217,6 +220,9 @@ def submit_tune_job(
         stacked_seeds=stacked_seeds,
         stacked_epochs=stacked_epochs,
         scope=scope,
+        origin=origin,
+        seed=seed,
+        release=os.environ.get("FF_DATA_RELEASE"),
     )[position]
     response = batch.submit_job(
         jobName=f"ff-tune-{position.lower()}-{timestamp}-{suffix}",
@@ -260,6 +266,12 @@ def submit_tune_job(
                 # FF_TUNE_STACKED_SEEDS / FF_TUNE_AB_SPEC).
                 {"name": "FF_TUNE_N_JOBS", "value": str(n_jobs)},
                 {"name": "TUNE_NN_STORAGE_VERSION", "value": storage_version},
+                {"name": "FF_TUNE_ORIGIN", "value": str(origin)},
+                *(
+                    [{"name": "FF_TUNE_RUN_ID", "value": os.environ["FF_TUNE_RUN_ID"]}]
+                    if os.environ.get("FF_TUNE_RUN_ID")
+                    else []
+                ),
                 # Zero must reach the container; omission re-enables its CUDA default.
                 {"name": "FF_TUNE_STACKED_SEEDS", "value": str(stacked_seeds)},
                 # Quieter than training (default LOG_EVERY=1). Tuning runs N
@@ -361,6 +373,25 @@ def _check_image_study_root(image_sha: str, scope: str) -> None:
         f"Batch image {image_sha} does not use the expected {scope} study root "
         f"{SCOPE_ROOTS[scope]}. Select a matching training image before submitting."
     )
+
+
+def _check_worker_protocol(source: str, module: str) -> None:
+    """Check the image's source revision before a worker can open confirmation data."""
+    if subprocess.run(
+        ["git", "cat-file", "-e", f"{source}:src/tuning/{module}.py"],
+        cwd=os.path.dirname(__file__),
+        capture_output=True,
+    ).returncode:
+        raise RuntimeError(f"Cannot verify development-only tuning in training image {source}")
+
+
+def _check_search_protocol(source):
+    _check_worker_protocol(source, "search_protocol")
+
+
+def check_screen_protocol(source: str) -> None:
+    # The screen loaders use FF_DEVELOPMENT_SEASON independently of Optuna.
+    _check_worker_protocol(source, "development")
 
 
 def main():
@@ -477,7 +508,9 @@ def main():
         action="store_true",
         help="Print planned submissions and exit without touching AWS",
     )
+    search_protocol.add_origin_argument(parser)
     args = parser.parse_args()
+    search_protocol.validate_origin(args.origin)
 
     positions = [p.upper() for p in args.positions]
     wait = args.wait.lower() == "true"
@@ -516,17 +549,8 @@ def main():
                 f"game-history branch); got {bad}"
             )
 
-    storage_versions = resolve_batch_storage_versions(
-        positions,
-        parallel_backend=args.parallel_backend,
-        cuda_graph=cuda_graph,
-        cuda_graph_full=cuda_graph_full,
-        stacked_seeds=stacked_seeds,
-        stacked_epochs=args.stacked_epochs,
-        scope=args.scope,
-    )
-
     if args.dry_run:
+        print(f"Development origin {args.origin}, inner validation {args.origin - 2}")
         _print_plan(
             positions,
             args.n_trials,
@@ -548,7 +572,22 @@ def main():
     s3 = boto3.client("s3", region_name=AWS_REGION)
     binding = resolve_launch_binding(batch_client, s3, positions, gpu_only=True)
     _check_image_study_root(binding["image_sha"], args.scope)
-    pin_data_release(s3, source_ref=binding["image_sha"])
+    _check_search_protocol(binding["image_sha"])
+    release = pin_data_release(s3, source_ref=binding["image_sha"])
+    if release == "legacy":
+        raise SystemExit("Batch tuning requires a pinned data release to resume its study")
+    storage_versions = resolve_batch_storage_versions(
+        positions,
+        parallel_backend=args.parallel_backend,
+        cuda_graph=cuda_graph,
+        cuda_graph_full=cuda_graph_full,
+        stacked_seeds=stacked_seeds,
+        stacked_epochs=args.stacked_epochs,
+        scope=args.scope,
+        origin=args.origin,
+        seed=args.seed,
+        release=release,
+    )
 
     print(f"Submitting {len(positions)} tune jobs: {positions}")
     job_ids, submit_failures = submit_positions(
@@ -567,6 +606,7 @@ def main():
         scope=args.scope,
         batch_client=batch_client,
         binding=binding,
+        origin=args.origin,
     )
 
     if not wait:
@@ -587,7 +627,8 @@ def main():
             print(f"  {pos} results: {prefix}/results.json; resumable study: {prefix}/study.db")
             print(
                 "  Run `python -m src.tuning.aggregate_results "
-                f"--positions {pos} --search-space-version {version}` to collect this position."
+                f"--positions {pos} --search-space-version {version} --origin {args.origin}` "
+                "to collect this position."
             )
 
     print("\nAll done.")

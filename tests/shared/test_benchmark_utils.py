@@ -272,6 +272,32 @@ def test_summarize_minimal_ridge_plus_nn():
     assert s["nn_wins_mae"] is True
     assert "yards" in s["nn_per_target"]
     assert s["nn_top12"] == 0.48
+    assert s["nn_n"] is None
+    assert s["nn_shared_bias"] is None
+    assert s["nn_top24_lineup_regret"] is None
+
+
+@pytest.mark.unit
+def test_summarize_uses_serialized_shared_component_cohorts_for_counts_and_bias():
+    result = _result_with_rmse()
+    result["cohorts"] = {
+        "all": {
+            "n": 51,
+            "models": {
+                "Ridge": {"n": 50, "n_weeks": 2, "missing": 1, "bias": -0.25},
+                "NN": {"n": 51, "n_weeks": 2, "missing": 0, "bias": 0.0},
+            },
+        },
+        "weekly_actual_top24": {"models": {"NN": {"lineup_regret": 4.2}}},
+    }
+    summary = summarize_pipeline_result("K", json.loads(json.dumps(result)))
+    assert summary["served_model"] == "ridge"
+    assert summary["ridge_n"] == 50
+    assert summary["ridge_n_weeks"] == 2
+    assert summary["ridge_missing"] == 1
+    assert summary["ridge_shared_bias"] == -0.25
+    assert summary["nn_shared_bias"] == 0.0
+    assert summary["nn_top24_lineup_regret"] == 4.2
 
 
 @pytest.mark.unit
