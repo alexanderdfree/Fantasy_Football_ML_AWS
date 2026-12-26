@@ -1,3 +1,14 @@
+import { contract } from "../api-contract.js";
+
+export const SHORT_LABELS = { ridge: "Ridge", nn: "NN", attn_nn: "Attn NN", lgbm: "LGBM" };
+export const SOURCE_LABELS = {
+    ridge: "Ridge", nn: "Neural Net", attn_nn: "Attention NN", lgbm: "LightGBM",
+    nflcom: "NFL.com", rotowire: "RotoWire", espn: "ESPN",
+};
+export const MODEL_COLUMNS = contract.model_sources.map(key => ({
+    key, label: SHORT_LABELS[key], cls: `${key.replace(/_/g, "-")}-col`,
+}));
+
 export const DEFAULT_FILTERS = {
     position: "ALL", week: "ALL", team: "ALL", age: "ALL", rookieOnly: false, minPts: "",
 };
@@ -17,13 +28,11 @@ export const PLAYER_COLUMNS = [
 ];
 
 export const SEASON_FORECASTS = [
-    { key: "ridge_pred", label: "Ridge", cls: "col-pred ridge-col", sort: "ridge_pred" },
-    { key: "nn_pred", label: "NN", cls: "col-pred nn-col", sort: "nn_pred" },
-    { key: "attn_nn_pred", label: "Attn NN", cls: "col-pred attn-nn-col", sort: "attn_nn_pred" },
-    { key: "lgbm_pred", label: "LGBM", cls: "col-pred lgbm-col", sort: "lgbm_pred" },
-    { key: "nflcom_pred", label: "NFL.com", cls: "col-pred nflcom-col", sort: "nflcom_pred", expert: true },
-    { key: "rotowire_pred", label: "RotoWire", cls: "col-pred rotowire-col", sort: "rotowire_pred", expert: true },
-];
+    ...MODEL_COLUMNS,
+    ...["nflcom", "rotowire"].map(key => ({ key, label: SOURCE_LABELS[key], cls: `${key}-col`, expert: true })),
+].map(({ key, label, cls, expert }) => ({
+    source: key, key: `${key}_pred`, label, cls: `col-pred ${cls}`, sort: `${key}_pred`, expert,
+}));
 export const UPCOMING_FORECASTS = [
     ...SEASON_FORECASTS,
     { key: "espn_pred", label: "ESPN", cls: "col-pred espn-col", sort: "espn_pred", expert: true },

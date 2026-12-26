@@ -560,11 +560,6 @@ body:has(.page-menu[open]) { overflow: hidden; }
     white-space: nowrap;
 }
 
-.loading-sub {
-    font-size: 13px !important;
-    color: var(--text-muted) !important;
-}
-
 /* === Main Content === */
 .main-content {
     width: 100%;
@@ -2113,33 +2108,7 @@ tr.predictions-row-expandable.expanded .row-caret { transform: rotate(90deg); }
 }
 
 
-/* === Changelog & Timeline tab (design-system callout + release rail) === */
-
-.callout {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--space-4);
-    padding: 18px 20px;
-    border-radius: var(--radius-lg);
-    margin-bottom: var(--space-6);
-}
-.callout.secondary {
-    background: var(--accent-secondary-dim);
-    border: 1px solid rgba(34, 211, 238, 0.25);
-}
-.callout-icon { flex-shrink: 0; margin-top: 2px; }
-.callout.secondary .callout-icon { color: var(--accent-secondary); }
-.callout-title {
-    font-size: 15px;
-    font-weight: var(--weight-semibold);
-    margin-bottom: var(--space-1);
-}
-.callout.secondary .callout-title { color: var(--accent-secondary); }
-.callout-desc {
-    font-size: var(--font-size-base);
-    color: var(--text-secondary);
-    line-height: 1.5;
-}
+/* === Timeline and release notes === */
 
 .timeline-track-card {
     background: var(--bg-secondary);

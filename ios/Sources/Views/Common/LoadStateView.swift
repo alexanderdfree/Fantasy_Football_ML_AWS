@@ -9,18 +9,18 @@ struct LoadStateView<Value, Content: View>: View {
 
     var body: some View {
         switch state {
-        case .idle, .loading:
+        case .loading:
             ProgressView()
                 .tint(FFColor.accent)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 40)
         case let .loaded(value):
             content(value)
-        case let .failed(message):
+        case let .failed(error):
             EmptyStateView(
                 icon: "wifi.exclamationmark",
                 title: "Couldn't load",
-                message: message,
+                message: error.localizedDescription,
                 retry: retry
             )
         }

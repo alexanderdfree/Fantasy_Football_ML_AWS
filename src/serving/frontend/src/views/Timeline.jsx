@@ -1,13 +1,15 @@
 /* Matched weekly evaluation, fixed per-model records, and historical releases. */
-import { useEffect, useMemo, useState } from "react";
-import { fetchJSON } from "../api.js";
+import { useMemo, useState } from "react";
+import { useJSON } from "../hooks/useJSON.js";
+import { contract } from "../api-contract.js";
+import { SOURCE_LABELS } from "../lib/predictionFilters.js";
 import { fmt } from "../lib/format.js";
 import { modelColors } from "../lib/chartTheme.js";
 import { useChart } from "../hooks/useChart.js";
 import { SortableTh, nextSort, rowComparator } from "../components/common.jsx";
 
-const MODELS = ["ridge", "nn", "attn_nn", "lgbm"];
-const FAMILY_LABELS = { ALL: "All", ridge: "Ridge", nn: "Neural Net", lgbm: "LightGBM", attn_nn: "Attention NN" };
+const MODELS = contract.model_sources;
+const FAMILY_LABELS = { ALL: "All", ...SOURCE_LABELS };
 
 function familyColor(family) {
     const COLORS = modelColors();
@@ -84,49 +86,16 @@ function EdgeValue({ value }) {
 
 // Every filter participates in the cache key; responses never relabel old data.
 const timelineCache = new Map();
-const pendingTimelines = new Map();
-
-function loadTimeline(query) {
-    if (!pendingTimelines.has(query)) {
-        const request = fetchJSON(query)
-            .then((data) => {
-                if (data.schema_version !== 2) throw new Error("Data is updating. Reload this page to try again.");
-                timelineCache.set(query, data);
-                return data;
-            })
-            .finally(() => pendingTimelines.delete(query));
-        pendingTimelines.set(query, request);
-    }
-    return pendingTimelines.get(query);
-}
 
 function useTimeline(scoring, { group = "offense", season = "", releasesOnly = false } = {}) {
     const requested = `/api/timeline?${new URLSearchParams({ scoring, group, ...(season ? { season } : {}) })}`;
     // The same changelog travels with every response. For release notes only,
     // reuse any loaded or pending timeline before asking for a new evaluation.
     const query = releasesOnly
-        ? timelineCache.keys().next().value ?? pendingTimelines.keys().next().value ?? requested
+        ? [...timelineCache].find(([, result]) => result.data)?.[0] ?? timelineCache.keys().next().value ?? requested
         : requested;
-    const [response, setResponse] = useState(null);
-    const payload = response?.query === query ? response.data : timelineCache.get(query);
-    const error = response?.query === query ? response.error : null;
-
-    useEffect(() => {
-        const cached = timelineCache.get(query);
-        if (cached) { setResponse({ query, data: cached }); return undefined; }
-        let cancelled = false;
-        loadTimeline(query)
-            .then((data) => {
-                if (!cancelled) setResponse({ query, data });
-            })
-            .catch((e) => {
-                console.error("Failed to load timeline:", e);
-                if (!cancelled) setResponse({ query, error: e.message });
-            });
-        return () => { cancelled = true; };
-    }, [query]);
-
-    return { payload, error };
+    const { data, error } = useJSON(query, timelineCache);
+    return { payload: data, error: error?.message };
 }
 
 export function TimelineView({ scoring, theme }) {
@@ -200,7 +169,7 @@ export function TimelineView({ scoring, theme }) {
                         <p>Common rows / eligible rows: {summary.n} / {summary.cohort_n}. Matching observed stats: {summary.actual_n}.</p>
                         <p>Forecast coverage with matching actuals: {sources.map((source) => `${labels[source] || source} ${summary.source_n[source]}`).join(" · ")}. As on Models vs experts, all sources are graded on the same player-weeks and projected stats.</p>
                         {Object.entries(payload.scoring_components).map(([position, components]) => (
-                            <p key={position}>{position}: {components.map((name) => name.replaceAll("_", " ")).join(", ")}.</p>
+                            <p key={position}>{position}: {components.map((name) => name.replace(/_/g, " ")).join(", ")}.</p>
                         ))}
                         {Object.entries(payload.excluded_sources).map(([source, reason]) => <p key={source}>{reason}</p>)}
                         <p>Missing stats or forecasts reduce every source’s sample equally. An unavailable required source leaves a gap in the charts.</p>

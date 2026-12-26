@@ -41,6 +41,14 @@ and intercepts API calls using local fixtures. Browser tests cover desktop
 and mobile layouts, scoring changes, degraded forecasts, missing or malformed
 snapshots, player details, comparison metadata and unsupported API versions.
 
+## Data loading
+
+[useJSON](src/hooks/useJSON.js) ties responses to the active URL. Reports that
+share a cache across page visits reuse pending requests and successful replies.
+Player details and breakdowns load on demand. [Upcoming projections](src/lib/upcomingWeek.js)
+and [training runs](src/views/History.jsx) revalidate independently so a failed
+refresh can leave the last successful data visible.
+
 ## Shared API contract
 
 [api.js](src/api.js) passes version headers and responses to the

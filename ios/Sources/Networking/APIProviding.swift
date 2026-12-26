@@ -7,7 +7,7 @@ protocol APIProviding: Sendable {
 }
 
 extension APIProviding {
-    func get<T: Decodable>(_ endpoint: Endpoint, as type: T.Type = T.self) async throws -> T {
+    func get<T: Decodable>(_ endpoint: Endpoint) async throws -> T {
         let data = try await rawData(endpoint)
         do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw APIError.decoding(String(describing: error)) }

@@ -458,3 +458,55 @@ test("phone header controls and long-name player detail remain usable", async ({
     await expect(page.locator("#player-modal")).toHaveCount(0);
     await documentFits(page);
 });
+
+test("wiki navigation ignores a stale response and retries a failed page", async ({ page }) => {
+    await localAPI(page, { longWiki: true });
+    const { requests, release } = await holdAPI(page, "/api/wiki/guide-1");
+    await page.goto("/#wiki");
+    const heading = page.locator("#wiki-content h1");
+    const sidebar = page.locator("#wiki-sidebar");
+    await expect(heading).toHaveText("Architecture");
+    await sidebar.getByText("Guide 1", { exact: true }).click();
+    await expect.poll(() => requests.length).toBe(1);
+    await sidebar.getByText("Architecture").click();
+    await expect(heading).toHaveText("Architecture");
+    release();
+    await (await requests[0].response()).finished();
+    await expect(page).toHaveURL("/#wiki:architecture");
+    await expect(heading).toHaveText("Architecture");
+
+    await page.route("**/api/wiki/guide-2", route => route.fulfill({ status: 503 }), { times: 1 });
+    const link = sidebar.getByText("Guide 2", { exact: true });
+    await link.click();
+    await expect(page.locator("#wiki-content")).toContainText("Failed to load");
+    await expect(page).toHaveURL("/#wiki:architecture");
+    await link.click();
+    await expect(heading).toHaveText("Guide 2");
+    await expect(page).toHaveURL("/#wiki:guide-2");
+});
+
+test("weekly accuracy skips malformed series on browsers without replaceAll", async ({ page }) => {
+    await localAPI(page);
+    await page.addInitScript(() => { delete String.prototype.replaceAll; });
+    await page.route("**/api/weekly_accuracy?*", route => route.fulfill({
+        json: { weeks: [1], ridge_mae: "n/a", nn_mae: [2], attn_nn_mae: [null] },
+    }));
+    await page.goto("/#model-performance");
+    await expect(page.locator("#attn-nn-mae")).toHaveText("2.000");
+    await expect.poll(() => page.evaluate(() =>
+        window.Chart.getChart("weekly-mae-chart")?.data.datasets.map(d => d.label)
+    )).toEqual(["Neural Net MAE"]);
+});
+
+test("an empty report shows an error and can be retried", async ({ page }) => {
+    await localAPI(page);
+    await page.route("**/api/model_architecture", route => route.fulfill({
+        contentType: "application/json", body: "null",
+    }), { times: 1 });
+    await page.goto("/#model-architecture");
+    await expect(page.locator("#view-model-architecture .arch-error")).toContainText("Failed to load");
+    await page.goto("/#predictions");
+    await expect(page.locator("#predictions-body tr").first()).toBeVisible();
+    await page.goto("/#model-architecture");
+    await expect(page.locator("#arch-config-table tbody tr").first()).toBeVisible();
+});

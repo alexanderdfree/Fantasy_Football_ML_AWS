@@ -4,10 +4,9 @@ import SwiftUI
 /// not fetched for the first App Store submission while content rights are
 /// unverified.
 struct Headshot: View {
-    let url: String
-    var name: String = ""
-    var position: String? = nil
-    var size: CGFloat = 36
+    let name: String
+    let position: String
+    let size: CGFloat
 
     var body: some View {
         Circle()
@@ -45,6 +44,6 @@ struct Headshot: View {
             .compactMap(\.first)
             .map { String($0).uppercased() }
         if !parts.isEmpty { return parts.joined() }
-        return position?.prefix(2).uppercased() ?? "FF"
+        return position.isEmpty ? "FF" : position.prefix(2).uppercased()
     }
 }

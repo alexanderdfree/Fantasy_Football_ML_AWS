@@ -1,12 +1,9 @@
-import Observation
 import Foundation
 
 /// Filter + sort state for Season Leaders. Pure client-side transforms over the
 /// already-fetched rows (ports getFilteredPlayers / sortValue from app.js,
 /// including the `*_err = pred − actual` sort keys and min-projected-points).
-@MainActor
-@Observable
-final class LeadersStore {
+struct LeadersFilter {
     var position: Position?
     var week: Int?
     var team: String?
@@ -14,25 +11,23 @@ final class LeadersStore {
     var sortKey: SortKey = .actual
     var ascending = false
 
-    enum SortKey: String, CaseIterable, Identifiable {
+    enum SortKey: Hashable, Identifiable {
         case actual, week
-        case ridgePred, nnPred, attnNNPred, lgbmPred
-        case ridgeErr, nnErr, attnErr, lgbmErr
+        case prediction(PredictionModel)
+        case error(PredictionModel)
 
-        var id: String { rawValue }
+        var id: Self { self }
+
+        static let allCases: [Self] = [.actual, .week]
+            + PredictionModel.allCases.map(Self.prediction)
+            + PredictionModel.allCases.map(Self.error)
 
         var label: String {
             switch self {
             case .actual: return "Actual"
             case .week: return "Week"
-            case .ridgePred: return "Ridge"
-            case .nnPred: return "NN"
-            case .attnNNPred: return "Attn NN"
-            case .lgbmPred: return "LGBM"
-            case .ridgeErr: return "Ridge Err"
-            case .nnErr: return "NN Err"
-            case .attnErr: return "Attn Err"
-            case .lgbmErr: return "LGBM Err"
+            case let .prediction(model): return model.shortLabel
+            case let .error(model): return model.shortLabel + " Err"
             }
         }
     }
@@ -61,14 +56,8 @@ final class LeadersStore {
         switch sortKey {
         case .actual: return p.actual
         case .week: return Double(p.week)
-        case .ridgePred: return p.ridgePred
-        case .nnPred: return p.nnPred
-        case .attnNNPred: return p.attnNNPred
-        case .lgbmPred: return p.lgbmPred
-        case .ridgeErr: return Fmt.errDelta(p.ridgePred, p.actual)
-        case .nnErr: return Fmt.errDelta(p.nnPred, p.actual)
-        case .attnErr: return Fmt.errDelta(p.attnNNPred, p.actual)
-        case .lgbmErr: return Fmt.errDelta(p.lgbmPred, p.actual)
+        case let .prediction(model): return p.prediction(for: model)
+        case let .error(model): return Fmt.errDelta(p.prediction(for: model), p.actual)
         }
     }
 }

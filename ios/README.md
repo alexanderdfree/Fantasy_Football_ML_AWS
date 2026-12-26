@@ -47,13 +47,14 @@ Keep local overrides out of commits.
   map positions, scoring formats and prediction models to API keys.
 - [APIClient](Sources/Networking/APIClient.swift) uses typed endpoints,
   `URLSession` and `URLCache`. Stores accept `APIProviding` for transport tests.
-- Single-response screens use [EndpointStore](Sources/Stores/LoadState.swift).
-  [Dedicated stores](Sources/Stores/) manage scoring, offline data and upcoming weeks.
+- [EndpointStore](Sources/Stores/LoadState.swift) tracks one response per
+  request path and query. The Accuracy screen loads three independent responses
+  concurrently. Player detail keeps its week breakdown across scoring changes.
   [AppState](Sources/Stores/AppState.swift) persists scoring and model choices
   in `UserDefaults`.
 
 [SnapshotStore](Sources/Stores/SnapshotStore.swift) loads all scoring formats
-from one snapshot. [LeadersStore](Sources/Stores/LeadersStore.swift) filters
+from one snapshot. [LeadersFilter](Sources/Views/Leaders/LeadersFilter.swift) filters
 and sorts the rows on the device. If the snapshot endpoint returns 404,
 the app requests predictions for the selected scoring format. Failed refreshes
 leave [cached data](Sources/Persistence/SnapshotCache.swift) marked stale.

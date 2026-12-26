@@ -38,8 +38,8 @@ front:
   headshot-combiner literal survives byte-for-byte; React 19.3 from npm is
   bundled in; Chart.js 4.5.1 stays the vendored `window.Chart` global (never
   bundled), keeping `test_vendored_chartjs_is_served` authoritative.
-- **Committed bundle** at `src/serving/static/js/app.js` (same idiom as the
-  vendored Chart.js and the committed `comparison_experts.json`): pytest, the
+- **Committed bundle** at `src/serving/static/js/app.js` alongside
+  vendored Chart.js. Pytest, the
   pre-PR hook, the Dockerfile `COPY src/ src/`, and local `python -m
   src.serving.app` all keep working with no Node toolchain.
 - **CI staleness guard**: the `frontend-bundle` job in `tests.yml` rebuilds the
@@ -80,6 +80,11 @@ front:
   (`frontend-bundle` job), `tests/test_app.py::TestStaticAssets` (pinned assets).
 
 ## Changelog
+
+- 2026-12-26 · Dashboard reports use [useJSON](../../src/serving/frontend/src/hooks/useJSON.js)
+  for navigation and request reuse. Swift screens share
+  [EndpointStore](../../ios/Sources/Stores/LoadState.swift). History still
+  refreshes on its own schedule and the iOS snapshot retains offline recovery.
 
 - 2026-12-25 · Opening the template from disk selects a separate offline
   preview. The [preview and portable export](../../src/serving/frontend/README.md#offline-preview)

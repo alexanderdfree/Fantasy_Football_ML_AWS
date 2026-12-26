@@ -16,7 +16,7 @@ struct CmpSource: Identifiable {
 }
 
 private let cmpSources: [CmpSource] =
-    PredictionModel.allCases.map { CmpSource(key: $0.bareKey, label: $0.shortLabel, color: $0.color, isModel: true) }
+    PredictionModel.allCases.map { CmpSource(key: $0.rawValue, label: $0.shortLabel, color: $0.color, isModel: true) }
     + [
         CmpSource(key: "nflcom", label: "NFL.com", color: FFColor.textSecondary, isModel: false),
         CmpSource(key: "rotowire", label: "RotoWire", color: FFColor.textSecondary, isModel: false),
@@ -30,15 +30,15 @@ private func valueIsBest(_ value: Double?, _ best: Double?) -> Bool {
 
 /// Our models vs experts, preserving server scoring and cohort semantics.
 struct ComparisonView: View {
-    @State private var store = EndpointStore<Comparison>(.comparison)
+    @State private var store = EndpointStore<Comparison>()
     @State private var metric: MetricKind = .mae
 
     var body: some View {
-        LoadStateView(state: store.state, retry: { Task { await store.load() } }) { comparison in
+        LoadStateView(state: store.state, retry: { Task { await store.load(.comparison) } }) { comparison in
             List {
                 ForEach(comparison.displayedSubsets, id: \.self) { subset in
                     Section {
-                        ForEach(Position.displayOrder) { pos in
+                        ForEach(Position.allCases) { pos in
                             ComparisonPositionGroup(comparison: comparison, subset: subset, position: pos, metric: metric)
                         }
                     } header: {
@@ -62,7 +62,7 @@ struct ComparisonView: View {
         }
         .navigationTitle("Compare")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await store.load() }
+        .task { await store.load(.comparison) }
     }
 
     private var metricBar: some View {
@@ -92,7 +92,7 @@ struct ComparisonView: View {
                 + "Season-leader and expert-reference tables carry no verdict because their rows are selected on outcomes or on "
                 + "a graded expert's own forecasts. A snapshot built before this rule carries no verdict.")
             if let served = comparison.servedModel, !served.isEmpty {
-                note("Served model", Position.displayOrder.compactMap { pos in
+                note("Served model", Position.allCases.compactMap { pos in
                     served[pos.rawValue].map { "\(pos.rawValue): \(CmpSource.resolve($0, comparison: comparison).label)" }
                 }.joined(separator: ", "))
             }

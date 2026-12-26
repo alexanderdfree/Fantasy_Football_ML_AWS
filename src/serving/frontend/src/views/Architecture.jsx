@@ -1,10 +1,5 @@
-/* Model Architecture — static NN diagram + training-loop notes, plus the
- * live per-position config table and feature accordions off
- * /api/model_architecture. Faithful port of the vanilla loadModelArchitecture
- * / renderArchConfigTable / renderArchFeatureAccordions; markup, ids, and
- * copy mirror templates/index.html. */
-import { useEffect, useState } from "react";
-import { fetchJSON } from "../api.js";
+import { contract } from "../api-contract.js";
+import { useJSON } from "../hooks/useJSON.js";
 
 const ARCH_CATEGORY_LABELS = {
     specific: "Position-specific",
@@ -24,7 +19,7 @@ const ARCH_CATEGORY_LABELS = {
     other: "Other",
 };
 
-const ARCH_POSITION_ORDER = ["QB", "RB", "WR", "TE", "K", "DST"];
+const ARCH_POSITION_ORDER = contract.positions;
 
 function fmtList(arr) {
     return (arr || []).join(", ") || "—";
@@ -146,34 +141,11 @@ function ArchFeatureAccordion({ pos, p }) {
     );
 }
 
-/* Module-level cache: the architecture payload is static per process, so
- * fetch it once per session (mirrors the vanilla modelArchitectureLoaded —
- * only a successful load is cached; an error retries on the next visit). */
-let cachedArchPositions = null;
+const architectureCache = new Map();
 
 export function ArchitectureView() {
-    const [{ state, positions, message }, setArch] = useState(() => (
-        cachedArchPositions
-            ? { state: "ready", positions: cachedArchPositions, message: null }
-            : { state: "loading", positions: null, message: null }
-    ));
-
-    useEffect(() => {
-        if (cachedArchPositions) return undefined;
-        let cancelled = false;
-        (async () => {
-            try {
-                const data = await fetchJSON("/api/model_architecture");
-                if (data.error) throw new Error(data.error);
-                cachedArchPositions = data.positions || {};
-                if (!cancelled) setArch({ state: "ready", positions: cachedArchPositions, message: null });
-            } catch (e) {
-                console.error("Failed to load model architecture:", e);
-                if (!cancelled) setArch({ state: "error", positions: null, message: e.message });
-            }
-        })();
-        return () => { cancelled = true; };
-    }, []);
+    const { data, error } = useJSON("/api/model_architecture", architectureCache);
+    const positions = data?.positions ?? {};
 
     return (
         <section id="view-model-architecture" className="view active">
@@ -194,15 +166,15 @@ export function ArchitectureView() {
 
             <div className="section-header">Per-Position Configuration</div>
             <div id="arch-config-table" className="arch-table-wrap">
-                {state === "loading" && <p className="arch-loading">Loading configuration…</p>}
-                {state === "error" && <p className="arch-error">Failed to load: {message}</p>}
-                {state === "ready" && <ArchConfigTable positions={positions} />}
+                {!data && !error && <p className="arch-loading">Loading configuration…</p>}
+                {error && <p className="arch-error">Failed to load: {error.message}</p>}
+                {data && <ArchConfigTable positions={positions} />}
             </div>
 
             <div className="section-header">Features by Position</div>
             <div id="arch-feature-accordions">
-                {state === "loading" && <p className="arch-loading">Loading features…</p>}
-                {state === "ready" && ARCH_POSITION_ORDER.map((pos) => (
+                {!data && !error && <p className="arch-loading">Loading features…</p>}
+                {data && ARCH_POSITION_ORDER.map((pos) => (
                     positions[pos] ? <ArchFeatureAccordion key={pos} pos={pos} p={positions[pos]} /> : null
                 ))}
             </div>

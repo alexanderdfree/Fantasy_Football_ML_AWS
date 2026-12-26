@@ -12,12 +12,6 @@ enum APIError: Error, LocalizedError, Sendable {
         return false
     }
 
-    /// `/api/upcoming_week` 503 → the artifact is still building ("warming").
-    var isWarming: Bool {
-        if case .http(503) = self { return true }
-        return false
-    }
-
     var isRetryable: Bool {
         switch self {
         case let .http(code): return [502, 503, 504].contains(code)

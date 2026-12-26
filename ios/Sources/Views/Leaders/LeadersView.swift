@@ -4,7 +4,7 @@ import SwiftUI
 struct LeadersView: View {
     @Environment(AppState.self) private var app
     @State private var store = SnapshotStore()
-    @State private var leaders = LeadersStore()
+    @State private var leaders = LeadersFilter()
     @State private var search = ""
 
     var body: some View {
@@ -19,9 +19,7 @@ struct LeadersView: View {
             }
             .searchable(text: $search, prompt: "Search players")
             .task { if !store.hasData { await store.hydrate(scoring: app.scoring) } }
-            .onChange(of: app.scoring) {
-                if !store.usingSnapshot { Task { await store.ensureLive(app.scoring) } }
-            }
+            .onChange(of: app.scoring) { Task { await store.ensureLive(app.scoring) } }
             .refreshable { await store.hydrate(scoring: app.scoring) }
     }
 
@@ -38,7 +36,6 @@ struct LeadersView: View {
     }
 
     private var list: some View {
-        @Bindable var leaders = leaders
         let rows = leaders.filteredSorted(store.players(app.scoring), search: search)
         return List {
             if store.isStale {
@@ -72,14 +69,13 @@ struct LeadersView: View {
     }
 
     private var filterBar: some View {
-        @Bindable var leaders = leaders
         return VStack(spacing: FFSpacing.sm) {
             PositionPills(selection: $leaders.position)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: FFSpacing.sm) {
                     Menu {
                         Picker("Sort by", selection: $leaders.sortKey) {
-                            ForEach(LeadersStore.SortKey.allCases) { Text($0.label).tag($0) }
+                            ForEach(LeadersFilter.SortKey.allCases) { Text($0.label).tag($0) }
                         }
                         Picker("Order", selection: $leaders.ascending) {
                             Text("High → Low").tag(false)

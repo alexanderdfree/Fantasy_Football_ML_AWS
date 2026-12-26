@@ -17,9 +17,9 @@ struct PositionMetricBarChart: View {
 
     private var bars: [Bar] {
         var out: [Bar] = []
-        for pos in Position.displayOrder {
+        for pos in Position.allCases {
             for model in PredictionModel.allCases {
-                if let row = metrics.metrics(for: model)?.byPosition.first(where: { $0.position == pos.rawValue }),
+                if let row = metrics[model.metricsDisplayName]?.byPosition.first(where: { $0.position == pos.rawValue }),
                    let value = row.value(metric) {
                     out.append(Bar(position: pos.rawValue, model: model.shortLabel, value: value))
                 }

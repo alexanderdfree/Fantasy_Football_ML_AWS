@@ -5,54 +5,36 @@ import WebKit
 /// Renders a server-rendered wiki doc. Intra-wiki `#wiki:slug` links swap the
 /// content in place (re-fetch); external links open in the system browser.
 struct WikiDocView: View {
-    let slug: String
     var title: String?
 
     @State private var currentSlug: String
     @State private var currentAnchor: String?
-    @State private var loadGeneration = 0
-    @State private var state: LoadState<WikiDoc> = .idle
+    @State private var store = EndpointStore<WikiDoc>()
 
     init(slug: String, title: String? = nil) {
-        self.slug = slug
         self.title = title
         _currentSlug = State(initialValue: slug)
     }
 
     var body: some View {
         Group {
-            switch state {
-            case .idle, .loading:
+            switch store.state {
+            case .loading:
                 ProgressView().tint(FFColor.accent).frame(maxWidth: .infinity, maxHeight: .infinity)
             case let .loaded(doc):
                 WikiHTMLView(html: doc.html, slug: doc.slug, anchor: currentAnchor) { newSlug, anchor in
                     currentAnchor = anchor
                     currentSlug = newSlug
                 }
-            case let .failed(message):
-                EmptyStateView(icon: "doc.questionmark", title: "Couldn't load doc", message: message,
-                               retry: { Task { await load(slug: currentSlug) } })
+            case let .failed(error):
+                EmptyStateView(icon: "doc.questionmark", title: "Couldn't load doc", message: error.localizedDescription,
+                               retry: { Task { await store.load(.wikiDoc(slug: currentSlug)) } })
             }
         }
         .background(FFColor.bgPrimary)
-        .navigationTitle(state.value?.name ?? title ?? "Doc")
+        .navigationTitle(store.state.value?.name ?? title ?? "Doc")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: currentSlug) { await load(slug: currentSlug) }
-    }
-
-    private func load(slug: String) async {
-        guard !Task.isCancelled else { return }
-        loadGeneration += 1
-        let generation = loadGeneration
-        state = .loading
-        do {
-            let doc = try await APIClient.shared.get(.wikiDoc(slug: slug), as: WikiDoc.self)
-            guard generation == loadGeneration, !Task.isCancelled, slug == currentSlug else { return }
-            state = .loaded(doc)
-        } catch {
-            guard generation == loadGeneration, !Task.isCancelled, slug == currentSlug else { return }
-            state = .failed((error as? APIError)?.errorDescription ?? error.localizedDescription)
-        }
+        .task(id: currentSlug) { await store.load(.wikiDoc(slug: currentSlug)) }
     }
 }
 

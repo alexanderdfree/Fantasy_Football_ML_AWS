@@ -1,7 +1,7 @@
 import Foundation
 
 /// A typed API endpoint: a path (relative to the host root) plus query items.
-struct Endpoint {
+struct Endpoint: Equatable {
     let path: String
     var query: [URLQueryItem] = []
 
@@ -28,19 +28,9 @@ struct Endpoint {
     static let wikiIndex = Endpoint(path: "api/wiki/index")
 
     // MARK: Parameterized routes
-    static func predictions(
-        position: String, week: String, search: String,
-        sort: String, order: String, scoring: ScoringFormat
-    ) -> Endpoint {
-        var q = [
-            URLQueryItem(name: "position", value: position),
-            URLQueryItem(name: "week", value: week),
-            URLQueryItem(name: "sort", value: sort),
-            URLQueryItem(name: "order", value: order),
-            URLQueryItem(name: "scoring", value: scoring.rawValue),
-        ]
-        if !search.isEmpty { q.append(URLQueryItem(name: "search", value: search)) }
-        return Endpoint(path: "api/predictions", query: q)
+    // Leaders filters and sorts the full response locally.
+    static func predictions(_ s: ScoringFormat) -> Endpoint {
+        Endpoint(path: "api/predictions", query: scoring(s))
     }
 
     static func player(id: String, scoring: ScoringFormat) -> Endpoint {

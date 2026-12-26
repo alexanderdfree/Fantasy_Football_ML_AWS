@@ -13,5 +13,11 @@ export async function fetchJSON(url) {
         err.status = resp.status;
         throw err;
     }
-    return validateAPIResponse(url, await resp.json(), resp.headers.get(contract.version_header));
+    const data = validateAPIResponse(url, await resp.json(), resp.headers.get(contract.version_header));
+    if (data == null) throw new Error("Empty report response");
+    if (data.error) throw new Error(data.error);
+    if (url.startsWith("/api/timeline?") && data.schema_version !== 2) {
+        throw new Error("Data is updating. Reload this page to try again.");
+    }
+    return data;
 }

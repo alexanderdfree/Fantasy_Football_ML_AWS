@@ -12,11 +12,9 @@ struct Player: Codable, Identifiable, Hashable, Sendable {
     let nnPred: Double?
     let attnNNPred: Double?
     let lgbmPred: Double?
-    let headshot: String
 
     /// player_id alone is not unique across weeks.
     var id: String { "\(playerID)-\(week)" }
-    var positionEnum: Position? { Position(rawValue: position) }
 
     func prediction(for model: PredictionModel) -> Double? {
         switch model {
@@ -39,7 +37,6 @@ struct Player: Codable, Identifiable, Hashable, Sendable {
         case nnPred = "nn_pred"
         case attnNNPred = "attn_nn_pred"
         case lgbmPred = "lgbm_pred"
-        case headshot
     }
 }
 

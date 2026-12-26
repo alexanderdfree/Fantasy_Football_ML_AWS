@@ -37,12 +37,6 @@ enum Position: String, CaseIterable, Codable, Sendable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Canonical display order used across the UI and the web frontend.
-    static let displayOrder: [Position] = [.qb, .rb, .wr, .te, .k, .dst]
-
-    /// Skill positions are the only ones with live upcoming-week projections.
-    static let skill: Set<Position> = [.qb, .rb, .wr, .te]
-
     var fullName: String {
         switch self {
         case .qb: return "Quarterback"
@@ -67,12 +61,7 @@ enum Position: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
-/// The four prediction models shown side by side. This type centralizes the
-/// THREE key conventions the API uses for the same model:
-///   - predictions / player:   ridge_pred / nn_pred / attn_nn_pred / lgbm_pred
-///   - breakdown / comparison:  ridge / nn / attn_nn / lgbm   (== rawValue)
-///   - metrics:                 "Ridge Regression" / "Neural Network" / …
-///   - position_details:        ridge_mae / nn_mae / attn_nn_mae / lgbm_mae
+/// The raw value is the model key in the comparison and breakdown APIs.
 enum PredictionModel: String, CaseIterable, Codable, Sendable, Identifiable {
     case ridge
     case nn
@@ -80,10 +69,6 @@ enum PredictionModel: String, CaseIterable, Codable, Sendable, Identifiable {
     case lgbm
 
     var id: String { rawValue }
-
-    var bareKey: String { rawValue } // ridge / nn / attn_nn / lgbm
-    var predKey: String { rawValue + "_pred" } // ridge_pred … attn_nn_pred
-    var maeKey: String { rawValue + "_mae" } // ridge_mae … attn_nn_mae
 
     var metricsDisplayName: String {
         switch self {

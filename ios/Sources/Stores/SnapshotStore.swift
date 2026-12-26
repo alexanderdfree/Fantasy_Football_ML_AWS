@@ -14,19 +14,18 @@ final class SnapshotStore {
 
     var isLoading = false
     var errorMessage: String?
-    var usingSnapshot = false
+    var usingSnapshot: Bool { snapshot != nil }
     var isStale = false
     var weeks: [Int] = []
     var teams: [String] = []
     var degradedPositions: [String] = []
 
     private var snapshot: SnapshotResponse?
-    private var liveCache: [String: [Player]] = [:]
+    private var liveCache: [ScoringFormat: [Player]] = [:]
     private var loadGeneration = 0
     private var liveModeGeneration: Int?
     private var liveCacheGeneration: Int?
     private var liveRequestSequence = 0
-    private var latestLiveRequests: [String: Int] = [:]
     private var latestScoring: ScoringFormat = .ppr
 
     init(api: any APIProviding = APIClient.shared, cache: any SnapshotCaching = SnapshotCache()) {
@@ -37,7 +36,7 @@ final class SnapshotStore {
     var hasData: Bool { snapshot != nil || !liveCache.isEmpty }
 
     func players(_ scoring: ScoringFormat) -> [Player] {
-        snapshot?.players(scoring) ?? liveCache[scoring.rawValue] ?? []
+        snapshot?.players(scoring) ?? liveCache[scoring] ?? []
     }
 
     func hydrate(scoring: ScoringFormat) async {
@@ -48,7 +47,6 @@ final class SnapshotStore {
         if !hasData { isLoading = true }
         if !hasData, let cached = cache.load() {
             applySnapshot(cached)
-            usingSnapshot = true
             isStale = true
         }
         do {
@@ -57,7 +55,6 @@ final class SnapshotStore {
             let snap = try decoder.decode(SnapshotResponse.self, from: data)
             cache.save(data)
             liveModeGeneration = nil
-            usingSnapshot = true
             applySnapshot(snap)
             isStale = false
             errorMessage = nil
@@ -68,7 +65,7 @@ final class SnapshotStore {
         } catch {
             guard generation == loadGeneration else { return }
             isStale = hasData
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = error.localizedDescription
             if snapshot == nil, liveModeGeneration != nil {
                 liveModeGeneration = generation
                 await loadLive(latestScoring, generation: generation)
@@ -81,11 +78,12 @@ final class SnapshotStore {
     func ensureLive(_ scoring: ScoringFormat) async {
         latestScoring = scoring
         guard liveModeGeneration == loadGeneration,
-              liveCacheGeneration != loadGeneration || liveCache[scoring.rawValue] == nil else { return }
+              liveCacheGeneration != loadGeneration || liveCache[scoring] == nil else { return }
         await loadLive(scoring, generation: loadGeneration)
     }
 
     private func applySnapshot(_ snap: SnapshotResponse) {
+        liveCache.removeAll()
         snapshot = snap
         weeks = snap.weeks
         teams = snap.teams
@@ -93,36 +91,33 @@ final class SnapshotStore {
     }
 
     private func loadLive(_ scoring: ScoringFormat, generation: Int) async {
-        guard generation == loadGeneration, liveModeGeneration == generation else { return }
+        // Only the active selection can publish. A new request supersedes all
+        // earlier live requests, even after switching away and back.
         liveRequestSequence += 1
         let request = liveRequestSequence
-        latestLiveRequests[scoring.rawValue] = request
+        let result: Result<PredictionsResponse, Error>
         do {
-            let resp = try await api.get(
-                .predictions(position: "ALL", week: "ALL", search: "", sort: "actual", order: "desc", scoring: scoring),
-                as: PredictionsResponse.self
-            )
-            guard generation == loadGeneration, liveModeGeneration == generation,
-                  scoring == latestScoring,
-                  latestLiveRequests[scoring.rawValue] == request else { return }
+            result = .success(try await api.get(.predictions(scoring)))
+        } catch {
+            result = .failure(error)
+        }
+        guard generation == loadGeneration, scoring == latestScoring, request == liveRequestSequence else { return }
+        switch result {
+        case let .success(resp):
             if liveCacheGeneration != generation {
                 liveCache.removeAll()
                 liveCacheGeneration = generation
             }
-            liveCache[scoring.rawValue] = resp.players
+            liveCache[scoring] = resp.players
             snapshot = nil
-            usingSnapshot = false
             isStale = false
             degradedPositions = resp.degradedPositions
             weeks = Set(resp.players.map(\.week)).sorted()
             teams = Set(resp.players.map(\.team).filter { !$0.isEmpty }).sorted()
             errorMessage = nil
-        } catch {
-            guard generation == loadGeneration, liveModeGeneration == generation,
-                  scoring == latestScoring,
-                  latestLiveRequests[scoring.rawValue] == request else { return }
+        case let .failure(error):
             isStale = hasData
-            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            errorMessage = error.localizedDescription
         }
     }
 }

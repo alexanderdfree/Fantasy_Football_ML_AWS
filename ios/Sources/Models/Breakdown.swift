@@ -7,7 +7,6 @@ struct Breakdown: Codable, Sendable {
     let week: Int
     let position: String
     let components: [Component]
-    let unavailableModels: [String]
     let unavailable: Bool
 
     struct Component: Codable, Sendable, Identifiable {
@@ -41,7 +40,6 @@ struct Breakdown: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case playerID = "player_id"
         case week, position, components
-        case unavailableModels = "unavailable_models"
         case unavailable
     }
 }

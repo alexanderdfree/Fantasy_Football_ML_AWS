@@ -8,12 +8,10 @@
  * (older artifacts degrade to the classic bar). */
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { contract } from "../api-contract.js";
-import { fmt } from "../lib/format.js";
 import { upcomingWeekStore, projectionFreshnessNotice, projectionCoverageNotice } from "../lib/upcomingWeek.js";
 import { DEFAULT_FILTERS, PLAYER_COLUMNS, UPCOMING_FORECASTS, filterPredictions } from "../lib/predictionFilters.js";
-import { PosBadge, PlayerCell, PredictionHeader, nextSort, rowComparator } from "../components/common.jsx";
+import { predictionCell, PredictionHeader, nextSort, rowComparator } from "../components/common.jsx";
 import { FilterBar } from "../components/FilterBar.jsx";
-import { TeamLabel, MatchupLabel } from "../components/TeamLabel.jsx";
 
 const COLUMNS = [
     { key: "rank", label: "#", cls: "col-rank", sort: "rank", always: true },
@@ -91,17 +89,6 @@ export function NextWeekView({ scoring, search, onPlayer }) {
         error: "Failed to load next-week projections. Retrying automatically…",
     }[state];
 
-    const renderCell = (col, p, i) => {
-        switch (col.key) {
-            case "rank": return i + 1;
-            case "player": return <PlayerCell player={p} />;
-            case "position": return <PosBadge position={p.position} />;
-            case "team": return <TeamLabel abbr={p.team} />;
-            case "matchup": return <MatchupLabel opponent={p.opponent} isHome={p.is_home} />;
-            default: return fmt(p[col.key]);
-        }
-    };
-
     return (
         <section id="view-homepage" className="view active">
             <FilterBar
@@ -157,7 +144,7 @@ export function NextWeekView({ scoring, search, onPlayer }) {
                                 })}
                             >
                                 {visibleColumns.map((c) => (
-                                    <td key={c.key} className={c.cls}>{renderCell(c, p, i)}</td>
+                                    <td key={c.key} className={c.cls}>{c.key === "rank" ? i + 1 : predictionCell(c, p)}</td>
                                 ))}
                             </tr>
                         ))}

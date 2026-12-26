@@ -49,12 +49,12 @@ final class ClientStoreTests: XCTestCase {
 
     func testComparisonRetryAfterFailureAndReuseAfterSuccess() async throws {
         let api = ScriptedAPI([.failure(.http(500)), .success(try fixture("comparison_current"))])
-        let store = EndpointStore<Comparison>(.comparison, api: api)
-        await store.load()
-        XCTAssertNotNil(store.state.errorMessage)
-        await store.load()
+        let store = EndpointStore<Comparison>(api: api)
+        await store.load(.comparison)
+        guard case .failed = store.state else { return XCTFail("Expected a failure") }
+        await store.load(.comparison)
         XCTAssertEqual(store.state.value?.sampleBasis, "shared_player_weeks")
-        await store.load()
+        await store.load(.comparison)
         let paths = await api.paths
         XCTAssertEqual(paths, ["api/comparison", "api/comparison"])
     }
@@ -64,10 +64,10 @@ final class ClientStoreTests: XCTestCase {
         let newer = Data(#"[{"slug":"doc","name":"new","group":"Audit"}]"#.utf8)
         for result in [Result<Data, APIError>.success(older), .failure(.http(500))] {
             let api = ControlledAPI()
-            let store = EndpointStore<[WikiIndexEntry]>(.wikiIndex, api: api)
-            let earlier = Task { await store.load() }
+            let store = EndpointStore<[WikiIndexEntry]>(api: api)
+            let earlier = Task { await store.load(.wikiIndex) }
             await api.waitForRequests(1)
-            let retry = Task { await store.load() }
+            let retry = Task { await store.load(.wikiIndex) }
             await api.waitForRequests(2)
             await api.complete(1, .success(newer))
             await retry.value
@@ -83,10 +83,10 @@ final class ClientStoreTests: XCTestCase {
             {"repo_slug":"\(revision)","rows":[],"target_labels":{},"target_units":{}}
             """.utf8))
         })
-        let store = EndpointStore<BenchmarkHistory>(.benchmarkHistory, api: api)
-        await store.load()
+        let store = EndpointStore<BenchmarkHistory>(api: api)
+        await store.load(.benchmarkHistory)
         XCTAssertEqual(store.state.value?.repoSlug, "old")
-        await store.load(refresh: true)
+        await store.load(.benchmarkHistory, refresh: true)
         XCTAssertEqual(store.state.value?.repoSlug, "new")
     }
 
@@ -144,40 +144,95 @@ final class ClientStoreTests: XCTestCase {
         XCTAssertEqual(cache.data, bytes)
     }
 
-    func testOlderSnapshotCannotReplaceNewerResponseOrSavedBytes() async throws {
+    func testOlderSnapshotCannotReplaceNewerResponseOrMarkItStale() async throws {
         let old = try fixture("snapshot")
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: old) as? [String: Any])
         object["weeks"] = [99]
         let latest = try JSONSerialization.data(withJSONObject: object)
-        let api = ControlledAPI()
-        let cache = MemorySnapshotCache()
-        let store = SnapshotStore(api: api, cache: cache)
-        let first = Task { await store.hydrate(scoring: .ppr) }
-        await api.waitForRequests(1)
-        let second = Task { await store.hydrate(scoring: .standard) }
-        await api.waitForRequests(2)
-        await api.complete(1, .success(latest))
-        await second.value
-        await api.complete(0, .success(old))
-        await first.value
-        XCTAssertEqual(store.weeks, [99])
-        XCTAssertEqual(cache.data, latest)
-        XCTAssertFalse(store.isStale)
+        for result in [Result<Data, APIError>.success(old), .failure(.http(500))] {
+            let api = ControlledAPI()
+            let cache = MemorySnapshotCache()
+            let store = SnapshotStore(api: api, cache: cache)
+            let first = Task { await store.hydrate(scoring: .ppr) }
+            await api.waitForRequests(1)
+            let second = Task { await store.hydrate(scoring: .standard) }
+            await api.waitForRequests(2)
+            await api.complete(1, .success(latest))
+            await second.value
+            await api.complete(0, result)
+            await first.value
+            XCTAssertEqual(store.weeks, [99])
+            XCTAssertEqual(cache.data, latest)
+            XCTAssertFalse(store.isStale)
+            XCTAssertNil(store.errorMessage)
+        }
     }
 
-    func testOlderRefreshErrorCannotMarkNewSnapshotStale() async throws {
+    func testEarlierHydrationFailureDoesNotEndCurrentLoading() async throws {
         let api = ControlledAPI()
         let store = SnapshotStore(api: api, cache: MemorySnapshotCache())
         let first = Task { await store.hydrate(scoring: .ppr) }
         await api.waitForRequests(1)
         let second = Task { await store.hydrate(scoring: .ppr) }
         await api.waitForRequests(2)
-        await api.complete(1, .success(try fixture("snapshot")))
-        await second.value
         await api.complete(0, .failure(.http(500)))
         await first.value
-        XCTAssertFalse(store.isStale)
+        XCTAssertTrue(store.isLoading)
         XCTAssertNil(store.errorMessage)
+        await api.complete(1, .success(try fixture("snapshot")))
+        await second.value
+        XCTAssertFalse(store.isLoading)
+        XCTAssertTrue(store.hasData)
+    }
+
+    func testRefreshSupersedesPendingLiveResult() async throws {
+        let snapshot = try fixture("snapshot")
+        let live = try fixture("predictions_qb_w1")
+        for refreshSnapshot in [true, false] {
+            for result in [Result<Data, APIError>.success(live), .failure(.http(500))] {
+                let api = ControlledAPI()
+                let store = SnapshotStore(api: api, cache: MemorySnapshotCache())
+                let first = Task { await store.hydrate(scoring: .standard) }
+                await api.waitForRequests(1)
+                await api.complete(0, .failure(.http(404)))
+                await api.waitForRequests(2)
+                let refresh = Task { await store.hydrate(scoring: .standard) }
+                await api.waitForRequests(3)
+                if refreshSnapshot {
+                    await api.complete(2, .success(snapshot))
+                } else {
+                    await api.complete(2, .failure(.http(404)))
+                    await api.waitForRequests(4)
+                    await api.complete(3, .success(Data(#"{"players":[],"total":0,"scoring":"standard","degraded_positions":[]}"#.utf8)))
+                }
+                await refresh.value
+                let expected = store.players(.standard)
+                let weeks = store.weeks
+                XCTAssertEqual(expected.isEmpty, !refreshSnapshot)
+                await api.complete(1, result)
+                await first.value
+                XCTAssertEqual(store.usingSnapshot, refreshSnapshot)
+                XCTAssertEqual(store.players(.standard), expected)
+                XCTAssertEqual(store.weeks, weeks)
+                XCTAssertNil(store.errorMessage)
+                XCTAssertFalse(store.isStale)
+            }
+        }
+    }
+
+    func testFailedRefreshKeepsNewerLiveDataOverOldDiskSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SnapshotCache(directory: directory)
+        cache.save(try fixture("snapshot"))
+        XCTAssertNotNil(cache.load())
+        let live = try fixture("predictions_qb_w1")
+        let api = ScriptedAPI([.failure(.http(404)), .success(live), .failure(.http(500)), .failure(.http(500))])
+        let store = SnapshotStore(api: api, cache: cache)
+        await store.hydrate(scoring: .ppr)
+        await store.hydrate(scoring: .ppr)
+        XCTAssertEqual(store.players(.ppr), try JSONDecoder().decode(PredictionsResponse.self, from: live).players)
+        XCTAssertTrue(store.isStale)
     }
 
     func testPendingSnapshotFallbackUsesLatestSelectedScoring() async throws {
@@ -251,12 +306,48 @@ final class ClientStoreTests: XCTestCase {
         XCTAssertNil(store.errorMessage)
     }
 
-    func testWarmingAndFailureAreDifferentUpcomingStates() async {
-        let api = ScriptedAPI([.failure(.http(503)), .failure(.http(500))])
-        let store = UpcomingStore(api: api)
-        await store.load()
-        guard case .warming = store.state else { return XCTFail("Expected warming") }
-        await store.load()
-        guard case .failed = store.state else { return XCTFail("Expected an actual failure") }
+    func testPlayerRequestCacheIncludesScoringAndPlayerIdentity() async throws {
+        let api = ScriptedAPI(Array(repeating: .success(try fixture("player")), count: 3))
+        let store = EndpointStore<PlayerDetail>(api: api)
+        await store.load(.player(id: "a", scoring: .ppr))
+        await store.load(.player(id: "a", scoring: .ppr))
+        await store.load(.player(id: "a", scoring: .standard))
+        await store.load(.player(id: "b", scoring: .standard))
+        let paths = await api.paths
+        XCTAssertEqual(paths, ["api/player/a", "api/player/a", "api/player/b"])
+        XCTAssertNotNil(store.state.value)
+    }
+
+    func testUpcomingCancelledNavigationCanAutomaticallyReload() async {
+        let api = ControlledAPI()
+        let store = EndpointStore<UpcomingWeek>(api: api)
+        let initial = Task { await store.load(.upcomingWeek) }
+        await api.waitForRequests(1)
+        initial.cancel()
+        await api.complete(0, .failure(.http(500)))
+        await initial.value
+        guard case .loading = store.state else { return XCTFail("Cancelled loads must remain retryable") }
+        let retry = Task { await store.load(.upcomingWeek) }
+        await api.waitForRequests(2)
+        await api.complete(1, .success(Data(#"{"available":true,"scoring":{"ppr":[]}}"#.utf8)))
+        await retry.value
+        guard case .ready = store.upcomingState else { return XCTFail("Expected fresh projections") }
+    }
+
+    func testUpcomingStatesAndManualRetry() async throws {
+        let api = ScriptedAPI([
+            .failure(.http(503)), .success(try fixture("upcoming_week")), .failure(.http(500)),
+            .success(Data(#"{"available":false,"reason":"offseason"}"#.utf8)),
+        ])
+        let store = EndpointStore<UpcomingWeek>(api: api)
+        for _ in 0..<2 {
+            await store.load(.upcomingWeek, refresh: true)
+            guard case .warming = store.upcomingState else { return XCTFail("Expected warming") }
+        }
+        await store.load(.upcomingWeek, refresh: true)
+        guard case let .failed(message) = store.upcomingState else { return XCTFail("Expected an actual failure") }
+        XCTAssertTrue(message.contains("500"))
+        await store.load(.upcomingWeek, refresh: true)
+        guard case .offseason = store.upcomingState else { return XCTFail("Expected offseason") }
     }
 }

@@ -1,25 +1,13 @@
-/* Benchmark History — reads /api/benchmark_history, one row per training run,
- * newest first. Fidelity port of the vanilla app.js History section: markup,
- * class names, pill tint math, delta annotation, and timestamp formatting are
- * unchanged. Each MAE cell renders a list of per-position pills since a run may
- * only retrain a subset of positions (CI's `detect` job scopes by changed
- * paths). PR numbers come from a top-level field that CI writes when it can
- * resolve the merge commit to a PR; for runs where the lookup returned empty
- * (manual dispatches, force pushes) we fall back to a commit-SHA link. The
- * fetched payload is cached for immediate rendering and refreshed on visits,
- * every 30 seconds, and when the browser regains focus. */
+/* Show the most recent successful history immediately. Refresh on visits,
+ * every 30 seconds while visible and when the browser regains focus. */
+import { contract } from "../api-contract.js";
+import { MODEL_COLUMNS } from "../lib/predictionFilters.js";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { fetchJSON } from "../api.js";
 import { fmt, formatTargetMae } from "../lib/format.js";
 import { PosBadge } from "../components/common.jsx";
 
-// Layout constants for the History table. Mirror the backend's
-// _BENCHMARK_MODELS / _BENCHMARK_POSITIONS ordering so a row's per-model pill
-// arrays line up by index.
-const HISTORY_MODELS = ["ridge", "nn", "attn_nn", "lgbm"];
-const HISTORY_MODEL_LABELS = { ridge: "Ridge", nn: "NN", attn_nn: "Attn NN", lgbm: "LGBM" };
-const HISTORY_MODEL_COL_CLASS = { ridge: "ridge-col", nn: "nn-col", attn_nn: "attn-nn-col", lgbm: "lgbm-col" };
-const HISTORY_POSITIONS = ["QB", "RB", "WR", "TE", "K", "DST"];
+const { positions, model_sources: models } = contract;
 
 // Reuse the last successful response while a fresh request is in progress.
 // { rows, repoSlug, targetLabels, targetUnits } | null.
@@ -118,59 +106,33 @@ function SummaryPills({ entries }) {
 }
 
 function historyColumns(groupByPosition, metric) {
-    // Group-by-position (default): one column per position, with models inside
-    // each cell. Group-by-model: one column per model, labeled with the selected
-    // metric. The view's grouping and metric controls rebuild these columns.
     if (groupByPosition) {
-        return HISTORY_POSITIONS.map(pos => ({ key: pos, label: pos, cls: "col-history-mae" }));
+        return positions.map(pos => ({ key: pos, label: pos, cls: "col-history-mae" }));
     }
-    const metricLabel = metric === "rmse" ? "RMSE" : "MAE";
-    return HISTORY_MODELS.map(m => ({
-        key: m,
-        label: `${HISTORY_MODEL_LABELS[m]} ${metricLabel}`,
-        cls: `col-history-mae ${HISTORY_MODEL_COL_CLASS[m]}`,
+    return MODEL_COLUMNS.map(({ key, label, cls }) => ({
+        key, label: `${label} ${metric.toUpperCase()}`, cls: `col-history-mae ${cls}`,
     }));
 }
 
-function historyCellEntries(row, columnKey, groupByPosition, metric) {
-    if (groupByPosition) {
-        // Column is a position; inner entries are the four models at that position.
-        // The four values share a scale here, so we can flag the best (lowest) one.
-        const posIdx = HISTORY_POSITIONS.indexOf(columnKey);
-        const entries = HISTORY_MODELS.map(m => {
-            const p = row[m] && row[m][posIdx];
-            return {
-                label: HISTORY_MODEL_LABELS[m],
-                value: p ? (p[metric] ?? null) : null,
-                deltaClass: p ? p.deltaClass : null,
-                delta: p ? p.delta : null,
-                intensity: p ? p.intensity : 0,
-                isRecord: p ? !!p.isRecord : false,
-            };
-        });
-        let bestIdx = -1;
-        entries.forEach((e, i) => {
-            if (e.value != null && (bestIdx < 0 || e.value < entries[bestIdx].value)) bestIdx = i;
-        });
-        if (bestIdx >= 0) entries[bestIdx].isBest = true;
-        return entries;
+function historyCellEntries(row, columnKey, groupByPosition) {
+    if (!groupByPosition) {
+        // Different positions have different error scales. Don't rank them.
+        return row[columnKey].map(p => ({ ...p, label: p.position }));
     }
-    // Column is a model; inner entries are the six positions in canonical order.
-    // No best-flag: positions sit on different raw-stat scales (not comparable).
-    return (row[columnKey] || []).map(p => ({
-        label: p.position,
-        value: p[metric] ?? null,
-        deltaClass: p.deltaClass,
-        delta: p.delta,
-        intensity: p.intensity,
-        isRecord: !!p.isRecord,
-    }));
+    const index = positions.indexOf(columnKey);
+    const entries = MODEL_COLUMNS.map(({ key, label }) => ({ ...row[key][index], label }));
+    let best;
+    for (const entry of entries) {
+        if (entry.value != null && (!best || entry.value < best.value)) best = entry;
+    }
+    if (best) best.isBest = true;
+    return entries;
 }
 
 function historyRowHasDetail(row) {
     // A run is expandable only when some (position, model) cell carries
     // per-target detail — skipped/sentinel runs and old totals-only runs aren't.
-    return HISTORY_MODELS.some(m => (row[m] || []).some(p => p && p.per_target));
+    return models.some(m => (row[m] || []).some(p => p && p.per_target));
 }
 
 /* PR/commit identifier cell. If the API didn't return a slug (test scenario,
@@ -237,81 +199,41 @@ function formatHistoryTimestamp(ts) {
     return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 }
 
-const HISTORY_DELTA_EPS = 0.005; // only color a change the 2-decimal display reflects
-
-function annotateHistoryDeltas(rows, metric) {
-    // Tag each pill on the active metric with (a) a deltaClass (improve/regress)
-    // + tint `intensity` vs the most recent EARLIER run that trained the same
-    // position+model, and (b) `isRecord` when its value is the all-time best
-    // (lowest) for that position+model across the whole history. Runs only
-    // retrain a subset of positions, so the delta baseline is not the adjacent
-    // table row — a lastSeen map keyed by `${position}|${model}` carries it
-    // across the gaps. Walk oldest→newest (rows arrive newest-first) so lastSeen
-    // is always the prior value. First appearance of a pos+model stays neutral
-    // (no baseline) but can still be a record. Recomputed on every metric change
-    // so the marks track the metric toggle; pills with no value for the active
-    // metric (e.g. RMSE on a run that predates it) get delta/deltaClass/
-    // intensity/isRecord cleared so a prior metric's mark doesn't linger.
-    if (!Array.isArray(rows)) return;
-    // Pass 1: all-time minimum per pos+model on this metric. Records compare
-    // against the entire history, not just the rows walked so far, so this must
-    // precede the delta walk.
-    const minVal = {};
-    for (const row of rows) {
-        for (const m of HISTORY_MODELS) {
-            for (const p of row[m] || []) {
-                if (!p) continue;
-                const v = p[metric];
-                if (v == null) continue;
-                const key = `${p.position}|${m}`;
-                if (minVal[key] == null || v < minVal[key]) minVal[key] = v;
-            }
-        }
-    }
-    // Pass 2: per-run delta direction/magnitude + the record flag.
-    const lastSeen = {};
-    for (let i = rows.length - 1; i >= 0; i--) {
-        const row = rows[i];
-        for (const m of HISTORY_MODELS) {
-            for (const p of row[m] || []) {
-                if (!p) continue;
-                const cur = p[metric];
-                if (cur == null) {
-                    p.delta = null;
-                    p.deltaClass = null;
-                    p.intensity = 0;
-                    p.isRecord = false;
-                    continue;
+// Build fresh display values for the active metric, keeping cached API data
+// intact. Deltas skip missing runs. Records include ties across the full history.
+function historyRows(rows, metric) {
+    const series = new Map();
+    const visible = rows.filter(row => !row.training_skipped).map(row => {
+        const display = { ...row };
+        for (const model of models) {
+            display[model] = (row[model] || []).map(cell => {
+                const value = cell?.[metric];
+                const pill = { ...cell, value };
+                if (value != null) {
+                    const key = `${cell.position}|${model}`;
+                    if (!series.has(key)) series.set(key, []);
+                    series.get(key).push(pill);
                 }
-                const key = `${p.position}|${m}`;
-                const prev = lastSeen[key];
-                if (prev != null) {
-                    const delta = cur - prev;
-                    p.delta = delta;
-                    // Relative magnitude (guard a ~0 baseline → treat as full).
-                    const den = Math.abs(prev);
-                    const pct = den > 1e-9 ? Math.abs(delta) / den : 1;
-                    p.intensity = Math.min(1, pct / HISTORY_INTENSITY_FULL_PCT);
-                    p.deltaClass =
-                        delta <= -HISTORY_DELTA_EPS
-                            ? "history-pill-improve"
-                            : delta >= HISTORY_DELTA_EPS
-                              ? "history-pill-regress"
-                              : null;
-                } else {
-                    p.delta = null;
-                    p.deltaClass = null;
-                    p.intensity = 0;
-                }
-                // All-time best for this pos+model on the active metric. minVal is
-                // an observed value, so the holder(s) match within a float
-                // epsilon; an exact tie flags both. A record overrides the
-                // green/red delta tint at render time.
-                p.isRecord = cur <= minVal[key] + 1e-9;
-                lastSeen[key] = cur;
-            }
+                return pill;
+            });
         }
+        return display;
+    });
+    for (const pills of series.values()) {
+        const minimum = pills.reduce((min, p) => Math.min(min, p.value), Infinity);
+        pills.forEach((pill, index) => {
+            pill.isRecord = pill.value <= minimum + 1e-9;
+            const previous = pills[index + 1]?.value; // newest first
+            if (previous == null) return;
+            const delta = pill.value - previous;
+            pill.delta = delta;
+            if (Math.abs(delta) < 0.005) return;
+            pill.deltaClass = delta < 0 ? "history-pill-improve" : "history-pill-regress";
+            const fraction = Math.abs(previous) > 1e-9 ? Math.abs(delta / previous) : 1;
+            pill.intensity = Math.min(1, fraction / HISTORY_INTENSITY_FULL_PCT);
+        });
     }
+    return visible;
 }
 
 /* One block per trained position: a target(rows) x model(cols) table that
@@ -319,21 +241,21 @@ function annotateHistoryDeltas(rows, metric) {
  * formatTargetMae for units + fantasy-point equivalents. Orientation is fixed
  * (per-position blocks) regardless of the group-by-position toggle — targets
  * are position-specific, so model-as-column is the only clean layout. */
-function HistoryDetailRow({ row, colSpan, metric, hidden, targetLabels, targetUnits, scoring }) {
+function HistoryDetailRow({ row, colSpan, metric, targetLabels, targetUnits, scoring }) {
     // Values come from the metric-specific per-target map; the RMSE map is
     // absent on runs predating it, so those cells render "--".
     const ptKey = metric === "rmse" ? "per_target_rmse" : "per_target";
     return (
-        <tr className="history-detail-row" hidden={hidden}>
+        <tr className="history-detail-row">
             <td colSpan={colSpan}>
-                {HISTORY_POSITIONS.map((pos, posIdx) => {
+                {positions.map((pos, posIdx) => {
                     // Target set/order always comes from the MAE map (per_target),
                     // which is present whenever a cell has detail — so a run with
                     // no per-target RMSE still lists its targets (rendered "--"
                     // under the RMSE view) rather than collapsing the block.
                     let targets = null;
-                    for (const m of HISTORY_MODELS) {
-                        const pt = row[m] && row[m][posIdx] && row[m][posIdx].per_target;
+                    for (const m of models) {
+                        const pt = row[m][posIdx]?.per_target;
                         if (pt) { targets = Object.keys(pt); break; }
                     }
                     if (!targets || !targets.length) return null;
@@ -342,14 +264,13 @@ function HistoryDetailRow({ row, colSpan, metric, hidden, targetLabels, targetUn
                             <div className="history-detail-pos"><PosBadge position={pos} /></div>
                             <div className="table-container">
                                 <table className="pos-model-table">
-                                    <thead><tr><th>Target</th><th>Ridge</th><th>NN</th><th>Attn NN</th><th>LGBM</th></tr></thead>
+                                    <thead><tr><th>Target</th>{MODEL_COLUMNS.map(({ key, label }) => <th key={key}>{label}</th>)}</tr></thead>
                                     <tbody>
                                         {targets.map(tkey => (
                                             <tr key={tkey}>
                                                 <td className="tm-name">{targetLabels[tkey] || tkey}</td>
-                                                {HISTORY_MODELS.map(m => {
-                                                    const pt = row[m] && row[m][posIdx] && row[m][posIdx][ptKey];
-                                                    const val = pt ? pt[tkey] : null;
+                                                {models.map(m => {
+                                                    const val = row[m][posIdx]?.[ptKey]?.[tkey];
                                                     return (
                                                         <td className="tm-val" key={m}>
                                                             {formatTargetMae(val, tkey, targetUnits[tkey], scoring)}
@@ -424,19 +345,8 @@ export function HistoryView({ scoring }) {
     }, [retryVersion]);
 
     const groupByPosition = !groupByModel;
-    const rows = data ? data.rows : null;
 
-    // Deltas (and their green/red tints) are metric-specific, so re-annotate on
-    // metric change rather than once at fetch time. Mutates the module-cached
-    // rows (plain data, not React state) exactly like the vanilla renderer.
-    const visibleRows = useMemo(() => {
-        if (!rows) return [];
-        annotateHistoryDeltas(rows, metric);
-        // Hide commits that didn't retrain (training-skipped sentinels): they
-        // carry no MAE data and only add noise. training_skipped is set per row
-        // by the backend (explicit sentinel flag, or empty results).
-        return rows.filter(row => !row.training_skipped);
-    }, [rows, metric]);
+    const visibleRows = useMemo(() => historyRows(data?.rows ?? [], metric), [data, metric]);
 
     const columns = historyColumns(groupByPosition, metric);
     const colSpan = columns.length + 3; // PR + Timestamp + variable cols + Training time
@@ -548,17 +458,16 @@ export function HistoryView({ scoring }) {
                                         <td className="col-history-ts">{formatHistoryTimestamp(row.timestamp)}</td>
                                         {columns.map(c => (
                                             <td key={c.key} className={c.cls}>
-                                                <SummaryPills entries={historyCellEntries(row, c.key, groupByPosition, metric)} />
+                                                <SummaryPills entries={historyCellEntries(row, c.key, groupByPosition)} />
                                             </td>
                                         ))}
                                         <td className="col-history-time">{formatTrainingTime(row.total_elapsed_sec)}</td>
                                     </tr>
-                                    {expandable && (
+                                    {isOpen && (
                                         <HistoryDetailRow
                                             row={row}
                                             colSpan={colSpan}
                                             metric={metric}
-                                            hidden={!isOpen}
                                             targetLabels={data.targetLabels}
                                             targetUnits={data.targetUnits}
                                             scoring={scoring}

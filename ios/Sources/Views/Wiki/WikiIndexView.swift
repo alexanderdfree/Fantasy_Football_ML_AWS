@@ -2,10 +2,10 @@ import SwiftUI
 
 /// Wiki sidebar → grouped doc list (pushes WikiDocView).
 struct WikiIndexView: View {
-    @State private var store = EndpointStore<[WikiIndexEntry]>(.wikiIndex)
+    @State private var store = EndpointStore<[WikiIndexEntry]>()
 
     var body: some View {
-        LoadStateView(state: store.state, retry: { Task { await store.load() } }) { entries in
+        LoadStateView(state: store.state, retry: { Task { await store.load(.wikiIndex) } }) { entries in
             List {
                 ForEach(grouped(entries), id: \.group) { section in
                     Section(section.group) {
@@ -25,7 +25,7 @@ struct WikiIndexView: View {
         }
         .navigationTitle("Docs")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await store.load() }
+        .task { await store.load(.wikiIndex) }
     }
 
     private func grouped(_ entries: [WikiIndexEntry]) -> [(group: String, items: [WikiIndexEntry])] {

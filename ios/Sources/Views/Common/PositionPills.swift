@@ -13,7 +13,7 @@ struct PositionPills: View {
                 if includeAll {
                     pill(title: "ALL", active: selection == nil, disabled: false) { selection = nil }
                 }
-                ForEach(Position.displayOrder) { p in
+                ForEach(Position.allCases) { p in
                     pill(title: p.rawValue, active: selection == p, disabled: disabled.contains(p)) {
                         selection = p
                     }

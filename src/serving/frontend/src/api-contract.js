@@ -1,4 +1,4 @@
-import contract from "./api-contract.json";
+import contract from "./api-contract.json" with { type: "json" };
 
 /** @typedef {'ppr'|'half_ppr'|'standard'} ScoringFormat */
 /** @typedef {{player_id:string, position:string, name:string, actual:number|null, ridge_pred:number|null, nn_pred:number|null, attn_nn_pred:number|null, lgbm_pred:number|null}} PredictionRow */
