@@ -68,16 +68,34 @@ if [ "${#pytest_cmd[@]}" -eq 0 ] && command -v pytest >/dev/null 2>&1; then
   pytest_cmd=("pytest")
 fi
 
-fail=0
+block_pr() {
+  echo "----- pre-pr hook: blocking gh pr create (see errors above) -----" >&2
+  echo "pre-pr hook: the whole Bash command was cancelled, so any add/commit/push chained before gh pr create did not run (#1122). Fix the errors, redo those steps, then run gh pr create in its own call." >&2
+  exit 2
+}
+
+report_duration() {
+  if [ "${FF_PRE_PR_TIMINGS:-}" = "1" ]; then
+    echo "pre-pr hook: $1 took $((SECONDS - $2))s" >&2
+  fi
+}
 
 run_and_capture() {
   # $1=label, rest=command
-  label="$1"; shift
+  local label="$1" tmp started=$SECONDS status=0
+  shift
   tmp=$(mktemp)
-  if ! "$@" >"$tmp" 2>&1; then
+  "$@" >"$tmp" 2>&1 || status=$?
+  report_duration "$label" "$started"
+  if [ "$status" -ne 0 ]; then
     echo "----- pre-pr hook: $label FAILED -----" >&2
     cat "$tmp" >&2
-    fail=1
+    rm -f "$tmp"
+    block_pr
+  fi
+  if [ "${FF_PRE_PR_TIMINGS:-}" = "1" ]; then
+    # Show pytest's timing table without the progress output from every test.
+    sed -n '/slowest .* durations/,$p' "$tmp" >&2
   fi
   rm -f "$tmp"
 }
@@ -91,16 +109,18 @@ if [ -n "$ruff" ]; then
   run_and_capture "ruff format --check ." "$ruff" format --check --no-cache .
 else
   echo "pre-pr hook: ruff not found (install or activate .venv)" >&2
-  fail=1
+  block_pr
 fi
 if [ "${#pytest_cmd[@]}" -gt 0 ]; then
-  run_and_capture "pytest -m unit" "${pytest_cmd[@]}" -m unit -q
+  run_and_capture "pytest -m unit" "${pytest_cmd[@]}" -m unit -q --durations=25
 else
   echo "pre-pr hook: pytest not found (install or activate .venv)" >&2
-  fail=1
+  block_pr
 fi
 
 # --- B2: metric-regression gate ---
+benchmark_started=$SECONDS
+fail=0
 if [ -n "$base" ]; then
   changed=$(git diff --name-only "$base" HEAD 2>/dev/null || true)
 else
@@ -326,10 +346,9 @@ if [ -n "$candidates" ]; then
   fi
 fi
 
+report_duration "benchmark check" "$benchmark_started"
 if [ "$fail" -ne 0 ]; then
-  echo "----- pre-pr hook: blocking gh pr create (see errors above) -----" >&2
-  echo "pre-pr hook: the whole Bash command was cancelled, so any add/commit/push chained before gh pr create did not run (#1122). Fix the errors, redo those steps, then run gh pr create in its own call." >&2
-  exit 2
+  block_pr
 fi
 
 # B3 nudge: deterministic checks alone don't catch scope drift ("agent did more

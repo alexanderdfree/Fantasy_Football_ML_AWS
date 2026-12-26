@@ -87,7 +87,7 @@ def test_tune_ridge_alphas_cv_with_pca_components():
 
 
 @pytest.mark.unit
-def test_build_train_matrix_loads_synthetic_splits(tmp_path, monkeypatch):
+def test_build_train_matrix_loads_synthetic_splits(tmp_path, monkeypatch, fake_schedules):
     """``build_train_matrix`` reads ``data/splits/{train,val}.parquet`` and
     delegates to ``_prepare_position_data``. We monkeypatch ``SPLITS_DIR`` to a
     tmp dir + write minimal parquets that survive the QB feature build."""
@@ -100,14 +100,15 @@ def test_build_train_matrix_loads_synthetic_splits(tmp_path, monkeypatch):
         # Need ≥ MIN_GAMES_PER_SEASON (6) per player to survive the filter
         # in _prepare_position_data; 8 weeks gives a comfortable margin.
         for week in range(1, 9):
-            for pid in range(15):
+            # One QB per side of the KC–SF game in fake_schedules.
+            for pid, (team, opponent) in enumerate((("KC", "SF"), ("SF", "KC"))):
                 rows.append(
                     {
                         "player_id": f"QB{pid:02d}",
                         "player_name": f"QB {pid}",
                         "position": "QB",
-                        "recent_team": "KC",
-                        "opponent_team": "BUF",
+                        "recent_team": team,
+                        "opponent_team": opponent,
                         "season": season,
                         "week": week,
                         "passing_yards": float(rng.uniform(150, 350)),
@@ -135,24 +136,20 @@ def test_build_train_matrix_loads_synthetic_splits(tmp_path, monkeypatch):
                         "receiving_fumbles_lost": 0,
                         "snap_pct": 0.95,
                         "fantasy_points": float(rng.uniform(10, 25)),
-                        # Why: short-circuits merge_schedule_features so the
-                        # test doesn't need data/raw/schedules_2012_2025.parquet
-                        # on disk (matches the pattern in test_feature_build.py).
-                        "_schedule_merged": True,
-                        # When merge_schedule_features short-circuits, the
-                        # weather/Vegas cols it would otherwise produce don't
-                        # get added — pre-populate them so QB's include_features
-                        # whitelist is satisfied (build_position_features now
-                        # raises KeyError on any missing whitelist col).
-                        "implied_team_total": 24.0,
-                        "implied_opp_total": 21.0,
-                        "is_dome": 0,
-                        "is_divisional": 0,
-                        "temp_adjusted": 65.0,
-                        "wind_adjusted": 0.0,
                     }
                 )
     df = pd.DataFrame(rows)
+    # Run both production merges with local inputs on every split. The feature
+    # cache keys describe on-disk inputs, so don't cache these injected values.
+    team_stats = df.rename(
+        columns={"recent_team": "team", "interceptions": "passing_interceptions"}
+    )
+    monkeypatch.setattr("src.shared.weather_features._load_schedules", lambda: fake_schedules)
+    monkeypatch.setattr(
+        "src.shared.team_box_score.load_team_week_stats", lambda seasons, cache_dir: team_stats
+    )
+    monkeypatch.setenv("FF_FEATURE_CACHE_DISABLE", "1")
+
     # External-source columns (ff_opportunity / QBR / contracts) the loader
     # merges in production — add them so build_features' prior-season aggregates
     # land and QB's include_features whitelist resolves (loader isn't run here).

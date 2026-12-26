@@ -1,10 +1,10 @@
-"""Characterization tests for .claude/hooks/pre-pr.sh's B2 benchmark gate.
+"""Characterization tests for .claude/hooks/pre-pr.sh's local and benchmark gates.
 
 The hook is run as a real subprocess against a synthetic fixture repo:
 the REAL hook scripts and the REAL src/scripts gate modules are copied in
 (so the bash↔Python protocol is exercised end-to-end), while ``ruff`` and
-``pytest`` are stubbed with exit-0 fakes on PATH so B1 is instant and the
-verdicts under test are B2's. Prior to this suite the entire B2 body was
+``pytest`` are stubbed on PATH so B1 is instant and succeeds by default.
+Prior to this suite the entire B2 body was
 untested (the #894 wedge-class lesson: a hook that can block `gh pr create`
 must be pinned by regression tests, not manual review).
 """
@@ -134,6 +134,57 @@ def test_non_pr_create_commands_pass_through(gate_repo):
     for cmd in ("git status", "gh pr list", "echo 'gh pr create'"):
         res = _run_hook(gate_repo, cmd)
         assert res.returncode == 0, (cmd, res.stderr)
+
+
+@requires_jq
+@pytest.mark.parametrize("fail_at", ["check", "format", "pytest"])
+def test_first_failed_check_blocks_later_checks(gate_repo, fail_at):
+    # This change would fail B2 if the hook reached it.
+    _commit_on_feature(gate_repo, "src/te/features.py", "nn_lr = 0.01\ndef f():\n    return 0\n")
+    for tool in ("ruff", "pytest"):
+        step = "$1" if tool == "ruff" else "pytest"
+        (gate_repo / "stubbin" / tool).write_text(
+            f"""#!/bin/sh
+echo "{step}" >> calls
+if [ "{step}" = "{fail_at}" ]; then
+    echo 'stub failure' >&2
+    exit 17
+fi
+"""
+        )
+    res = _run_hook(gate_repo, "gh pr create --title t")
+    assert res.returncode == 2
+    assert "stub failure" in res.stderr
+    assert "chained before gh pr create did not run" in res.stderr
+    assert "metric-regression gate FAILED" not in res.stderr
+    steps = ["check", "format", "pytest"]
+    assert (gate_repo / "calls").read_text().splitlines() == steps[: steps.index(fail_at) + 1]
+
+
+@requires_jq
+def test_timings_are_opt_in_and_do_not_skip_checks(gate_repo, monkeypatch):
+    (gate_repo / "stubbin/pytest").write_text(
+        """#!/bin/sh
+echo "$*" >> calls
+echo 'progress'
+echo '==== slowest 25 durations ===='
+echo '1.20s call tests/test_example.py'
+"""
+    )
+    monkeypatch.delenv("FF_PRE_PR_TIMINGS", raising=False)
+    quiet = _run_hook(gate_repo, "gh pr create")
+    assert quiet.returncode == 0, quiet.stderr
+    assert " took " not in quiet.stderr
+    assert "test_example.py" not in quiet.stderr
+
+    monkeypatch.setenv("FF_PRE_PR_TIMINGS", "1")
+    timed = _run_hook(gate_repo, "gh pr create")
+    assert timed.returncode == 0, timed.stderr
+    for label in ("ruff check .", "ruff format --check .", "pytest -m unit", "benchmark check"):
+        assert f"{label} took " in timed.stderr
+    assert "test_example.py" in timed.stderr
+    assert "progress" not in timed.stderr
+    assert (gate_repo / "calls").read_text().splitlines() == ["-m unit -q --durations=25"] * 2
 
 
 @requires_jq

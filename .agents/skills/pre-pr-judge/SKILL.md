@@ -1,6 +1,6 @@
 ---
 name: pre-pr-judge
-description: Before opening a PR, vet the change against the original task by diffing against `origin/main` and flagging scope creep. Use in Codex or Gemini after deterministic pre-PR checks pass and before `gh pr create`. Skip for trivial changes.
+description: Before opening a PR, vet the change against the original task by diffing against `origin/main` and flagging scope creep. Use in Codex or Gemini before `gh pr create`, following the provider gate instructions. Skip for trivial changes.
 ---
 
 # Pre-PR judge wrapper
@@ -17,7 +17,7 @@ Codex runtime values:
 - `WORKFLOW_SHARED_INSTRUCTIONS=agent-workflows/pre-pr-judge/instructions.md`
 - `WORKFLOW_BASE=origin/main` unless the user supplies another base
 - `WORKFLOW_ORIGINAL_TASK=<infer from the current thread unless explicitly supplied>`
-- `WORKFLOW_PRE_PR_GATE=/prompts:pre-pr-gate when installed; otherwise run the deterministic checks manually`
+- `WORKFLOW_PRE_PR_GATE=/prompts:pre-pr-gate when installed, otherwise follow .codex/prompts/pre-pr-gate.md`
 - `WORKFLOW_REVIEW_TOOL=scripts/codex-review-quiet.sh --base origin/main`
 - `WORKFLOW_SUBAGENTS=Codex subagents when available; otherwise direct orchestrator judgment`
 

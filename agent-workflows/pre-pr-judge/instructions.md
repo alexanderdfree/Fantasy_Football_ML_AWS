@@ -45,7 +45,10 @@ a code-quality review.
 
 ## When to run
 
-Run after `WORKFLOW_PRE_PR_GATE` passes and immediately before `gh pr create`.
+Run immediately before `gh pr create`. When the provider gate is manual,
+run it first. When a verified hook runs the full gate on `gh pr create`,
+judge the tested changes first and let the hook check them once before
+the command executes.
 Use the session's prior turns and the git diff. Do not invoke this workflow from
 inside another worker; the verdict needs the orchestrator's view of the original
 prompt.
@@ -75,7 +78,7 @@ Worker brief when delegation is available:
 1. Quote the original task verbatim. Add a short note on any mid-session scope refinements explicitly approved by the user. Do not paraphrase favorably.
 2. Include `git diff WORKFLOW_BASE...HEAD` plus `git status --short`.
 3. Include `git log WORKFLOW_BASE..HEAD --oneline`.
-4. Tell the worker: `Return a verdict under 200 words. You are looking for scope creep: files or changes that landed but were not part of the asked-for task. You are not reviewing code quality; deterministic checks already passed.`
+4. Tell the worker: `Return a verdict under 200 words. You are looking for scope creep: files or changes that landed but were not part of the asked-for task. You are not reviewing code quality; the provider gate handles deterministic checks.`
 
 ## Output shape
 
