@@ -1,0 +1,1436 @@
+{
+  "run_id": "2026-12-26T07:01:47_f5b4b02e",
+  "timestamp": "2026-12-26T07:01:47",
+  "git_hash": "f5b4b02e",
+  "note": "Canonical roster release shared pipeline validation",
+  "purpose": "historical_regression",
+  "positions": [
+    "K"
+  ],
+  "config": {
+    "global": {
+      "train_seasons": [
+        2013,
+        2014,
+        2015,
+        2016,
+        2017,
+        2018,
+        2019,
+        2020,
+        2021,
+        2022,
+        2023
+      ],
+      "val_seasons": [
+        2024
+      ],
+      "test_seasons": [
+        2025
+      ],
+      "development_seasons": [
+        2022,
+        2023
+      ],
+      "retrospective_confirmation_seasons": [
+        2024,
+        2025
+      ],
+      "nn_epochs": 200,
+      "nn_batch_size": 256,
+      "nn_patience": 15,
+      "nn_dropout": 0.3,
+      "nn_lr": 0.001
+    },
+    "k": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "fg_yard_points": "mse",
+        "pat_points": "mse",
+        "fg_misses": "mse",
+        "xp_misses": "mse"
+      },
+      "loss_weights": {
+        "fg_yard_points": 0.5,
+        "pat_points": 0.5,
+        "fg_misses": 0.5,
+        "xp_misses": 0.5
+      }
+    }
+  },
+  "results": [
+    {
+      "position": "K",
+      "nn_wins_mae": false,
+      "ridge_mae": 4.04,
+      "ridge_r2": 0.031,
+      "ridge_rmse": 5.102,
+      "ridge_per_target": {
+        "fg_yard_points": {
+          "mae": 4.011,
+          "r2": 0.011,
+          "rmse": 5.089
+        },
+        "pat_points": {
+          "mae": 1.071,
+          "r2": 0.148,
+          "rmse": 1.328
+        },
+        "fg_misses": {
+          "mae": 0.428,
+          "r2": -0.003,
+          "rmse": 0.515
+        },
+        "xp_misses": {
+          "mae": 0.193,
+          "r2": -0.003,
+          "rmse": 0.322
+        }
+      },
+      "ridge_top12": 0.542,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 33,
+        "score": 1.4391766786575317,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.472646236419678,
+          "val_fantasy_mae_ppr": 4.208306312561035,
+          "val_fantasy_rmse_half_ppr": 5.472646236419678,
+          "val_fantasy_mae_half_ppr": 4.208306312561035,
+          "val_fantasy_rmse_standard": 5.472646236419678,
+          "val_fantasy_mae_standard": 4.208306312561035
+        },
+        "validation_curve": [
+          2.314748764038086,
+          2.3161509037017822,
+          2.3160886764526367,
+          2.3167316913604736,
+          2.316650629043579,
+          2.3151943683624268,
+          2.313889980316162,
+          2.311480760574341,
+          2.3075530529022217,
+          2.3029634952545166,
+          2.2948124408721924,
+          2.2844133377075195,
+          2.2721996307373047,
+          2.2555220127105713,
+          2.2353413105010986,
+          2.213131904602051,
+          2.1777536869049072,
+          2.1198694705963135,
+          2.0571248531341553,
+          1.9948959350585938,
+          1.9226397275924683,
+          1.85036301612854,
+          1.7686189413070679,
+          1.6823545694351196,
+          1.6037241220474243,
+          1.5295928716659546,
+          1.4719449281692505,
+          1.4498053789138794,
+          1.449163556098938,
+          1.4440556764602661,
+          1.4436924457550049,
+          1.440341591835022,
+          1.4391766786575317,
+          1.442931056022644,
+          1.4414170980453491,
+          1.4435261487960815,
+          1.444898247718811,
+          1.4483455419540405,
+          1.4420970678329468,
+          1.44503653049469,
+          1.444954752922058,
+          1.445959210395813,
+          1.4441680908203125,
+          1.4451764822006226,
+          1.4468380212783813,
+          1.446439504623413,
+          1.444675087928772,
+          1.4450618028640747,
+          1.4464064836502075,
+          1.445420503616333,
+          1.4463227987289429,
+          1.4439318180084229,
+          1.4437472820281982,
+          1.4474889039993286,
+          1.4450387954711914,
+          1.4459563493728638,
+          1.4452266693115234,
+          1.4467735290527344,
+          1.4474492073059082,
+          1.4534902572631836,
+          1.445886492729187,
+          1.4412277936935425,
+          1.443975567817688
+        ]
+      },
+      "nn_mae": 4.124,
+      "nn_r2": -0.049,
+      "nn_rmse": 5.31,
+      "nn_per_target": {
+        "fg_yard_points": {
+          "mae": 4.011,
+          "r2": -0.036,
+          "rmse": 5.21
+        },
+        "pat_points": {
+          "mae": 1.121,
+          "r2": 0.028,
+          "rmse": 1.418
+        },
+        "fg_misses": {
+          "mae": 0.409,
+          "r2": -0.003,
+          "rmse": 0.515
+        },
+        "xp_misses": {
+          "mae": 0.142,
+          "r2": -0.031,
+          "rmse": 0.327
+        }
+      },
+      "nn_top12": 0.546,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 60,
+        "score": 1.4470962285995483,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.347417831420898,
+          "val_fantasy_mae_ppr": 4.15811014175415,
+          "val_fantasy_rmse_half_ppr": 5.347417831420898,
+          "val_fantasy_mae_half_ppr": 4.15811014175415,
+          "val_fantasy_rmse_standard": 5.347417831420898,
+          "val_fantasy_mae_standard": 4.15811014175415
+        },
+        "validation_curve": [
+          2.2896549701690674,
+          2.2702407836914062,
+          2.2498021125793457,
+          2.2274880409240723,
+          2.2040553092956543,
+          2.178009033203125,
+          2.1480040550231934,
+          2.112791061401367,
+          2.07389235496521,
+          2.0349271297454834,
+          1.9955250024795532,
+          1.9529069662094116,
+          1.9056073427200317,
+          1.855616569519043,
+          1.8033382892608643,
+          1.7504910230636597,
+          1.699769377708435,
+          1.6530721187591553,
+          1.6066426038742065,
+          1.558261513710022,
+          1.5225749015808105,
+          1.5000461339950562,
+          1.4945704936981201,
+          1.4942591190338135,
+          1.4858750104904175,
+          1.4746910333633423,
+          1.4784574508666992,
+          1.4754884243011475,
+          1.4683847427368164,
+          1.4764008522033691,
+          1.469342827796936,
+          1.4731186628341675,
+          1.4678282737731934,
+          1.4633903503417969,
+          1.4709806442260742,
+          1.459642767906189,
+          1.4722102880477905,
+          1.4645081758499146,
+          1.4621089696884155,
+          1.4626859426498413,
+          1.465546727180481,
+          1.453900933265686,
+          1.4663745164871216,
+          1.4554197788238525,
+          1.4670376777648926,
+          1.452111840248108,
+          1.4634597301483154,
+          1.4580177068710327,
+          1.4574793577194214,
+          1.462395191192627,
+          1.4548455476760864,
+          1.4569213390350342,
+          1.4602248668670654,
+          1.4614251852035522,
+          1.4660159349441528,
+          1.456143856048584,
+          1.4596927165985107,
+          1.4658255577087402,
+          1.4576618671417236,
+          1.4470962285995483,
+          1.4547102451324463,
+          1.4502742290496826,
+          1.4565967321395874,
+          1.4633891582489014,
+          1.4605859518051147,
+          1.455536127090454,
+          1.4653456211090088,
+          1.4594674110412598,
+          1.4554725885391235,
+          1.4567365646362305,
+          1.452737808227539,
+          1.4500789642333984,
+          1.4631638526916504,
+          1.4541261196136475,
+          1.4573124647140503,
+          1.4694198369979858,
+          1.4598066806793213,
+          1.4620565176010132,
+          1.4564554691314697,
+          1.4691632986068726
+        ]
+      },
+      "attn_nn_mae": 4.172,
+      "attn_nn_r2": -0.017,
+      "attn_nn_rmse": 5.228,
+      "attn_nn_per_target": {
+        "fg_yard_points": {
+          "mae": 4.066,
+          "r2": -0.027,
+          "rmse": 5.187
+        },
+        "pat_points": {
+          "mae": 1.094,
+          "r2": 0.119,
+          "rmse": 1.351
+        },
+        "fg_misses": {
+          "mae": 0.402,
+          "r2": 0.0,
+          "rmse": 0.514
+        },
+        "xp_misses": {
+          "mae": 0.177,
+          "r2": -0.006,
+          "rmse": 0.323
+        }
+      },
+      "attn_nn_top12": 0.468,
+      "lgbm_mae": 4.069,
+      "lgbm_r2": 0.024,
+      "lgbm_rmse": 5.119,
+      "lgbm_per_target": {
+        "fg_yard_points": {
+          "mae": 4.007,
+          "r2": 0.011,
+          "rmse": 5.089
+        },
+        "pat_points": {
+          "mae": 1.087,
+          "r2": 0.131,
+          "rmse": 1.341
+        },
+        "fg_misses": {
+          "mae": 0.431,
+          "r2": -0.012,
+          "rmse": 0.517
+        },
+        "xp_misses": {
+          "mae": 0.199,
+          "r2": -0.003,
+          "rmse": 0.322
+        }
+      },
+      "lgbm_top12": 0.514,
+      "phase_seconds": {
+        "prepare_data": 0.1,
+        "ridge_tune": 2.2,
+        "ridge_fit": 0.1,
+        "lgbm_train": 0.5,
+        "nn_train": 14.3,
+        "attn_nn_train": 46.5,
+        "train_models_total": 60.8,
+        "backtest": 0.4,
+        "save_artifacts": 0.1,
+        "figures": 3.8
+      },
+      "cohorts": {
+        "all": {
+          "n": 479,
+          "n_weeks": 18,
+          "models": {
+            "Ridge": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.8577,
+              "rmse": 5.014,
+              "r2": -0.0397,
+              "bias": -1.4567
+            },
+            "NN": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.0872,
+              "rmse": 5.3748,
+              "r2": -0.1947,
+              "bias": -2.4746
+            },
+            "Attention NN": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.001,
+              "rmse": 5.1529,
+              "r2": -0.0981,
+              "bias": -1.4892
+            },
+            "LightGBM": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.8842,
+              "rmse": 5.0313,
+              "r2": -0.0469,
+              "bias": -1.4553
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+          "status": "available",
+          "definition": "all_regular_season_games",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "week1": {
+          "n": 29,
+          "n_weeks": 1,
+          "models": {
+            "Ridge": {
+              "n": 29,
+              "missing": 0,
+              "n_weeks": 1,
+              "mae": 3.043,
+              "rmse": 3.9586,
+              "r2": -0.1399,
+              "bias": -1.8026
+            },
+            "NN": {
+              "n": 29,
+              "missing": 0,
+              "n_weeks": 1,
+              "mae": 3.5851,
+              "rmse": 4.5649,
+              "r2": -0.5158,
+              "bias": -2.9121
+            },
+            "Attention NN": {
+              "n": 29,
+              "missing": 0,
+              "n_weeks": 1,
+              "mae": 3.6372,
+              "rmse": 4.6688,
+              "r2": -0.5856,
+              "bias": -2.7195
+            },
+            "LightGBM": {
+              "n": 29,
+              "missing": 0,
+              "n_weeks": 1,
+              "mae": 3.05,
+              "rmse": 4.0178,
+              "r2": -0.1742,
+              "bias": -1.7733
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "69dec52327376e81b30bc4071751df4e8cdd8e6da1474a7120839d09940489e4",
+          "status": "available",
+          "definition": "season_opener_week",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weeks_1_4": {
+          "n": 118,
+          "n_weeks": 4,
+          "models": {
+            "Ridge": {
+              "n": 118,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 3.8613,
+              "rmse": 5.069,
+              "r2": -0.0522,
+              "bias": -1.4401
+            },
+            "NN": {
+              "n": 118,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 4.2352,
+              "rmse": 5.4983,
+              "r2": -0.238,
+              "bias": -2.4643
+            },
+            "Attention NN": {
+              "n": 118,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 4.1047,
+              "rmse": 5.2873,
+              "r2": -0.1447,
+              "bias": -1.5367
+            },
+            "LightGBM": {
+              "n": 118,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 3.9221,
+              "rmse": 5.1198,
+              "r2": -0.0734,
+              "bias": -1.5306
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "17a064d65693fe4a3ea3f0bd562758cb1f5cf185b14fe9841b72328f95b56acc",
+          "status": "available",
+          "definition": "weeks_1_through_4",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weeks_5_14": {
+          "n": 249,
+          "n_weeks": 10,
+          "models": {
+            "Ridge": {
+              "n": 249,
+              "missing": 0,
+              "n_weeks": 10,
+              "mae": 3.7231,
+              "rmse": 4.8372,
+              "r2": -0.0109,
+              "bias": -1.1477
+            },
+            "NN": {
+              "n": 249,
+              "missing": 0,
+              "n_weeks": 10,
+              "mae": 3.8729,
+              "rmse": 5.1134,
+              "r2": -0.1296,
+              "bias": -2.1412
+            },
+            "Attention NN": {
+              "n": 249,
+              "missing": 0,
+              "n_weeks": 10,
+              "mae": 3.856,
+              "rmse": 4.9856,
+              "r2": -0.0738,
+              "bias": -1.19
+            },
+            "LightGBM": {
+              "n": 249,
+              "missing": 0,
+              "n_weeks": 10,
+              "mae": 3.7502,
+              "rmse": 4.8436,
+              "r2": -0.0135,
+              "bias": -1.1402
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "729d1c126d90850baaa1980cb30fd7cab6094394546c9a5937e4ab695003d802",
+          "status": "available",
+          "definition": "weeks_5_through_14",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weeks_15_18": {
+          "n": 112,
+          "n_weeks": 4,
+          "models": {
+            "Ridge": {
+              "n": 112,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 4.1533,
+              "rmse": 5.3319,
+              "r2": -0.1066,
+              "bias": -2.1612
+            },
+            "NN": {
+              "n": 112,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 4.4076,
+              "rmse": 5.7938,
+              "r2": -0.3067,
+              "bias": -3.2269
+            },
+            "Attention NN": {
+              "n": 112,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 4.2142,
+              "rmse": 5.3708,
+              "r2": -0.1228,
+              "bias": -2.1041
+            },
+            "LightGBM": {
+              "n": 112,
+              "missing": 0,
+              "n_weeks": 4,
+              "mae": 4.1424,
+              "rmse": 5.3375,
+              "r2": -0.1089,
+              "bias": -2.0767
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "7ff9f9e09af4efe2391e8d0e04dc9db8fff0fb7a8a5ed2a40de642925b2404a4",
+          "status": "available",
+          "definition": "weeks_15_through_end_of_regular_season",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weekly_depth_starters": {
+          "n": 479,
+          "n_weeks": 18,
+          "models": {
+            "Ridge": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.8577,
+              "rmse": 5.014,
+              "r2": -0.0397,
+              "bias": -1.4567
+            },
+            "NN": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.0872,
+              "rmse": 5.3748,
+              "r2": -0.1947,
+              "bias": -2.4746
+            },
+            "Attention NN": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.001,
+              "rmse": 5.1529,
+              "r2": -0.0981,
+              "bias": -1.4892
+            },
+            "LightGBM": {
+              "n": 479,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.8842,
+              "rmse": 5.0313,
+              "r2": -0.0469,
+              "bias": -1.4553
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+          "status": "available",
+          "selection_basis": "one_unit_per_team_game",
+          "definition": "pregame_depth_starters",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "elite_top24": {
+          "n": 230,
+          "n_weeks": 18,
+          "models": {
+            "Ridge": {
+              "n": 230,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.9168,
+              "rmse": 5.2091,
+              "r2": -0.0242,
+              "bias": -1.3956
+            },
+            "NN": {
+              "n": 230,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.1401,
+              "rmse": 5.5642,
+              "r2": -0.1686,
+              "bias": -2.4514
+            },
+            "Attention NN": {
+              "n": 230,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.0305,
+              "rmse": 5.3246,
+              "r2": -0.0701,
+              "bias": -1.4337
+            },
+            "LightGBM": {
+              "n": 230,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.973,
+              "rmse": 5.2766,
+              "r2": -0.0509,
+              "bias": -1.4504
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "fe78b72d7dd93e478a80fbbb31bfa47d3a717d6998ea3430cee3e0590eb6c0c7",
+          "status": "available",
+          "selection_basis": "prior_season_mean_shared_component_points",
+          "selected_players": 18,
+          "definition": "prior_season_mean_shared_component_points",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weekly_reference_top24": {
+          "status": "unavailable",
+          "reason": "reference_artifact_missing",
+          "n": null,
+          "n_weeks": null,
+          "models": {},
+          "definition": "pregame_archived_expert_reference",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "seasonal_actual_top24": {
+          "n": 361,
+          "n_weeks": 18,
+          "models": {
+            "Ridge": {
+              "n": 361,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.9225,
+              "rmse": 5.1227,
+              "r2": -0.0511,
+              "bias": -1.6307
+            },
+            "NN": {
+              "n": 361,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.1832,
+              "rmse": 5.5065,
+              "r2": -0.2144,
+              "bias": -2.6414
+            },
+            "Attention NN": {
+              "n": 361,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.0139,
+              "rmse": 5.2239,
+              "r2": -0.093,
+              "bias": -1.5508
+            },
+            "LightGBM": {
+              "n": 361,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.9441,
+              "rmse": 5.1458,
+              "r2": -0.0605,
+              "bias": -1.6219
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "020d9795b8c4230e6427503afc12a8374b3246bb161093a518095e9be2c96621",
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "rookie": {
+          "n": 49,
+          "n_weeks": 18,
+          "models": {
+            "Ridge": {
+              "n": 49,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.5864,
+              "rmse": 4.352,
+              "r2": -0.0053,
+              "bias": -0.7487
+            },
+            "NN": {
+              "n": 49,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.7415,
+              "rmse": 4.5787,
+              "r2": -0.1127,
+              "bias": -1.7171
+            },
+            "Attention NN": {
+              "n": 49,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.6959,
+              "rmse": 4.4633,
+              "r2": -0.0574,
+              "bias": -0.396
+            },
+            "LightGBM": {
+              "n": 49,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.523,
+              "rmse": 4.2629,
+              "r2": 0.0355,
+              "bias": -0.6379
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "39f4a70de89c6ad6d037af0861222c392868ac281d92b1e1ddc8f4bad9020a31",
+          "status": "available",
+          "definition": "roster_entry_year_equals_season",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "unseen_in_fit": {
+          "n": 143,
+          "n_weeks": 18,
+          "models": {
+            "Ridge": {
+              "n": 143,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.8247,
+              "rmse": 4.7557,
+              "r2": -0.0124,
+              "bias": -1.1358
+            },
+            "NN": {
+              "n": 143,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 4.0156,
+              "rmse": 5.092,
+              "r2": -0.1607,
+              "bias": -2.179
+            },
+            "Attention NN": {
+              "n": 143,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.8953,
+              "rmse": 4.8605,
+              "r2": -0.0576,
+              "bias": -1.141
+            },
+            "LightGBM": {
+              "n": 143,
+              "missing": 0,
+              "n_weeks": 18,
+              "mae": 3.8304,
+              "rmse": 4.7399,
+              "r2": -0.0057,
+              "bias": -1.0852
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "f492ac13d324c079771360cc81fc3240731896426a599e9e0063ff2a00e06116",
+          "status": "available",
+          "definition": "identity_absent_from_eligible_training_rows",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "changing_teams": {
+          "n": 7,
+          "n_weeks": 6,
+          "models": {
+            "Ridge": {
+              "n": 7,
+              "missing": 0,
+              "n_weeks": 6,
+              "mae": 3.0188,
+              "rmse": 4.4951,
+              "r2": -0.1557,
+              "bias": -0.9001
+            },
+            "NN": {
+              "n": 7,
+              "missing": 0,
+              "n_weeks": 6,
+              "mae": 3.6161,
+              "rmse": 5.118,
+              "r2": -0.4982,
+              "bias": -2.017
+            },
+            "Attention NN": {
+              "n": 7,
+              "missing": 0,
+              "n_weeks": 6,
+              "mae": 3.538,
+              "rmse": 5.1574,
+              "r2": -0.5213,
+              "bias": -1.21
+            },
+            "LightGBM": {
+              "n": 7,
+              "missing": 0,
+              "n_weeks": 6,
+              "mae": 3.1075,
+              "rmse": 4.5318,
+              "r2": -0.1746,
+              "bias": -1.0703
+            }
+          },
+          "unknown_membership": 0,
+          "cohort_hash": "bf50f6c663f6587c3afc7361848622039228b8967e7d2725f8fa14a19cfa9a4c",
+          "status": "available",
+          "definition": "first_game_after_team_change_within_season",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "newly_promoted": {
+          "status": "unavailable",
+          "reason": "cohort_inputs_missing",
+          "n": null,
+          "n_weeks": null,
+          "models": {},
+          "definition": "pregame_backup_to_starter_same_team_since_previous_game",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "returning": {
+          "status": "unavailable",
+          "reason": "cohort_inputs_missing",
+          "n": null,
+          "n_weeks": null,
+          "models": {},
+          "definition": "appearance_after_gap_of_more_than_one_week_including_byes",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "questionable": {
+          "status": "unavailable",
+          "reason": "cohort_inputs_missing",
+          "n": null,
+          "n_weeks": null,
+          "models": {},
+          "definition": "game_status_below_one",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "inheritor": {
+          "status": "unavailable",
+          "reason": "cohort_inputs_missing",
+          "n": null,
+          "n_weeks": null,
+          "models": {},
+          "definition": "positive_inherited_opportunity",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "n": 479,
+          "n_weeks": 18,
+          "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+          "models": {
+            "Ridge": {
+              "n_weeks": 15,
+              "hit_rate": 0.9,
+              "points_captured": 233.9733,
+              "lineup_regret": 17.26
+            },
+            "NN": {
+              "n_weeks": 15,
+              "hit_rate": 0.9,
+              "points_captured": 236.8667,
+              "lineup_regret": 14.3667
+            },
+            "Attention NN": {
+              "n_weeks": 15,
+              "hit_rate": 0.8833,
+              "points_captured": 230.94,
+              "lineup_regret": 20.2933
+            },
+            "LightGBM": {
+              "n_weeks": 15,
+              "hit_rate": 0.8972,
+              "points_captured": 233.9133,
+              "lineup_regret": 17.32
+            }
+          },
+          "definition": "actual_weekly_leaders_ranking",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        }
+      },
+      "served_model": "ridge",
+      "shared_actual_basis": "shared_projected_components_v2",
+      "ridge_n": 479,
+      "ridge_n_weeks": 18,
+      "ridge_missing": 0,
+      "ridge_shared_mae": 3.8577,
+      "ridge_shared_rmse": 5.014,
+      "ridge_shared_bias": -1.4567,
+      "ridge_shared_r2": -0.0397,
+      "ridge_top24_lineup_regret": 17.26,
+      "nn_n": 479,
+      "nn_n_weeks": 18,
+      "nn_missing": 0,
+      "nn_shared_mae": 4.0872,
+      "nn_shared_rmse": 5.3748,
+      "nn_shared_bias": -2.4746,
+      "nn_shared_r2": -0.1947,
+      "nn_top24_lineup_regret": 14.3667,
+      "attn_nn_n": 479,
+      "attn_nn_n_weeks": 18,
+      "attn_nn_missing": 0,
+      "attn_nn_shared_mae": 4.001,
+      "attn_nn_shared_rmse": 5.1529,
+      "attn_nn_shared_bias": -1.4892,
+      "attn_nn_shared_r2": -0.0981,
+      "attn_nn_top24_lineup_regret": 20.2933,
+      "lgbm_n": 479,
+      "lgbm_n_weeks": 18,
+      "lgbm_missing": 0,
+      "lgbm_shared_mae": 3.8842,
+      "lgbm_shared_rmse": 5.0313,
+      "lgbm_shared_bias": -1.4553,
+      "lgbm_shared_r2": -0.0469,
+      "lgbm_top24_lineup_regret": 17.32,
+      "evaluation_record": {
+        "position": "K",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "all": {
+            "name": "all",
+            "definition": "all_regular_season_games",
+            "status": "available",
+            "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 479
+          },
+          "changing_teams": {
+            "name": "changing_teams",
+            "definition": "first_game_after_team_change_within_season",
+            "status": "available",
+            "cohort_hash": "bf50f6c663f6587c3afc7361848622039228b8967e7d2725f8fa14a19cfa9a4c",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 7
+          },
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "fe78b72d7dd93e478a80fbbb31bfa47d3a717d6998ea3430cee3e0590eb6c0c7",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 230
+          },
+          "inheritor": {
+            "name": "inheritor",
+            "definition": "positive_inherited_opportunity",
+            "status": "unavailable",
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": null
+          },
+          "newly_promoted": {
+            "name": "newly_promoted",
+            "definition": "pregame_backup_to_starter_same_team_since_previous_game",
+            "status": "unavailable",
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": null
+          },
+          "questionable": {
+            "name": "questionable",
+            "definition": "game_status_below_one",
+            "status": "unavailable",
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": null
+          },
+          "returning": {
+            "name": "returning",
+            "definition": "appearance_after_gap_of_more_than_one_week_including_byes",
+            "status": "unavailable",
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": null
+          },
+          "rookie": {
+            "name": "rookie",
+            "definition": "roster_entry_year_equals_season",
+            "status": "available",
+            "cohort_hash": "39f4a70de89c6ad6d037af0861222c392868ac281d92b1e1ddc8f4bad9020a31",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 49
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "020d9795b8c4230e6427503afc12a8374b3246bb161093a518095e9be2c96621",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 361
+          },
+          "unseen_in_fit": {
+            "name": "unseen_in_fit",
+            "definition": "identity_absent_from_eligible_training_rows",
+            "status": "available",
+            "cohort_hash": "f492ac13d324c079771360cc81fc3240731896426a599e9e0063ff2a00e06116",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 143
+          },
+          "week1": {
+            "name": "week1",
+            "definition": "season_opener_week",
+            "status": "available",
+            "cohort_hash": "69dec52327376e81b30bc4071751df4e8cdd8e6da1474a7120839d09940489e4",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 29
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 479
+          },
+          "weekly_depth_starters": {
+            "name": "weekly_depth_starters",
+            "definition": "pregame_depth_starters",
+            "status": "available",
+            "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 479
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "unavailable",
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": null
+          },
+          "weeks_15_18": {
+            "name": "weeks_15_18",
+            "definition": "weeks_15_through_end_of_regular_season",
+            "status": "available",
+            "cohort_hash": "7ff9f9e09af4efe2391e8d0e04dc9db8fff0fb7a8a5ed2a40de642925b2404a4",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 112
+          },
+          "weeks_1_4": {
+            "name": "weeks_1_4",
+            "definition": "weeks_1_through_4",
+            "status": "available",
+            "cohort_hash": "17a064d65693fe4a3ea3f0bd562758cb1f5cf185b14fe9841b72328f95b56acc",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 118
+          },
+          "weeks_5_14": {
+            "name": "weeks_5_14",
+            "definition": "weeks_5_through_14",
+            "status": "available",
+            "cohort_hash": "729d1c126d90850baaa1980cb30fd7cab6094394546c9a5937e4ab695003d802",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 249
+          }
+        },
+        "evaluation_data_id": "7e2a9c10bb33905b13d5be1365c856d581514232628352571d68494edfbb255a",
+        "training_data_id": "474e176eae48b888690a40a0dd4a5f9d20d36ea8b9a51b58b9c3c051b07278c9",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "bfa4aca9f277047d4771fe72e80bfff7ebfdd8ff984baee2241a95aebf9234d8",
+          "lgbm": "82168bf9f6a506e06063476fa91d58ac4b7b80d95fdb6b4daf2418f97fb301b9",
+          "nn": "6de506cfaaf0797bbf3446115077387d651b00f3d19242f2e9176927d727535f",
+          "ridge": "95de000855ab991f8a41de2a51a0e9682ef600393d35644313c46870bf334e9f"
+        },
+        "execution_regime": "eager",
+        "run_id": "d5c9914a517d4f128638f04da8ba8a8b",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 69.4
+    }
+  ],
+  "code_fingerprints": {
+    "K": "e998d095a4978cb86d77abdf58c3f379d9c92b66429c6624f82d2e088dee1cbd"
+  }
+}
