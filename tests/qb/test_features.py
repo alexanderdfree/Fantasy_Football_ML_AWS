@@ -137,6 +137,47 @@ def test_zero_denominators(zero_stats):
 
 
 @pytest.mark.unit
+def test_unbundled_qb_weights_keep_zero_for_missing_prior_rating(tmp_path, monkeypatch):
+    from src.prediction import frames
+    from src.shared.models import RidgeMultiTarget
+    from src.shared.registry import get_inference_spec
+
+    qbr = "prior_season_mean_qbr_total"
+    spec = get_inference_spec("QB")
+    spec.update(
+        model_dir=str(tmp_path),
+        min_games_per_season=1,
+        get_feature_columns_fn=lambda: [qbr],
+        filter_fn=lambda df: df.copy(),
+        compute_targets_fn=lambda df: df,
+    )
+    monkeypatch.setattr(frames, "MODEL_SOURCES", ("ridge",))
+    model = RidgeMultiTarget(spec["targets"], alpha=1.0)
+    inputs = np.array([[0.0], [40.0], [70.0]], dtype=np.float32)
+    model.fit(inputs, {target: inputs[:, 0] for target in spec["targets"]})
+    model.save(str(tmp_path))
+
+    def frame(year, values):
+        df = _make_player_games(season=year, n_weeks=3)
+        df["_schedule_merged"] = df["_team_box_score_merged"] = True
+        df[qbr] = values
+        return df
+
+    result = frames.predict_position(
+        "QB",
+        frame(2023, [40.0, 70.0, None]),
+        frame(2024, [None, 90.0, None]),
+        frame(2025, [None, 0.0, 60.0]),
+        spec,
+    )
+    assert not result.errors
+    assert not result.bundles
+    assert result.frame[qbr].tolist() == [0.0, 0.0, 60.0]
+    assert result.raw["ridge"]["passing_yards"][0] == result.raw["ridge"]["passing_yards"][1]
+    assert spec["fill_nans_fn"] is fill_nans
+
+
+@pytest.mark.unit
 def test_prior_qbr_uses_training_mean_and_replays_fitted_value():
     qbr = "prior_season_mean_qbr_total"
     games = "prior_season_games_played"
