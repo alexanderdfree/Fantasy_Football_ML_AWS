@@ -27,6 +27,10 @@ may share them with another checkout. Check where they point before rebuilding.
   normalizes source columns. A fresh release shares each season's play-by-play
   download across red-zone, defensive scoring and kicker calculations. Each
   projection still has its own [replay check](../tests/data/test_refresh_sources.py).
+- [Historical transactions](../src/data/transactions.py) come from the
+  [nflverse transactions release](https://github.com/nflverse/nflverse-data/releases/tag/transactions).
+  Each new build stores one `raw/transactions_<season>.parquet` per league
+  year. These events stay separate from weekly player rows and model inputs.
 - [Grouped windows](../src/features/windows.py) shift the input statistics once
   and restrict each lookback to its group. The caller supplies chronological
   rows and chooses the keys, including team stints for player form and
@@ -38,3 +42,19 @@ may share them with another checkout. Check where they point before rebuilding.
 - The [upcoming-week builder](../src/prediction/upcoming.py) uses a
   [separate mutable cache](../src/data/live_build.py) for current information
   while preserving the historical release.
+
+## Reading roster moves
+
+```python
+from datetime import date
+from src.data.transactions import load_transactions
+
+moves = load_transactions([2024, 2025], before=date(2025, 11, 4))
+```
+
+Omit `seasons` to read the configured history. The example excludes all of
+November 4 because the source only supplies calendar dates. The filter applies
+to event dates and cannot establish exactly when a report became public.
+Keep the source league year for January and February moves. A player can have
+several moves on one day. Some events lack a GSIS ID or team, and the source
+omits reserve activations. Use weekly rosters for player availability.

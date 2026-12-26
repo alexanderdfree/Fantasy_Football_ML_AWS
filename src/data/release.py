@@ -481,6 +481,7 @@ _MANAGED_RAW_PREFIXES = (
     "weekly_",
     "rosters_",
     "rosters_weekly_",
+    "transactions_",
     "schedules_",
     "snap_counts_",
     "injuries_",
@@ -636,12 +637,13 @@ def download_release(
 
 
 def prewarm_training_dependencies() -> None:
-    """Materialize K/DST inputs and the shared evaluation reference before sealing."""
+    """Materialize historical transactions, K/DST inputs and the evaluation reference."""
     from src.config import CACHE_DIR, ROLLING_ORIGIN_TEST_SEASONS, SEASONS
     from src.data.cache_io import cache_signature
     from src.data.dst_scoring import load_dst_scoring_events
     from src.data.identity import load_player_id_bridge
     from src.data.loader import load_team_week_stats
+    from src.data.transactions import load_transactions
     from src.k.config import POSITION_CONFIG
     from src.k.data import (
         load_data,
@@ -660,6 +662,7 @@ def prewarm_training_dependencies() -> None:
     from src.dst.data import build_data as build_dst_data
 
     build_dst_data(scoring_events=scoring_events, allow_scoring_fetch=False)
+    load_transactions(SEASONS, cache_dir=CACHE_DIR)
     kicker_seasons = list(POSITION_CONFIG.seasons)
     reconstruct_kicker_weekly_from_pbp([s for s in kicker_seasons if s <= 2024])
     reconstruct_kicker_kicks_from_pbp(kicker_seasons)
@@ -671,6 +674,7 @@ def prewarm_training_dependencies() -> None:
         "player_id_bridge_v2.parquet",
         REFERENCE_FILENAME,
         f"team_stats_{signature}.parquet",
+        *[f"transactions_{season}.parquet" for season in SEASONS],
         f"dst_scoring_pbp_v1_{signature}.parquet",
         f"kicker_kicks_pbp_{kicker_seasons[0]}_{kicker_seasons[-1]}.parquet",
         *[f"kicker_backfill_pbp_v1_{s}.parquet" for s in kicker_seasons if s >= 2025],
