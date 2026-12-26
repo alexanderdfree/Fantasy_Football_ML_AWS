@@ -86,6 +86,18 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, local_ca
     model_dir = local_cache
     model_file = model_dir / "weights"
     model_file.write_text("generation-one")
+    # An in-place checkpoint rewrite can share a filesystem clock tick.
+    # Preserve that collision on platforms with finer timestamp precision.
+    frozen = model_file.stat()
+    cls = type(model_file)
+    original = cls.stat
+
+    def same_tick(path, *args, **kwargs):
+        if path == model_file:
+            return frozen
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(cls, "stat", same_tick)
     spec = {**get_inference_spec(position), "model_dir": str(model_dir)}
     raw = {target: np.array([1.0, 2.0, 3.0]) for target in spec["targets"]}
     frame = pd.DataFrame(raw)
@@ -110,12 +122,14 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, local_ca
     assert calls == [1]
     assert second.bundle_ids == first.bundle_ids == {"ridge": "bundle"}
     assert second.frame.attrs["reuse"]["cache_hit"]
+    assert second.details["target_metrics"]["total"]["ridge_rmse"] == 0
     for scoring in ("ppr", "half_ppr", "standard"):
         np.testing.assert_array_equal(
             second.totals["ridge"][scoring], predictions_to_fantasy_points(position, raw, scoring)
         )
     model_file.write_text("generation-two")
-    predict_reusing(position, frame, frame, frame, spec)
+    updated = predict_reusing(position, frame, frame, frame, spec)
+    assert not updated.frame.attrs["reuse"]["cache_hit"]
     predict_reusing(position, frame, frame, frame, spec, fresh=True)
     assert calls == [1, 1, 1]
 
