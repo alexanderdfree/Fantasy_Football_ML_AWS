@@ -20,7 +20,7 @@ def test_uncached_profile_uses_runner_inputs(position, monkeypatch):
             lambda pos, config: (frames, {**config, "native": pos}),
         )
     else:
-        monkeypatch.setattr(profile, "_load_general_splits", lambda: frames)
+        monkeypatch.setattr(profile, "read_splits", lambda: frames)
     monkeypatch.setattr(pipeline, "_prepare_position_data_uncached", lambda *args: args)
     expected = {"native": position} if position in {"K", "DST"} else {}
     assert profile._prepare(position, cfg) == (position, expected, *frames)

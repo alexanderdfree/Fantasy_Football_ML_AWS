@@ -233,29 +233,42 @@ def _cohort_identity(pos, cohorts):
     """Compare selection, truth and coverage, never the predictions being tested."""
     from src.shared.evaluation_cohorts import build_cohorts
 
-    # The canonical empty result names every mandatory cohort. Additional
-    # diagnostic slices (e.g. week1) have counts but no status/hash contract.
+    # The canonical empty result names every mandatory cohort, including
+    # slices with no members and those whose inputs were unavailable.
     mandatory = build_cohorts(pos, None).keys()
     if not cohorts or not mandatory <= cohorts.keys():
         raise ValueError(f"{pos} missing cohort evidence")
     identity = {}
     for name, entry in cohorts.items():
         status = entry.get("status")
+        n, weeks = entry.get("n"), entry.get("n_weeks")
         if status == "unavailable":
-            if not entry.get("reason") or entry["n"] is not None or entry["models"]:
+            if not entry.get("reason") or n is not None or weeks is not None or entry["models"]:
                 raise ValueError(f"{pos} invalid unavailable cohort {name}")
-        elif name in mandatory and (
+        elif (
             status not in {"available", "partial"}
             or not entry.get("cohort_hash")
-            or entry.get("n") is None
+            or not isinstance(n, int)
+            or not isinstance(weeks, int)
+            or not 0 <= weeks <= n
+            or bool(n) != bool(weeks)
         ):
             raise ValueError(f"{pos} missing cohort identity for {name}")
         identity[name] = {k: v for k, v in entry.items() if k != "models"}
-        # Weekly ranking reports evaluated weeks, the other blocks report rows.
-        count = "n_weeks" if name == "weekly_actual_top24" else "n"
-        identity[name]["coverage"] = {
-            model: scores[count] for model, scores in entry["models"].items()
-        }
+        # Rankings count qualifying weeks only. Error metrics also record
+        # scored and missing forecasts, which can vary at equal cohort size.
+        ranking = name == "weekly_actual_top24"
+        fields = ("n_weeks",) if ranking else ("n", "n_weeks", "missing")
+        coverage = {}
+        for model, scores in entry["models"].items():
+            if (
+                any(not isinstance(scores.get(k), int) or scores[k] < 0 for k in fields)
+                or scores["n_weeks"] > weeks
+                or (not ranking and scores["n"] + scores["missing"] != n)
+            ):
+                raise ValueError(f"{pos} invalid cohort coverage for {name}/{model}")
+            coverage[model] = {k: scores[k] for k in fields}
+        identity[name]["coverage"] = coverage
     return identity
 
 
@@ -278,7 +291,13 @@ def _summary(packs, args):
             incomplete[pos] = {
                 name: block
                 for name, block in identity.items()
-                if block.get("status") in {"partial", "unavailable"}
+                if block["status"] != "available"
+                or not block["n"]
+                or not block["coverage"]
+                or any(
+                    counts.get("missing") or counts["n_weeks"] != block["n_weeks"]
+                    for counts in block["coverage"].values()
+                )
             }
             for row in reference + candidates:
                 if (

@@ -15,17 +15,18 @@ import io
 import pstats
 from pathlib import Path
 
+from src.data.split import read_splits
 from src.shared.position_data import provide_native_dataset
 from src.shared.registry import ALL_POSITIONS, accepts_dataframes, get_config
 from src.tuning._execution import run_tasks
-from src.tuning.ab_harness import _load_general_splits, resolve_jobs
+from src.tuning.ab_harness import resolve_jobs
 
 
 def _prepare(position, cfg):
     from src.shared.pipeline import _prepare_position_data_uncached
 
     if accepts_dataframes(position):
-        frames = _load_general_splits()
+        frames = read_splits()
     else:
         frames, cfg = provide_native_dataset(position, cfg)
     return _prepare_position_data_uncached(position, cfg, *frames)

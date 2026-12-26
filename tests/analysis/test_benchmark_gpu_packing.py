@@ -372,11 +372,16 @@ def test_production_cohort_contract_distinguishes_population_from_scores():
             PRIOR_IMPORTANCE_COLUMN: range(24),
             "pred_nn_total": range(24),
             "pred_attn_nn_total": range(24),
+            "depth_chart_rank": [1] * 23 + [None],
+            "inherited_opportunity": [0] * 23 + [None],
+            "entry_year": 2024,
         }
     )
     reference = frame.assign(reference_version=REFERENCE_VERSION, reference_rank=range(1, 25))
     frame = pd.concat([frame, frame.assign(week=2)], ignore_index=True)
+    frame.loc[0, "pred_attn_nn_total"] = float("nan")
     cohorts = build_cohorts("WR", frame, reference=reference)
+    assert len(cohorts) == 17
     packs = [dict(width=w, seed=42, cells=[_cell("WR")], wall_s=3) for w in (1, 2)]
     args = SimpleNamespace(widths=[1, 2], positions=["WR"], seeds=[42])
     packs[0]["cells"][0]["cohorts"] = cohorts
@@ -384,7 +389,16 @@ def test_production_cohort_contract_distinguishes_population_from_scores():
     other["cohorts"] = copy.deepcopy(cohorts)
     other["cohorts"]["elite_top24"]["models"]["NN"]["mae"] += 1
     summary = bench._summary(packs, args)
-    assert summary[2]["incomplete_cohorts"]["WR"]["weekly_reference_top24"]["status"] == "partial"
+    incomplete = summary[2]["incomplete_cohorts"]["WR"]
+    assert incomplete["weekly_reference_top24"]["status"] == "partial"
+    assert incomplete["weekly_depth_starters"]["unknown_membership"] == 2
+    assert incomplete["changing_teams"]["status"] == "unavailable"
+    assert incomplete["inheritor"]["status"] == "partial"
+    assert incomplete["inheritor"]["n"] == 0
+    assert incomplete["weeks_5_14"]["status"] == "available"
+    assert incomplete["weeks_5_14"]["n"] == incomplete["weeks_5_14"]["n_weeks"] == 0
+    assert incomplete["all"]["coverage"]["Attention NN"] == {"n": 47, "missing": 1, "n_weeks": 2}
+    assert incomplete["weekly_actual_top24"]["coverage"]["Attention NN"] == {"n_weeks": 1}
     assert (
         other["cohorts"]["elite_top24"]["models"]["NN"]["mae"]
         == cohorts["elite_top24"]["models"]["NN"]["mae"] + 1
@@ -394,17 +408,31 @@ def test_production_cohort_contract_distinguishes_population_from_scores():
         ("weekly_reference_top24", "reference_hash"),
         ("weekly_reference_top24", "status"),
         ("week1", "n"),
+        ("weekly_depth_starters", "unknown_membership"),
+        ("weeks_5_14", "n_weeks"),
         ("seasonal_actual_top24", "scoring_components"),
     ):
         other["cohorts"] = copy.deepcopy(cohorts)
         other["cohorts"][key][field] = "available" if field == "status" else "changed"
         with pytest.raises(ValueError, match="cohort"):
             bench._summary(packs, args)
-    for name, field in (("weekly_actual_top24", "n_weeks"), ("elite_top24", "n")):
+    for name, field in (
+        ("weekly_actual_top24", "n_weeks"),
+        ("elite_top24", "n"),
+        ("elite_top24", "n_weeks"),
+        ("all", "missing"),
+    ):
         other["cohorts"] = copy.deepcopy(cohorts)
         other["cohorts"][name]["models"]["NN"][field] -= 1
         with pytest.raises(ValueError, match="cohort"):
             bench._summary(packs, args)
+
+
+def test_unavailable_cohort_cannot_report_evaluated_weeks():
+    cohorts = build_cohorts("DST", None)
+    cohorts["weekly_depth_starters"]["n_weeks"] = 0
+    with pytest.raises(ValueError, match="invalid unavailable cohort"):
+        bench._cohort_identity("DST", cohorts)
 
 
 def test_unavailable_cohort_requires_explicit_matching_reason():

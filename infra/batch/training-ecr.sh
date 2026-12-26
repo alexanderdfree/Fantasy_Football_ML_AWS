@@ -48,19 +48,74 @@ assert pathlib.Path(".training-source-sha").read_text().strip() == sys.argv[1]
 assert (torch.version.cuda is None) == (sys.argv[2] == "cpu")' "$2" "$3"
 }
 
-promote_training_image() {
-  local region=$1 repository=$2 sha=$3 digest latest manifest
-  digest=$(training_image_digest "$region" "$repository" "$sha") || return 1
-  if [[ -z "$digest" ]]; then
-    echo "Missing image $repository:$sha" >&2
+# ECR returns the tags attached to the actual latest digest. The only
+# acceptable existing alias has exactly one full source commit tag.
+latest_training_source() {
+  local region=$1 repository=$2 tags
+  if ! tags=$(aws ecr describe-images --repository-name "$repository" --region "$region" \
+      --image-ids imageTag=latest --query 'imageDetails[0].imageTags' --output json 2>&1); then
+    if [[ "$tags" == *ImageNotFoundException* ]]; then
+      return 0
+    fi
+    printf '%s\n' "$tags" >&2
     return 1
   fi
-  latest=$(training_image_digest "$region" "$repository" latest) || return 1
-  if [[ "$latest" == "$digest" ]]; then
-    return 0
+  if ! jq -er 'select(type == "array" and index("latest") != null) |
+      map(select(test("^[0-9a-f]{40}$"))) | select(length == 1) | .[0]' <<< "$tags"; then
+    echo "Cannot resolve a unique source for $repository:latest" >&2
+    return 1
   fi
-  manifest=$(aws ecr batch-get-image --repository-name "$repository" --region "$region" \
-    --image-ids "imageDigest=$digest" --query 'images[0].imageManifest' --output text) || return 1
-  aws ecr put-image --repository-name "$repository" --region "$region" \
-    --image-manifest "$manifest" --image-digest "$digest" --image-tag latest >/dev/null
+}
+
+# Compare only commits on the fetched first-parent main history. Smaller
+# ranks are newer. Missing history or an off-main image blocks publication.
+training_main_rank() {
+  git rev-list --first-parent FETCH_HEAD | awk -v sha="$1" '
+    $0 == sha { print NR; found = 1 }
+    END { if (!found) exit 1 }
+  ' || { echo "Training source $1 missing from main" >&2; return 1; }
+}
+
+promote_training_images() {
+  local region=$1 sha=$2 repository source current candidate digest manifest i=0
+  local -a digests manifests
+  shift 2
+  candidate=$(training_main_rank "$sha") || return 1
+  # Prepare all writes before advancing either alias. A later failed build
+  # has no alias, while a successful manual build counts regardless of paths.
+  for repository in "$@"; do
+    source=$(latest_training_source "$region" "$repository") || return 1
+    if [[ "$source" == "$sha" ]]; then
+      digests+=("")
+      manifests+=("")
+      continue
+    fi
+    if [[ -n "$source" ]]; then
+      current=$(training_main_rank "$source") || return 1
+      if (( current < candidate )); then
+        echo "$repository:latest already points to newer source $source. Keeping all aliases."
+        return 0
+      fi
+    fi
+    digest=$(training_image_digest "$region" "$repository" "$sha") || return 1
+    if [[ -z "$digest" ]]; then
+      echo "Missing image $repository:$sha" >&2
+      return 1
+    fi
+    manifest=$(aws ecr batch-get-image --repository-name "$repository" --region "$region" \
+      --image-ids "imageDigest=$digest" --query 'images[0].imageManifest' --output text) || return 1
+    if [[ -z "$manifest" || "$manifest" == None ]]; then
+      echo "Missing manifest for $repository@$digest" >&2
+      return 1
+    fi
+    digests+=("$digest")
+    manifests+=("$manifest")
+  done
+  for repository in "$@"; do
+    if [[ -n "${digests[i]}" ]]; then
+      aws ecr put-image --repository-name "$repository" --region "$region" \
+        --image-manifest "${manifests[i]}" --image-digest "${digests[i]}" --image-tag latest >/dev/null || return 1
+    fi
+    i=$((i + 1))
+  done
 }

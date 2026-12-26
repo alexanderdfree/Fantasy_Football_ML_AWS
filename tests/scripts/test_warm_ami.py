@@ -147,9 +147,53 @@ def test_explicitly_unavailable_and_partial_cohorts_preserve_their_status():
     reference = data["weekly_reference_top24"]
     reference.update(status="partial", missing_reference_weeks=1)
     assert _valid_cohorts("WR", data)
+    reference.update(missing_reference_weeks=0, short_slates=[[2025, 6]])
+    data["weekly_depth_starters"].update(status="partial", unknown_membership=3)
+    data["newly_promoted"].update(n=0, n_weeks=0, models={})
+    assert _valid_cohorts("WR", data)
+    data["newly_promoted"]["n_weeks"] = 1
+    assert not _valid_cohorts("WR", data)
+    data["newly_promoted"]["n_weeks"] = 0
+    reference.update(short_slates=[])
+    assert not _valid_cohorts("WR", data)
     reference.update(status="unavailable", reason="reference_artifact_missing", models={}, n=None)
     assert _valid_cohorts("WR", data)
     assert not _valid_cohorts("WR", build_cohorts("WR", None))
+
+
+def test_live_cohort_builder_handles_empty_subgroups_and_partial_membership():
+    import pandas as pd
+
+    from infra.batch.warm_ami import _valid_cohorts
+    from src.evaluation import MODEL_COLUMNS
+    from src.shared.evaluation_cohorts import REFERENCE_VERSION, build_cohorts
+
+    players = pd.DataFrame(
+        {
+            "player_id": [f"p{i}" for i in range(30)],
+            "position": "WR",
+            "season": 2025,
+            "week": 1,
+            "fantasy_points": range(30),
+            "receiving_yards": range(30),
+            "receiving_tds": 0,
+            "receptions": 0,
+            "fumbles_lost": 0,
+            "entry_year": 2020,
+            "depth_chart_rank": [1, 2, -1] * 10,
+            **{name: range(30) for name in MODEL_COLUMNS.values()},
+        }
+    )
+    reference = players.head(16).assign(
+        reference_version=REFERENCE_VERSION, reference_rank=range(1, 17)
+    )
+    rows = build_cohorts("WR", players, reference=reference)
+    assert rows["weekly_depth_starters"]["status"] == "partial"
+    assert rows["weekly_reference_top24"]["short_slates"] == [[2025, 1]]
+    assert rows["rookie"]["n"] == 0
+    assert _valid_cohorts("WR", rows)
+    rows.pop("weekly_depth_starters")
+    assert not _valid_cohorts("WR", rows)
 
 
 def test_canary_requires_separate_cold_hosts_full_coverage_and_measured_savings():
@@ -248,7 +292,14 @@ def test_branch_canary_uses_explicit_template_but_only_the_verified_gpu_executab
         "containerProperties": {
             "image": "gpu:" + "b" * 40,
             "memory": 15000,
-            "environment": [{"name": "FF_MODEL_S3_PREFIX", "value": "models"}],
+            "environment": [
+                {"name": "FF_MODEL_S3_PREFIX", "value": "models"},
+                {"name": "S3_BUCKET", "value": "other"},
+                {"name": "FF_BUILD_PLAN_ID", "value": "other"},
+                {"name": "FF_PUBLICATION_INTENT", "value": "other"},
+                {"name": "FF_CUDA_GRAPH", "value": "0"},
+                {"name": "FF_AMP_DTYPE", "value": "fp16"},
+            ],
         },
     }
     batch.describe_job_definitions.return_value = {"jobDefinitions": [source]}
@@ -265,13 +316,88 @@ def test_branch_canary_uses_explicit_template_but_only_the_verified_gpu_executab
     assert kwargs["containerProperties"] == {
         "memory": 15000,
         "image": bake["image_uri"],
-        "environment": [],
+        "environment": [
+            {"name": "FF_CUDA_GRAPH", "value": "0"},
+            {"name": "FF_AMP_DTYPE", "value": "fp16"},
+        ],
     }
     assert binding["image_sha"] == bake["source_sha"]
     assert binding["gpu_definition"] == "arn:ff-ami-test:1"
     assert binding["gpu_image"] == bake["image_uri"]
     with pytest.raises(ValueError, match="positive"):
         job_definition({}, bake, state, tmp_path / "state.json", template_revision=0)
+
+
+def test_worker_binding_follows_effective_graph_override_and_rejects_drift(monkeypatch):
+    from infra.batch import warm_ami
+
+    monkeypatch.setenv("FF_CUDA_GRAPH", "0")
+    monkeypatch.delenv("FF_CUDA_GRAPH_FULL", raising=False)
+    monkeypatch.delenv("FF_FEATURE_CACHE_DISABLE", raising=False)
+    monkeypatch.delenv("FF_FEATHER_CACHE_DISABLE", raising=False)
+    batch, s3 = Mock(), Mock()
+    sha = "a" * 40
+    s3.get_object.return_value = {"Body": Mock(read=Mock(return_value=b"13"))}
+    props = {
+        "image": "gpu:" + sha,
+        "memory": 15000,
+        "environment": [
+            {"name": "FF_AMP_DTYPE", "value": "fp16"},
+            {"name": "FF_CUDA_GRAPH", "value": "1"},
+        ],
+    }
+    definition = {
+        "jobDefinitionName": "ff-training-job",
+        "revision": 13,
+        "status": "ACTIVE",
+        "jobDefinitionArn": "arn:ff-training-job:13",
+        "containerProperties": props,
+    }
+    batch.describe_job_definitions.return_value = {"jobDefinitions": [definition]}
+    aws = {"batch": batch, "s3": s3}
+    fingerprint = warm_ami._worker_fingerprint(props)
+    evidence = {"bucket": "training", "worker_fingerprint": fingerprint}
+    warm_ami._verify_worker_settings(aws, evidence, {"image_sha": sha})
+    observed = copy.deepcopy(props)
+    observed["environment"][1]["value"] = "0"
+    observed["environment"].extend(
+        [
+            {"name": "LOG_EVERY", "value": "1"},
+            {"name": "FF_MODEL_S3_PREFIX", "value": "experiments/private"},
+        ]
+    )
+    assert warm_ami._worker_fingerprint(observed, observed=True) == fingerprint
+    assert warm_ami._worker_fingerprint(props, observed=True) != fingerprint
+    monkeypatch.delenv("FF_CUDA_GRAPH")
+    with pytest.raises(ValueError, match="settings differ"):
+        warm_ami._verify_worker_settings(aws, evidence, {"image_sha": sha})
+    monkeypatch.setenv("FF_CUDA_GRAPH", "0")
+    props["environment"][0]["value"] = "bf16"
+    with pytest.raises(ValueError, match="settings differ"):
+        warm_ami._verify_worker_settings(aws, evidence, {"image_sha": sha})
+    with pytest.raises(ValueError, match="No measured"):
+        warm_ami._verify_worker_settings(aws, {}, {"image_sha": sha})
+
+
+def test_canary_rejects_mismatched_worker_fingerprint():
+    from infra.batch.warm_ami import assess
+
+    state = paired_evidence()
+    state["worker_fingerprint"] = "worker"
+    for arm in state["resources"]:
+        for job in arm["jobs"].values():
+            job["worker_fingerprint"] = "worker"
+    assert assess(state)["passed"]
+    state["resources"][0]["jobs"]["WR"]["worker_fingerprint"] = "other"
+    assert not assess(state)["passed"]
+
+
+def _mock_activation_preflight(warm_ami, monkeypatch):
+    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    monkeypatch.setattr(
+        warm_ami, "freshness", lambda *a, **kw: {"fresh": True, "current_image": {}}
+    )
+    monkeypatch.setattr(warm_ami, "_verify_worker_settings", lambda *a: None)
 
 
 def test_numeric_template_version_preserves_existing_userdata():
@@ -349,8 +475,7 @@ def test_activation_preserves_measured_snapshots_before_changing_the_fleet(
     ec2.create_launch_template_version.return_value = {
         "LaunchTemplateVersion": {"LaunchTemplateId": "lt-zero", "VersionNumber": 8}
     }
-    monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
-    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    _mock_activation_preflight(warm_ami, monkeypatch)
     receipt = tmp_path / "activation.json"
     if lost_snapshot:
         with pytest.raises(RuntimeError, match="Created launch template differs"):
@@ -464,6 +589,11 @@ def test_canary_pins_its_bucket_for_registration_and_submission(tmp_path, monkey
 
     monkeypatch.setenv("FF_S3_BUCKET", "unrelated-launcher-bucket")
     monkeypatch.setenv("S3_BUCKET", "unrelated-worker-bucket")
+    monkeypatch.setenv("FF_CUDA_GRAPH", "0")
+    monkeypatch.setenv("FF_CUDA_GRAPH_FULL", "0")
+    monkeypatch.setenv("FF_BUILD_PLAN_ID", "production")
+    monkeypatch.setenv("FF_REQUIRE_BUILD_PLAN", "1")
+    monkeypatch.setenv("FF_FEATURE_CACHE_DISABLE", "1")
     source = Mock()
     monkeypatch.setattr("src.artifacts.source.register_source", source)
     aws = {"batch": Mock(), "s3": Mock()}
@@ -483,6 +613,10 @@ def test_canary_pins_its_bucket_for_registration_and_submission(tmp_path, monkey
     assert request["jobQueue"] == owned["name"]
     env = {v["name"]: v["value"] for v in request["containerOverrides"]["environment"]}
     assert env["S3_BUCKET"] == "canary-bucket"
+    assert env["FF_CUDA_GRAPH"] == env["FF_CUDA_GRAPH_FULL"] == "0"
+    assert env["FF_FEATURE_CACHE_DISABLE"] == "1"
+    assert "FF_BUILD_PLAN_ID" not in env and "FF_REQUIRE_BUILD_PLAN" not in env
+    assert os.environ["FF_BUILD_PLAN_ID"] == "production"
     assert env["FF_TRAIN_IMAGE_ID"] == state["execution"]["image_uri"]
     assert env["FF_TRAIN_GIT_SHA"] == source.call_args.args[3] == state["execution"]["source_sha"]
     assert launch.launch_bucket() == "unrelated-launcher-bucket"
@@ -495,6 +629,17 @@ def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
     assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["jobs"]["warm-ami"]["env"]["S3_BUCKET"] == "${{ secrets.S3_BUCKET }}"
+    production = yaml.safe_load((ROOT / ".github/workflows/train-batch.yml").read_text())
+    submission = next(
+        step for step in production["jobs"]["train"]["steps"] if step.get("id") == "train"
+    )
+    for key in (
+        "FF_CUDA_GRAPH",
+        "FF_CUDA_GRAPH_FULL",
+        "FF_FEATURE_CACHE_DISABLE",
+        "FF_FEATHER_CACHE_DISABLE",
+    ):
+        assert workflow["jobs"]["warm-ami"]["env"][key] == submission["env"][key]
     assert not any(
         "upload-artifact" in step.get("uses", "") for step in workflow["jobs"]["warm-ami"]["steps"]
     )
@@ -541,6 +686,46 @@ def test_manual_canary_forwards_branch_pins_to_the_controller(tmp_path):
     args = (tmp_path / "warm-ami/operator.log").read_text().splitlines()
     assert args[args.index("--image-sha") + 1] == sha
     assert args[args.index("--template-revision") + 1] == "123"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("wrong", ["fingerprint", "file"])
+def test_canary_requires_exact_producer_before_allocation(monkeypatch, tmp_path, explicit, wrong):
+    from infra.batch import warm_ami
+    from src.data import release
+    from src.scripts import wait_data_release
+
+    expected = {"src/data/input.py": "a" * 64}
+    bake = paired_evidence()["bake"]
+    inventory = {
+        "producer": expected.copy(),
+        "data_producer_sha256": release.producer_fingerprint(expected),
+    }
+    if wrong == "fingerprint":
+        inventory["data_producer_sha256"] = release.producer_fingerprint(
+            {**expected, "extra": "b" * 64}
+        )
+    else:
+        inventory["producer"]["src/data/input.py"] = "c" * 64
+    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    monkeypatch.setattr(warm_ami, "execution_image", lambda *a: bake)
+    monkeypatch.setattr(wait_data_release, "producer_hashes_at_revision", lambda _: expected)
+    select = Mock(return_value=("b" * 64, inventory))
+    monkeypatch.setattr(
+        release, "resolve_release" if explicit else "resolve_compatible_release", select
+    )
+    batch = Mock()
+    batch.describe_compute_environments.return_value = {
+        "computeEnvironments": [{"status": "VALID", "computeResources": {"type": "SPOT"}}]
+    }
+    aws = {"batch": batch, "s3": Mock(), "ec2": Mock()}
+    with pytest.raises(ValueError, match="producer"):
+        warm_ami.canary(
+            aws, bake, tmp_path / "state.json", "fixture", "b" * 64 if explicit else "", 60
+        )
+    batch.register_job_definition.assert_not_called()
+    batch.create_compute_environment.assert_not_called()
+    assert not (tmp_path / "state.json").exists()
 
 
 def test_canary_requires_a_bucket_before_contacting_aws(tmp_path, monkeypatch):
@@ -794,8 +979,7 @@ def test_rollout_rechecks_idle_fleet_after_saving_receipt(rollback, change, tmp_
         resolved.append((target, {"ImageId": "ami-warm"}))
     resolved.append((old, {"UserData": "changed"} if change == "template" else {}))
     monkeypatch.setattr(warm_ami, "template", Mock(side_effect=resolved))
-    monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
-    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    _mock_activation_preflight(warm_ami, monkeypatch)
     receipt = tmp_path / "receipt.json"
     with pytest.raises(RuntimeError, match="GPU"):
         warm_ami.activate(aws, evidence, receipt, rollback=rollback)
@@ -840,6 +1024,67 @@ def test_stock_rollback_explicitly_removes_template_and_refreshes_ami(tmp_path, 
         "launchTemplate": {"launchTemplateId": ""},
         "updateToLatestImageVersion": True,
     }
+    assert batch.update_compute_environment.call_args.kwargs["updatePolicy"] == {
+        "terminateJobsOnUpdate": False,
+        "jobExecutionTimeoutMinutes": 30,
+    }
+
+
+def test_policy_is_preserved_or_restored_and_must_be_nonterminating(tmp_path):
+    from infra.batch import warm_ami
+
+    batch, ec2, ecs = Mock(), Mock(), Mock()
+    aws = {"batch": batch, "ec2": ec2, "ecs": ecs}
+    ecs.list_tasks.return_value = {"taskArns": []}
+    current = {
+        "status": "VALID",
+        "ecsClusterArn": "cluster",
+        "updatePolicy": {"terminateJobsOnUpdate": True, "jobExecutionTimeoutMinutes": 180},
+        "computeResources": {
+            "type": "SPOT",
+            "minvCpus": 0,
+            "maxvCpus": 64,
+            "desiredvCpus": 0,
+            "instanceTypes": list(warm_ami.TYPES),
+            "subnets": ["subnet"],
+            "securityGroupIds": ["sg"],
+            "launchTemplate": {"launchTemplateId": "lt-selected", "version": "2"},
+        },
+    }
+    batch.describe_compute_environments.return_value = {"computeEnvironments": [current]}
+    with pytest.raises(ValueError, match="terminateJobsOnUpdate"):
+        warm_ami.activate(aws, {}, tmp_path / "failed.json")
+    batch.update_compute_environment.assert_not_called()
+    current["updatePolicy"]["terminateJobsOnUpdate"] = False
+    previous = copy.deepcopy(current)
+    previous["computeResources"].pop("launchTemplate")
+    previous["updatePolicy"]["jobExecutionTimeoutMinutes"] = 75
+    ec2.describe_launch_template_versions.return_value = {
+        "LaunchTemplateVersions": [
+            {
+                "LaunchTemplateId": "lt-selected",
+                "VersionNumber": 2,
+                "LaunchTemplateData": {"ImageId": "ami-warm"},
+            }
+        ]
+    }
+    receipt = {
+        "rollback": False,
+        "previous_environment": previous,
+        "candidate_ami": "ami-warm",
+        "previous_template": {},
+        "selected_template": current["computeResources"]["launchTemplate"],
+    }
+    batch.describe_compute_environments.side_effect = [
+        {"computeEnvironments": [ce]} for ce in (current, current, previous)
+    ]
+    warm_ami.activate(aws, receipt, tmp_path / "rollback.json", rollback=True)
+    assert (
+        batch.update_compute_environment.call_args.kwargs["updatePolicy"]
+        == previous["updatePolicy"]
+    )
+    with pytest.raises(RuntimeError, match="update policy"):
+        warm_ami._check_fleet_resources(previous, current)
 
 
 def test_bake_requires_matching_candidate_tags(monkeypatch):
@@ -924,8 +1169,7 @@ def test_activation_never_advances_live_latest_before_recording_receipt(tmp_path
             "LatestVersionNumber": 1,
         }
     }
-    monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
-    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    _mock_activation_preflight(warm_ami, monkeypatch)
     receipt = tmp_path / "activation.json"
     evidence = paired_evidence()
     current["computeResources"]["instanceTypes"].append("g7e.xlarge")
@@ -1011,8 +1255,7 @@ def test_ami_overrides_block_activation_and_final_verification(
         ]
     }
     monkeypatch.setattr(warm_ami, "wait_until", lambda *a, **kw: final)
-    monkeypatch.setattr(warm_ami, "freshness", lambda *a, **kw: {"fresh": True})
-    monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
+    _mock_activation_preflight(warm_ami, monkeypatch)
     evidence = {**paired_evidence(), "template_identity": warm_ami.template_identity({})}
     out = tmp_path / "activation.json"
     with pytest.raises(ValueError, match="override"):
@@ -1185,6 +1428,7 @@ def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path, fail
         "elif operation == 'describe-images' and service == 'ec2':\n"
         "    state='failed' if os.environ['WARM_TEST_FAILURE']=='image' else 'available'\n"
         "    print('al2023-ami-ecs-gpu-x86_64' if 'Name' in arg('--query') else state)\n"
+        "elif operation == 'describe-repositories': print('123456789012.dkr.ecr.us-east-1.amazonaws.com/ff-training')\n"
         "elif operation == 'describe-images':\n"
         "    print(json.dumps([os.environ['WARM_TEST_SHA']]) if 'imageTags' in arg('--query') else 'sha256:'+'a'*64)\n"
         "elif operation == 'describe-security-groups': print('sg-0123')\n"
@@ -1252,6 +1496,7 @@ def test_builder_preserves_ssm_newlines_pins_inputs_and_cleans_up(tmp_path, fail
     "repository, flag, reason",
     [
         ("ff-training-cpu", "--dry-run", "only the ff-training GPU image"),
+        ("ff-training", "--dry-run", "configured training account and region"),
         ("ff-training", "--dryrun", "usage:"),
     ],
 )
@@ -1259,6 +1504,7 @@ def test_invalid_bake_requests_never_launch_a_builder(tmp_path, repository, flag
     shim = tmp_path / "aws"
     shim.write_text(
         '#!/bin/sh\nif [ "$2" = describe-images ]; then echo al2023-gpu; '
+        'elif [ "$2" = describe-repositories ]; then echo 123456789012.dkr.ecr.us-west-2.amazonaws.com/ff-training; '
         "else echo 'unexpected AWS call' >&2; exit 1; fi\n"
     )
     shim.chmod(0o755)

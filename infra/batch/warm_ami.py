@@ -295,6 +295,95 @@ def create_resources(aws, baseline, bake, name, instance_type, arm, state, path)
     return owned
 
 
+def _run_coordinate(name):
+    """Only the isolated launcher may select data, destinations and publication IDs."""
+    return name.startswith(
+        (
+            "FF_JOB_",
+            "FF_BUILD_",
+            "FF_MODEL_S3_",
+            "FF_PUBLICATION_",
+            "FF_BENCHMARK_",
+            "FF_SPLIT_",
+            "FF_RESULT_CACHE_",
+            "FF_SERVING_",
+            "FF_CAMPAIGN_",
+        )
+    ) or name in {
+        "S3_BUCKET",
+        "S3_DATA_PREFIX",
+        "FF_S3_BUCKET",
+        "FF_REQUIRE_BUILD_PLAN",
+        "FF_DATA_RELEASE",
+        "FF_DATASET_ID",
+        "FF_DATA_FORMAT",
+        "FF_DATA_PRODUCER_SHA256",
+        "FF_LEGACY_RUN_ID",
+        "FF_TRAIN_GIT_SHA",
+        "FF_TRAIN_IMAGE_ID",
+        "FF_AB_RUN_ID",
+        "FF_AB_S3_PREFIX",
+        "FF_ABLATE_RUN_ID",
+        "FF_ABLATE_S3_PREFIX",
+        "FF_MAINTENANCE_LOCK_TABLE",
+        "FF_BATCH_JOB_IDS_FILE",
+        "FF_BATCH_LIFECYCLE_FILE",
+    }
+
+
+def _worker_fingerprint(container, *, observed=False):
+    """Hash effective execution settings without recording raw environment values."""
+    values = {
+        item["name"]: item["value"]
+        for item in container.get("environment", [])
+        if not _run_coordinate(item["name"])
+    }
+    if not observed:
+        # Mirrors launch.submit_job() for full jobs. Empty workflow variables
+        # leave job-definition values in effect.
+        values["LOG_EVERY"] = "1"
+        for key in ("FF_CUDA_GRAPH", "FF_CUDA_GRAPH_FULL"):
+            if value := os.getenv(key):
+                values[key] = value
+        for key in ("FF_FEATURE_CACHE_DISABLE", "FF_FEATHER_CACHE_DISABLE"):
+            if os.getenv(key) in {"0", "1"}:
+                values[key] = os.environ[key]
+    settings = {
+        "environment": values,
+        "memory": container.get("memory"),
+        "vcpus": container.get("vcpus"),
+        "resources": {
+            item["type"]: item["value"] for item in container.get("resourceRequirements", [])
+        },
+        "secrets": {
+            item["name"]: item["valueFrom"]
+            for item in container.get("secrets", [])
+            if not _run_coordinate(item["name"])
+        },
+    }
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def _verify_worker_settings(aws, evidence, current_image):
+    from src.scripts.resolve_training_image import resolve_batch
+
+    measured = evidence.get("worker_fingerprint")
+    if not measured:
+        raise ValueError("No measured worker settings. Repeat the full canary.")
+    bound = resolve_batch(
+        aws["batch"],
+        aws["s3"],
+        evidence["bucket"],
+        sha=current_image["image_sha"],
+        include_definition=True,
+    )
+    live = aws["batch"].describe_job_definitions(jobDefinitions=[bound["job_definition"]])[
+        "jobDefinitions"
+    ][0]
+    if measured != _worker_fingerprint(live["containerProperties"]):
+        raise ValueError("Current GPU worker settings differ from the measured canary")
+
+
 def job_definition(aws, execution, state, path, *, template_revision=None):
     from src.scripts.resolve_training_image import resolve_batch
 
@@ -318,11 +407,12 @@ def job_definition(aws, execution, state, path, *, template_revision=None):
     ][0]
     properties = copy.deepcopy(original["containerProperties"])
     properties["image"] = execution["image_uri"]
-    properties["environment"] = [
-        item
-        for item in properties.get("environment", [])
-        if not item["name"].startswith(("FF_", "S3_DATA_PREFIX"))
-    ]
+    for field in ("environment", "secrets"):
+        if field in properties:
+            properties[field] = [
+                item for item in properties[field] if not _run_coordinate(item["name"])
+            ]
+    state["worker_fingerprint"] = _worker_fingerprint(properties)
     # Recover a lost registration response by unique family and ownership tags.
     state["registration_pending"] = True
     save(path, state)
@@ -350,7 +440,7 @@ def job_definition(aws, execution, state, path, *, template_revision=None):
 def environment(values):
     prior = dict(os.environ)
     for key in list(os.environ):
-        if key.startswith("FF_"):
+        if _run_coordinate(key):
             os.environ.pop(key)
     os.environ.update(values)
     try:
@@ -464,6 +554,10 @@ def wait_jobs(aws, state, path, arms, timeout):
                     f"Canary {owned['name']}/{pos} failed: {job.get('statusReason', '')}"
                 )
             if job["status"] == "SUCCEEDED":
+                row["worker_fingerprint"] = _worker_fingerprint(job["container"], observed=True)
+                if row["worker_fingerprint"] != state["worker_fingerprint"]:
+                    save(path, state)
+                    raise ValueError("Batch job ran with unexpected GPU worker settings")
                 with tempfile.TemporaryDirectory(prefix="warm-ami-receipt-") as directory:
                     row["metrics"] = download_run_artifact(
                         aws["s3"],
@@ -531,7 +625,8 @@ def _valid_cohorts(position, cohorts):
         if status == "unavailable":
             reason = row.get("reason")
             if (
-                not isinstance(reason, str)
+                name in {"all", "weekly_actual_top24", "seasonal_actual_top24"}
+                or not isinstance(reason, str)
                 or not reason.strip()
                 or "n" not in row
                 or n is not None
@@ -539,22 +634,43 @@ def _valid_cohorts(position, cohorts):
             ):
                 return False
             continue
-        if type(n) is not int or n <= 0 or not digest(row.get("cohort_hash")):
+        if type(n) is not int or n < 0 or not digest(row.get("cohort_hash")):
+            return False
+        unknown = row.get("unknown_membership", 0)
+        if type(unknown) is not int or unknown < 0:
             return False
         if name == "weekly_reference_top24":
             missing = row.get("missing_reference_weeks")
+            short = row.get("short_slates", [])
             if (
                 type(missing) is not int
                 or missing < 0
-                or status != ("partial" if missing else "available")
+                or not isinstance(short, list)
+                or any(
+                    not isinstance(week, list)
+                    or len(week) != 2
+                    or not all(type(v) is int for v in week)
+                    for week in short
+                )
+                or status != ("partial" if missing or short or unknown else "available")
                 or not digest(row.get("reference_hash"))
                 or row.get("reference_version") != REFERENCE_VERSION
                 or type(row.get("reference_n")) is not int
                 or row["reference_n"] < n
             ):
                 return False
-        elif status != "available":
+        elif status != ("partial" if unknown else "available"):
             return False
+        # A known but empty subgroup has no predictions to grade. Keep the
+        # nonempty all-games, seasonal leaders and weekly ranking controls.
+        if n == 0:
+            if (
+                models != {}
+                or row.get("n_weeks") != 0
+                or name in {"all", "weekly_actual_top24", "seasonal_actual_top24"}
+            ):
+                return False
+            continue
         if not isinstance(models, dict) or not MODELS.keys() <= models.keys():
             return False
         ranking = name == "weekly_actual_top24"
@@ -638,6 +754,7 @@ def assess(state):
                     metrics = row.get("metrics", {})
                     if (
                         row.get("status") != "SUCCEEDED"
+                        or row.get("worker_fingerprint") != state.get("worker_fingerprint")
                         or timing.get("ami") != expected_ami
                         or timing.get("instance_type") != kind
                         or not timing.get("instance_id")
@@ -865,7 +982,7 @@ def canary(
     template_revision=None,
     image_sha="",
 ):
-    from src.data.release import resolve_compatible_release, resolve_release
+    from src.data.release import producer_fingerprint, resolve_compatible_release, resolve_release
     from src.scripts.wait_data_release import producer_hashes_at_revision
 
     if path.exists():
@@ -883,7 +1000,11 @@ def canary(
         if dataset_id
         else resolve_compatible_release(aws["s3"], bucket, expected)
     )
-    if not expected or any(release["producer"].get(name) != sha for name, sha in expected.items()):
+    if (
+        not expected
+        or release.get("data_producer_sha256") != producer_fingerprint(expected)
+        or any(release["producer"].get(name) != sha for name, sha in expected.items())
+    ):
         raise ValueError("Canary data differs from the image's producer")
     state = {
         "version": 1,
@@ -939,7 +1060,18 @@ def _idle_template(aws, current):
     return template(aws["ec2"], current["computeResources"])
 
 
-def _check_fleet_resources(current, final):
+def _rollout_policy(environment):
+    # The AWS Batch UpdatePolicy defaults are false and 30 minutes.
+    policy = {"terminateJobsOnUpdate": False, "jobExecutionTimeoutMinutes": 30}
+    policy.update(environment.get("updatePolicy", {}))
+    if policy["terminateJobsOnUpdate"] is not False:
+        raise ValueError("Refusing a GPU AMI rollout with terminateJobsOnUpdate enabled")
+    return policy
+
+
+def _check_fleet_resources(current, final, *, expected_policy=None):
+    if _rollout_policy(final) != (expected_policy or _rollout_policy(current)):
+        raise RuntimeError("Unexpected GPU fleet update policy change")
     for key in ("type", "minvCpus", "maxvCpus", "instanceTypes", "subnets", "securityGroupIds"):
         before, after = current["computeResources"][key], final["computeResources"][key]
         if key in {"instanceTypes", "subnets", "securityGroupIds"}:
@@ -987,6 +1119,7 @@ def activate(aws, evidence, output, rollback=False):
     recovering = rollback and current["status"] == "INVALID"
     if current["status"] != "VALID" and not recovering:
         raise RuntimeError("Wait for the GPU fleet to become valid before changing its AMI")
+    policy = _rollout_policy(current)
     previous, data = _idle_template(aws, current)
     if rollback:
         if evidence.get("rollback") is not False:
@@ -996,6 +1129,7 @@ def activate(aws, evidence, output, rollback=False):
                 "The active template changed since activation; inspect before rollback"
             )
         target = evidence["previous_template"]
+        policy = _rollout_policy(evidence.get("previous_environment", current))
         if recovering:
             _verify_invalid_recovery(current, evidence, data)
     else:
@@ -1009,8 +1143,10 @@ def activate(aws, evidence, output, rollback=False):
             execution = evidence["execution"]
             if execution_image(evidence["bake"], aws, execution["source_sha"]) != execution:
                 raise ValueError("GPU executable differs from the measured canary")
-        if not freshness(evidence["bake"], aws["ecr"], ssm=aws["ssm"])["fresh"]:
+        current_gpu = freshness(evidence["bake"], aws["ecr"], ssm=aws["ssm"])
+        if not current_gpu["fresh"]:
             raise ValueError("Base AMI or training dependencies changed; rebuild and canary first")
+        _verify_worker_settings(aws, evidence, current_gpu["current_image"])
         if template_identity(data) != evidence.get("template_identity"):
             raise ValueError("Launch-template settings differ from the measured canary")
         changes = {"ImageId": evidence["bake"]["candidate_ami"]}
@@ -1079,7 +1215,7 @@ def activate(aws, evidence, output, rollback=False):
             "launchTemplate": target or {"launchTemplateId": ""},
             "updateToLatestImageVersion": True,
         },
-        updatePolicy={"terminateJobsOnUpdate": False, "jobExecutionTimeoutMinutes": 180},
+        updatePolicy=policy,
     )
 
     def selected(c):
@@ -1098,7 +1234,7 @@ def activate(aws, evidence, output, rollback=False):
         "GPU AMI rollout",
         allow_invalid=recovering,
     )
-    _check_fleet_resources(current, final)
+    _check_fleet_resources(current, final, expected_policy=policy)
     check_template_ami(final["computeResources"])
     if not selected(final):
         raise RuntimeError("Batch did not select the pinned launch-template version")
@@ -1107,12 +1243,13 @@ def activate(aws, evidence, output, rollback=False):
             raise RuntimeError("GPU fleet changed during recovery")
         if evidence["previous_environment"]["state"] == "ENABLED":
             batch.update_compute_environment(computeEnvironment="ff-gpu-spot", state="ENABLED")
-            wait_until(
+            enabled = wait_until(
                 lambda: compute_environment(batch, "ff-gpu-spot"),
                 lambda c: c["status"] == "VALID" and c["state"] == "ENABLED" and selected(c),
                 300,
                 "GPU AMI recovery enable",
             )
+            _check_fleet_resources(current, enabled, expected_policy=policy)
     if not rollback:
         _, installed = template(ec2, final["computeResources"])
         if (

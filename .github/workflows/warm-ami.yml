@@ -47,6 +47,10 @@ jobs:
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
       S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      FF_CUDA_GRAPH: ${{ vars.FF_BATCH_CUDA_GRAPH }}
+      FF_CUDA_GRAPH_FULL: ${{ vars.FF_BATCH_CUDA_GRAPH_FULL }}
+      FF_FEATURE_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATURE_CACHE_DISABLE }}
+      FF_FEATHER_CACHE_DISABLE: ${{ vars.FF_BATCH_FEATHER_CACHE_DISABLE }}
       ACTION: ${{ inputs.action }}
       INPUT_URI: ${{ inputs.evidence_uri }}
       IMAGE_URI: ${{ inputs.image_uri }}

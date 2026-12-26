@@ -97,6 +97,12 @@ if [ "$ECR_REPOSITORY" != ff-training ]; then
   echo "ERROR: only the ff-training GPU image is eligible for a warm bake" >&2
   exit 1
 fi
+CANONICAL_URI="$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" \
+  --region "$REGION" --query 'repositories[0].repositoryUri' --output text)"
+if [ "$REGISTRY/$ECR_REPOSITORY" != "$CANONICAL_URI" ]; then
+  echo "ERROR: image registry must match the configured training account and region" >&2
+  exit 1
+fi
 IMAGE_DIGEST="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
   --image-ids "$IMAGE_SELECTOR" --region "$REGION" --query 'imageDetails[0].imageDigest' --output text)"
 if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then

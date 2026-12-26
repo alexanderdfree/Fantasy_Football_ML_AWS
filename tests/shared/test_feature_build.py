@@ -108,10 +108,10 @@ def test_receiver_hhi_tracks_current_game_but_rolling_share_uses_prior_targets(p
     ):
         frame[column] = 0.0
 
-    unknown = frame.assign(player_id=None)
-    compute_receiver_features(unknown, position)
-    assert len(unknown) == len(frame)
-    assert unknown[f"team_{position.lower()}_target_share_L3"].eq(0).all()
+    # The game-history boundary rejects unknown players before rolling.
+    # The lower-level aggregation helper still preserves all input rows.
+    with pytest.raises(ValueError, match="Invalid player_id in game history"):
+        compute_receiver_features(frame.assign(player_id=None), position)
 
     compute_receiver_features(frame, position)
 

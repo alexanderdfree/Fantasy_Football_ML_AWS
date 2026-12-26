@@ -45,8 +45,6 @@ def test_pr_smoke_builds_both_devices_for_all_training_manifests():
 @pytest.fixture(scope="module")
 def training_checkout(tmp_path_factory):
     repo = tmp_path_factory.mktemp("image-source")
-    (repo / "scripts").mkdir()
-    shutil.copy2(ROOT / "scripts/docs-only.sh", repo / "scripts")
     (repo / "infra/batch").mkdir(parents=True)
     shutil.copy2(ROOT / "infra/batch/training-ecr.sh", repo / "infra/batch")
 
@@ -179,7 +177,12 @@ case "$2" in
   create-repository) ;;
   describe-images)
     case "$*" in
-      *imageTag=latest*) echo "$LATEST" ;;
+      *imageTag=latest*)
+        if [ "$4" = training-cpu ]; then tags=$LATEST_CPU; else tags=$LATEST; fi
+        case "$tags" in
+          *Exception) echo "$tags" >&2; exit 1 ;;
+          *) echo "$tags" ;;
+        esac ;;
       *) echo "$DIGEST" ;;
     esac ;;
   batch-get-image) echo '{"schemaVersion":2}' ;;
@@ -203,7 +206,8 @@ esac
         "ECR_REPOSITORY_CPU": "training-cpu",
         "TRAIN_DEVICE": "cpu",
         "DIGEST": "sha256:" + "a" * 64,
-        "LATEST": "sha256:" + "b" * 64,
+        "LATEST": "ImageNotFoundException",
+        "LATEST_CPU": "ImageNotFoundException",
         "TRACE": str(tmp_path / "calls"),
         "POLICY": json.dumps(
             {
@@ -276,13 +280,13 @@ check_training_cpu_repository "$AWS_REGION" "$ECR_REPOSITORY_CPU" provision
 def test_latest_promoted_once_after_complete_main_matrix(
     training_checkout, ecr_env, cpu_enabled, already_promoted
 ):
-    repo, _ = training_checkout
-    steps = _steps("batch-image.yml", "register")
+    repo, sha = training_checkout
+    steps = _steps("batch-image.yml", "promote")
     promote = next(step for step in steps if "promote_training_image" in step.get("run", ""))
     assert steps[-1] == promote and "if" not in promote
     assert promote["env"]["CPU_ENABLED"] == "${{ needs.check-docs-only.outputs.cpu_enabled }}"
     if already_promoted:
-        ecr_env["LATEST"] = ecr_env["DIGEST"]
+        ecr_env["LATEST"] = ecr_env["LATEST_CPU"] = json.dumps(["latest", sha])
     subprocess.run(
         ["bash", "-c", promote["run"]],
         cwd=repo,
@@ -298,29 +302,20 @@ def test_latest_promoted_once_after_complete_main_matrix(
         assert "--image-tag latest" in call and ecr_env["DIGEST"] in call
 
 
-@pytest.mark.parametrize(
-    "changed,messages,promote_expected",
-    [
-        ("src/batch/train.py", ["next"], False),
-        ("src/batch/tests/test_train.py", ["next"], True),
-        ("src/batch/train.py", ["[docs-only] clarification"], True),
-        ("src/batch/train.py", ["squash\n\n* clarification [docs-only]"], True),
-        ("src/batch/train.py", ["next\n\nProse mentioning [docs-only]"], False),
-        ("src/batch/train.py", ["next", "[docs-only] clarification"], False),
-        ("src/batch/train.py", ["[docs-only] first", "second\n\n* [docs-only] note"], True),
-    ],
-)
-def test_retry_preserves_latest_only_for_newer_image_builds(
-    tmp_path, training_checkout, ecr_env, changed, messages, promote_expected
-):
-    repo, _ = training_checkout
-    upstream = tmp_path / "upstream"
+@pytest.fixture(scope="module")
+def promotion_history(tmp_path_factory, training_checkout):
+    """Main has a newer commit, which may or may not have published an image."""
+    repo, base = training_checkout
+    upstream = tmp_path_factory.mktemp("promotion-history")
     subprocess.run(["git", "clone", "-q", str(repo), upstream], check=True)
-    source = upstream / changed
-    source.parent.mkdir(parents=True)
-    for index, message in enumerate(messages):
-        source.write_text(f"# revision {index}\n")
-        subprocess.run(["git", "add", "src"], cwd=upstream, check=True)
+    shutil.copytree(repo / "infra", upstream / "infra")
+    subprocess.run(["git", "remote", "set-url", "origin", str(upstream)], cwd=upstream, check=True)
+    revisions = [base]
+    for changed in ["src/batch/train.py", "src/config.py", "notes.md"]:
+        source = upstream / changed
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.touch()
+        subprocess.run(["git", "add", changed], cwd=upstream, check=True)
         subprocess.run(
             [
                 "git",
@@ -330,23 +325,76 @@ def test_retry_preserves_latest_only_for_newer_image_builds(
                 "user.email=test@example.com",
                 "commit",
                 "-qm",
-                message,
+                changed,
             ],
             cwd=upstream,
             check=True,
         )
-    shutil.copytree(repo / "infra", upstream / "infra")
-    shutil.copytree(repo / "scripts", upstream / "scripts")
-    subprocess.run(["git", "remote", "set-url", "origin", str(upstream)], cwd=upstream, check=True)
-    promote = _steps("batch-image.yml", "register")[-1]
+        revisions.append(
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=upstream, text=True).strip()
+        )
+    return upstream, revisions
+
+
+@pytest.mark.parametrize(
+    "cpu_enabled,gpu_latest,cpu_latest,expected",
+    [
+        # A newer source commit without a successful promotion cannot block this one.
+        ("true", 0, 0, ["training-cpu", "training"]),
+        # A docs-path manual build can have a real newer alias.
+        ("true", 3, 0, []),
+        ("true", 0, 3, []),
+        ("true", 2, 1, []),
+        # Retry a partially applied promotion without rewriting the successful alias.
+        ("true", 0, 1, ["training"]),
+        ("true", 1, 0, ["training-cpu"]),
+        # GPU-only deployments have no dependency on access to a CPU repository.
+        ("false", 3, None, []),
+        ("false", 0, None, ["training"]),
+    ],
+)
+def test_promotion_compares_published_sources_before_either_write(
+    promotion_history, ecr_env, cpu_enabled, gpu_latest, cpu_latest, expected
+):
+    repo, sources = promotion_history
+    ecr_env["GITHUB_SHA"] = sources[1]
+    ecr_env["LATEST"] = json.dumps([sources[gpu_latest], "latest", "debug"])
+    ecr_env["LATEST_CPU"] = (
+        json.dumps(["latest", sources[cpu_latest]])
+        if cpu_latest is not None
+        else "AccessDeniedException"
+    )
     subprocess.run(
-        ["bash", "-c", promote["run"]],
-        cwd=upstream,
-        env={**ecr_env, "CPU_ENABLED": "true"},
+        ["bash", "-c", _steps("batch-image.yml", "promote")[-1]["run"]],
+        cwd=repo,
+        env={**ecr_env, "CPU_ENABLED": cpu_enabled},
         capture_output=True,
         check=True,
     )
-    assert Path(ecr_env["TRACE"]).exists() == promote_expected
+    calls = Path(ecr_env["TRACE"]).read_text().splitlines()
+    assert [call.split()[3] for call in calls if "put-image" in call] == expected
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "AccessDeniedException",
+        "[]",
+        '["latest"]',
+        json.dumps(["latest", "e" * 40]),
+        json.dumps(["latest", "e" * 40, "d" * 40]),
+    ],
+)
+def test_unresolvable_gpu_latest_blocks_both_aliases(promotion_history, ecr_env, invalid):
+    repo, sources = promotion_history
+    result = subprocess.run(
+        ["bash", "-c", _steps("batch-image.yml", "promote")[-1]["run"]],
+        cwd=repo,
+        env={**ecr_env, "CPU_ENABLED": "true", "GITHUB_SHA": sources[1], "LATEST": invalid},
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "put-image" not in Path(ecr_env["TRACE"]).read_text()
 
 
 def test_job_definitions_use_completed_role_builds():
@@ -356,6 +404,10 @@ def test_job_definitions_use_completed_role_builds():
     assert "inputs.build_cpu_image" in matrix and "outputs.cpu_enabled" in matrix
     assert "vars.BATCH_CPU_IMAGE_ACTIVE" in jobs["check-docs-only"]["outputs"]["cpu_enabled"]
     register = jobs["register"]
+    promote = jobs["promote"]
+    assert "concurrency" not in workflow and "concurrency" not in register
+    assert "register" in promote["needs"] and "github.ref == 'refs/heads/main'" in promote["if"]
+    assert promote["concurrency"] == {"group": "batch-training-image-latest", "queue": "max"}
     assert "build-and-push" in register["needs"]
     assert "github.ref == 'refs/heads/main'" in register["if"]
     assert "BATCH_ACTIVE" not in register["if"]

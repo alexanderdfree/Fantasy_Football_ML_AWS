@@ -7,6 +7,8 @@ snapshots the stopped host. The builder is terminated on success or failure.
 The default CPU builder pulls the GPU image. Both training images can share
 a source SHA, so the bake accepts only the `ff-training` repository and the
 controller verifies the GPU digest for that SHA.
+Before launching the builder, the script checks that the supplied registry
+matches the configured account's canonical ECR repository URI in this region.
 The manifest stays ineligible until the AMI is available and tagged. The
 `check` command verifies the live source and candidate images, tags and
 GPU digest before comparing the current base image and dependency layers.
@@ -42,6 +44,16 @@ The controller records that exact template and
 registers only a temporary canary definition with the verified branch GPU
 digest. It never writes a production revision mapping. Without this option,
 canaries require a source revision mapping for the measured executable.
+
+The temporary definition retains numerical settings, CPU thread limits
+and worker resources while replacing production data and publication
+coordinates. The workflow forwards the same graph and local cache switches
+as `train-batch.yml`. Local operators should match those settings when
+invoking the controller. Each successful job must report the expected
+effective configuration through Batch. The report stores a fingerprint
+instead of the worker environment. Activation checks it against the current
+image's pinned production revision and workflow overrides. A changed worker
+configuration or missing fingerprint requires a new trial.
 
 For a code-only change, `canary --image-sha FULL_SHA` can test a later
 application revision on the existing AMI. The controller verifies the baked
@@ -83,7 +95,9 @@ metric parity. It cannot authorize activation. `--smoke-instance g5.xlarge` sele
 check; the full gate still requires both GPU families. A missing dataset, insufficient Spot capacity, missing
 timing evidence or failed metric comparison leaves the current fleet unchanged.
 Use `--data-release` for an explicit compatible private release when current
-main has no published matching producer snapshot. Never relabel old inputs.
+main has no published matching producer snapshot. Both automatic and explicit
+selection require the exact producer fingerprint and matching individual file
+hashes before allocation. Never relabel old inputs.
 
 The [September smoke](../../todo/validation/warm-ami-2026-09.json) saw a
 shorter pull but slower pipeline on A10G before Spot reclamation. To
@@ -96,7 +110,9 @@ An incomplete or slower run cannot justify a switch.
 
 The [December full trial](../../todo/validation/aws-resources-2026-12-26.md#warm-image)
 saved about 69 seconds of pull time but added 28–38 seconds to median paired
-turnaround. Keep the stock image. A separate initialization pilot also showed
+turnaround. Keep the stock image. This measurement used the cohort contract
+before #1683. It cannot qualify an activation under the expanded contract.
+A separate initialization pilot also showed
 why a launch-template field alone cannot establish the effective disk setting.
 The Batch-generated template omitted the requested rate and the attached
 volume used default initialization. The controller leaves volume settings alone.
@@ -117,8 +133,10 @@ template to preserve the prior selection until the update.
 After saving the receipt the controller rechecks fleet identity, capacity,
 the selected launch template and idleness immediately before submitting an
 update. This cannot reserve the fleet against a concurrent submission.
-Running jobs are never deliberately terminated by activation. The Batch update
-policy allows existing work to finish. See [infrastructure updates](https://docs.aws.amazon.com/batch/latest/userguide/infrastructure-updates.html).
+The controller refuses policies that terminate jobs on infrastructure updates.
+It keeps the fleet's timeout and verifies the resulting policy. Rollback
+uses the timeout from the original activation receipt. An omitted timeout
+uses the [AWS Batch default of 30 minutes](https://docs.aws.amazon.com/batch/latest/APIReference/API_UpdatePolicy.html).
 
 If a rollout leaves Batch `INVALID`, use `rollback` with the original
 activation receipt written before the update. On an idle fleet the
