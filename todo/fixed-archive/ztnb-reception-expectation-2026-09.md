@@ -89,6 +89,14 @@ original injected-gradient schedule (0.003, 0.001, 0.0005). A separate
 exploratory run prepending 0.01 to that schedule also failed bitwise equality
 on `heads.b.0.bias`. No trajectory parity at 0.01 is claimed.
 
+**Conditional diagnostics (`1e15c21a`).** The corrected forecast still fed
+the untruncated rate to positive-only MAE and RMSE. With a rate and dispersion
+of one, a positive observation of two incorrectly scored an error of one.
+Corrected heads now emit `*_value_conditional_mean` during evaluation.
+`src/shared/evaluation.py` uses it for both fresh and replayed predictions.
+The likelihood keeps `*_value_mu`, and unversioned checkpoints, version zero
+and ordinary TD gates retain their historical diagnostics.
+
 **Measured regression (dated evidence underlying the former hold):**
 
 - WR, 3 seeds (42/123/7), NVIDIA L4 FP32/TF32, CUDA graphs, 2025 test season,

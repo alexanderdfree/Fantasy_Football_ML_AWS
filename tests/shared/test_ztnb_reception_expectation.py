@@ -11,10 +11,12 @@ import copy
 import math
 from decimal import Decimal, localcontext
 
+import numpy as np
 import pytest
 import torch
 from scipy.stats import nbinom
 
+from src.shared.evaluation import build_gate_info, compute_target_metrics
 from src.shared.neural_net import (
     GatedHead,
     MultiHeadNetWithHistory,
@@ -143,6 +145,51 @@ def test_reported_expectation_agrees_with_fitted_probability_mass():
     assert _controlled_head(False)(torch.zeros((1, 2), dtype=torch.float64))[
         0
     ].item() == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize("version", [1, 0, None])
+def test_conditional_errors_follow_saved_law_without_changing_likelihood_rate(version):
+    model = MultiHeadNetWithHistory(
+        static_dim=2,
+        game_dim=2,
+        target_names=["receptions", "receiving_tds"],
+        backbone_layers=[4],
+        gated=True,
+        gated_targets=["receptions", "receiving_tds"],
+        head_losses={"receptions": "hurdle_negbin", "receiving_tds": "poisson_nll"},
+    )
+    head = model.heads["receptions"]
+    with torch.no_grad():
+        for parameter in head.parameters():
+            parameter.zero_()
+        head.gate[-1].bias.fill_(math.log(3))
+        head.value_mu[0].bias.fill_(math.log(math.expm1(1 - 1e-6)))
+    state = model.state_dict()
+    key = "heads.receptions._ztnb_mean_version"
+    if version is None:
+        del state[key]
+    else:
+        state[key] = torch.tensor(version)
+    model.load_state_dict(state)
+    predictions = model.predict_numpy(
+        np.zeros((2, 2)), np.ones((2, 3, 2)), np.ones((2, 3), dtype=bool), torch.device("cpu")
+    )
+
+    # For mu=alpha=1, the conditional mean is 2 and the marginal mean is 1.5.
+    # Only the positive observation contributes to the conditional errors.
+    gate_info = build_gate_info(predictions, model.gated_targets)
+    metrics = compute_target_metrics(
+        {"receptions": np.array([0.0, 2.0])}, predictions, ["receptions"], gate_info=gate_info
+    )["receptions"]
+    assert metrics["cond_mae"] == pytest.approx(0.0 if version else 1.0, abs=1e-6)
+    assert metrics["cond_rmse"] == pytest.approx(0.0 if version else 1.0, abs=1e-6)
+    np.testing.assert_allclose(predictions["receptions_value_mu"], 1.0, atol=1e-6)
+    np.testing.assert_allclose(predictions["receptions"], 1.5 if version else 0.75, atol=1e-6)
+    assert ("receptions_value_conditional_mean" in predictions) == bool(version)
+    assert "receiving_tds_value_conditional_mean" not in predictions
+    np.testing.assert_array_equal(
+        gate_info["receiving_tds"]["value_mu"], predictions["receiving_tds_value_mu"]
+    )
 
 
 def test_checkpoint_controls_new_and_legacy_expectation(tmp_path):
