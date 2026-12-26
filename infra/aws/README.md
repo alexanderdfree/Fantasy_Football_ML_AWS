@@ -68,6 +68,11 @@ docker buildx build --platform linux/arm64 --provenance=false \
   -t "$REGISTRY/fantasy-predictor:${IMAGE_TAG:-bootstrap}" --push .
 ```
 
+Bootstrap uses `BENCHMARK_REPO_SLUG`, then `GITHUB_REPOSITORY`, then a GitHub
+`origin` remote for the wiki, support and training-run links. Set
+`BENCHMARK_REPO_SLUG=owner/repository` explicitly for a checkout without a
+GitHub remote. Use the actual owner and repository name.
+
 Run `bash infra/aws/bootstrap.sh` once the checks pass and the image exists.
 Follow the ACM validation instructions, then create the application CNAME from
 the requested subdomain to the ALB DNS name printed at the end. Resource IDs
@@ -93,7 +98,10 @@ verify the pins through that workflow before relying on subsequent rollouts.
   `main` (including bundled wiki documents) and manual dispatch. It builds a
   source-tagged ARM64 image, composes the task definition from the live service
   and repository settings, and checks the compatible serving generation before
-  rolling out. The rollout verifies the new revision and container. A `/warm`
+  rolling out. The task renderer sets `BENCHMARK_REPO_SLUG` from
+  `github.repository` on every deploy. Verify the running task's value and
+  follow a source link from **Project → Project wiki → Project Overview**.
+  The rollout verifies the new revision and container. A `/warm`
   probe is advisory. Use `/ready` for readiness.
 - After training, CI verifies the run's exact artifacts, publishes a complete
   generation under `models/predictions_cache/current.json` and runs
@@ -123,7 +131,7 @@ running and $0.10/month after teardown described the original deployment only.
 | `teardown.sh` | Cost-control delete of ALB + service + SGs |
 | `seed_s3_models.sh` | Verify approved model manifests or initialize missing ones from local outputs |
 | `enable_bucket_versioning.sh` | Enable S3 bucket versioning on the artifacts bucket (operator-run once, idempotent) so a buggy GC prune or console misclick can be recovered. |
-| `task-definition.json` | ECS task def template (ARM64 Fargate, 2 vCPU / 8 GB, `/ready` check, artifact-only runtime). Placeholders `__ACCOUNT_ID__`, `__REGION__`, `__ECR_URI__`, `__IMAGE_TAG__`, `__FF_MODEL_S3_BUCKET__` are substituted by `bootstrap.sh`. |
+| `task-definition.json` | ECS task def template (ARM64 Fargate, 2 vCPU / 8 GB, `/ready` check, artifact-only runtime). Bootstrap fills the account, region, image, repository slug and model bucket. |
 | `task-role-policy.json` | Read model/serving generations and benchmark history; scoped listing and prior-version recovery for the upcoming artifact |
 | `task-trust-policy.json` | Trust policy letting ECS tasks assume both the execution and task roles |
 | `.env.out` | Resource IDs from the last bootstrap run (gitignored) |

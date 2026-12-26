@@ -414,6 +414,23 @@ def test_readiness_uses_the_rendered_task_source(monkeypatch, tmp_path):
     serving_snapshot.main()
 
 
+def test_deploy_sets_dashboard_repo_on_the_task_sent_to_ecs():
+    steps = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())["jobs"]["deploy"][
+        "steps"
+    ]
+    render = next(s for s in steps if s.get("id") == "render-task-def")
+    assert render["uses"].startswith("aws-actions/amazon-ecs-render-task-definition@")
+    assert render["with"]["container-name"] == "fantasy-predictor"
+    assert (
+        "BENCHMARK_REPO_SLUG=${{ github.repository }}"
+        in render["with"]["environment-variables"].splitlines()
+    )
+    deploy = next(s for s in steps if s.get("name") == "Deploy to ECS")
+    assert deploy["env"]["FF_RENDERED_TASK_DEFINITION"] == (
+        "${{ steps.render-task-def.outputs.task-definition }}"
+    )
+
+
 def test_workflow_uses_transactional_deploy_and_cleanup_and_bootstrap_is_strict():
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
     steps = workflow["jobs"]["deploy"]["steps"]

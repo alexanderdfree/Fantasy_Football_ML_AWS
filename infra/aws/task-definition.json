@@ -20,6 +20,7 @@
       ],
       "environment": [
         {"name": "FF_ALLOW_RUNTIME_INFERENCE", "value": "0"},
+        {"name": "BENCHMARK_REPO_SLUG", "value": "__BENCHMARK_REPO_SLUG__"},
         {"name": "FF_MODEL_S3_BUCKET", "value": "__FF_MODEL_S3_BUCKET__"},
         {"name": "FF_MODEL_S3_PREFIX", "value": "models"},
         {"name": "AWS_REGION", "value": "__REGION__"}
