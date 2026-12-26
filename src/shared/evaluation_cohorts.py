@@ -87,12 +87,13 @@ def load_reference(*, cache_dir: str | Path | None = None) -> pd.DataFrame | Non
     return _read_reference(str(path.resolve()), stat.st_mtime_ns, stat.st_size).copy()
 
 
-def reference_coverage(position: str, season: int, *, reference_dir=None) -> dict:
-    """Check a whole origin's local slate, independently of who recorded a snap."""
+def reference_coverage(position: str, season: int, *, reference_dir=None, reference=None) -> dict:
+    """Check a whole origin in a proposed or existing archive before matching actuals."""
     weeks = list(range(1, 19 if season >= 2021 else 18))
-    ref = load_reference(cache_dir=reference_dir)
+    if reference is None:
+        reference = load_reference(cache_dir=reference_dir)
     expected = pd.DataFrame({"season": season, "week": weeks, "player_id": ""})
-    _, meta = reference_selection(position, expected, ref, 24)
+    _, meta = reference_selection(position, expected, reference, 24)
     return {
         "position": position,
         "season": season,

@@ -13,8 +13,8 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from src.config import POSITIONS, ROLLING_ORIGIN_TEST_SEASONS, TEST_SEASONS
-from src.data.espn_projections import load_espn_with_gsis_id
+from src.config import POSITIONS, ROLLING_ORIGIN_TEST_SEASONS
+from src.data.espn_projections import ESPN_EXCLUDED_WEEKS, load_espn_with_gsis_id
 from src.data.expert_sources import load_sleeper_with_gsis_id, project_expert_comparison
 from src.shared.evaluation_cohorts import (
     KEYS,
@@ -26,31 +26,49 @@ from src.shared.evaluation_cohorts import (
 )
 
 
-def build_reference(seasons, *, rotowire_loader=None, espn_loader=None) -> pd.DataFrame:
-    """Rank one shared-component forecast per position. Only K uses ESPN."""
-    seasons = sorted({int(season) for season in seasons if int(season) >= 2018})
-    loaders = {
-        "rotowire": rotowire_loader or load_sleeper_with_gsis_id,
-        "espn": espn_loader or load_espn_with_gsis_id,
-    }
-    raw = {name: load(seasons) for name, load in loaders.items()} if seasons else {}
-    parts = []
+def _rank_season(season, loaders, *, require_coverage):
+    from src.data.release import DataReleaseError
+
+    # The RotoWire cache key contains the exact season list. Fetching the
+    # whole range in one call would omit the single-season cache required
+    # to replay the historical dashboard from a sealed release.
+    raw = {}
+    for source, load in loaders.items():
+        forecasts = load([season])
+        # A partial fetch cannot silently narrow the slate.
+        if (
+            forecasts is None
+            or forecasts.empty
+            or any(
+                value is False
+                for key, value in forecasts.attrs.items()
+                if key.endswith("fetch_complete_v1")
+            )
+        ):
+            if require_coverage:
+                raise DataReleaseError(f"Incomplete {source} fetch for {season}")
+            continue
+        forecasts = forecasts[forecasts["season"].eq(season)]
+        if source == "espn":
+            # Distinguish the known missing yardage field from a failed fetch.
+            if (
+                require_coverage
+                and season == 2022
+                and not set(range(1, 19)).issubset(forecasts["week"])
+            ):
+                raise DataReleaseError("Incomplete espn fetch for 2022")
+            excluded = [week for year, week in ESPN_EXCLUDED_WEEKS if year == season]
+            forecasts = forecasts[~forecasts["week"].isin(excluded)]
+        raw[source] = forecasts
     for pos in POSITIONS:
         source = "espn" if pos == "K" else "rotowire"
         forecasts = raw.get(source)
-        # A partial fetch cannot silently narrow the slate.
-        if forecasts is None or any(
-            value is False
-            for key, value in forecasts.attrs.items()
-            if key.endswith("fetch_complete_v1")
-        ):
+        if forecasts is None or forecasts.empty:
             continue
         frame = project_expert_comparison(forecasts, pos, "ppr", source=source)
         if frame.empty:
             continue
-        frame = regular_season_rows(frame[frame["season"].isin(seasons)]).dropna(
-            subset=["expert_pred_total"]
-        )
+        frame = regular_season_rows(frame).dropna(subset=["expert_pred_total"])
         frame["player_id"] = frame["player_id"].astype(str)
         if frame.duplicated(KEYS).any():
             raise ValueError(f"Duplicate {source} forecast player-weeks for {pos}")
@@ -60,7 +78,24 @@ def build_reference(seasons, *, rotowire_loader=None, espn_loader=None) -> pd.Da
         frame["reference_rank"] = frame.groupby(["season", "week"]).cumcount() + 1
         frame["position"] = pos
         frame["reference_source"] = source
-        parts.append(frame)
+        if not frame.empty:
+            yield frame
+
+
+def build_reference(
+    seasons, *, rotowire_loader=None, espn_loader=None, require_coverage=False
+) -> pd.DataFrame:
+    """Rank one shared-component forecast per position. Only K uses ESPN."""
+    seasons = sorted({int(season) for season in seasons if int(season) >= 2018})
+    loaders = {
+        "rotowire": rotowire_loader or load_sleeper_with_gsis_id,
+        "espn": espn_loader or load_espn_with_gsis_id,
+    }
+    parts = [
+        frame
+        for season in seasons
+        for frame in _rank_season(season, loaders, require_coverage=require_coverage)
+    ]
     columns = [*KEYS, "position", "reference_pred", "reference_rank", "reference_source"]
     result = (
         pd.concat(parts, ignore_index=True)[columns] if parts else pd.DataFrame(columns=columns)
@@ -70,17 +105,50 @@ def build_reference(seasons, *, rotowire_loader=None, espn_loader=None) -> pd.Da
     return result
 
 
-def write_reference(seasons, *, upload=False, rotowire_loader=None, espn_loader=None):
+def _validate_coverage(frame, seasons):
+    """Refuse unexpected holes before replacing any part of the reference."""
+    from src.data.release import DataReleaseError
+
+    failures = []
+    for year in seasons:
+        for pos in POSITIONS:
+            check = reference_coverage(pos, year, reference=frame)
+            if check["status"] == "available":
+                continue
+            # The release can preserve the rest of the archive while the
+            # actual grading checks still report these two source limitations.
+            if pos == "K":
+                if year == 2022 and check.get("reason") == "no_reference_for_evaluation_seasons":
+                    print(
+                        "K 2022 unavailable: ESPN omitted projected made field-goal yardage (214)"
+                    )
+                    continue
+                missing = {tuple(key) for key in check.get("missing_weeks", [])}
+                if missing and missing <= ESPN_EXCLUDED_WEEKS and not check["short_slates"]:
+                    print(f"K {year} partial: incomplete ESPN projections for {sorted(missing)}")
+                    continue
+            failures.append(check)
+    if failures:
+        raise DataReleaseError(f"Evaluation reference unavailable or incomplete: {failures}")
+
+
+def write_reference(
+    seasons, *, upload=False, rotowire_loader=None, espn_loader=None, require_coverage=False
+):
     """Replace requested seasons atomically and preserve other historical slates."""
     from src.data.cache_io import atomic_write_parquet
     from src.data.release import assert_source_fetch_allowed
 
     assert_source_fetch_allowed(reference_path())
+    seasons = sorted({int(year) for year in seasons})
     frame = build_reference(
         seasons,
         rotowire_loader=rotowire_loader,
         espn_loader=espn_loader,
+        require_coverage=require_coverage or upload,
     )
+    if require_coverage and not upload:
+        _validate_coverage(frame, seasons)
     if frame.empty:
         raise ValueError(
             "No valid archived pregame reference forecasts; existing artifact retained"
@@ -98,6 +166,10 @@ def write_reference(seasons, *, upload=False, rotowire_loader=None, espn_loader=
             )
         old = old[~replaced]
         frame = pd.concat([old, frame], ignore_index=True)
+    if upload:
+        # Even a selective refresh replaces the entire shared object.
+        current = frame[frame["reference_version"].eq(REFERENCE_VERSION)]
+        _validate_coverage(current, sorted(set(ROLLING_ORIGIN_TEST_SEASONS).union(seasons)))
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_parquet(frame, str(path))
     if upload:
@@ -112,7 +184,12 @@ def write_reference(seasons, *, upload=False, rotowire_loader=None, espn_loader=
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seasons", nargs="+", type=int)
+    parser.add_argument(
+        "--seasons",
+        nargs="+",
+        type=int,
+        help="Select seasons for local diagnostics. Uploads still require all rolling origins.",
+    )
     parser.add_argument("--positions", nargs="+", choices=POSITIONS, help="Subset for preflight")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--upload", action="store_true")
@@ -134,7 +211,11 @@ def main():
         return
     if args.positions:
         parser.error("--positions requires --preflight")
-    frame = write_reference(args.seasons or TEST_SEASONS, upload=args.upload)
+    frame = write_reference(
+        args.seasons or ROLLING_ORIGIN_TEST_SEASONS,
+        upload=args.upload,
+        require_coverage=args.seasons is None or args.upload,
+    )
     print(f"Wrote {len(frame)} pregame reference rows to {reference_path()}")
 
 
