@@ -227,6 +227,35 @@ else:
     assert trace.read_text().splitlines()[-1] == ("s3 cp" if proceed else "iam get-role-policy")
 
 
+def test_ec2_bootstrap_rechecks_for_a_trainer_after_provisioning(tmp_path):
+    trace = tmp_path / "calls"
+    path = _stub_aws(
+        tmp_path,
+        """import os, pathlib, sys
+op = " ".join(sys.argv[1:3])
+trace = pathlib.Path(os.environ["TRACE"])
+with trace.open("a") as fh:
+    print(op, file=fh)
+if op == "ec2 describe-instances":
+    print("existing-host" if "s3 cp" in trace.read_text() else "None")
+elif op == "ec2 run-instances":
+    sys.exit(71)
+else:
+    print("4")
+""",
+    )
+    result = subprocess.run(
+        ["bash", str(_ROOT / "infra/ec2/launch-instance.sh")],
+        env={**os.environ, "PATH": path, "TRACE": str(trace), "S3_BUCKET": "test-artifacts"},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Instance already exists: existing-host" in result.stdout
+    assert "ec2 run-instances" not in trace.read_text().splitlines()
+
+
 def test_ec2_user_data_uses_the_configured_artifact_bucket():
     result = subprocess.run(
         ["bash", "-euc", "source ./artifact-bucket.sh; render_artifact_template ec2/user-data.sh"],

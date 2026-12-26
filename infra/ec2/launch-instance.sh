@@ -55,11 +55,15 @@ log "Account $ACCOUNT_ID, default VPC $VPC_ID"
 
 # An existing host retains its installed ff-train wrapper. A bucket migration
 # must update that wrapper and the job policy together, outside this bootstrap.
-EXISTING_ID=$(aws ec2 describe-instances \
-  --filters "Name=tag:Name,Values=$INSTANCE_NAME" \
-            "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-  --query 'Reservations[0].Instances[0].InstanceId' \
-  --output text --region "$REGION")
+find_existing_trainer() {
+  aws ec2 describe-instances \
+    --filters "Name=tag:Name,Values=$INSTANCE_NAME" \
+              "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+    --query 'Reservations[0].Instances[0].InstanceId' \
+    --output text --region "$REGION"
+}
+
+EXISTING_ID=$(find_existing_trainer)
 if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
   CURRENT_RESOURCES=$(aws iam get-role-policy \
     --role-name "$ROLE_NAME" --policy-name ff-training-workload \
@@ -161,6 +165,8 @@ fi
 log "AMI: $AMI_ID"
 
 # --- 8. Launch (skip if an instance with Name=ff-training already exists) ---
+# An overlapping bootstrap may have launched a trainer during provisioning.
+EXISTING_ID=$(find_existing_trainer)
 if [ "$EXISTING_ID" != "None" ] && [ -n "$EXISTING_ID" ]; then
   log "Instance already exists: $EXISTING_ID — not launching a second one."
   INSTANCE_ID="$EXISTING_ID"
