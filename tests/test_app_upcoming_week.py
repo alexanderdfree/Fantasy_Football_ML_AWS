@@ -882,3 +882,111 @@ def test_build_upcoming_week_frame_keeps_season_to_date_reg_rows(monkeypatch):
     assert float(wk.iloc[0]["game_status"]) == 1.0  # NaN -> healthy default
     # Disjoint original indices are preserved (prediction writes are by index).
     assert out.index.is_unique
+
+
+@pytest.mark.unit
+def test_build_upcoming_week_frame_ignores_same_week_completed_games_without_box_scores(
+    monkeypatch, tmp_path
+):
+    """Early-window games in week W get scores before nightly player stats land;
+    build_upcoming_week_frame must require stats strictly for week < W."""
+    archived = pd.DataFrame(
+        {
+            "player_id": ["00-old"],
+            "season": [2025],
+            "week": [1],
+            "season_type": ["REG"],
+            "recent_team": ["SEA"],
+            "position": ["RB"],
+        }
+    )
+    current = pd.DataFrame(
+        {
+            "player_id": ["00-1", "00-2"],
+            "season": [2026, 2026],
+            "week": [15, 15],
+            "season_type": ["REG", "REG"],
+            "recent_team": ["SEA", "NE"],
+            "position": ["RB", "RB"],
+            "attempts": [0, 0],
+            "carries": [10, 8],
+            "targets": [2, 1],
+            "snap_pct": [0.7, 0.6],
+            "qbr_total": [None, None],
+            "pts_added": [None, None],
+        }
+    )
+    schedules = pd.DataFrame(
+        [
+            {
+                "season": 2026,
+                "week": 15,
+                "game_type": "REG",
+                "game_id": "2026_15_NE_SEA",
+                "home_team": "SEA",
+                "away_team": "NE",
+                "home_score": 21,
+                "away_score": 14,
+            },
+            {
+                # Completed Thursday/Christmas game in target week 16 with no
+                # nightly box score rows yet in `current`.
+                "season": 2026,
+                "week": 16,
+                "game_type": "REG",
+                "game_id": "2026_16_BUF_DEN",
+                "home_team": "DEN",
+                "away_team": "BUF",
+                "home_score": 20,
+                "away_score": 24,
+            },
+            {
+                "season": 2026,
+                "week": 16,
+                "game_type": "REG",
+                "game_id": "2026_16_NE_SEA",
+                "home_team": "SEA",
+                "away_team": "NE",
+                "home_score": None,
+                "away_score": None,
+            },
+        ]
+    )
+    teams = current.rename(columns={"recent_team": "team"})[
+        ["season", "week", "team"]
+    ].drop_duplicates()
+    monkeypatch.setattr(upcoming_week, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(upcoming_week, "_history_cache", archived)
+    monkeypatch.setattr(
+        upcoming_week, "_history_seasons", tuple(range(upcoming_week.SEASONS[0], 2026))
+    )
+    monkeypatch.setattr(upcoming_week, "load_raw_data", lambda *a, **k: current.copy())
+    monkeypatch.setattr(upcoming_week, "load_team_week_stats", lambda *a, **k: teams.copy())
+    monkeypatch.setattr(upcoming_week, "preprocess", lambda df: df.copy())
+    monkeypatch.setattr(
+        upcoming_week.nfl_source,
+        "snap_counts",
+        lambda *a: pd.DataFrame(columns=["pfr_player_id", "season", "week", "offense_pct"]),
+    )
+    monkeypatch.setattr(
+        upcoming_week.live_snap_counts, "recover_snap_counts", lambda frame, *a: (frame, {})
+    )
+    monkeypatch.setattr(upcoming_week.live_qbr, "recover_qbr", lambda frame, *a: (frame, {}))
+    monkeypatch.setattr(upcoming_week, "_merge_live_team_stats", lambda *a: None)
+    monkeypatch.setattr(
+        upcoming_week,
+        "build_features",
+        lambda combined, injuries_df=None, rosters_df=None, **kwargs: combined,
+    )
+
+    roster = pd.DataFrame({"player_id": ["00-1"], "position": ["RB"], "recent_team": ["SEA"]})
+    slate = pd.DataFrame({"recent_team": ["SEA"], "opponent_team": ["NE"], "is_home": [1]})
+
+    out = upcoming_week.build_upcoming_week_frame(2026, 16, slate, roster, schedules=schedules)
+    assert sorted(out.loc[out["season"].eq(2026) & ~out["_is_upcoming"], "week"].unique()) == [15]
+    assert out.loc[out["_is_upcoming"], "week"].tolist() == [16]
+
+    # A missing strictly-prior week (week 15) must still fail loud.
+    monkeypatch.setattr(upcoming_week, "load_raw_data", lambda *a, **k: current.iloc[:0].copy())
+    with pytest.raises(RuntimeError, match="not available yet"):
+        upcoming_week.build_upcoming_week_frame(2026, 16, slate, roster, schedules=schedules)

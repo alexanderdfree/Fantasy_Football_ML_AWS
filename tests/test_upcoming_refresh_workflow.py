@@ -14,7 +14,7 @@ def test_only_eligible_refreshes_share_the_pending_slot():
     workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-upcoming-week.yml").read_text())
     # YAML 1.1 interprets the unquoted GitHub `on` key as True.
     triggers = workflow[True]
-    assert triggers["schedule"] == [{"cron": "17 * * * *"}]
+    assert triggers["schedule"] == [{"cron": "17 * * * *"}, {"cron": "47 * * * 0,1,4,5,6"}]
     assert "workflow_dispatch" in triggers
     eligibility = (
         "github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'"

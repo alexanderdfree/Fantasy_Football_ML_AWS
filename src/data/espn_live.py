@@ -114,6 +114,7 @@ _DEPTHCHART_POS_KEYS = {"qb": "QB", "rb": "RB", "hb": "RB", "wr": "WR", "te": "T
 
 # Module-cached espn_id -> gsis_id crosswalk (built once; nflverse is stable).
 _espn_to_gsis: dict[str, str] | None = None
+_espn_to_crosswalk_alias: dict[str, tuple[str, str | None]] | None = None
 _crosswalk_lock = threading.Lock()
 
 
@@ -162,6 +163,11 @@ def _extract_espn_id(athlete: dict) -> str | None:
     return None
 
 
+def espn_crosswalk_aliases() -> dict[str, tuple[str, str | None]]:
+    """Return cached ``{espn_id: (canonical_name, birthdate)}`` aliases from ff_playerids."""
+    return _espn_to_crosswalk_alias or {}
+
+
 def espn_to_gsis_map() -> dict[str, str]:
     """Build (once) the ESPN-athlete-id -> nflverse ``player_id`` (gsis) map.
 
@@ -170,25 +176,38 @@ def espn_to_gsis_map() -> dict[str, str]:
     build serves every poll. On a fetch failure returns ``{}`` (callers then
     drop all players, logging the count) rather than raising.
     """
-    global _espn_to_gsis
+    global _espn_to_gsis, _espn_to_crosswalk_alias
     if _espn_to_gsis is not None:
         return _espn_to_gsis
     with _crosswalk_lock:
         if _espn_to_gsis is not None:
             return _espn_to_gsis
         mapping: dict[str, str] = {}
+        aliases: dict[str, tuple[str, str | None]] = {}
         try:
             ids = nfl_source.player_ids()
-            for espn_id, gsis_id in zip(
-                ids.get("espn_id", []), ids.get("gsis_id", []), strict=False
-            ):
+            espn_col = ids.get("espn_id", [])
+            gsis_col = ids.get("gsis_id", [])
+            name_col = ids.get("name", [])
+            dob_col = ids.get("birthdate", [])
+            for espn_id, gsis_id in zip(espn_col, gsis_col, strict=False):
                 key = _norm_espn_id(espn_id)
                 gsis = None if gsis_id is None else str(gsis_id).strip()
                 if key and gsis and gsis.lower() not in ("nan", "none", "<na>"):
                     mapping[key] = gsis
+            if len(name_col):
+                dob_iter = dob_col if len(dob_col) == len(espn_col) else [None] * len(espn_col)
+                for espn_id, raw_name, raw_dob in zip(espn_col, name_col, dob_iter, strict=False):
+                    key = _norm_espn_id(espn_id)
+                    name_str = None if raw_name is None else str(raw_name).strip()
+                    if not key or not name_str or name_str.lower() in ("nan", "none", "<na>"):
+                        continue
+                    dob_val = roster_identity._birth_date(raw_dob)
+                    aliases[key] = (name_str, dob_val.isoformat() if dob_val is not None else None)
         except Exception as e:  # noqa: BLE001 - network/data boundary
             print(f"[espn_live] player-id crosswalk build failed: {e!r}")
         _espn_to_gsis = mapping
+        _espn_to_crosswalk_alias = aliases
         return _espn_to_gsis
 
 
@@ -570,6 +589,7 @@ def fetch_active_rosters(
     recorded in ``attrs['source_metadata']``, never silently treated as complete.
     """
     crosswalk = espn_to_gsis_map()
+    crosswalk_aliases = espn_crosswalk_aliases()
     reference = roster_identity.current_rosters(rosters_df, season, week)
     rows: list[dict] = []
     unresolved = []
@@ -609,6 +629,13 @@ def fetch_active_rosters(
                     identity_reference = scoped
                     needs_resolution = True
             if needs_resolution:
+                alias = crosswalk_aliases.get(p["espn_id"])
+                if alias is not None and (
+                    alias[1] is None
+                    or roster_identity._birth_date(alias[1])
+                    == roster_identity._birth_date(p.get("roster_birth_date"))
+                ):
+                    p = {**p, "crosswalk_name": alias[0]}
                 gsis, reason = roster_identity.resolve_player(p, identity_reference)
                 if not gsis:
                     if official_roster_verifier is not None and reason.startswith(

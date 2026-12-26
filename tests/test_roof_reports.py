@@ -280,3 +280,37 @@ def test_source_html_rejects_http_downgrade_and_other_host(monkeypatch, destinat
     )
     with pytest.raises(ValueError, match="HTTPS host"):
         reports._read_html("https://www.colts.com/game-day/")
+
+
+def test_atlanta_current_event_detail_info_container_wrapper():
+    html = atlanta_page("Closed").replace(
+        "events_feature_details-subtext-container", "event-detail-info--container"
+    )
+    assert reports.parse_roof_report(html, game(), team_names=TEAM_NAMES) == "closed"
+
+
+def test_indianapolis_live_forge_d3_sibling_headline_and_description():
+    module = {
+        "GameDateTime": "2026-12-26T21:30:00+00:00",
+        "IsNeutralSite": False,
+        "GameInformation": {
+            "Week": {"Season": 2026, "Week": 16, "SeasonType": "REG"},
+            "Home": {"Abbreviation": "IND"},
+            "Away": {"Abbreviation": "CIN"},
+            "Venue": {"Name": "Lucas Oil Stadium"},
+        },
+    }
+    payload = escape(json.dumps({"Name": "GameTileLiveItems", "Module": module}), quote=True)
+    html = f"""
+        <div data-json-module="{payload}"></div>
+        <div class="d3-o-media-object__body nfl-c-custom-promo__body">
+          <h4 class="d3-o-media-object__roofline nfl-c-custom-promo__headline"><p>Roof &amp; Window</p></h4>
+          <div class="d3-o-media-object__summary nfl-c-custom-promo__description">
+            <p><strong>🏟️ Roof:</strong> Closed</p>
+            <p><strong>🪟 Window:</strong> Closed</p>
+          </div>
+        </div>"""
+    upcoming = game("IND", away_team="CIN", week=16, kickoff="2026-12-26T21:30:00Z")
+    assert reports.parse_roof_report(html, upcoming) == "closed"
+    conflict = html + html.replace("Closed", "Open")
+    assert reports.parse_roof_report(conflict, upcoming) is None

@@ -570,3 +570,47 @@ def test_club_matchup_keeps_current_names_before_normalizing_relocations(
 
     monkeypatch.setattr(pr.club_practice, "verify_published_absence", verify)
     assert pr._club_absence(2026, 6, "PIT", {}, schedules, teams) == {"value": 2.0}
+
+
+def test_official_report_identity_resolves_unprojected_active_player_for_teammates(
+    roster, monkeypatch
+):
+    reference = pd.DataFrame(
+        {
+            "player_id": ["00-0041027"],
+            "team": ["BAL"],
+            "position": ["WR"],
+            "season": [2026],
+            "week": [1],
+            "full_name": ["Jeremiyah Love"],
+            "status": ["ACT"],
+        }
+    )
+    monkeypatch.setattr(
+        pr,
+        "_fetch_official",
+        lambda s, w: pr.parse_practice_report(
+            report_html("Full Participation in Practice", name="Jeremiyah Love"), s, w
+        ),
+    )
+    receipt = {
+        "player_id": "00-0041027",
+        "status": "ACT",
+        "value_kind": "official_roster_report_identity",
+    }
+
+    class ReportVerifier:
+        def verify_inactive_identity(self, *args):
+            pytest.fail("Should call verify_report_identity when available")
+
+        def verify_report_identity(self, team, position, name, current):
+            assert (team, position, name) == ("BAL", "WR", "Jeremiyah Love")
+            return receipt
+
+    result = pr.fetch_practice_report(
+        2026, 1, roster, rosters_df=reference, official_roster_verifier=ReportVerifier()
+    )
+    assert result.values["a"] == result.values["b"] == 2.0
+    assert "00-0041027" not in result.values
+    assert result.metadata["unmatched_report_names"] == []
+    assert result.metadata["inactive_report_identities"] == [receipt]

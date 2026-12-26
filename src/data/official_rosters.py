@@ -28,6 +28,9 @@ _HEADERS = ["Player", "No", "Pos", "Status", "Height", "Weight", "Experience", "
 # evidence. A season roster's INA may describe a prior game's inactive list;
 # other status codes need their own verified semantics before being accepted.
 _INACTIVE = frozenset({"DEV", "CUT"})
+# Status codes that can corroborate an official NFL.com roster identity for
+# practice-report matching (never used to admit a player to active projections).
+_REPORT_STATUSES = frozenset({"DEV", "CUT", "ACT", "RES", "INA", "EXE", "RET", "SUS"})
 
 
 def _text(parts) -> str:
@@ -242,12 +245,35 @@ class OfficialRosterVerifier:
         corroboration, when supplied, must agree with every available weekly ID.
         """
         try:
-            return self._verify(team, position, name, reference, espn_player)
+            return self._verify(
+                team, position, name, reference, espn_player, allowed_statuses=_INACTIVE
+            )
         except Exception as exc:  # malformed upstream schemas cannot establish eligibility
             self.errors.append(f"{team} {position} {name}: {exc!r}")
             return None
 
-    def _verify(self, team, position, name, reference, espn_player):
+    def verify_report_identity(
+        self,
+        team: str,
+        position: str,
+        name: str,
+        reference: pd.DataFrame,
+    ) -> dict | None:
+        """Corroborate an unprojected practice-report identity against NFL.com.
+
+        Accepts official roster statuses beyond ``DEV``/``CUT`` (e.g. a player
+        recently activated to ``ACT`` while ESPN still lags in an inactive
+        roster group). Never admits a player to active projections.
+        """
+        try:
+            return self._verify(
+                team, position, name, reference, None, allowed_statuses=_REPORT_STATUSES
+            )
+        except Exception as exc:  # malformed upstream schemas cannot establish identity
+            self.errors.append(f"{team} {position} {name}: {exc!r}")
+            return None
+
+    def _verify(self, team, position, name, reference, espn_player, *, allowed_statuses=_INACTIVE):
         if not isinstance(name, str) or not name.strip():
             return None
         team = _team_code(team)
@@ -280,9 +306,13 @@ class OfficialRosterVerifier:
             return None
         if espn_player is not None:
             incoming = _espn_id(espn_player.get("espn_id"))
+            espn_birthday = _birthday(espn_player.get("roster_birth_date"))
+            dob_matches = espn_birthday == birthday or (
+                espn_birthday is not None and incoming is not None and reference_espn == {incoming}
+            )
             if (
                 name_key(espn_player.get("espn_name")) != name_key(name)
-                or _birthday(espn_player.get("roster_birth_date")) != birthday
+                or not dob_matches
                 or _team_code(espn_player.get("recent_team")) != team
                 or espn_player.get("position") != position
                 or incoming is None
@@ -306,7 +336,7 @@ class OfficialRosterVerifier:
             for row in roster.records
             if name_key(row["name"]) == name_key(name) and row["position"] == position
         ]
-        if len(rows) != 1 or rows[0]["status"] not in _INACTIVE:
+        if len(rows) != 1 or rows[0]["status"] not in allowed_statuses:
             return None
         row = rows[0]
         if len(row["profile_links"]) != 1:
@@ -369,7 +399,11 @@ class OfficialRosterVerifier:
             "source_season": self.season,
             "roster_sha256": roster_page.sha256,
             "profile_sha256": profile_page.sha256,
-            "value_kind": "official_roster_inactive_identity",
+            "value_kind": (
+                "official_roster_inactive_identity"
+                if row["status"] in _INACTIVE
+                else "official_roster_report_identity"
+            ),
         }
         evidence["content_id"] = content_identity(
             {key: value for key, value in evidence.items() if key != "retrieved_at"}

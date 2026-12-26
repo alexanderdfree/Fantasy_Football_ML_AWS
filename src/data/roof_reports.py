@@ -150,7 +150,10 @@ def _atlanta_roof(page, game, team_names):
         return None
     values = []
     for node in page.root.walk():
-        if not node.has_class("events_feature_details-subtext-container"):
+        if not (
+            node.has_class("events_feature_details-subtext-container")
+            or node.has_class("event-detail-info--container")
+        ):
             continue
         labels = [n.text() for n in node.walk() if n.has_class("events_feature_details_label")]
         if labels == ["Roof Status"]:
@@ -186,8 +189,22 @@ def _indianapolis_roof(page, game):
         ) != normalize_team_code(game[f"{side}_team"]):
             return None
     values = []
+    seen_descriptions: set[int] = set()
     for node in page.root.walk():
-        if not node.has_class("nfl-c-custom-promo__description"):
+        if not node.has_class("nfl-c-custom-promo__body"):
+            continue
+        if not any(n.tag == "h4" and n.text() == "Roof & Window" for n in node.walk()):
+            continue
+        for desc in node.walk():
+            if desc.has_class("nfl-c-custom-promo__description"):
+                seen_descriptions.add(id(desc))
+                for paragraph in desc.walk():
+                    if paragraph.tag == "p":
+                        match = re.search(r"(?:^|\s)Roof:\s*(.*)$", paragraph.text())
+                        if match:
+                            values.append(match.group(1))
+    for node in page.root.walk():
+        if not node.has_class("nfl-c-custom-promo__description") or id(node) in seen_descriptions:
             continue
         if not any(n.tag == "h4" and n.text() == "Roof & Window" for n in node.walk()):
             continue
