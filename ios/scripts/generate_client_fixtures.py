@@ -13,7 +13,6 @@ from src.artifacts import snapshot_state as state
 from src.contracts.api import POSITIONS, SCORING_FORMATS, validate_response
 from src.contracts.serialization import _ROW_PRED_PREFIXES, _actual_col
 from src.serving import app as app_module
-from src.serving import routes
 from src.serving.state import core
 
 OUTPUT = Path(__file__).resolve().parents[1] / "Tests/Fixtures/client_contract.json"
@@ -62,7 +61,7 @@ def client_fixtures():
         patch.object(snapshot_runtime, "_degraded_positions", return_value=["TE"]),
         patch.object(core, "_ensure_base_data", return_value=None),
         patch.object(core, "_ensure_position_loaded", return_value=None),
-        patch.object(routes, "_results_for_position", return_value=frame),
+        patch.object(core, "_get_data", return_value=(frame, {})),
         app.test_client() as client,
     ):
         # Route fixtures use a complete app-owned in-memory snapshot. Disk

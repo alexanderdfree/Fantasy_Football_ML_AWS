@@ -60,15 +60,7 @@ class TestModelArchitecture:
         # Top-level keys documented in app.py
         assert set(body) == {"overview", "training_loop", "positions"}
 
-    def test_positions_payload_covers_all_six(self, client):
-        r = client.get("/api/model_architecture")
-        body = r.get_json()
         assert set(body["positions"]) == {"QB", "RB", "WR", "TE", "K", "DST"}
-
-    def test_position_payload_has_required_fields(self, client):
-        r = client.get("/api/model_architecture")
-        body = r.get_json()
-        qb = body["positions"]["QB"]
         # Fields surfaced by _position_arch_payload()
         required = {
             "targets",
@@ -87,40 +79,24 @@ class TestModelArchitecture:
             "feature_count",
             "features",
         }
-        assert required.issubset(qb.keys())
-        # feature_count should be a non-negative int
-        assert isinstance(qb["feature_count"], int)
-        assert qb["feature_count"] >= 0
-        # features is a categorised dict
-        assert isinstance(qb["features"], dict)
-
-    def test_overview_documents_framework_and_ensemble(self, client):
-        r = client.get("/api/model_architecture")
-        body = r.get_json()
+        for position in body["positions"].values():
+            assert required.issubset(position)
+            assert isinstance(position["feature_count"], int)
+            assert position["feature_count"] >= 0
+            assert isinstance(position["features"], dict)
         overview = body["overview"]
         assert "framework" in overview
         assert "device" in overview
         assert "ensemble" in overview
         assert isinstance(overview["ensemble"], list)
 
-    def test_k_and_dst_expose_attention_history(self, client):
-        """K and DST train attention NNs, so the arch payload must list their
-        attention-history features — the calls had omitted the kwarg (audit
-        #774), leaving them attention-enabled with no disclosed inputs."""
-        r = client.get("/api/model_architecture")
-        body = r.get_json()
+        # Both special teams models use history. K also overrides the attention LR.
         for pos in ("K", "DST"):
             feats = body["positions"][pos]["features"]
             assert "attention_history" in feats, f"{pos} missing attention_history"
             assert len(feats["attention_history"]) > 0
 
-    def test_k_scheduler_surfaces_distinct_attention_max_lr(self, client):
-        """K's attention NN trains at a distinct OneCycle max_lr (2e-3) from the
-        dense NN (1e-3); the scheduler string must surface that override, not
-        advertise only the dense NN's rate (#845)."""
-        r = client.get("/api/model_architecture")
-        sched = r.get_json()["positions"]["K"]["scheduler"]
-        assert "attention NN" in sched, sched
+        assert "attention NN" in body["positions"]["K"]["scheduler"]
 
 
 # ===========================================================================
@@ -206,21 +182,13 @@ class TestPredictions:
 
 
 class TestAuxiliaryEndpoints:
-    def test_weeks_returns_sorted_integers(self, client_with_data):
-        r = client_with_data.get("/api/weeks")
-        assert r.status_code == 200
-        body = r.get_json()
-        assert "weeks" in body
-        assert body["weeks"] == sorted(body["weeks"])
-        assert all(isinstance(w, int) for w in body["weeks"])
-
-    def test_teams_returns_sorted_strings(self, client_with_data):
-        r = client_with_data.get("/api/teams")
-        assert r.status_code == 200
-        body = r.get_json()
-        assert "teams" in body
-        assert body["teams"] == sorted(body["teams"])
-        assert all(isinstance(t, str) for t in body["teams"])
+    @pytest.mark.parametrize(("key", "kind"), [("weeks", int), ("teams", str)])
+    def test_sorted_filter_options(self, client_with_data, key, kind):
+        response = client_with_data.get(f"/api/{key}")
+        assert response.status_code == 200
+        options = response.get_json()[key]
+        assert options == sorted(options)
+        assert all(isinstance(option, kind) for option in options)
 
     def test_metrics_returns_both_models(self, client_with_data):
         r = client_with_data.get("/api/metrics")
@@ -254,29 +222,12 @@ class TestAuxiliaryEndpoints:
         assert "targets" in qb
         assert "architecture" in qb
 
-    def test_position_details_fumble_formulas_include_all_loss_sources(self, client_with_data):
-        r = client_with_data.get("/api/position_details")
-        assert r.status_code == 200
-        body = r.get_json()
         expected = "sack_fumbles_lost + rushing_fumbles_lost + receiving_fumbles_lost"
         # TE was the lone "raw count" outlier though it computes the same 3-source
-        # sum (src/te/targets.py) — locked in here (#835).
+        # sum (src/shared/position_data.py) — locked in here (#835).
         for pos in ("QB", "RB", "WR", "TE"):
             target = next(t for t in body[pos]["targets"] if t["key"] == "fumbles_lost")
             assert target["formula"] == expected
-
-    def test_weekly_accuracy_parallel_arrays(self, client_with_data):
-        r = client_with_data.get("/api/weekly_accuracy")
-        assert r.status_code == 200
-        body = r.get_json()
-        assert set(body) == {"weeks", "ridge_mae", "nn_mae", "attn_nn_mae", "lgbm_mae", "scoring"}
-        assert body["scoring"] == "ppr"
-        n = len(body["weeks"])
-        for key in ("ridge_mae", "nn_mae", "attn_nn_mae", "lgbm_mae"):
-            assert len(body[key]) == n, f"{key} length {len(body[key])} != weeks length {n}"
-            # Attn NN / LightGBM can contain None for weeks where no rows had
-            # a prediction (e.g. all K/DST) — skip those when checking sign.
-            assert all(mae is None or mae >= 0 for mae in body[key])
 
 
 # ===========================================================================
@@ -558,12 +509,12 @@ class TestScoringFormats:
         assert r.status_code == 200
         body = r.get_json()
         assert body["scoring"] == scoring
-        # All MAE arrays should be present and finite for the synthetic cache.
+        keys = {"ridge_mae", "nn_mae", "attn_nn_mae", "lgbm_mae"}
+        assert set(body) == {"weeks", "scoring", *keys}
         assert body["weeks"]
-        assert all(v is None or math.isfinite(v) for v in body["ridge_mae"])
-        # Half-PPR errors are smaller than PPR for our synthetic fixture
-        # because both actuals and preds are scaled by the same multiplier
-        # (errors scale linearly), so we only assert the result is finite.
+        for key in keys:
+            assert len(body[key]) == len(body["weeks"])
+            assert all(v is None or (math.isfinite(v) and v >= 0) for v in body[key])
 
     def test_metrics_endpoint_returns_format_specific_cache(self, client_with_data):
         ppr = client_with_data.get("/api/metrics?scoring=ppr").get_json()

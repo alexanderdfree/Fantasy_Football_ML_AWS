@@ -24,7 +24,6 @@ from src.shared.comparison_uncertainty import METHOD as UNCERTAINTY_METHOD
 def build_comparison_snapshot(results, *, reference=None) -> dict:
     """Capture scores, eligibility, reference identity, and display metadata together."""
     scoring = "ppr"
-    metadata = comparison._load_comparison_experts() or {}
     available = results is not None and not results.empty
     subsets, coverage, quartile_bias, rankings = comparison.comparison_tables(
         results, scoring, reference=reference
@@ -36,7 +35,7 @@ def build_comparison_snapshot(results, *, reference=None) -> dict:
         "scoring": scoring,
         "model_source": "live" if available else "unavailable",
         "generated_at": datetime.now(UTC).isoformat(),
-        "experts_meta": metadata.get("experts_meta", {}),
+        "experts_meta": comparison.EXPERTS_META,
         "top_n": 30,
         "top12_n": 12,
         "weekly_top_n": 24,

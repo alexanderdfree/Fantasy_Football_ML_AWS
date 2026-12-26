@@ -27,7 +27,7 @@ import shutil
 import sys
 from dataclasses import asdict
 
-_ALL_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DST")
+from src.contracts.api import POSITIONS as _ALL_POSITIONS
 
 
 def expected_model_keys(s3, bucket, prefix, *, plan_id=None, dataset_id=None, legacy_run_id=None):

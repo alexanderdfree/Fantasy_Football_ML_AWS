@@ -19,7 +19,6 @@ including live-season kick and opposing-offense histories.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -34,7 +33,6 @@ import pandas as pd
 
 import src.data.roster_meta as roster_meta
 from src.artifacts import snapshot_runtime
-from src.artifacts import snapshot_state as app_pkg
 from src.artifacts import upcoming as artifact
 from src.artifacts import upcoming_transfer as upcoming_artifact
 from src.config import CACHE_DIR, SEASONS
@@ -42,11 +40,10 @@ from src.contracts import upcoming_status
 from src.contracts.serialization import (
     _MODEL_PRED_PREFIXES,
     _VALID_SCORING,
-    _bool_or_none,
     _int_or_none,
+    _player_row,
     _pred_col,
     _round_or_none,
-    _safe_num,
     _safe_str,
 )
 from src.data import (
@@ -111,24 +108,11 @@ _CARRYFORWARD_ATTRS = (
 # an unpublished team report must not be encoded as full participation.
 _CONTEXT_DEFAULTS = {"depth_chart_rank": -1.0, "game_status": 1.0}
 
-# Memoized history (the build_features INPUT frame). nflverse history is stable,
-# so build it once per process and reuse across polls.
-_history_lock = threading.Lock()
-_history_cache: pd.DataFrame | None = None
-_history_seasons: tuple[int, ...] | None = None
-
-# Last-built input signature → skip the heavy rebuild when nothing changed.
-_state_lock = threading.Lock()
-_last_signature: str | None = None
-
 
 def _schedules_path() -> str:
     return os.path.join(CACHE_DIR, f"schedules_{SEASONS[0]}_{SEASONS[-1]}.parquet")
 
 
-# --------------------------------------------------------------------------
-# History (build_features input) — memoized
-# --------------------------------------------------------------------------
 def _load_history(season: int, week: int, schedules: pd.DataFrame) -> pd.DataFrame:
     """Load archived history plus fresh, completed games in the live season.
 
@@ -137,39 +121,29 @@ def _load_history(season: int, week: int, schedules: pd.DataFrame) -> pd.DataFra
     season parquet from being reused. Team box scores must advance with player
     stats because serving reconstructs attention tokens from both sources.
     """
-    global _history_cache, _history_seasons
     require_mutable_live_cache(CACHE_DIR)
     historical_root = historical_cache_dir(CACHE_DIR)
     archived = tuple(range(SEASONS[0], season))
-    with _history_lock:
-        if _history_cache is None or _history_seasons != archived:
-            # Releases are sealed under the full configured range. Reading a
-            # subset filename would miss that cache and silently refetch it.
-            snapshot = preprocess(load_raw_data(list(SEASONS), cache_dir=historical_root))
-            archived_history = snapshot[snapshot["season"].isin(archived)].copy()
-            extra = list(range(SEASONS[-1] + 1, season))
-            if extra:
-                with (
-                    tempfile.TemporaryDirectory(prefix="ff-live-archive-") as extra_cache,
-                    live_source_cache(extra_cache),
-                ):
-                    intervening = preprocess(load_raw_data(extra, cache_dir=extra_cache))
-                    extra_teams = load_team_week_stats(extra, cache_dir=extra_cache)
-                    if set(extra) - set(intervening["season"]) or set(extra) - set(
-                        extra_teams["season"]
-                    ):
-                        raise RuntimeError(
-                            "Archived stats are not available for every history season"
-                        )
-                    extra_schedules = pd.read_parquet(
-                        os.path.join(extra_cache, f"schedules_{extra[0]}_{extra[-1]}.parquet")
-                    )
-                    _augment_schedules_cache(extra_schedules)
-                    _merge_live_team_stats(extra_teams)
-                archived_history = pd.concat([archived_history, intervening], ignore_index=True)
-            _history_cache = archived_history
-            _history_seasons = archived
-        history = _history_cache
+    # Releases are sealed under the full configured range. Reading a
+    # subset filename would miss that cache and silently refetch it.
+    snapshot = preprocess(load_raw_data(list(SEASONS), cache_dir=historical_root))
+    history = snapshot[snapshot["season"].isin(archived)].copy()
+    extra = list(range(SEASONS[-1] + 1, season))
+    if extra:
+        with (
+            tempfile.TemporaryDirectory(prefix="ff-live-archive-") as extra_cache,
+            live_source_cache(extra_cache),
+        ):
+            intervening = preprocess(load_raw_data(extra, cache_dir=extra_cache))
+            extra_teams = load_team_week_stats(extra, cache_dir=extra_cache)
+            if set(extra) - set(intervening["season"]) or set(extra) - set(extra_teams["season"]):
+                raise RuntimeError("Archived stats are not available for every history season")
+            extra_schedules = pd.read_parquet(
+                os.path.join(extra_cache, f"schedules_{extra[0]}_{extra[-1]}.parquet")
+            )
+            _augment_schedules_cache(extra_schedules)
+            _merge_live_team_stats(extra_teams)
+        history = pd.concat([history, intervening], ignore_index=True)
 
     played = schedules.loc[
         schedules["season"].eq(season)
@@ -206,7 +180,7 @@ def _load_history(season: int, week: int, schedules: pd.DataFrame) -> pd.DataFra
         if season in SEASONS:
             # Historical replay uses the same sealed full-range inputs, filtered
             # to completed matchups below. It must not query today's sources.
-            current = preprocess(load_raw_data(list(SEASONS), cache_dir=historical_root))
+            current = snapshot
             team_stats = load_team_week_stats(list(SEASONS), cache_dir=historical_root)
             opportunity_path = os.path.join(
                 historical_root, f"ff_opportunity_{SEASONS[0]}_{SEASONS[-1]}.parquet"
@@ -318,18 +292,7 @@ def _history_source_coverage(current: pd.DataFrame, opportunity: pd.DataFrame) -
 # Schedule-cache augmentation (Risk #1)
 # --------------------------------------------------------------------------
 def _augment_schedules_cache(sched_rows: pd.DataFrame) -> None:
-    """Merge the upcoming season's schedule rows into the on-disk schedules
-    parquet so ``build_features`` computes ``implied_team_total`` for the new
-    week.
-
-    ``engineer.build_features`` reads ``schedules_{lo}_{hi}.parquet`` directly
-    (and ``weather_features._load_schedules`` caches it), keyed on the
-    ``SEASONS`` range — the upcoming season is absent, so the implied total (the
-    top Week-1 feature) would silently NaN→0. We splice the ESPN-derived rows in
-    (dedupe on ``game_id``), atomically, and reset the module cache. Idempotent;
-    the new-season rows are inert for historical features (keyed by season/week).
-    No ``src/shared`` edit, so no retrain is triggered.
-    """
+    """Augment the mutable overlay by matchup, preserving the sealed release."""
     path = _schedules_path()
     if sched_rows is None or sched_rows.empty or not os.path.exists(path):
         return
@@ -346,14 +309,7 @@ def _augment_schedules_cache(sched_rows: pd.DataFrame) -> None:
     for col in existing.select_dtypes(include="number").columns.intersection(new.columns):
         new[col] = pd.to_numeric(new[col], errors="coerce")
     combined = pd.concat([existing, new], ignore_index=True).drop_duplicates(keys, keep="last")
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        combined.to_parquet(tmp)
-        os.replace(tmp, path)
-    except Exception:  # noqa: BLE001
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    atomic_write_parquet(combined, path)
     # Drop the module-cached schedules so consumers re-read the augmented file.
     weather_features._schedule_cache = None
 
@@ -424,13 +380,11 @@ def build_upcoming_week_frame(
     # target week (matching upcoming_special_teams.before_week): schedules
     # publish scores within minutes of early-window TNF/Friday/Saturday games,
     # while nflverse player_stats and team_stats publish nightly.
-    history = _load_history(season, week - 1, schedules).copy()
+    history = _load_history(season, week - 1, schedules)
     # A cold history load creates the base schedule cache. Augment afterwards
     # so the first uncached build receives the live calendar too.
     _augment_schedules_cache(schedules)
-    history = history[
-        history["season"].lt(season) | (history["season"].eq(season) & history["week"].lt(week))
-    ]
+    history = upcoming_special_teams.before_week(history, season, week)
     history["_is_upcoming"] = False
     skel = _build_skeleton(season, week, slate, roster, history.columns)
     skel["_is_upcoming"] = True
@@ -530,67 +484,37 @@ def run_upcoming_inference(
     season: int,
     week: int,
     *,
+    splits,
     special_teams: upcoming_special_teams.SpecialTeamsFrames | None = None,
 ):
-    """Run the four skill-position models over the season-to-date frame.
-
-    ``featurized`` carries the current season's completed weeks alongside the
-    synthetic week-W rows (see ``build_upcoming_week_frame``); the whole frame
-    goes through ``_apply_position_models`` so the per-position lookback
-    rebuild sees real history (#1411), and only the (season, week) rows are
-    returned for serialization. Builds a SEPARATE results frame (never touches
-    the prod 2025 ``_cache["results"]``), indexed to ``featurized`` so
-    ``_apply_position_models`` writes land on the right rows. Returns the results
-    frame with per-format prediction columns + display/matchup fields, plus
-    ``actual_*`` left null (no games played yet).
-    """
-    core._ensure_base_data()
-    special_frames = {}
+    """Predict with full season context, then return only the forecast week (#1411)."""
+    # Keep each input schema separate. K's merge sentinel columns must not
+    # appear as all-NaN columns in DST or skill-position frames.
+    frames = {}
     if special_teams is not None:
-        # Keep the input schemas separate. K's presence-based merge sentinels
-        # must not appear as all-NaN columns in DST or skill-position frames.
         featurized = featurized.reset_index(drop=True)
         offset = len(featurized)
         for pos, frame in (("K", special_teams.kicker), ("DST", special_teams.defense)):
-            frame = frame.copy()
-            frame.index = range(offset, offset + len(frame))
+            frame = frame.set_axis(range(offset, offset + len(frame)))
             offset += len(frame)
             frame["_is_upcoming"] = frame["season"].eq(season) & frame["week"].eq(week)
-            special_frames[pos] = frame
-
-    keep = [
-        c
-        for c in (
-            "player_id",
-            "position",
-            "recent_team",
-            "season",
-            "week",
-            "opponent_team",
-            "is_home",
-            "implied_team_total",
-            "headshot_url",
-            "player_display_name",
-            "_is_upcoming",
-        )
-        if c in featurized.columns
+            frames[pos] = frame
+    columns = [
+        "player_id",
+        "position",
+        "recent_team",
+        "season",
+        "week",
+        "opponent_team",
+        "is_home",
+        "implied_team_total",
+        "headshot_url",
+        "player_display_name",
+        "_is_upcoming",
     ]
     results = pd.concat(
-        [
-            featurized[keep],
-            *[
-                frame.reindex(
-                    columns=list(
-                        dict.fromkeys(
-                            [*keep, "player_display_name", "headshot_url", "_is_upcoming"]
-                        )
-                    )
-                )
-                for frame in special_frames.values()
-            ],
-        ],
-    ).copy()
-
+        [frame.reindex(columns=columns) for frame in (featurized, *frames.values())]
+    )
     # Index-preserving display + matchup enrichment (.map keeps the index that
     # _apply_position_models writes against).
     name_map = dict(
@@ -606,58 +530,40 @@ def run_upcoming_inference(
     results["player_display_name"] = (
         results["player_id"]
         .map(name_map)
-        .fillna(results.get("player_display_name", results["player_id"]))
+        .fillna(results["player_display_name"])
+        .fillna(results["player_id"])
     )
     results["headshot_url"] = (
-        results["player_id"]
-        .map(head_map)
-        .fillna(results.get("headshot_url", pd.Series("", index=results.index)))
-        .fillna("")
+        results["player_id"].map(head_map).fillna(results["headshot_url"]).fillna("")
     )
     results["spread_line"] = results["recent_team"].map(spread_map)
     results["total_line"] = results["recent_team"].map(total_map)
 
-    # Pre-init prediction columns to NaN (mirror core._load_base_data_locked) so
-    # a position whose models fail to load renders "--".
     for fmt in _VALID_SCORING:
         for prefix in _MODEL_PRED_PREFIXES:
             results[_pred_col(prefix, fmt)] = np.nan
-    for prefix in _MODEL_PRED_PREFIXES:
-        results[f"{prefix}_pred"] = np.nan
-
-    splits = app_pkg.current_cache().get("splits", {})
     positions = UPCOMING_POSITIONS if special_teams is not None else espn_live.SKILL_POSITIONS
     for pos in positions:
         if pos not in splits:
             continue
         train, val, _ = splits[pos]
         fitted_through = max(train["season"].max(), val["season"].max())
-        position_frame = special_frames.get(pos, featurized)
-        context = position_frame[position_frame["season"].gt(fitted_through)].copy()
+        frame = frames.get(pos, featurized)
+        context = frame[frame["season"].gt(fitted_through)].copy()
+        histories = {}
+        if pos in frames:
+            histories = {
+                "kick_history": special_teams.kicks,
+                "opponent_weekly": special_teams.opponent_weekly,
+            }
         try:
-            if pos in ("K", "DST"):
-                core._apply_position_models(
-                    train,
-                    val,
-                    context,
-                    pos,
-                    results,
-                    kick_history=special_teams.kicks,
-                    opponent_weekly=special_teams.opponent_weekly,
-                )
-            else:
-                core._apply_position_models(train, val, context, pos, results)
-        except Exception as e:  # noqa: BLE001 - one position's failure must not sink the rest
+            core._apply_position_models(
+                train, val, context, pos, results, upcoming=True, **histories
+            )
+        except Exception as e:
             print(f"[upcoming_week] {pos} inference failed: {e!r}")
-    # The season-to-date context rows exist only to give the per-position
-    # lookback rebuild real history; only week W is served.
     return results[results["_is_upcoming"].eq(True)].copy()
 
-
-# --------------------------------------------------------------------------
-# Expert projections for the upcoming slate (NFL.com + RotoWire + ESPN)
-# --------------------------------------------------------------------------
-_UPCOMING_EXPERTS = ("nflcom", "rotowire", "espn")
 
 # ESPN's fantasy appliedTotal is PPR (stock league ``leaguedefaults/3``); the
 # three formats differ only by the reception weight — identical to
@@ -675,53 +581,28 @@ def _nflcom_enabled(season: int) -> bool:
 def _fetch_upcoming_expert_frames(
     season: int, week: int, *, nflcom_loader=None, rotowire_loader=None, espn_loader=None
 ):
-    """Best-effort raw expert projection frames for one (season, week).
-
-    Runs only in the CI artifact builder (serving just downloads the artifact).
-    NFL.com's archive publishes the current week's CSVs pre-game but not
-    guaranteed; Sleeper serves the upcoming week live; ESPN's fantasy API
-    serves weekly point projections year-round. Any source failing (or empty)
-    degrades to None → its expert column stays null → the frontend renders
-    "--" and hides that column (per-source gating).
-    """
-    allow_nflcom = nflcom_loader is not None or _nflcom_enabled(season)
-    if nflcom_loader is None:
-        nflcom_loader = load_nflcom_with_gsis_id
-    if rotowire_loader is None:
-        rotowire_loader = load_sleeper_with_gsis_id
-    if espn_loader is None:
-        espn_loader = espn_live.fetch_fantasy_projections
-    raw_nflcom = None
-    try:
-        if allow_nflcom:
-            raw_nflcom = nflcom_loader([season], weeks=[week], force_refresh=True)
-    except Exception as e:  # noqa: BLE001 - expert data is optional
-        print(f"[upcoming_week] NFL.com projections unavailable: {e!r}")
-    if raw_nflcom is not None and (raw_nflcom.empty or "position" not in raw_nflcom.columns):
-        raw_nflcom = None
-    raw_rotowire = None
-    try:
-        raw_rotowire = rotowire_loader([season], weeks=[week], force_refresh=True)
-    except Exception as e:  # noqa: BLE001 - expert data is optional
-        print(f"[upcoming_week] RotoWire projections unavailable: {e!r}")
-    if raw_rotowire is not None and (raw_rotowire.empty or "position" not in raw_rotowire.columns):
-        raw_rotowire = None
-    raw_espn = None
-    try:
-        raw_espn = espn_loader(season, week)
-    except Exception as e:  # noqa: BLE001 - expert data is optional
-        print(f"[upcoming_week] ESPN projections unavailable: {e!r}")
-    if raw_espn is not None and (raw_espn.empty or "player_id" not in raw_espn.columns):
-        raw_espn = None
-    return raw_nflcom, raw_rotowire, raw_espn
+    """Fetch only the requested week. Unverified live NFL.com coverage is opt-in."""
+    kwargs = {"weeks": [week], "force_refresh": True}
+    nfl = None
+    if nflcom_loader is not None or _nflcom_enabled(season):
+        nfl = core._load_expert(
+            "nflcom", nflcom_loader or load_nflcom_with_gsis_id, [season], **kwargs
+        )
+    rw = core._load_expert(
+        "rotowire", rotowire_loader or load_sleeper_with_gsis_id, [season], **kwargs
+    )
+    espn = core._load_expert(
+        "espn",
+        espn_loader or espn_live.fetch_fantasy_projections,
+        season,
+        week,
+        required="player_id",
+    )
+    return nfl, rw, espn
 
 
 def _expert_digest(raw_nflcom, raw_rotowire, raw_espn) -> str:
-    """Compact change-detection digest of the expert frames for _input_signature.
-
-    Row count + numeric-content sum per source: cheap, order-invariant, and
-    moves whenever a projection value or the covered player set changes.
-    """
+    """Compact summary of covered rows and numeric totals for each provider."""
     parts = []
     for name, df in (("nfl", raw_nflcom), ("rw", raw_rotowire), ("espn", raw_espn)):
         if df is None or df.empty:
@@ -749,30 +630,11 @@ def _espn_points_for_format(raw_espn: pd.DataFrame, fmt: str) -> pd.DataFrame:
 
 
 def _apply_upcoming_experts(results: pd.DataFrame, raw_nflcom, raw_rotowire, raw_espn) -> None:
-    """Project + join the expert frames onto the upcoming results in place.
-
-    Mirrors core._apply_expert_predictions (same projector + key-join helpers)
-    scoped to the upcoming positions; per-source/position failures degrade to
-    null columns, never break the artifact build. ESPN needs no per-position
-    pass: its frame is already fantasy points keyed by player/season/week.
-    """
-    for source in _UPCOMING_EXPERTS:
-        for fmt in _VALID_SCORING:
-            results[_pred_col(source, fmt)] = np.nan
+    """Live ESPN supplies PPR points directly. Other providers share historical scoring."""
+    core._apply_expert_source(results, "nflcom", raw_nflcom, compare=False)
+    core._apply_expert_source(results, "rotowire", raw_rotowire, compare=False)
     for fmt in _VALID_SCORING:
-        for pos in UPCOMING_POSITIONS:
-            if raw_nflcom is not None:
-                try:
-                    nfl = core.project_nflcom_to_fantasy(raw_nflcom, pos, fmt)
-                    core._assign_expert_totals(results, "nflcom", fmt, nfl, "nflcom_pred_total")
-                except Exception as e:  # noqa: BLE001 - one source/position can degrade
-                    print(f"[upcoming_week] NFL.com {pos}/{fmt} projection failed: {e!r}")
-            if raw_rotowire is not None:
-                try:
-                    rw = core._project_rotowire_to_fantasy(raw_rotowire, pos, fmt)
-                    core._assign_expert_totals(results, "rotowire", fmt, rw, "rotowire_pred_total")
-                except Exception as e:  # noqa: BLE001 - one source/position can degrade
-                    print(f"[upcoming_week] RotoWire {pos}/{fmt} projection failed: {e!r}")
+        results[_pred_col("espn", fmt)] = np.nan
         if raw_espn is not None:
             try:
                 esp = _espn_points_for_format(raw_espn, fmt)
@@ -785,42 +647,19 @@ def _apply_upcoming_experts(results: pd.DataFrame, raw_nflcom, raw_rotowire, raw
 # Serialization
 # --------------------------------------------------------------------------
 def _results_to_upcoming_rows(results: pd.DataFrame, scoring: str) -> list[dict]:
-    """Serialize the results frame into homepage rows for one scoring format.
-
-    Mirrors ``serialization._records_to_player_rows`` (so the frontend can reuse
-    its renderer + player modal) but adds matchup/Vegas fields and forces
-    ``actual: null`` (no games played yet).
-    """
-    pred_keys = {prefix: _pred_col(prefix, scoring) for prefix in _MODEL_PRED_PREFIXES}
-    rows: list[dict] = []
-    for r in results.to_dict(orient="records"):
-        spread = r.get("spread_line")
-        total = r.get("total_line")
-        rows.append(
-            {
-                "player_id": _safe_str(r.get("player_id")),
-                "name": _safe_str(r.get("player_display_name")),
-                "position": _safe_str(r.get("position")),
-                "team": _safe_str(r.get("recent_team")),
-                "opponent": _safe_str(r.get("opponent_team")),
-                "is_home": int(r["is_home"]) if pd.notna(r.get("is_home")) else None,
-                "spread_line": _round_or_none(spread),
-                "total_line": _round_or_none(total),
-                "implied_team_total": _round_or_none(r.get("implied_team_total")),
-                "actual": None,
-                "ridge_pred": _safe_num(r.get(pred_keys["ridge"])),
-                "nn_pred": _safe_num(r.get(pred_keys["nn"])),
-                "attn_nn_pred": _safe_num(r.get(pred_keys["attn_nn"])),
-                "lgbm_pred": _safe_num(r.get(pred_keys["lgbm"])),
-                "nflcom_pred": _safe_num(r.get(_pred_col("nflcom", scoring))),
-                "rotowire_pred": _safe_num(r.get(_pred_col("rotowire", scoring))),
-                "espn_pred": _safe_num(r.get(_pred_col("espn", scoring))),
-                "headshot": _safe_str(r.get("headshot_url", "")),
-                "age": _int_or_none(r.get("age")),
-                "is_rookie": _bool_or_none(r.get("is_rookie")),
-            }
-        )
-    return rows
+    """Add matchup information to the shared wire fields. No actuals are available."""
+    return [
+        {
+            **_player_row(row, scoring),
+            "opponent": _safe_str(row.get("opponent_team")),
+            "is_home": _int_or_none(row.get("is_home")),
+            "spread_line": _round_or_none(row.get("spread_line")),
+            "total_line": _round_or_none(row.get("total_line")),
+            "implied_team_total": _round_or_none(row.get("implied_team_total")),
+            "actual": None,
+        }
+        for row in results.to_dict(orient="records")
+    ]
 
 
 def _build_artifact(season: int, week: int, results: pd.DataFrame, *, source_status=None) -> dict:
@@ -854,9 +693,7 @@ def _input_signature(
     source_digest: str = "",
 ) -> str:
     """Stable hash of (models + slate lines + roster id-set + live depth chart +
-    injury/practice statuses + contracts + weekly RES/INA out-set) — recompute
-    only on a real change (model swap, line/roster move, depth-chart shuffle,
-    injury/practice update, contract change, reserve/inactive move)."""
+    injury/practice statuses + contracts + weekly RES/INA out-set)."""
     try:
         model_fp = core._compute_models_fingerprint()
     except Exception:  # noqa: BLE001
@@ -913,11 +750,10 @@ def _write_unavailable(reason: str) -> None:
     )
 
 
-def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
+def refresh_upcoming_week_cache() -> dict | None:
     """Detect the next week, build + infer, and write + publish the artifact.
 
-    Change-gated on ``_input_signature`` (models + lines + roster) unless
-    ``force``. Returns the artifact dict (or the unavailable/None result).
+    Each one-shot job rebuilds from its pinned release and fresh live inputs.
 
     Fails loudly instead of degrading in two builder-fatal cases: it propagates
     :class:`espn_live.EspnUnreachableError` from week detection (an ESPN outage
@@ -936,7 +772,7 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
             "available": False,
             "reason": "offseason",
         }
-        _publish_artifact(payload, "offseason")
+        _publish_artifact(payload)
         return payload
     season, week = detected
 
@@ -1044,19 +880,19 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         )
     }
 
-    # Expert projections for the slate (NFL.com + RotoWire + ESPN), fetched up front so
-    # a projection update alone re-triggers the rebuild via the signature.
+    # Include the expert projections in this build’s input identity.
     raw_nflcom, raw_rotowire, raw_espn = _fetch_upcoming_expert_frames(
         season, week, espn_loader=partial(espn_live.fetch_fantasy_projections, id_map=player_ids)
     )
 
-    core._ensure_base_data()
+    # Live builds need fitted-season inputs, never historical expert projections.
+    splits, historical_kicks = core._prediction_splits()
     special = upcoming_special_teams.prepare_special_teams(
         season,
         week,
         roster,
         sched_rows,
-        app_pkg.current_cache()["k_kicks_df"],
+        historical_kicks,
         schedule_context=schedule_context,
         weather_status=weather_metadata["by_game"],
     )
@@ -1078,12 +914,6 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         ).hexdigest(),
         source_digest=content_identity(source_references),
     )
-    with _state_lock:
-        if not force and sig == _last_signature:
-            cached = artifact.read_cached_artifact()
-            if cached is not None:
-                return cached
-
     featurized = build_upcoming_week_frame(
         season,
         week,
@@ -1098,12 +928,14 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         schedules=schedule_context,
         inactive_rows=inactives_report.rows,
     )
-    results = run_upcoming_inference(featurized, roster, slate, season, week, special_teams=special)
+    results = run_upcoming_inference(
+        featurized, roster, slate, season, week, splits=splits, special_teams=special
+    )
     # Require a usable prediction for every listed row in every position.
     # Individual optional models may still degrade explicitly.
     for pos in UPCOMING_POSITIONS:
         rows = results[results["position"] == pos]
-        model_cols = [_pred_col(p, "ppr") for p in ("ridge", "nn", "attn_nn", "lgbm")]
+        model_cols = [_pred_col(p, "ppr") for p in _MODEL_PRED_PREFIXES]
         if rows.empty or not np.isfinite(rows[model_cols].to_numpy(dtype=float)).any(axis=1).all():
             raise RuntimeError(f"{pos} upcoming inference produced missing predictions")
     # Age-at-kickoff + rookie flag for the frontend's Age/Rookies filters
@@ -1152,30 +984,16 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
     payload["code_revision"] = os.environ.get("GITHUB_SHA")
     payload["input_signature"] = sig
     payload["data_quality"] = upcoming_status.data_quality(payload["sources"])
-    _publish_artifact(payload, sig)
+    _publish_artifact(payload)
     print(f"[upcoming_week] refreshed {season} W{week}: {len(results)} players")
     return payload
 
 
-def _publish_artifact(payload: dict, sig: str) -> None:
-    """Write the artifact locally, publish it to S3, then commit ``sig``.
-
-    When a bucket IS configured (the CI builder), a failed upload raises: the
-    builder's one job is a fresh artifact ON S3, and a green exit with a stale
-    S3 object is exactly the silent failure mode of the 2026-08 incident.
-    ``_last_signature`` is committed only after a successful publish so the
-    next run rebuilds + re-uploads instead of signature-skipping. No bucket
-    (local/dev/tests) keeps the old best-effort behavior.
-    """
-    global _last_signature
+def _publish_artifact(payload: dict) -> None:
+    """A configured publisher must fail if the fresh local artifact never reaches S3."""
     _write_artifact(payload)
     if not upload_artifact_to_s3() and os.environ.get(artifact._ENV_BUCKET, "").strip():
-        raise RuntimeError(
-            "[upcoming_week] artifact built but the S3 upload failed; "
-            "left _last_signature uncommitted so the next run re-publishes"
-        )
-    with _state_lock:
-        _last_signature = sig
+        raise RuntimeError("[upcoming_week] artifact built but the S3 upload failed")
 
 
 def upload_artifact_to_s3() -> bool:
@@ -1198,12 +1016,12 @@ def main() -> None:
     slate/roster after a successful week detection (inherently anomalous — the
     detection just saw a scheduled game) surfaces here as an ``available:
     False`` artifact with a non-offseason reason. Only a VERIFIED offseason
-    (ESPN answered every probe: nothing scheduled) exits green without an
-    upload. Guards the 2026-08 incident: a scoreboard 403 block read as
+    (ESPN answered every probe: nothing scheduled) publishes an unavailable
+    artifact and exits green. Guards the 2026-08 incident: a scoreboard 403 block read as
     "offseason", ~160 straight runs stayed green, and serving kept a 20-day-old
     artifact.
     """
-    artifact = refresh_upcoming_week_cache(force=True)
+    artifact = refresh_upcoming_week_cache()
     if artifact is None:
         raise SystemExit("[upcoming_week] FATAL: builder produced no artifact")
     if artifact.get("available") is False:

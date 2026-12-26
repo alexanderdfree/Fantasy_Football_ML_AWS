@@ -74,7 +74,7 @@ def test_breakdown_kicker_components_have_units(client_with_data):
     """Regression: kicker targets were absent from ``TARGET_UNITS``, so the
     per-stat breakdown rendered bare numbers (no units) for kickers. Every K
     component must carry a non-empty unit wired from ``TARGET_UNITS``."""
-    from src.shared.aggregate_targets import TARGET_UNITS
+    from src.contracts.target_units import TARGET_UNITS
 
     resp = client_with_data.get("/api/predictions/breakdown?player_id=K000&week=1")
     assert resp.status_code == 200
@@ -87,33 +87,19 @@ def test_breakdown_kicker_components_have_units(client_with_data):
 
 
 @pytest.mark.integration
-def test_breakdown_404_unknown_player(client_with_data):
-    resp = client_with_data.get("/api/predictions/breakdown?player_id=NOPE&week=1")
-    assert resp.status_code == 404
-
-
-@pytest.mark.integration
-def test_breakdown_400_bad_week(client_with_data):
-    resp = client_with_data.get("/api/predictions/breakdown?player_id=QB000&week=notaweek")
-    assert resp.status_code == 400
-
-
-@pytest.mark.integration
-def test_breakdown_400_missing_player_id(client_with_data):
-    resp = client_with_data.get("/api/predictions/breakdown?week=1")
-    assert resp.status_code == 400
-
-
-@pytest.mark.integration
-def test_breakdown_route_resolves_to_handler(client_with_data):
-    """/api/predictions/breakdown reaches the breakdown handler (not a 404).
-
-    Smoke test that the static route is registered and returns the breakdown
-    payload shape.
-    """
-    resp = client_with_data.get("/api/predictions/breakdown?player_id=QB000&week=1")
-    assert resp.status_code == 200
-    assert "components" in resp.get_json()
+@pytest.mark.parametrize(
+    ("query", "status"),
+    [
+        ("player_id=NOPE&week=1", 404),
+        ("player_id=QB000&week=999", 404),
+        ("player_id=QB000&week=notaweek", 400),
+        ("week=1", 400),
+    ],
+)
+def test_breakdown_invalid_player_week(client_with_data, query, status):
+    response = client_with_data.get(f"/api/predictions/breakdown?{query}")
+    assert response.status_code == status
+    assert response.get_json()["error"]
 
 
 @pytest.mark.integration

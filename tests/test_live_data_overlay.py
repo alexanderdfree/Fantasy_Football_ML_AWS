@@ -131,7 +131,7 @@ def test_direct_refresh_rejects_mutating_original_snapshot(tmp_path, monkeypatch
         live.espn_live, "next_unplayed_week", lambda *a: pytest.fail("source reached")
     )
     with pytest.raises(DataReleaseError, match="separate mutable cache"):
-        live.refresh_upcoming_week_cache(force=True)
+        live.refresh_upcoming_week_cache()
 
 
 def test_cli_child_runs_main_once_without_relaunch(tmp_path, monkeypatch):
@@ -159,8 +159,6 @@ def _history_boundaries(tmp_path, monkeypatch):
     monkeypatch.setenv(HISTORICAL_CACHE_ENV, str(original))
     monkeypatch.setenv("FF_DATA_RELEASE", "unit-pinned-release")
     monkeypatch.setattr(live, "CACHE_DIR", str(overlay))
-    monkeypatch.setattr(live, "_history_cache", None)
-    monkeypatch.setattr(live, "_history_seasons", None)
     monkeypatch.setattr(live, "preprocess", lambda frame: frame)
     monkeypatch.setattr(live.live_qbr, "recover_qbr", lambda frame, *a: (frame, {}))
     return original, overlay
@@ -192,7 +190,7 @@ def test_historical_subset_loads_full_snapshot_and_never_queries_sources(tmp_pat
     )
     result = live._load_history(2025, 2, _schedule())
     assert set(result.player_id) == {"old", "sea", "ne"}
-    assert len(calls) == 2  # archived subset and played current year, both same pinned range
+    assert len(calls) == 1  # archived and current-year rows share one sealed read
     assert _hashes(original) == before
 
 

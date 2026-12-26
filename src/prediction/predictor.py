@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -93,19 +94,18 @@ class Predictor:
     @classmethod
     def from_bundle(cls, directory, family, *, position, legacy_spec=None, device=None):
         bundle = read_bundle(directory, family, verify=False)
-        if bundle is not None:
-            with bundle.pinned_directory(directory) as pinned:
-                return cls._load(
-                    pinned,
-                    family,
-                    position=position,
-                    legacy_spec=legacy_spec,
-                    device=device,
-                    bundle=bundle,
-                )
-        return cls._load(
-            directory, family, position=position, legacy_spec=legacy_spec, device=device
+        pinned = (
+            bundle.pinned_directory(directory) if bundle is not None else nullcontext(directory)
         )
+        with pinned as model_dir:
+            return cls._load(
+                model_dir,
+                family,
+                position=position,
+                legacy_spec=legacy_spec,
+                device=device,
+                bundle=bundle,
+            )
 
     @classmethod
     def _load(cls, directory, family, *, position, legacy_spec=None, device=None, bundle=None):

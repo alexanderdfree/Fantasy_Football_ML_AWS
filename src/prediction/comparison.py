@@ -1,12 +1,8 @@
 """Grade cached forecasts on shared player-week samples.
 
-The committed expert summary supplies source metadata only. Scores and cohort
-membership use the forecasts, projected components and pregame reference.
+Scores and cohort membership use the forecasts, projected components and pregame
+reference. The source notes below describe the archived forecasts.
 """
-
-import json
-import os
-import traceback
 
 import numpy as np
 import pandas as pd
@@ -43,7 +39,25 @@ from src.shared.evaluation_cohorts import (
 )
 from src.shared.expert_eligibility import eligible_forecast_rows
 
-_COMPARISON_EXPERTS_PATH = os.path.join(os.path.dirname(__file__), "comparison_experts.json")
+EXPERTS_META = {
+    "model": {"train": "2013-2023", "val": "2024", "test": "2025"},
+    "nflcom": {
+        "label": "NFL.com",
+        "note": "NFL.com weekly projections from the hvpkod/NFL-Data archive, shown for reference but not graded. The archive reproduces RotoWire’s projection series (94% of 2025 passing-yard forecasts match within 0.01), and 10 of 18 weekly files were captured before the final injury report. Rostered players without a projection appear as all-zero rows and are missing forecasts, never zeros. No DST projections.",
+        "seasons": "2025",
+    },
+    "rotowire": {
+        "label": "RotoWire",
+        "note": "RotoWire projections via Sleeper's unofficial API — a single provider, not a consensus. Unprojected roster placeholders are dropped (K is out of scope).",
+        "seasons": "2025",
+    },
+    "espn": {
+        "label": "ESPN",
+        "note": "ESPN weekly raw-stat projections, rescored with our position-specific rules (including field-goal yardage and DST tiers), rather than ESPN's stock points. Archive available from 2018; incomplete 2023 Week 1 is excluded. Missing projections stay missing. Historical kickoff-snapshot provenance is unverified.",
+        "seasons": "2025",
+    },
+}
+
 # Headline first. Depth-chart starters and prior-season elite are selected by
 # neither outcomes nor any graded forecast; the expert reference is a secondary
 # view because selecting on a source's own forecasts penalizes that source.
@@ -238,16 +252,6 @@ def _accuracy_block(actual, prediction):
         "bias": round(float(np.mean(residual)), 4),
         "n": int(len(actual)),
     }
-
-
-def _load_comparison_experts():
-    """Read the committed expert-summary JSON. Returns ``None`` on any read error."""
-    try:
-        with open(_COMPARISON_EXPERTS_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        traceback.print_exc()
-        return None
 
 
 # Quartile labels, lowest actual fantasy points to highest. Q4 is the "boom" tier.

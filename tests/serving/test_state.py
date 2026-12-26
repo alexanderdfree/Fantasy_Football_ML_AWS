@@ -3,7 +3,6 @@
 import io
 import json
 import threading
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -238,42 +237,44 @@ def test_legacy_health_query_uses_strict_artifact_readiness(tmp_path, monkeypatc
     assert "splits" not in owner.cache
 
 
-@pytest.mark.parametrize("matches", [True, False])
-def test_prediction_metadata_requires_exact_returned_bundle_identity(monkeypatch, matches):
+def test_prediction_metadata_uses_the_pinned_descriptor_after_refresh(monkeypatch):
+    from src.prediction.bundle import ModelBundle, canonical_json, digest
+    from src.prediction.frames import PositionPredictions
+
     cache = _cache()
     owner = state.ServingState(cache=cache)
     frame = cache["results"].iloc[:1].copy()
-    targets = core.POSITION_REGISTRY["QB"]["targets"]
+    targets = core.get_inference_spec("QB")["targets"]
     document = {
         "inputs": {"features": ["saved_input"], "targets": targets},
         "architecture": {"class": "MultiHeadNet", "kwargs": {"backbone_layers": [7]}},
         "training_options": {"nn_lr": 0.002},
         "provenance": {"data_id": "training"},
     }
-    prediction = SimpleNamespace(
+    document.update(schema_version=1, scoring_version=1, family="nn")
+    document["bundle_id"] = digest(document)
+    bundle = ModelBundle(canonical_json(document))
+    prediction = PositionPredictions(
         frame=frame,
         raw={"nn": {target: np.array([1.0]) for target in targets}},
         totals={"nn": {scoring: np.array([10.0]) for scoring in ("ppr", "half_ppr", "standard")}},
         errors={},
         details={},
-        bundle_ids={"nn": "expected"},
+        bundles={"nn": bundle},
     )
     monkeypatch.setattr(
         "src.prediction.frames.predict_position", lambda *args, **kwargs: prediction
     )
-    descriptor = SimpleNamespace(
-        bundle_id="expected" if matches else "newer", to_dict=lambda: document
+    monkeypatch.setattr(
+        "src.prediction.bundle.read_bundle",
+        lambda *a, **k: pytest.fail("reopened mutable descriptor"),
     )
-    monkeypatch.setattr("src.prediction.bundle.read_bundle", lambda *args, **kwargs: descriptor)
     with state.use_state(owner):
         core._apply_position_models(frame, frame, frame, "QB", cache["results"])
     metadata = owner.cache["model_metadata"]["QB"]["nn"]
-    assert metadata["status"] == ("available" if matches else "unavailable")
-    assert metadata["bundle_id"] == "expected"
-    if matches:
-        assert metadata["inputs"]["features"] == ["saved_input"]
-    else:
-        assert "inputs" not in metadata
+    assert metadata["status"] == "available"
+    assert metadata["bundle_id"] == owner.cache["model_bundle_ids"]["QB"]["nn"] == bundle.bundle_id
+    assert metadata["inputs"]["features"] == ["saved_input"]
 
 
 def _served_metadata():

@@ -34,11 +34,10 @@ from src.serving.state import core
 @pytest.mark.unit
 @pytest.mark.parametrize("position", ["../attacker", "/tmp/model", "QB/../../other", "qb", ""])
 def test_model_selection_rejects_unregistered_names_before_artifact_lookup(monkeypatch, position):
-    class Registry:
-        def __getitem__(self, key):
-            pytest.fail(f"Unregistered name reached artifact lookup: {key}")
+    def lookup(key):
+        pytest.fail(f"Unregistered name reached artifact lookup: {key}")
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", Registry())
+    monkeypatch.setattr(core, "get_inference_spec", lookup)
     with pytest.raises(ValueError, match="Unknown model position"):
         core._apply_position_models(None, None, None, position, None)
 
@@ -49,13 +48,12 @@ def test_model_selection_uses_the_registered_name_before_artifact_lookup(monkeyp
     class ReachedRegistry(Exception):
         pass
 
-    class Registry:
-        def __getitem__(self, key):
-            assert any(key is known for known in core._ALL_POSITIONS)
-            assert key == position
-            raise ReachedRegistry
+    def lookup(key):
+        assert any(key is known for known in core._ALL_POSITIONS)
+        assert key == position
+        raise ReachedRegistry
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", Registry())
+    monkeypatch.setattr(core, "get_inference_spec", lookup)
     requested = (position + " ").strip()
     with pytest.raises(ReachedRegistry):
         core._apply_position_models(None, None, None, requested, None)
@@ -82,10 +80,10 @@ def _make_results_frame(n: int = 12) -> pd.DataFrame:
             "season": [2025] * n,
             "week": list(range(1, n + 1)),
             "fantasy_points": np.linspace(10, 30, n),
-            "ridge_pred": [np.nan] * n,
-            "nn_pred": [np.nan] * n,
-            "attn_nn_pred": [np.nan] * n,
-            "lgbm_pred": [np.nan] * n,
+            "ridge_pred_ppr": [np.nan] * n,
+            "nn_pred_ppr": [np.nan] * n,
+            "attn_nn_pred_ppr": [np.nan] * n,
+            "lgbm_pred_ppr": [np.nan] * n,
         }
     )
     per_target_cols = [f"actual_{t}" for t in _ALL_TARGETS] + [
@@ -139,7 +137,7 @@ def _mocked_app(monkeypatch, stub_prediction_models):
 
 @pytest.fixture()
 def _qb_registry(monkeypatch):
-    """Swap ``POSITION_REGISTRY['QB']`` for a minimal stub that drives
+    """Swap ``get_inference_spec('QB')`` for a minimal stub that drives
     the ridge + nn + lgbm branches but not attention (exercised separately)."""
 
     reg = {
@@ -163,7 +161,7 @@ def _qb_registry(monkeypatch):
         "train_lightgbm": True,
     }
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"QB": reg})
+    monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
     return reg
 
 
@@ -176,7 +174,7 @@ def _qb_registry(monkeypatch):
 def test_apply_position_models_qb_flat_path(_mocked_app, _qb_registry):
     """QB path: Ridge + flat NN + LightGBM, no attention.
 
-    Verifies results frame gets ridge_pred/nn_pred/lgbm_pred written, and
+    Verifies results frame gets ridge_pred_ppr/nn_pred_ppr/lgbm_pred_ppr written, and
     per-target metrics land in _cache['position_details']['QB'].
     """
     results = _make_results_frame(n=12)
@@ -185,12 +183,12 @@ def test_apply_position_models_qb_flat_path(_mocked_app, _qb_registry):
 
     core._apply_position_models(df, df, df, "QB", results)
 
-    # Every row's ridge/nn/lgbm_pred must be populated (zeros, per our stubs).
-    assert results["ridge_pred"].notna().all()
-    assert results["nn_pred"].notna().all()
-    assert results["lgbm_pred"].notna().all()
-    # Attention wasn't enabled → attn_nn_pred stays NaN.
-    assert results["attn_nn_pred"].isna().all()
+    # Every row's ridge/nn/lgbm_pred_ppr must be populated (zeros, per our stubs).
+    assert results["ridge_pred_ppr"].notna().all()
+    assert results["nn_pred_ppr"].notna().all()
+    assert results["lgbm_pred_ppr"].notna().all()
+    # Attention wasn't enabled → attn_nn_pred_ppr stays NaN.
+    assert results["attn_nn_pred_ppr"].isna().all()
 
     # Per-target raw-stat columns written for the QB stub's targets (the
     # breakdown drill-down reads these). The stub registry's targets are
@@ -233,9 +231,9 @@ def test_loader_fixtures_preserve_real_feature_integrity_checks(
     core._apply_position_models(df, df, df, "QB", results)
 
     assert "feature_cols_hash mismatch" in current_cache()["position_load_errors"]["QB_nn"]
-    assert results["nn_pred"].isna().all()
-    assert results["ridge_pred"].notna().all()
-    assert results["lgbm_pred"].notna().all()
+    assert results["nn_pred_ppr"].isna().all()
+    assert results["ridge_pred_ppr"].notna().all()
+    assert results["lgbm_pred_ppr"].notna().all()
 
 
 @pytest.mark.integration
@@ -279,7 +277,7 @@ def test_apply_position_models_applies_min_games_filter(monkeypatch):
         "train_lightgbm": False,
     }
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"QB": reg})
+    monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
 
     # HIGH: 3 games in 2025 (>= min_games=2). LOW: 1 game (< 2, must be dropped
     # from train). LOW appears in val with 1 game too — val must NOT be filtered.
@@ -368,7 +366,7 @@ def test_apply_position_models_with_attention(_mocked_app, monkeypatch):
         "train_lightgbm": False,
     }
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"QB": reg})
+    monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
 
     results = _make_results_frame(n=6)
     df = _make_df(n=6)
@@ -376,8 +374,8 @@ def test_apply_position_models_with_attention(_mocked_app, monkeypatch):
 
     core._apply_position_models(df, df, df, "QB", results)
 
-    assert results["attn_nn_pred"].notna().all()
-    assert results["lgbm_pred"].isna().all()  # lgbm disabled
+    assert results["attn_nn_pred_ppr"].notna().all()
+    assert results["lgbm_pred_ppr"].isna().all()  # lgbm disabled
     history_builder.assert_called_once()
     assert history_builder.call_args.kwargs == {
         "history_stats": ["passing_yards"],
@@ -532,7 +530,7 @@ def test_apply_position_models_ridge_load_failure_records_and_nan_fills(
 ):
     """A RidgeMultiTarget.load exception is recorded in
     ``_cache['position_load_errors']`` under ``{pos}_ridge`` and the position's
-    ``ridge_pred`` rows are NaN'd — but the function does NOT raise.
+    ``ridge_pred_ppr`` rows are NaN'd — but the function does NOT raise.
 
     This is the Part B graceful-degradation contract: one model's failure must
     not take down the position. ``_ensure_position_loaded`` still marks the
@@ -563,11 +561,11 @@ def test_apply_position_models_ridge_load_failure_records_and_nan_fills(
         "RuntimeError('ridge artifact missing')"
     )
     # Ridge column NaN'd for this position's rows so the frontend renders "--"
-    # instead of misleading 0.0 (the DataFrame's init value for ridge_pred).
-    assert results["ridge_pred"].isna().all()
+    # instead of misleading 0.0 (the DataFrame's init value for ridge_pred_ppr).
+    assert results["ridge_pred_ppr"].isna().all()
     # NN still ran and wrote its predictions — Ridge's failure isn't allowed to
     # cascade and take the other models with it.
-    assert results["nn_pred"].notna().all()
+    assert results["nn_pred_ppr"].notna().all()
 
 
 @pytest.mark.integration

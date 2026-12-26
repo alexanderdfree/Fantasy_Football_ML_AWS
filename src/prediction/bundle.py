@@ -14,9 +14,11 @@ from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 
+from src.contracts.api import MODEL_SOURCES as MODEL_FAMILIES
+
 BUNDLE_VERSION = 1
 SCORING_VERSION = 1
-MODEL_FAMILIES = ("ridge", "nn", "attn_nn", "lgbm")
+_BRANCH_FAMILIES = {"cpu": {"ridge", "lgbm"}, "nn": {"nn", "attn_nn"}}
 
 
 def record_constructor(init):
@@ -80,14 +82,13 @@ def bundled_families(directory) -> tuple[str, ...] | None:
     directory = Path(directory)
     families = set()
     indexed = False
-    for group in ("cpu", "nn"):
+    for group, members in _BRANCH_FAMILIES.items():
         path = directory / f"{group}.bundle-index.json"
         if path.exists():
             indexed = True
             index = json.loads(path.read_text())
             if index.get("schema_version") != BUNDLE_VERSION:
                 raise ValueError("Unsupported bundle index version")
-            members = {"ridge", "lgbm"} if group == "cpu" else {"nn", "attn_nn"}
             if not isinstance(index.get("families"), dict) or not set(index["families"]).issubset(
                 members
             ):
@@ -185,6 +186,18 @@ class ModelBundle:
     def inputs(self) -> InputSchema:
         return InputSchema.from_dict(self.to_dict()["inputs"])
 
+    def serving_metadata(self):
+        """Public fields from the exact descriptor used for inference."""
+        document = self.to_dict()
+        return {
+            "status": "available",
+            "bundle_id": document["bundle_id"],
+            **{
+                key: document.get(key)
+                for key in ("inputs", "architecture", "training_options", "provenance")
+            },
+        }
+
     def verify_files(self, directory: Path) -> None:
         root = directory.resolve()
         for name, expected in self.to_dict()["files"].items():
@@ -229,7 +242,7 @@ def read_bundle(directory: str | Path, family: str, *, verify=True) -> ModelBund
     bundle = ModelBundle(path.read_text())
     if bundle.to_dict()["family"] != family:
         raise ValueError(f"Model family mismatch in {path.name}")
-    group = "cpu" if family in {"ridge", "lgbm"} else "nn"
+    group = "cpu" if family in _BRANCH_FAMILIES["cpu"] else "nn"
     index_path = directory / f"{group}.bundle-index.json"
     if index_path.exists():
         index = json.loads(index_path.read_text())
@@ -347,13 +360,7 @@ def write_prediction_bundles(
     identity = train_frame.attrs.get("prepared_data_id")
     written = {}
     branch = cfg.get("_artifact_branch")
-    owned = (
-        {"ridge", "lgbm"}
-        if branch == "cpu"
-        else {"nn", "attn_nn"}
-        if branch == "nn"
-        else set(MODEL_FAMILIES)
-    )
+    owned = _BRANCH_FAMILIES.get(branch, set(MODEL_FAMILIES))
     for family in owned:
         if models.get(family) is None:
             (Path(directory) / f"{family}.bundle.json").unlink(missing_ok=True)
@@ -364,7 +371,7 @@ def write_prediction_bundles(
         written[family] = write_bundle(
             directory, position, family, cfg, features, model, preprocessing=state, data_id=identity
         ).bundle_id
-    for group, members in (("cpu", {"ridge", "lgbm"}), ("nn", {"nn", "attn_nn"})):
+    for group, members in _BRANCH_FAMILIES.items():
         if members & owned:
             atomic_json(
                 Path(directory) / f"{group}.bundle-index.json",

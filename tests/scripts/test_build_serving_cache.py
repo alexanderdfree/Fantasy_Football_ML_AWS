@@ -26,7 +26,7 @@ def test_main_refuses_without_s3_bucket(monkeypatch):
     """No FF_MODEL_S3_BUCKET -> exit 1 before any S3 sync / heavy import."""
     monkeypatch.delenv("FF_MODEL_S3_BUCKET", raising=False)
     mod = importlib.import_module(_MODULE)
-    assert mod.main() == 1
+    assert mod.main([]) == 1
 
 
 def test_legacy_build_selects_exact_receipts_for_its_trained_subset(monkeypatch):

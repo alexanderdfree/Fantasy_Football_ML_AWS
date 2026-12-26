@@ -62,7 +62,7 @@ def _pred_col(prefix, fmt):
     return f"{prefix}_pred_{fmt}"
 
 
-# Meta + bare-prediction + per-scoring-format prediction columns, derived from the
+# Metadata and per-format forecast columns, derived from the
 # canonical prefix/scoring tuples so a new model or scoring format flows through
 # automatically (the projection in _records_to_player_rows keys by name, not
 # position, so the order here only affects the intermediate column selection).
@@ -78,7 +78,6 @@ _PLAYER_ROW_COLS = [
     *(f"comparison_actual_{fmt}" for fmt in _VALID_SCORING),
     "comparison_actual_basis",
     "comparison_excluded_sources",
-    *(f"{prefix}_pred" for prefix in _ROW_PRED_PREFIXES),
     *(_pred_col(prefix, fmt) for prefix in _ROW_PRED_PREFIXES for fmt in _VALID_SCORING),
     *(
         _pred_col(f"{prefix}_comparison", fmt)
@@ -105,27 +104,33 @@ def _bool_or_none(v):
 
 def _round_or_none(v):
     """Round a numeric to 2dp, returning None for NaN / missing / non-numeric."""
-    if v is None:
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    if not np.isfinite(f):
-        return None
-    return round(f, 2)
+    value = _safe_num(v)
+    return None if value is None else round(value, 2)
+
+
+def _player_row(record, scoring):
+    """Identity and displayed forecasts shared by historical and upcoming rows."""
+    return {
+        "player_id": _safe_str(record.get("player_id")),
+        "name": _safe_str(record.get("player_display_name")),
+        "position": _safe_str(record.get("position")),
+        "team": _safe_str(record.get("recent_team")),
+        **{
+            f"{prefix}_pred": _safe_num(record.get(_pred_col(prefix, scoring)))
+            for prefix in _ROW_PRED_PREFIXES
+        },
+        "headshot": _safe_str(record.get("headshot_url", "")),
+        "age": _int_or_none(record.get("age")),
+        "is_rookie": _bool_or_none(record.get("is_rookie")),
+    }
 
 
 def _records_to_player_rows(df, scoring="ppr"):
     cols = [c for c in _PLAYER_ROW_COLS if c in df.columns]
     actual_key = _actual_col(scoring)
-    pred_keys = {prefix: _pred_col(prefix, scoring) for prefix in _ROW_PRED_PREFIXES}
     return [
         {
-            "player_id": _safe_str(r.get("player_id")),
-            "name": _safe_str(r.get("player_display_name")),
-            "position": _safe_str(r.get("position")),
-            "team": _safe_str(r.get("recent_team")),
+            **_player_row(r, scoring),
             "week": int(r["week"]),
             "actual": _round_or_none(r.get(actual_key)),
             "comparison_actual": _safe_num(r.get(f"comparison_actual_{scoring}")),
@@ -140,18 +145,11 @@ def _records_to_player_rows(df, scoring="ppr"):
                 else None
             ),
             **{
-                f"{prefix}_pred": _safe_num(r.get(pred_keys[prefix]))
-                for prefix in _ROW_PRED_PREFIXES
-            },
-            **{
                 f"{prefix}_comparison_pred": _safe_num(
                     r.get(_pred_col(f"{prefix}_comparison", scoring))
                 )
                 for prefix in _ROW_PRED_PREFIXES
             },
-            "headshot": _safe_str(r.get("headshot_url", "")),
-            "age": _int_or_none(r.get("age")),
-            "is_rookie": _bool_or_none(r.get("is_rookie")),
         }
         for r in df[cols].to_dict(orient="records")
     ]
