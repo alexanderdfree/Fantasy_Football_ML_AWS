@@ -16,6 +16,11 @@ in both the fit and prepared-frame identities (`src/shared/feature_cache.py`,
 85d44c2d). The regression test checks the actual WR and TE columns on memory
 and disk cache reads after the binding changes.
 
+The coverage-enabled run also showed a false miss on the first receiver call.
+The preparation cache now uses the fit cache's semantic code identity instead
+of the interpreter's serialized code representation (e604ef66). Both receiver
+tests restored their original disk hits with coverage enabled.
+
 Review reproduced the collision with a generated class exported under the
 original estimator name. Validate the declaring import against its actual
 exporter and the defining module before admitting an imported class to
