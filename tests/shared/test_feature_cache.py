@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -71,6 +72,15 @@ def _clear_cache(tmp_path, monkeypatch):
 
 @pytest.mark.unit
 class TestCacheKey:
+    def test_callback_identity_survives_string_interning(self):
+        def select(row):
+            return row["feature cache test column"][1:5:2]
+
+        before = feature_cache._callable_fingerprint(select)
+        column = sys.intern(next(c for c in select.__code__.co_consts if isinstance(c, str)))
+        assert select({column: "abcdef"}) == "bd"
+        assert feature_cache._callable_fingerprint(select) == before
+
     @pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
     def test_production_recipes_have_stable_complete_identity(self, position):
         from src.shared.registry import get_config
