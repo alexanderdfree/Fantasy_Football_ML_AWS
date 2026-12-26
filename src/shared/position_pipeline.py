@@ -142,6 +142,7 @@ _COMMON_FIELDS = (
     "lgbm_learning_rate",
     "lgbm_num_leaves",
     "lgbm_subsample",
+    "lgbm_subsample_freq",
     "lgbm_colsample_bytree",
     "lgbm_reg_lambda",
     "lgbm_reg_alpha",

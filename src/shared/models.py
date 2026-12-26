@@ -582,6 +582,7 @@ class LightGBMMultiTarget:
         n_jobs=None,
         non_negative_targets: set | None = None,
         selection_metric="per_target",
+        subsample_freq: int = 0,
     ):
         self.target_names = target_names
         if selection_metric not in ("per_target", "fantasy_rmse_ppr"):
@@ -602,8 +603,7 @@ class LightGBMMultiTarget:
             num_leaves=num_leaves,
             max_depth=max_depth,
             subsample=subsample,
-            # LightGBM otherwise ignores subsample: its default frequency is zero.
-            subsample_freq=1 if subsample < 1.0 else 0,
+            subsample_freq=subsample_freq,
             colsample_bytree=colsample_bytree,
             reg_lambda=reg_lambda,
             reg_alpha=reg_alpha,
@@ -830,6 +830,9 @@ class LightGBMMultiTarget:
         self.target_names = meta["target_names"]
         self._feature_names = meta.get("feature_names")
         self._params = meta.get("params", self._params)
+        # Pre-frequency artifacts trained with LightGBM's default of zero,
+        # even when their recorded fraction was below one.
+        self._params.setdefault("subsample_freq", 0)
         self.selection_metric = meta.get("selection_metric", "per_target")
         self.selected_iterations = meta.get("selected_iterations", {})
         self.selection_info = meta.get("selection_info")
