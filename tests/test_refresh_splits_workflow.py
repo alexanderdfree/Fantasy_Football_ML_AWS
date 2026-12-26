@@ -325,7 +325,7 @@ def test_failure_alert_step_exists_and_fires_late():
 def test_recovery_step_closes_stale_splits_issue_on_success():
     steps = _refresh_job_steps()
     names = _step_names()
-    upload_idx = names.index("Upload to S3 with force")
+    upload_idx = names.index("Publish verified data release")
     close_idx = None
     close_step = None
     for idx, step in enumerate(steps):
