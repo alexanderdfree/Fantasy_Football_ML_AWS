@@ -226,7 +226,7 @@ def test_manual_dispatch_uses_actual_image_revision_despite_newer_checkout(tmp_p
     git("commit", "-qam", "newer runner checkout")
     git("update-ref", "refs/remotes/origin/main", git("rev-parse", "HEAD"))
     assert git("rev-parse", "HEAD") != image_sha
-    from tests.orchestration.test_datasets import MemoryS3
+    from tests.artifacts.storage import MemoryS3
 
     s3 = MemoryS3()
     from src.scripts.wait_data_release import producer_hashes_at_revision

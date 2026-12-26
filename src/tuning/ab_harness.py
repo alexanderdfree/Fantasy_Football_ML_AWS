@@ -94,7 +94,7 @@ from dataclasses import dataclass, replace
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.evaluation.records import record_for_result
-from src.shared.registry import ALL_POSITIONS, get_config, get_runner
+from src.shared.registry import ALL_POSITIONS, accepts_dataframes, get_config, get_runner
 from src.tuning._execution import isolated_outputs, run_tasks
 from src.tuning.tune_nn_storage import ENSEMBLE_POSITIONS, stacked_default_seed_list
 
@@ -374,37 +374,27 @@ def run_cell(
     if run_fn is None:
         run_fn = get_runner(pos)
     cfg = _apply_config(variant, get_config(pos))
-    parameters = inspect.signature(run_fn).parameters
-    context_aware = "context" in parameters
+    context_aware = "context" in inspect.signature(run_fn).parameters
     with isolated_outputs(data_dir, legacy_cwd=not context_aware, seed=cell.seed) as context:
-        context = replace(context, reuse_results=True)
-        # K/DST build their own splits inside run(seed, config) and take no
-        # train/val/test args; the skill positions take (train_df, val_df,
-        # test_df, seed, config) and support frame injection.
-        accepts_frames = any(p not in ("seed", "config", "context") for p in parameters)
-        if variant.frame_injector is not None and not accepts_frames:
+        # The position contract determines the input shape. Optional runner
+        # controls (e.g. cross_validation) do not imply support for frames.
+        if accepts_dataframes(pos):
+            train = val = test = None
+            if variant.frame_injector is not None:
+                train, val, test = variant.frame_injector(*_load_general_splits())
+            frames = (train, val, test)
+        elif variant.frame_injector is not None:
             raise ValueError(
                 f"{pos} run() builds its own splits (no train/val/test args), so the "
                 f"frame_injector variant {cell.variant!r} can't inject into it. Use a "
                 f"cfg_mutator instead, or restrict the spec's POSITIONS to QB/RB/WR/TE."
             )
-
-        if accepts_frames:
-            train = val = test = None
-            if variant.frame_injector is not None:
-                train, val, test = variant.frame_injector(*_load_general_splits())
-            result = run_fn(
-                train,
-                val,
-                test,
-                seed=cell.seed,
-                config=cfg,
-                **({"context": context} if context_aware else {}),
-            )
         else:
-            result = run_fn(
-                seed=cell.seed, config=cfg, **({"context": context} if context_aware else {})
-            )
+            frames = ()
+        kwargs = {"seed": cell.seed, "config": cfg}
+        if context_aware:
+            kwargs["context"] = replace(context, reuse_results=True)
+        result = run_fn(*frames, **kwargs)
         metrics = metric_fn(result, pos)
         ridge = metrics.get(RIDGE_MODEL, {}).get("mae")
         fixed = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()

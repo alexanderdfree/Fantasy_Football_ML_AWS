@@ -6,12 +6,12 @@ import json
 from unittest import mock
 
 import pytest
-from botocore.exceptions import ClientError
 
 from src.batch import launch
 from src.data import release
 from src.scripts import wait_data_release
 from src.scripts.resolve_training_image import resolve_batch, resolve_definition
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 SHA_A, SHA_B = "a" * 40, "b" * 40
@@ -48,21 +48,7 @@ class Batch:
         return {"jobId": "verified-job"}
 
 
-class S3:
-    def __init__(self):
-        self.objects = {}
-
-    def get_object(self, *, Bucket, Key):
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
-
-    def put_object(self, *, Bucket, Key, Body, **kwargs):
-        if Key in self.objects and kwargs.get("IfNoneMatch") == "*":
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.objects[Key] = Body
-        return {}
-
+class S3(MemoryS3):
     def published(self, recipe):
         info = {"sha256": "0" * 64, "bytes": 1}
         manifest = {
@@ -110,7 +96,6 @@ def remote(monkeypatch):
     monkeypatch.setattr(launch, "JOB_DEFINITION_REVISION", None)
     monkeypatch.setattr(launch, "JOB_DEFINITION_CPU", None)
     monkeypatch.setattr(launch, "JOB_QUEUE_CPU", None)
-    monkeypatch.setattr(launch, "TRAIN_GIT_SHA", "")
     monkeypatch.setattr(
         launch.boto3, "client", lambda service, **kwargs: batch if service == "batch" else s3
     )
@@ -198,18 +183,13 @@ def test_explicit_incompatible_data_pin_is_rejected_before_submit(remote, monkey
     assert batch.submitted == []
 
 
-@pytest.mark.parametrize("stale_global", ["", SHA_B])
-def test_bound_source_drives_preflight_registration_submission_and_history(
-    remote, monkeypatch, stale_global
-):
+def test_bound_source_drives_preflight_registration_submission_and_history(remote, monkeypatch):
     from src.batch import benchmark
 
     batch, s3 = remote
     data_a = s3.published(RECIPE_A)
     binding = launch.resolve_launch_binding(batch, s3, ["WR"])
-    # The validated snapshot stays authoritative if module globals are absent
-    # or change after resolution. Do not rewrite process-wide source selectors.
-    monkeypatch.setattr(launch, "TRAIN_GIT_SHA", stale_global)
+    # The bound revision stays authoritative when defaults change after resolution.
     monkeypatch.setattr(launch, "JOB_DEFINITION_REVISION", "99")
     monkeypatch.setattr(launch, "resolve_launch_binding", lambda *a, **kw: binding)
     monkeypatch.setattr(launch, "wait_for_jobs", lambda *a, **kw: {"WR": ("SUCCEEDED", 0)})
@@ -234,7 +214,6 @@ def test_bound_source_drives_preflight_registration_submission_and_history(
         run_id=environment["FF_BENCHMARK_RUN_ID"],
         data_release=data_a,
     )
-    assert stale_global == launch.TRAIN_GIT_SHA
     assert launch.JOB_DEFINITION_REVISION == "99"
 
 
@@ -278,7 +257,7 @@ def test_benchmark_registers_and_records_the_resolved_image(remote, monkeypatch,
         pytest.fail("Read-only release selection must not republish data")
 
     monkeypatch.setattr(launch, "upload_data", publish)
-    monkeypatch.setattr(benchmark, "wait_for_jobs", lambda *a, **kw: {"WR": ("SUCCEEDED", 0)})
+    monkeypatch.setattr(launch, "wait_for_jobs", lambda *a, **kw: {"WR": ("SUCCEEDED", 0)})
     history = mock.Mock()
     monkeypatch.setattr(benchmark, "record_benchmark_run", history)
     monkeypatch.setattr("sys.argv", ["benchmark", "--positions", "WR", "--skip-upload"])
@@ -343,7 +322,6 @@ def test_cpu_only_launch_uses_cpu_revision_map_for_explicit_source(monkeypatch):
     monkeypatch.setattr(launch, "JOB_QUEUE_CPU", "cpu-queue")
     monkeypatch.setattr(launch, "JOB_DEFINITION_CPU_REVISION", None)
     monkeypatch.setenv("FF_TRAIN_GIT_SHA", SHA_A)
-    monkeypatch.setattr(launch, "TRAIN_GIT_SHA", SHA_B)
     result = launch.resolve_launch_binding(batch, s3, ["K", "DST"])
     assert result["cpu_definition"] == "cpu:4" and result["gpu_definition"] == ""
     assert s3.get_object.call_args.kwargs["Key"] == f"job-def-revisions/cpu/{SHA_A}.txt"

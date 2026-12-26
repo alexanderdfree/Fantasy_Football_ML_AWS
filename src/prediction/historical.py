@@ -63,9 +63,9 @@ from src.shared.aggregate_targets import (
     POSITION_TARGET_MAP,
     predictions_to_fantasy_points,
 )
-from src.shared.comparison_scoring import score_actual_components, score_forecast_components
+from src.shared.comparison_scoring import score_actual_components
 from src.shared.evaluation_cohorts import PRIOR_IMPORTANCE_COLUMN, prior_season_importance
-from src.shared.registry import INFERENCE_REGISTRY as POSITION_REGISTRY
+from src.shared.registry import get_inference_spec
 
 
 def _compute_scoring_formats(df):
@@ -86,7 +86,7 @@ def _load_k_splits():
     nested kick-history builder at inference time.
     """
     k_df = k_data.load_data()
-    k_df = POSITION_REGISTRY["K"]["compute_targets_fn"](k_df)
+    k_df = get_inference_spec("K")["compute_targets_fn"](k_df)
     k_features.compute_features(k_df)
     kicks_df = k_data.load_kicks(k_df)
     train, val, test = k_data.season_split(k_df)
@@ -100,7 +100,7 @@ def _load_dst_splits():
     scores and opponent offensive stats.
     """
     dst_df = dst_data.build_data(allow_scoring_fetch=False)
-    dst_df = POSITION_REGISTRY["DST"]["compute_targets_fn"](dst_df)
+    dst_df = get_inference_spec("DST")["compute_targets_fn"](dst_df)
     dst_features.compute_features(dst_df)
     train = dst_df[dst_df["season"].isin(TRAIN_SEASONS)].copy()
     val = dst_df[dst_df["season"].isin(VAL_SEASONS)].copy()
@@ -109,10 +109,6 @@ def _load_dst_splits():
 
 
 _EXPERT_KEY_COLS = ["player_id", "season", "week"]
-
-
-def _empty_expert_frame(value_col: str) -> pd.DataFrame:
-    return pd.DataFrame(columns=[*_EXPERT_KEY_COLS, value_col])
 
 
 def _historical_expert_seasons(results: pd.DataFrame) -> list[int]:
@@ -126,90 +122,98 @@ def _historical_expert_seasons(results: pd.DataFrame) -> list[int]:
     allowed = {int(s) for s in TEST_SEASONS}
     if allowed:
         seasons = seasons[seasons.astype(int).isin(allowed)]
-    # Return native Python ints, NOT numpy.int64. _apply_expert_predictions passes
-    # this straight to load_nflcom_with_gsis_id -> nfl_source.rosters ->
-    # nflreadpy.load_rosters, which validates seasons with a strict
-    # ``not isinstance(season, int)`` check that REJECTS numpy integers (raising a
-    # misleading "Season must be between 1920 and <year>" even for an in-range
-    # year). A bare ``sorted(seasons.astype(int).unique())`` yields numpy.int64 and
-    # silently killed the ENTIRE NFL.com expert column in serving (all-null ->
-    # "undefined" in the Season Leaders tab). RotoWire was immune: sleeper's
-    # _validate_sleeper_seasons coerces to int and player_ids() takes no season.
+    # nflreadpy rejects numpy integers, even for an in-range season.
     return sorted(int(s) for s in seasons.astype(int).unique())
 
 
 def _project_rotowire_to_fantasy(
-    raw_df: pd.DataFrame | None, pos: str, scoring_format: str
+    raw_df: pd.DataFrame, pos: str, scoring_format: str
 ) -> pd.DataFrame:
     """Project Sleeper/RotoWire raw-stat rows onto this app's fantasy-point scale."""
-    value_col = "rotowire_pred_total"
-    if raw_df is None or raw_df.empty or pos == "K":
-        return _empty_expert_frame(value_col)
-    if "position" not in raw_df.columns or "player_id" not in raw_df.columns:
-        return _empty_expert_frame(value_col)
-
-    pos_df = raw_df[(raw_df["position"] == pos) & raw_df["player_id"].notna()].copy()
-    if pos_df.empty:
-        return _empty_expert_frame(value_col)
-
+    frame = raw_df.loc[raw_df["position"].eq(pos) & raw_df["player_id"].notna()]
+    out = frame[_EXPERT_KEY_COLS].copy()
     if pos in POSITION_TARGET_MAP:
-        out = pos_df[_EXPERT_KEY_COLS].copy()
-        out[value_col] = score_offensive_projections(pos_df, scoring_format)
-        return out
-    targets = list(DST_TARGETS) if pos == "DST" else []
-    if not targets:
-        return _empty_expert_frame(value_col)
-    pred_dict = {}
-    for target in targets:
-        if target in pos_df.columns:
-            pred_dict[target] = (
-                pd.to_numeric(pos_df[target], errors="coerce").fillna(0.0).to_numpy()
-            )
-        else:
-            pred_dict[target] = np.zeros(len(pos_df), dtype=float)
-
-    out = pos_df[_EXPERT_KEY_COLS].copy()
-    out[value_col] = predictions_to_fantasy_points(pos, pred_dict, scoring_format)
+        out["rotowire_pred_total"] = score_offensive_projections(frame, scoring_format)
+    elif pos == "DST":
+        stats = frame.reindex(columns=DST_TARGETS).apply(pd.to_numeric, errors="coerce").fillna(0.0)
+        out["rotowire_pred_total"] = predictions_to_fantasy_points(
+            pos, {key: stats[key].to_numpy() for key in DST_TARGETS}, scoring_format
+        )
+    else:
+        return pd.DataFrame(columns=[*_EXPERT_KEY_COLS, "rotowire_pred_total"])
     return out
 
 
-def _normalize_expert_frame(df: pd.DataFrame, value_col: str) -> pd.DataFrame:
-    """Normalize expert projection keys for a stable left-join onto ``results``."""
-    if df is None or df.empty or value_col not in df.columns:
-        return _empty_expert_frame(value_col)
-    cols = [*_EXPERT_KEY_COLS, value_col]
-    if any(c not in df.columns for c in cols):
-        return _empty_expert_frame(value_col)
-    out = df[cols].copy()
-    out["player_id"] = out["player_id"].astype(str)
-    out["season"] = pd.to_numeric(out["season"], errors="coerce")
-    out["week"] = pd.to_numeric(out["week"], errors="coerce")
-    out[value_col] = pd.to_numeric(out[value_col], errors="coerce")
-    out = out.dropna(subset=["player_id", "season", "week"])
-    out["season"] = out["season"].astype(int)
-    out["week"] = out["week"].astype(int)
-    return out.drop_duplicates(_EXPERT_KEY_COLS, keep="last")
+def _load_expert(source, loader, *args, required="position", **kwargs):
+    """A missing expert should leave only that source unavailable."""
+    try:
+        frame = loader(*args, **kwargs)
+        if frame is not None and not frame.empty and required in frame:
+            return frame
+    except Exception as exc:
+        print(f"[experts] {source} projections unavailable: {exc!r}")
+    return None
 
 
 def _assign_expert_totals(
     results: pd.DataFrame, source: str, scoring_format: str, df: pd.DataFrame, value_col: str
 ) -> None:
-    projection = _normalize_expert_frame(df, value_col)
-    if projection.empty:
+    if df.empty:
         return
-
     keys = results[_EXPERT_KEY_COLS].copy()
-    keys["player_id"] = keys["player_id"].astype(str)
-    keys["season"] = pd.to_numeric(keys["season"], errors="coerce")
-    keys["week"] = pd.to_numeric(keys["week"], errors="coerce")
+    projection = df[[*_EXPERT_KEY_COLS, value_col]].copy()
+    for table in (keys, projection):
+        table["player_id"] = table["player_id"].astype(str)
+        for col in ("season", "week"):
+            table[col] = pd.to_numeric(table[col], errors="coerce")
+    projection = projection.dropna(subset=_EXPERT_KEY_COLS).drop_duplicates(
+        _EXPERT_KEY_COLS, keep="last"
+    )
     joined = keys.merge(projection, on=_EXPERT_KEY_COLS, how="left", sort=False)
-    values = pd.to_numeric(joined[value_col], errors="coerce")
-    mask = values.notna().to_numpy()
-    if not mask.any():
-        return
-    results.loc[mask, _pred_col(source, scoring_format)] = np.round(
-        values.loc[mask].to_numpy(dtype=np.float64), 2
-    ).astype(np.float32)
+    values = pd.to_numeric(joined[value_col], errors="coerce").to_numpy(dtype=np.float64)
+    mask = ~np.isnan(values)
+    results.loc[mask, _pred_col(source, scoring_format)] = np.round(values[mask], 2).astype(
+        np.float32
+    )
+
+
+def _apply_expert_source(results, source, raw, *, compare):
+    """Join native display forecasts and, for historical rows, independent graded totals."""
+    project = {
+        "espn": project_espn_to_fantasy,
+        "nflcom": project_nflcom_to_fantasy,
+        "rotowire": _project_rotowire_to_fantasy,
+    }[source]
+    for fmt in _VALID_SCORING:
+        results[_pred_col(source, fmt)] = np.nan
+        if compare:
+            results[_pred_col(f"{source}_comparison", fmt)] = np.nan
+        if raw is None:
+            continue
+        for pos in _ALL_POSITIONS:
+            if compare:
+                try:
+                    shared = project_expert_comparison(raw, pos, fmt, source=source)
+                    _assign_expert_totals(
+                        results, f"{source}_comparison", fmt, shared, "expert_pred_total"
+                    )
+                except Exception as exc:
+                    print(f"[experts] {source} {pos}/{fmt} comparison unavailable: {exc!r}")
+                    results.attrs[f"{source}_complete"] = False
+            if (source, pos) in {("nflcom", "DST"), ("rotowire", "K")}:
+                continue
+            try:
+                projected = project(raw, pos, fmt)
+                _assign_expert_totals(results, source, fmt, projected, f"{source}_pred_total")
+            except Exception as exc:
+                print(f"[experts] {source} {pos}/{fmt} projection failed: {exc!r}")
+                results.attrs[f"{source}_complete"] = False
+    if compare and source != "nflcom":
+        # D/ST has one scoring rule across formats. The snapshot's D/ST comparison
+        # column omits the points-allowed tier and only applies to defenses.
+        results[_pred_col(source, "comparison")] = results[
+            _pred_col(f"{source}_comparison", "ppr")
+        ].where(results["position"].eq("DST"))
 
 
 @live_provider_sources()
@@ -220,115 +224,31 @@ def _apply_expert_predictions(
     rotowire_loader=None,
     espn_loader=None,
 ) -> None:
-    """Add optional per-player expert projections to the serving results frame.
-
-    Expert feeds are an auxiliary UI comparison surface. Loader/projection failures
-    leave stable NaN columns instead of breaking model serving.
-    """
-    for source in _EXPERT_PRED_PREFIXES:
-        results.attrs[f"{source}_complete"] = True
-    for source in _EXPERT_PRED_PREFIXES:
-        for fmt in _VALID_SCORING:
-            results[_pred_col(source, fmt)] = np.nan
-            results[_pred_col(f"{source}_comparison", fmt)] = np.nan
-        results[f"{source}_pred"] = np.nan
-
+    """Load each historical feed once, preserving incomplete retrieval flags."""
     seasons = _historical_expert_seasons(results)
-    if not seasons:
-        return
-    if nflcom_loader is None:
-        nflcom_loader = load_nflcom_with_gsis_id
-    if rotowire_loader is None:
-        rotowire_loader = load_sleeper_with_gsis_id
-    if espn_loader is None:
-        espn_loader = load_espn_with_gsis_id
-
-    raw_nflcom = None
-    try:
-        raw_nflcom = nflcom_loader(seasons=seasons)
-    except Exception as e:  # noqa: BLE001 - expert data is optional in serving
-        print(f"[experts] NFL.com projections unavailable: {e!r}")
-    if raw_nflcom is not None and (raw_nflcom.empty or "position" not in raw_nflcom.columns):
-        raw_nflcom = None
-
-    raw_rotowire = None
-    try:
-        raw_rotowire = rotowire_loader(seasons)
-    except Exception as e:  # noqa: BLE001 - expert data is optional in serving
-        print(f"[experts] RotoWire projections unavailable: {e!r}")
-    if raw_rotowire is not None and (raw_rotowire.empty or "position" not in raw_rotowire.columns):
-        raw_rotowire = None
-
-    raw_espn = None
-    try:
-        raw_espn = espn_loader(seasons)
-    except Exception as e:  # noqa: BLE001 - expert data is optional in serving
-        print(f"[experts] ESPN projections unavailable: {e!r}")
-    if raw_espn is not None and (raw_espn.empty or "position" not in raw_espn.columns):
-        raw_espn = None
-    results.attrs["espn_complete"] = raw_espn is not None
-    results.attrs["nflcom_complete"] = (
-        raw_nflcom is not None and raw_nflcom.attrs.get("nflcom_fetch_complete_v1") is not False
-    )
-    results.attrs["rotowire_complete"] = (
-        raw_rotowire is not None
-        and raw_rotowire.attrs.get("sleeper_fetch_complete_v1") is not False
-    )
-
-    for source, raw in (("rotowire", raw_rotowire), ("espn", raw_espn)):
-        results[_pred_col(source, "comparison")] = np.nan
-        if raw is not None and {*_EXPERT_KEY_COLS, "position"}.issubset(raw.columns):
-            dst = raw.loc[raw["position"].eq("DST") & raw["player_id"].notna()]
-            scored = dst[_EXPERT_KEY_COLS].copy()
-            scored["comparison_total"] = score_forecast_components(dst, "DST")
-            _assign_expert_totals(results, source, "comparison", scored, "comparison_total")
-
-    for fmt in _VALID_SCORING:
-        for pos in _ALL_POSITIONS:
-            for source, raw in (
-                ("nflcom", raw_nflcom),
-                ("rotowire", raw_rotowire),
-                ("espn", raw_espn),
-            ):
-                if raw is not None:
-                    try:
-                        shared = project_expert_comparison(raw, pos, fmt, source=source)
-                        _assign_expert_totals(
-                            results, f"{source}_comparison", fmt, shared, "expert_pred_total"
-                        )
-                    except Exception as e:  # noqa: BLE001 - optional source boundary
-                        print(f"[experts] {source} {pos}/{fmt} comparison unavailable: {e!r}")
-                        results.attrs[f"{source}_complete"] = False
-            if raw_espn is not None:
-                try:
-                    espn = project_espn_to_fantasy(raw_espn, pos, fmt)
-                    _assign_expert_totals(results, "espn", fmt, espn, "espn_pred_total")
-                except Exception as e:  # noqa: BLE001 - one source/position can degrade
-                    print(f"[experts] ESPN {pos}/{fmt} projection failed: {e!r}")
-                    results.attrs["espn_complete"] = False
-            if raw_nflcom is not None and pos != "DST":
-                try:
-                    nfl = project_nflcom_to_fantasy(raw_nflcom, pos, fmt)
-                    _assign_expert_totals(results, "nflcom", fmt, nfl, "nflcom_pred_total")
-                except Exception as e:  # noqa: BLE001 - one source/position can degrade
-                    print(f"[experts] NFL.com {pos}/{fmt} projection failed: {e!r}")
-                    results.attrs["nflcom_complete"] = False
-            if raw_rotowire is not None and pos != "K":
-                try:
-                    rw = _project_rotowire_to_fantasy(raw_rotowire, pos, fmt)
-                    _assign_expert_totals(results, "rotowire", fmt, rw, "rotowire_pred_total")
-                except Exception as e:  # noqa: BLE001 - one source/position can degrade
-                    print(f"[experts] RotoWire {pos}/{fmt} projection failed: {e!r}")
-                    results.attrs["rotowire_complete"] = False
-
-    for source in _EXPERT_PRED_PREFIXES:
-        results[f"{source}_pred"] = results[_pred_col(source, "ppr")]
+    loaders = {
+        "nflcom": nflcom_loader or load_nflcom_with_gsis_id,
+        "rotowire": rotowire_loader or load_sleeper_with_gsis_id,
+        "espn": espn_loader or load_espn_with_gsis_id,
+    }
+    for source, loader in loaders.items():
+        raw = None
+        if seasons:
+            if source == "nflcom":
+                raw = _load_expert(source, loader, seasons=seasons)
+            else:
+                raw = _load_expert(source, loader, seasons)
+        provider = "sleeper" if source == "rotowire" else source
+        results.attrs[f"{source}_complete"] = not seasons or (
+            raw is not None and raw.attrs.get(f"{provider}_fetch_complete_v1") is not False
+        )
+        _apply_expert_source(results, source, raw, compare=True)
 
 
 def _apply_position_models(
-    train, val, test, pos, results, *, kick_history=None, opponent_weekly=None
+    train, val, test, pos, results, *, kick_history=None, opponent_weekly=None, upcoming=False
 ):
-    """Compatibility writer around the shared, HTTP-independent predictor."""
+    """Write per-format forecasts and, only for played rows, historical diagnostics."""
     from src.prediction.frames import predict_position
     from src.shared.comparison_scoring import ACTUAL_BASIS, EXCLUDED_SOURCES, comparison_actuals
 
@@ -343,7 +263,7 @@ def _apply_position_models(
         raise ValueError(f"Unknown model position: {pos!r}")
     pos = canonical_position
     cache = app_pkg.current_cache()
-    reg = POSITION_REGISTRY[pos]
+    reg = get_inference_spec(pos)
     if kick_history is None and pos == "K":
         kick_history = cache.get("k_kicks_df")
     if (
@@ -364,32 +284,8 @@ def _apply_position_models(
         opponent_weekly=opponent_weekly,
         device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
     )
-    # Metadata must describe the exact descriptor used for these predictions.
-    # A refresh can advance the mutable model directory after inference; never
-    # substitute that newer generation's architecture under the recorded ID.
-    from src.prediction.bundle import read_bundle
-
-    model_metadata = {}
-    for family, bundle_id in prediction.bundle_ids.items():
-        try:
-            descriptor = read_bundle(reg["model_dir"], family, verify=False)
-            if descriptor is None or descriptor.bundle_id != bundle_id:
-                raise ValueError("Prediction descriptor generation is no longer available")
-            document = descriptor.to_dict()
-            model_metadata[family] = {
-                "bundle_id": bundle_id,
-                "status": "available",
-                **{
-                    key: document.get(key)
-                    for key in ("inputs", "architecture", "training_options", "provenance")
-                },
-            }
-        except (OSError, ValueError, KeyError) as error:
-            model_metadata[family] = {
-                "bundle_id": bundle_id,
-                "status": "unavailable",
-                "reason": str(error),
-            }
+    for key, error in prediction.errors.items():
+        print(f"[prediction] {key}: {error}")
     index = prediction.frame.index
     with app_pkg.current_state().results_write_lock:
         errors = cache.setdefault("position_load_errors", {})
@@ -397,12 +293,6 @@ def _apply_position_models(
             if key == pos or key.startswith(f"{pos}_"):
                 errors.pop(key)
         errors.update(prediction.errors)
-        for scoring in _VALID_SCORING:
-            results.loc[index, f"comparison_actual_{scoring}"] = comparison_actuals(
-                prediction.frame, pos, scoring
-            ).to_numpy(dtype=float)
-        results.loc[index, "comparison_actual_basis"] = ACTUAL_BASIS
-        results.loc[index, "comparison_excluded_sources"] = ",".join(EXCLUDED_SOURCES.get(pos, {}))
         for family in _MODEL_PRED_PREFIXES:
             totals = prediction.totals.get(family)
             for scoring in _VALID_SCORING:
@@ -411,21 +301,24 @@ def _apply_position_models(
                     if totals is not None
                     else np.nan
                 )
-            results.loc[index, f"{family}_pred"] = (
-                np.round(totals["ppr"], 2).astype(np.float32) if totals is not None else np.nan
-            )
+        if upcoming:
+            return
+        for scoring in _VALID_SCORING:
+            results.loc[index, f"comparison_actual_{scoring}"] = comparison_actuals(
+                prediction.frame, pos, scoring
+            ).to_numpy(dtype=float)
+        results.loc[index, "comparison_actual_basis"] = ACTUAL_BASIS
+        results.loc[index, "comparison_excluded_sources"] = ",".join(EXCLUDED_SOURCES.get(pos, {}))
+        for family in _MODEL_PRED_PREFIXES:
             raw = prediction.raw.get(family, {})
+            components = pd.DataFrame(raw)
             for scoring in _VALID_SCORING:
                 results.loc[index, _pred_col(f"{family}_comparison", scoring)] = (
-                    score_actual_components(pd.DataFrame(raw), pos, scoring).to_numpy()
-                    if raw
-                    else np.nan
+                    score_actual_components(components, pos, scoring).to_numpy() if raw else np.nan
                 )
             if pos == "DST":
-                results.loc[index, _pred_col(family, "comparison")] = (
-                    np.round(score_actual_components(pd.DataFrame(raw), "DST").to_numpy(), 2)
-                    if raw
-                    else np.nan
+                results.loc[index, _pred_col(family, "comparison")] = np.round(
+                    results.loc[index, _pred_col(f"{family}_comparison", "ppr")], 2
                 )
             for target in reg["targets"]:
                 results.loc[index, f"pred_{family}_{target}"] = (
@@ -440,9 +333,11 @@ def _apply_position_models(
                 )
         cache.setdefault("position_details", {})[pos] = prediction.details
         cache.setdefault("model_bundle_ids", {})[pos] = prediction.bundle_ids
-        cache.setdefault("model_metadata", {})[pos] = model_metadata
-    for key, error in prediction.errors.items():
-        print(f"[prediction] {key}: {error}")
+        # Use the descriptor that was pinned for inference. Rereading mutable
+        # filenames here could describe a newer model generation.
+        cache.setdefault("model_metadata", {})[pos] = {
+            family: bundle.serving_metadata() for family, bundle in prediction.bundles.items()
+        }
 
 
 def _artifact_only():
@@ -501,7 +396,7 @@ def _offense_prior_importance(results, val):
         rows = results["position"].eq(pos)
         if not rows.any():
             continue
-        reg = POSITION_REGISTRY[pos]
+        reg = get_inference_spec(pos)
         try:
             prior = reg["compute_targets_fn"](reg["filter_fn"](val))
         except KeyError as missing:
@@ -513,29 +408,19 @@ def _offense_prior_importance(results, val):
     return out
 
 
-def _build_splits_dict(train, val, test, k_split, dst_split):
-    """Assemble the per-position cache ``splits`` dict. QB/RB/WR/TE share the
-    skill (train, val, test); K and DST pass their own authoritative tuples."""
-    return {
-        "QB": (train, val, test),
-        "RB": (train, val, test),
-        "WR": (train, val, test),
-        "TE": (train, val, test),
-        "K": k_split,
-        "DST": dst_split,
-    }
+def _prediction_splits():
+    """One loader for historical boot, hydration retries and live forecasts."""
+    skill = _load_base_splits()
+    k_train, k_val, k_test, kicks = _load_k_splits()
+    splits = dict.fromkeys(_ALL_POSITIONS, skill)
+    splits["K"] = (k_train, k_val, k_test)
+    splits["DST"] = _load_dst_splits()
+    return splits, kicks
 
 
 def _load_base_data_locked():
-    print("Loading data...")
-
-    train, val, test = _load_base_splits()
-
-    print("Loading kicker data...")
-    k_train, k_val, k_test, k_kicks_df = _load_k_splits()
-    print("Loading D/ST data...")
-    dst_train, dst_val, dst_test = _load_dst_splits()
-
+    splits, kicks = _prediction_splits()
+    _, val, test = splits["QB"]
     keep_cols = [
         "player_id",
         "player_display_name",
@@ -552,122 +437,41 @@ def _load_base_data_locked():
         "depth_chart_rank",
     ]
     keep_cols = [c for c in keep_cols if c in test.columns]
-    # K/DST arrive via their authoritative splits in the append loop below; the
-    # skill ``test.parquet`` ALSO carries kicker player-weeks (~0 offensive
-    # fantasy_points), so copying them here would double every kicker once the K
-    # split is appended — a phantom twin with actual≈0 and null preds (the model
-    # writes preds only to the appended rows' index). Exclude the separately-
-    # appended positions from the base copy. (DST players aren't in test.parquet
-    # today; that half of the guard is defensive.)
+    # The skill parquet also carries kicker rows. Keep only authoritative
+    # K/DST inputs and align their indices with the rows prediction writes.
     results = test.loc[~test["position"].isin(_APPENDED_POSITIONS), keep_cols].copy()
     results[PRIOR_IMPORTANCE_COLUMN] = _offense_prior_importance(results, val)
+    offset = results.index.max() + 1 if len(results) else 0
+    parts = [results]
+    for pos in _APPENDED_POSITIONS:
+        train, val, frame = splits[pos]
+        frame = frame.set_axis(range(offset, offset + len(frame)))
+        offset += len(frame)
+        splits[pos] = (train, val, frame)
+        rows = frame.reindex(columns=keep_cols)
+        # Neither K nor DST has a reception term, so scoring is format invariant.
+        for col in ("fantasy_points_half_ppr", "fantasy_points_standard"):
+            if col in keep_cols and col not in frame:
+                rows[col] = frame["fantasy_points"]
+        if "headshot_url" in keep_cols and "headshot_url" not in frame:
+            rows["headshot_url"] = ""
+        parts.append(rows)
+    results = roster_meta.attach_age_and_rookie(pd.concat(parts))
 
-    # K/DST test frames need their index aligned to ``results``' offset so the
-    # per-position writes in ``_apply_position_models`` land on the right rows.
-    # ``.copy()`` first — mutating ``.index`` in place would persist into the
-    # cached splits dict in a way that surprises any future caller expecting
-    # the original index; explicit reindexed copies make the contract local.
-    k_test_reindexed = None
-    dst_test_reindexed = None
-    for pos_label, pos_test_df in (("k", k_test), ("dst", dst_test)):
-        # ``results.index.max()`` is NaN on an empty frame → ``range(nan, ...)``
-        # raises TypeError; guard the cold-boot / empty-test-parquet case (#351 F19).
-        offset = (results.index.max() + 1) if len(results) else 0
-        pos_rows = pd.DataFrame(index=range(offset, offset + len(pos_test_df)))
-        for col in keep_cols:
-            if col in pos_test_df.columns:
-                pos_rows[col] = pos_test_df[col].values
-            elif col in ("fantasy_points_half_ppr", "fantasy_points_standard"):
-                # NOT a fabricated value: K and DST scoring is format-invariant.
-                # The three scoring dicts (SCORING_STANDARD/HALF_PPR/PPR) differ
-                # ONLY in the ``receptions`` weight (0.0 / 0.5 / 1.0), and neither
-                # K (sign-vector FG/PAT sum) nor DST (linear stats + tier-mapped
-                # PA/YA bonuses) has a reception term — so their standard,
-                # half-PPR, and PPR totals are identically equal to ``fantasy_points``
-                # (PPR). The K/DST splits carry only the unsuffixed ``fantasy_points``
-                # column, so we mirror it into the suffixed columns here. This keeps
-                # ``/api/predictions?scoring=half_ppr|standard`` showing the correct
-                # ``actual`` for K/DST players (via _records_to_player_rows ->
-                # _actual_col) instead of null. (For QB/RB/WR/TE the suffixed
-                # columns come straight from the split via the first branch.)
-                pos_rows[col] = pos_test_df["fantasy_points"].values
-            elif col == "headshot_url":
-                pos_rows[col] = ""
-            else:
-                pos_rows[col] = np.nan
-        pos_test_df = pos_test_df.copy()
-        pos_test_df.index = pos_rows.index
-        if pos_label == "k":
-            k_test_reindexed = pos_test_df
-        else:
-            dst_test_reindexed = pos_test_df
-        results = pd.concat([results, pos_rows])
-    # Replace local refs so cached splits below carry the reindexed copies, not
-    # the original frames (whose index would no longer match the results rows).
-    k_test = k_test_reindexed
-    dst_test = dst_test_reindexed
-
-    # Age at kickoff + rookie flag from the synced rosters/schedules caches
-    # (best-effort: unavailable caches leave the columns NaN and the frontend
-    # hides the Age/Rookies filters). Feeds /api/predictions rows AND the
-    # snapshot.json artifact via serialization._records_to_player_rows.
-    results = roster_meta.attach_age_and_rookie(results)
-
-    # Initialize ALL per-model, per-format prediction columns to NaN. A failed
-    # or never-loaded model must leave its pred column NaN so the row is
-    # excluded from overall MAE in _compute_metrics_locked and the frontend
-    # renders "--". Previously ridge/nn defaulted to 0.0 while attn_nn/lgbm
-    # defaulted to NaN — inconsistent failure semantics that let a failed ridge
-    # or nn load silently serve 0.0 as if it were a real prediction (a 0.0 ridge
-    # pred is indistinguishable from a genuine low projection and skews MAE).
-    # On success _apply_position_models overwrites every row for the position;
-    # on a per-model failure it NaN's that model's column explicitly — so NaN is
-    # the correct "no result" sentinel for all four models uniformly.
-    for fmt in _VALID_SCORING:
-        results[_pred_col("ridge", fmt)] = np.nan
-        results[_pred_col("nn", fmt)] = np.nan
-        results[_pred_col("attn_nn", fmt)] = np.nan
-        results[_pred_col("lgbm", fmt)] = np.nan
-    # Legacy unsuffixed columns kept as PPR-only compatibility aliases. New
-    # endpoint code must read the scoring-suffixed columns via _pred_col().
-    results["ridge_pred"] = np.nan
-    results["nn_pred"] = np.nan
-    results["attn_nn_pred"] = np.nan
-    results["lgbm_pred"] = np.nan
-
-    # Per-target raw-stat columns for the predictions-tab breakdown drill-down
-    # (/api/predictions/breakdown). One actual_{t} per target plus pred_{model}_{t}
-    # per model. Raw stats are scoring-format-invariant, so a single set suffices
-    # (not one per format). Sparse — each row only fills its own position's
-    # targets, the rest stay NaN — but the schema is uniform across rows so the
-    # parquet persist/hydrate round-trip is stable. Populated per position in
-    # _apply_position_models; absent columns are tolerated by the endpoint (a
-    # stale on-disk snapshot may predate this schema). Added in one concat block
-    # (~95 columns) to avoid the BlockManager fragmentation a per-column insert
-    # loop would cause at this width.
-    per_target_cols = [f"actual_{t}" for t in _ALL_TARGETS] + [
-        f"pred_{prefix}_{t}" for t in _ALL_TARGETS for prefix in _MODEL_PRED_PREFIXES
+    # NaN denotes a missing prediction, distinct from a genuine zero. Allocate
+    # raw-stat breakdowns and forecasts in one block to avoid fragmentation.
+    columns = [
+        *(_pred_col(model, fmt) for fmt in _VALID_SCORING for model in _MODEL_PRED_PREFIXES),
+        *(f"actual_{t}" for t in _ALL_TARGETS),
+        *(f"pred_{model}_{t}" for t in _ALL_TARGETS for model in _MODEL_PRED_PREFIXES),
     ]
     results = pd.concat(
-        [
-            results,
-            pd.DataFrame(np.nan, index=results.index, columns=per_target_cols),
-        ],
-        axis=1,
+        [results, pd.DataFrame(np.nan, index=results.index, columns=columns)], axis=1
     )
-
     _apply_expert_predictions(results)
-
-    cache = app_pkg.current_cache()
-    cache["splits"] = _build_splits_dict(
-        train, val, test, (k_train, k_val, k_test), (dst_train, dst_val, dst_test)
+    app_pkg.current_cache().update(
+        splits=splits, k_kicks_df=kicks, results=results, positions_loaded=set(), base_loaded=True
     )
-    # K's attention NN needs the raw per-kick records to build nested history
-    # at inference — stash here so _apply_position_models can reach it.
-    cache["k_kicks_df"] = k_kicks_df
-    cache["results"] = results
-    cache["positions_loaded"] = set()
-    cache["base_loaded"] = True
 
 
 def _refresh_special_teams_locked(pos):
@@ -692,9 +496,7 @@ def _refresh_special_teams_locked(pos):
     if len(existing) != len(test):
         print(f"[{pos}] split row count changed ({len(existing)} cached vs {len(test)} fresh)")
         return
-    test = test.copy()
-    test.index = existing
-    cache["splits"][pos] = (train, val, test)
+    cache["splits"][pos] = (train, val, test.set_axis(existing))
 
 
 def _load_splits_locked(results):
@@ -704,23 +506,16 @@ def _load_splits_locked(results):
     appended, so their split indices must be remapped before writing forecasts.
     """
     try:
-        train, val, test = _load_base_splits()
-        k_train, k_val, k_test, k_kicks_df = _load_k_splits()
-        dst_train, dst_val, dst_test = _load_dst_splits()
-    except Exception as e:  # noqa: BLE001 — best-effort; caller marks failed
-        print(f"[app] _load_splits_locked failed: {e!r} — splits unavailable")
+        splits, k_kicks_df = _prediction_splits()
+    except Exception as exc:
+        print(f"[app] _load_splits_locked failed: {exc!r} — splits unavailable")
         return
     cache = app_pkg.current_cache()
-    splits = _build_splits_dict(
-        train, val, test, (k_train, k_val, k_test), (dst_train, dst_val, dst_test)
-    )
     for pos_label in _APPENDED_POSITIONS:
         pos_train, pos_val, pos_test = splits[pos_label]
         existing_index = results.index[results["position"] == pos_label]
         if len(existing_index) == len(pos_test):
-            pos_test = pos_test.copy()
-            pos_test.index = existing_index
-            splits[pos_label] = (pos_train, pos_val, pos_test)
+            splits[pos_label] = (pos_train, pos_val, pos_test.set_axis(existing_index))
         else:
             # Row counts diverged, so the fresh frame's index can't be aligned
             # to the shared results frame; writing preds against its range index

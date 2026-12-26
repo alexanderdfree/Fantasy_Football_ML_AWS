@@ -92,8 +92,9 @@ for successive train, validation and test periods.
 The [K runner](../src/k/run_pipeline.py) builds its own play-by-play dataset
 starting in 2015 and binds nested per-kick history. The
 [DST runner](../src/dst/run_pipeline.py) builds a team-level dataset. Both
-expose `provide_dataset` and defer context imputation to each training fold in
-cross-validation.
+use [provide_native_dataset](../src/shared/position_data.py) and fit context
+imputation on each training fold in cross-validation. The same module owns
+QB/RB/WR/TE filtering, team totals and raw-stat targets.
 
 ## 2. Feature Engineering
 

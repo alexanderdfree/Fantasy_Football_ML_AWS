@@ -452,7 +452,7 @@ def train_stacked(
     if epoch_callback is not None and trainer0.selection_metric != "fantasy_rmse_ppr":
         # The per-epoch report is PPR fantasy RMSE (``stacked_val_rmse``); the
         # captured trainers must select on the same quantity. tune_nn sets
-        # this itself per trial — see ``_make_stacked_objective``.
+        # this itself per trial — see ``_make_objective``.
         raise ValueError(
             "Stacked tuning reports validation PPR fantasy RMSE per epoch; capture "
             "the seeds with cfg['nn_selection_metric'] = 'fantasy_rmse_ppr' "
@@ -761,10 +761,10 @@ def run_batch_entry(position: str) -> None:
     if parity:
         os.environ["FF_FORCE_DROPOUT_ZERO"] = "1"
 
+    from src.tuning._execution import ensure_data_from_s3
     from src.tuning.resource_probe import ResourceProbe
-    from src.tuning.tune_nn import _ensure_data_from_s3
 
-    _ensure_data_from_s3()
+    ensure_data_from_s3()
     probe = ResourceProbe().start()
     report = run_ensemble_ab(position, n_seeds, fixed_epochs, parity_check=parity)
     report["resources"] = probe.stop()
@@ -951,9 +951,9 @@ def run_compare_batch_entry(position: str) -> None:
     n_seeds = int(os.environ.get("FF_COMPARE_SEEDS", "4"))
     fixed_epochs = int(os.environ.get("FF_COMPARE_FIXED_EPOCHS", "30"))
 
-    from src.tuning.tune_nn import _ensure_data_from_s3
+    from src.tuning._execution import ensure_data_from_s3
 
-    _ensure_data_from_s3()
+    ensure_data_from_s3()
     report = run_compare(position, n_seeds, fixed_epochs)
     print(json.dumps(report, indent=2))
 

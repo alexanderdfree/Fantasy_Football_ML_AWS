@@ -1,8 +1,6 @@
-"""Shared-cohort accuracy, quartile bias and offline expert summary contracts."""
+"""Shared-cohort accuracy, quartile bias and expert metadata contracts."""
 
 from __future__ import annotations
-
-import json
 
 import numpy as np
 import pandas as pd
@@ -95,22 +93,8 @@ def test_quartile_bias_from_results():
 # --------------------------------------------------------------------------- #
 
 
-def _fake_experts():
-    """Stale IDs and historical estimates must never determine the live metrics."""
-    return {
-        "experts_meta": {"nflcom": {"note": "n"}, "rotowire": {"note": "r"}},
-        "top12_ids": {"QB": ["QB000"]},
-        "top30_ids": {"QB": ["QB000", "QB001"]},
-        "subsets": {"all": {"QB": {"rotowire": {"mae": 5.0, "rmse": 7.0, "r2": 0.3, "n": 100}}}},
-        "expert_reliability": {"seasons": [2024, 2025]},
-    }
-
-
 @pytest.mark.integration
-def test_comparison_scores_cached_sources_on_shared_component_actuals(
-    app_module, synthetic_cache, monkeypatch
-):
-    monkeypatch.setattr(comparison, "_load_comparison_experts", _fake_experts)
+def test_comparison_scores_cached_sources_on_shared_component_actuals(app_module, synthetic_cache):
     current_cache().update(synthetic_cache)
     app_module.app.config["TESTING"] = True
     with app_module.app.test_client() as c:
@@ -133,10 +117,9 @@ def test_comparison_scores_cached_sources_on_shared_component_actuals(
     for key in _MODEL_KEYS:  # QB has all four models in the synthetic cache
         assert qb[key] is not None, key
         assert {"mae", "rmse", "r2", "n"} <= set(qb[key])
-    # Static accuracy cells must not override the same-sample computation, and
     # NFL.com offense is displayed but never graded.
     assert qb["nflcom"] is None
-    assert qb["rotowire"] != {"mae": 5.0, "rmse": 7.0, "r2": 0.3, "n": 100}
+    assert qb["rotowire"]["n"] == qb["ridge"]["n"]
     assert body["coverage"]["all"]["QB"]["uncertainty"]["status"] == "available"
     # The verdict grades the served model (ADR-0003 head selection), and the
     # backtest information set is disclosed; hindsight cohorts carry no verdict.
@@ -165,16 +148,18 @@ def test_comparison_scores_cached_sources_on_shared_component_actuals(
     top12_qb = body["subsets"]["top12"]["QB"]
     assert top12_qb == qb
 
-    assert body["generated_at"] and body["experts_meta"] == _fake_experts()["experts_meta"]
+    assert body["generated_at"]
+    for source in ("nflcom", "rotowire", "espn"):
+        assert body["experts_meta"][source]["label"]
+        assert body["experts_meta"][source]["note"]
 
 
 @pytest.mark.integration
-def test_comparison_includes_quartile_bias(app_module, synthetic_cache, monkeypatch):
+def test_comparison_includes_quartile_bias(app_module, synthetic_cache):
     """The live per-source quartile-bias block replaces the former reliability /
     interval blocks: six positions, each Q1–Q4 × the model + expert sources with
     {n, mae, bias}, computed from the cached test rows. The removed payload keys
     are gone."""
-    monkeypatch.setattr(comparison, "_load_comparison_experts", _fake_experts)
     current_cache().update(synthetic_cache)
     app_module.app.config["TESTING"] = True
     with app_module.app.test_client() as c:
@@ -207,11 +192,8 @@ def test_comparison_includes_quartile_bias(app_module, synthetic_cache, monkeypa
 
 
 @pytest.mark.integration
-def test_comparison_scoring_pinned_to_ppr(app_module, synthetic_cache, monkeypatch):
-    # The committed expert columns are baked PPR-only, so /api/comparison ignores
-    # any ?scoring= and always scores the model block at — and echoes — ppr
-    # (audit #653). The frontend only ever requests it with no scoring param.
-    monkeypatch.setattr(comparison, "_load_comparison_experts", _fake_experts)
+def test_comparison_scoring_pinned_to_ppr(app_module, synthetic_cache):
+    # The comparison snapshot is always a PPR report, regardless of UI scoring.
     current_cache().update(synthetic_cache)
     app_module.app.config["TESTING"] = True
     with app_module.app.test_client() as c:
@@ -224,9 +206,7 @@ def test_comparison_scoring_pinned_to_ppr(app_module, synthetic_cache, monkeypat
 
 @pytest.mark.integration
 def test_comparison_model_unavailable_when_no_results(app_module, monkeypatch):
-    """No loaded models (empty cache): experts still render; model cells are None
-    and ``model_source`` reports the degraded state — the tab never 500s."""
-    monkeypatch.setattr(comparison, "_load_comparison_experts", _fake_experts)
+    """An empty cache reports unavailable scores for every source."""
     # Don't let _ensure_metrics try to load real models off disk/S3.
     monkeypatch.setattr(core, "_ensure_metrics", lambda: None)
     app_module.app.config["TESTING"] = True
@@ -235,67 +215,6 @@ def test_comparison_model_unavailable_when_no_results(app_module, monkeypatch):
 
     assert body["model_source"] == "unavailable"
     qb = body["subsets"]["all"]["QB"]
-    # No live models → the per-model columns are absent; experts still render.
-    assert all(qb.get(key) is None for key in _MODEL_KEYS)
-    assert qb["nflcom"] is None  # no stale static scores mixed into the comparison
+    assert all(value is None for value in qb.values())
     # The live quartile-bias block is also unavailable, per position.
     assert body["quartile_bias"]["QB"] is None
-
-
-@pytest.mark.integration
-def test_comparison_works_without_static_expert_metadata(app_module, synthetic_cache, monkeypatch):
-    monkeypatch.setattr(comparison, "_load_comparison_experts", lambda: None)
-    monkeypatch.setattr(core, "_ensure_metrics", lambda: None)
-    current_cache().update(synthetic_cache)
-    app_module.app.config["TESTING"] = True
-    with app_module.app.test_client() as c:
-        r = c.get("/api/comparison")
-    assert r.status_code == 200
-    assert r.get_json()["subsets"]["all"]["QB"]["rotowire"] is not None
-
-
-# --------------------------------------------------------------------------- #
-# Committed comparison_experts.json — data contract
-# --------------------------------------------------------------------------- #
-
-
-@pytest.mark.unit
-def test_committed_expert_summary_contract():
-    """The generator's committed output has the shape the route + UI rely on."""
-
-    with open(comparison._COMPARISON_EXPERTS_PATH, encoding="utf-8") as f:
-        data = json.load(f)
-
-    assert set(data["subsets"]) == {"all", "top12", "top30"}
-    for subset in ("all", "top12", "top30"):
-        assert set(data["subsets"][subset]) == set(_POSITIONS)
-        for pos in _POSITIONS:
-            assert set(data["subsets"][subset][pos]) == {"nflcom", "rotowire", "espn"}
-            assert data["subsets"][subset][pos]["espn"]["n"] > 0
-        # Coverage holes: NFL.com has no DST; RotoWire has no K.
-        assert data["subsets"][subset]["DST"]["nflcom"] is None
-        assert data["subsets"][subset]["K"]["rotowire"] is None
-        # A present cell carries all three metrics + a sample count.
-        qb_nfl = data["subsets"][subset]["QB"]["nflcom"]
-        assert {"mae", "rmse", "r2", "n"} <= set(qb_nfl)
-
-    # Each ranked tier emits a per-position id set, capped by its own cutoff.
-    for ids_key, cap in (("top30_ids", data["top_n"]), ("top12_ids", data["top12_n"])):
-        assert set(data[ids_key]) == set(_POSITIONS)
-        for pos in _POSITIONS:
-            ids = data[ids_key][pos]
-            assert 0 < len(ids) <= cap
-    assert "experts_meta" in data and "generated_at" in data
-
-    # Per-source residual-σ block (expert uncertainty): multi-season, expert-only,
-    # same coverage holes as the head-to-head (NFL.com no DST, RotoWire no K).
-    rel = data["expert_reliability"]
-    assert rel["seasons"] and rel["residual_convention"] == "projection_minus_actual"
-    assert set(rel["positions"]) == set(_POSITIONS)
-    assert rel["positions"]["DST"]["nflcom"] is None
-    assert rel["positions"]["K"]["rotowire"] is None
-    qb_nfl_rel = rel["positions"]["QB"]["nflcom"]
-    assert {"n", "mae", "rmse", "bias", "sigma"} <= set(qb_nfl_rel)
-    # Historical research still uses the 2025 slice.
-    assert "2025" in qb_nfl_rel["per_season"]
-    assert {"n", "bias", "sigma"} <= set(qb_nfl_rel["per_season"]["2025"])

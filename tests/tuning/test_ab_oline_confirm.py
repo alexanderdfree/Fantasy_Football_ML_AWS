@@ -34,36 +34,6 @@ def test_spec_resolves_with_origin_toggle_grid():
         assert v.expect_ridge_identical is None
 
 
-def test_variant_names_are_fleet_only_safe():
-    import re
-
-    for v in spec.VARIANTS:
-        assert re.fullmatch(r"[A-Za-z0-9_]+", v.name)
-
-
-def test_module_level_imports_are_launcher_safe():
-    """launch_ab imports this spec on the deps-light runner to size the grid; no
-    module-level import may pull src.data / nflreadpy (the heavy frame builders
-    are deferred into the injector closure / metric_fn). Mirrors the #1479 guard.
-    Importing the launcher-safe ab_oline_continuity is fine (it carries no
-    module-level src.data import)."""
-    import ast
-    import pathlib
-
-    src = pathlib.Path(spec.__file__).read_text()
-    banned = ("src.data", "nflreadpy")
-    for node in ast.parse(src).body:
-        names = []
-        if isinstance(node, ast.Import):
-            names = [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names = [node.module or ""]
-        for name in names:
-            assert not any(name == b or name.startswith(b + ".") for b in banned), (
-                f"module-level import {name!r} is launcher-hostile; defer it"
-            )
-
-
 def _synthetic_result_and_slate(tmp_path, monkeypatch):
     """A test_df (2025) + a RotoWire slate parquet covering a subset of players."""
     rng = np.random.default_rng(0)
@@ -116,4 +86,4 @@ def test_metric_fn_scores_on_rotowire_covered_slate(tmp_path, monkeypatch):
 
 
 def test_lineup_sizes_match_positions():
-    assert spec._LINEUP_N["TE"] == 12 and spec._LINEUP_N["RB"] == 24 and spec._LINEUP_N["QB"] == 12
+    assert spec.LINEUP_N["TE"] == 12 and spec.LINEUP_N["RB"] == 24 and spec.LINEUP_N["QB"] == 12

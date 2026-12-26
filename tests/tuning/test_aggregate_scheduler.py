@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import pytest
 
 from src.tuning.aggregate_scheduler import _md_table
@@ -22,3 +25,20 @@ def test_scheduler_markdown_table_has_matching_column_counts():
         return len(line.strip("|").split("|"))
 
     assert columns(header) == columns(delimiter) == columns(row) == 8
+
+
+@pytest.mark.unit
+def test_scheduler_report_cli_needs_no_training_dependencies():
+    subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            "import runpy, sys; sys.modules['boto3'] = object(); "
+            "sys.argv = ['aggregate_scheduler', '--help']; "
+            "runpy.run_module('src.tuning.aggregate_scheduler', run_name='__main__')",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )

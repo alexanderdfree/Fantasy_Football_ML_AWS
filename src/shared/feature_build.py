@@ -356,3 +356,94 @@ def fill_nans_with_train_means(
             split_df[col] = split_df[col].fillna(train_means[col])
     train_df.attrs["fitted_fill_values"] = {col: float(train_means[col]) for col in cols}
     return train_df, val_df, test_df
+
+
+def sort_player_games(df: pd.DataFrame) -> None:
+    """Reorder in place, including row labels used to restore filtered training rows."""
+    ordered = df.sort_values(["player_id", "season", "week"])
+    for name in ordered:
+        df[name] = ordered[name].values
+    df.index = ordered.index
+
+
+def add_team_stints(df: pd.DataFrame) -> None:
+    """Track in-season team changes in player-week order for rolling share denominators."""
+    player = ["player_id", "season"]
+    df["_team_changed"] = (df.groupby(player)["recent_team"].shift(1) != df["recent_team"]).fillna(
+        False
+    )
+    df["stint_id"] = df.groupby(player)["_team_changed"].cumsum()
+
+
+def compute_receiver_features(df: pd.DataFrame, position: str) -> None:
+    """Build WR/TE receiving rates and role features, preserving the position-specific columns."""
+    sort_player_games(df)
+    grp = ["player_id", "season"]
+    team = ["recent_team", "season", "week"]
+
+    def total(column):
+        return rolling_agg(df, column, grp, window=3)
+
+    yards = total("receiving_yards")
+    catches = total("receptions")
+    targets = total("targets")
+    air_yards = total("receiving_air_yards")
+    df["yards_per_reception_L3"] = safe_divide(yards, catches)
+    if position == "WR":
+        df["yards_per_target_L3"] = safe_divide(yards, targets)
+    df["reception_rate_L3"] = safe_divide(catches, targets)
+    if position == "WR":
+        df["air_yards_per_target_L3"] = safe_divide(air_yards, targets)
+    df["yac_per_reception_L3"] = safe_divide(total("receiving_yards_after_catch"), catches)
+
+    # Only the team target share resets at a trade. Opportunity and red-zone
+    # rollings below retain the existing full-season history.
+    team_targets = df.groupby(team)["targets"].transform("sum")
+    shares = df[["player_id", "season", "recent_team", "targets"]].reset_index(drop=True)
+    shares["team_targets"] = team_targets.values
+    add_team_stints(shares)
+    stint = [*grp, "stint_id"]
+    df[f"team_{position.lower()}_target_share_L3"] = safe_divide(
+        rolling_agg(shares, "targets", stint, window=3),
+        rolling_agg(shares, "team_targets", stint, window=3),
+    ).values
+
+    df["receiving_epa_per_target_L3"] = safe_divide(total("receiving_epa"), targets)
+    df["receiving_first_down_rate_L3"] = safe_divide(total("receiving_first_downs"), catches)
+    if position == "TE":
+        df["air_yards_per_target_L3"] = safe_divide(air_yards, targets)
+        df["td_rate_per_target_L3"] = safe_divide(total("receiving_tds"), targets)
+
+    # Raw current-game shares are history inputs only. The rolling features
+    # consume earlier games via rolling_agg's shift.
+    team_tgt = team_targets.to_numpy(dtype=float)
+    team_car = df.groupby(team)["carries"].transform("sum").to_numpy(dtype=float)
+    p_tgt = df["targets"].fillna(0).to_numpy(dtype=float)
+    p_car = df["carries"].fillna(0).to_numpy(dtype=float)
+    df["game_target_share"] = np.divide(
+        p_tgt, team_tgt, out=np.zeros_like(p_tgt), where=team_tgt > 0
+    )
+    df["game_target_hhi"] = df.groupby(team)["game_target_share"].transform(lambda x: (x**2).sum())
+    team_w = team_car + 2.0 * team_tgt
+    player_w = p_car + 2.0 * p_tgt
+    df["game_opportunity_index"] = np.divide(
+        player_w, team_w, out=np.zeros_like(player_w), where=team_w > 0
+    )
+    for column in ("game_opportunity_index", "redzone_targets", "redzone_target_share"):
+        df[column.removeprefix("game_") + "_L3"] = rolling_agg(
+            df, column, grp, window=3, agg="mean"
+        )
+    if {"prior_season_mean_receptions", "prior_season_mean_targets"} <= set(df.columns):
+        volume = df["prior_season_mean_targets"]
+        df["prior_season_mean_catch_rate"] = safe_divide(
+            df["prior_season_mean_receptions"], volume
+        ).where(volume >= 0.5)
+
+
+def fill_receiver_nans(train_df, val_df, test_df, feature_cols):
+    # Catch rate belongs to the prior-season whitelist, outside specific_features.
+    # Include it here so rookies receive the train mean instead of a final zero fill.
+    rate = "prior_season_mean_catch_rate"
+    if rate in train_df and rate not in feature_cols:
+        feature_cols = [*feature_cols, rate]
+    return fill_nans_with_train_means(train_df, val_df, test_df, feature_cols)

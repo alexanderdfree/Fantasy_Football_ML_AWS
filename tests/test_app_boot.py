@@ -1,34 +1,4 @@
-"""Production disk-loading path for ``app.py::_load_base_data_locked``.
-
-The function reads ``data/splits/{train,val,test}.parquet`` from disk, calls
-``_load_k_splits`` + ``_load_dst_splits`` to fetch the position-specific K/DST
-frames, concatenates the test rows, and initializes per-model per-format
-prediction columns in the cached ``results`` DataFrame. Everything else in the
-test suite monkeypatches ``_load_base_data_locked`` itself or injects synthetic
-data straight into ``_cache``, leaving this on-boot codepath at 0% coverage.
-
-The risk that motivates the new tests is documented in ``TODO.md``'s archive:
-
-    [FIXED] ``kicker_week_split`` does not exist - app.py crashed on import
-
-The same shape of bug (column-name mismatch, K/DST index collision, missing
-``season_type`` filter) would slip past CI today because nothing exercises the
-real disk-load path. These tests do.
-
-Strategy
---------
-
-The skill-position splits are written as tiny parquets under ``tmp_path`` and
-the test ``chdir``s there so the hard-coded ``"data/splits/*.parquet"``
-literals resolve. ``_load_k_splits`` and ``_load_dst_splits`` are monkeypatched
-to return synthetic frames (they normally call into ``nfl_data_py`` and the
-PBP cache, which is not practical to fake at the parquet level inside a unit
-test). This is documented as a simplification - the test still exercises the
-parquet read, ``season_type`` filter, ``_compute_scoring_formats`` injection,
-K/DST concat with index offsets, per-model per-format column initialisation,
-and the legacy unsuffixed alias columns. The K/DST loader internals are
-covered by ``tests/k/`` and ``tests/dst/``.
-"""
+"""Load skill parquets and synthetic K/DST inputs through the production boot path."""
 
 from __future__ import annotations
 
@@ -368,15 +338,6 @@ class TestSharedInitializationHealth:
 class TestLoadBaseDataLocked:
     """End-to-end exercise of ``_load_base_data_locked`` with on-disk parquets."""
 
-    def test_base_loaded_flag_flips_true(self, boot_env):
-        """After the loader runs the cache must announce it is done so
-        ``_ensure_base_data`` short-circuits subsequent threads."""
-        assert current_cache().get("base_loaded") is not True
-
-        core._load_base_data_locked()
-
-        assert current_cache()["base_loaded"] is True
-
     def test_results_frame_non_empty_and_has_expected_columns(self, boot_env):
         """The cached ``results`` frame must carry the identifier columns
         ``_records_to_player_rows`` reads plus every per-model per-format
@@ -404,46 +365,12 @@ class TestLoadBaseDataLocked:
             f"missing identifier cols: {required_identifier_cols - set(results.columns)}"
         )
 
-        # Per-model and per-expert per-format pred columns initialized in _load_base_data_locked
-        for prefix in ("ridge", "nn", "attn_nn", "lgbm", "nflcom", "rotowire"):
+        for source in ("ridge", "nn", "attn_nn", "lgbm", "nflcom", "rotowire", "espn"):
+            assert f"{source}_pred" not in results
             for fmt in ("ppr", "half_ppr", "standard"):
-                col = f"{prefix}_pred_{fmt}"
-                assert col in results.columns, f"missing pred column {col}"
-
-        # Legacy unsuffixed alias columns (PPR aliases kept for old tests/code)
-        for col in (
-            "ridge_pred",
-            "nn_pred",
-            "attn_nn_pred",
-            "lgbm_pred",
-            "nflcom_pred",
-            "rotowire_pred",
-        ):
-            assert col in results.columns
-
-    def test_pred_columns_initialized_to_expected_sentinel_values(self, boot_env):
-        """ALL model/expert pred columns init to NaN (audit-320 F33). Previously
-        ridge/nn defaulted to 0.0 while attn_nn/lgbm defaulted to NaN —
-        inconsistent failure semantics that let a failed ridge/nn load silently
-        serve 0.0 as if it were a real prediction (and skew overall MAE). NaN is
-        now the uniform "no result" sentinel; a row only carries a real value
-        after _apply_position_models successfully overwrites it."""
-        core._load_base_data_locked()
-
-        results = current_cache()["results"]
-        for fmt in ("ppr", "half_ppr", "standard"):
-            assert results[f"ridge_pred_{fmt}"].isna().all()
-            assert results[f"nn_pred_{fmt}"].isna().all()
-            assert results[f"attn_nn_pred_{fmt}"].isna().all()
-            assert results[f"lgbm_pred_{fmt}"].isna().all()
-            assert results[f"nflcom_pred_{fmt}"].isna().all()
-            assert results[f"rotowire_pred_{fmt}"].isna().all()
-        assert results["ridge_pred"].isna().all()
-        assert results["nn_pred"].isna().all()
-        assert results["attn_nn_pred"].isna().all()
-        assert results["lgbm_pred"].isna().all()
-        assert results["nflcom_pred"].isna().all()
-        assert results["rotowire_pred"].isna().all()
+                assert results[f"{source}_pred_{fmt}"].isna().all()
+        assert current_cache()["base_loaded"] is True
+        assert current_cache()["positions_loaded"] == set()
 
     def test_splits_dict_keys_cover_all_six_positions(self, boot_env):
         """``_cache["splits"]`` is keyed by every position; each value is a
@@ -544,15 +471,6 @@ class TestLoadBaseDataLocked:
         assert isinstance(kicks_df, pd.DataFrame)
         assert len(kicks_df) == boot_env["n_k_kicks"]
 
-    def test_positions_loaded_initialized_as_empty_set(self, boot_env):
-        """``positions_loaded`` tracks which positions have applied their
-        per-position models. ``_load_base_data_locked`` only fills the base
-        DataFrame, not models, so the set must start empty - otherwise
-        ``_ensure_position_loaded`` would skip the model load."""
-        core._load_base_data_locked()
-
-        assert current_cache()["positions_loaded"] == set()
-
     def test_k_dst_index_offset_no_collision_with_skill_rows(self, boot_env):
         """K and DST rows are appended with ``offset = results.index.max() + 1``
         before each concat. Assert the resulting indexes are unique - an off-by-
@@ -591,112 +509,34 @@ class TestLoadBaseDataLocked:
         Flask's per-request handler doesn't re-read parquets every call. This
         catches a regression of the ``base_loaded`` flag not being set after
         ``_load_base_data_locked`` returns."""
-        call_count = {"n": 0}
-        real_loader = core._load_base_data_locked
-
-        def counting_loader():
-            call_count["n"] += 1
-            return real_loader()
-
-        with mock.patch.object(core, "_load_base_data_locked", side_effect=counting_loader):
+        with mock.patch.object(
+            core, "_load_base_data_locked", wraps=core._load_base_data_locked
+        ) as load:
             core._ensure_base_data()
             core._ensure_base_data()
-            core._ensure_base_data()
+        load.assert_called_once_with()
 
-        assert call_count["n"] == 1, (
-            f"_ensure_base_data ran the loader {call_count['n']} times; "
-            "expected exactly 1 after base_loaded flips True"
-        )
-
-    def test_k_split_missing_headshot_and_team_falls_back_correctly(self, tmp_path, monkeypatch):
-        """K real-world stubs: ``reconstruct_kicker_weekly_from_pbp`` doesn't
-        emit ``headshot_url`` and may drop ``recent_team`` on rare merge edge
-        cases. The K/DST appendix loop falls back to ``""`` for ``headshot_url``
-        and ``NaN`` for any other missing column. Exercise both fallback
-        branches so a future column-rename doesn't accidentally NaN headshots
-        (would surface as blank avatars in the UI)."""
-
-        splits_dir = tmp_path / "data" / "splits"
-        splits_dir.mkdir(parents=True)
-        for name, seed in (("train", 1), ("val", 2), ("test", 3)):
-            _make_skill_position_frame(seed=seed, season=2023 + seed).to_parquet(
-                splits_dir / f"{name}.parquet", index=False
-            )
-
-        # K stub without headshot_url AND without recent_team — exercises
-        # both line 931 (headshot_url default) and line 933 (NaN fallback).
-        def minimal_k():
-            base = pd.DataFrame(
-                {
-                    "player_id": ["K001", "K002"],
-                    "player_display_name": ["Kicker 1", "Kicker 2"],
-                    "position": ["K", "K"],
-                    "season": [2025, 2025],
-                    "week": [1, 2],
-                    "fantasy_points": [8.0, 12.0],
-                }
-            )
-            return base.copy(), base.copy(), base.copy(), _make_k_kicks()
-
-        monkeypatch.setattr(core, "_load_k_splits", minimal_k)
+    def test_k_split_missing_headshot_and_team_falls_back_correctly(self, boot_env, monkeypatch):
+        """Kicker PBP rows can lack display columns, including headshots and team."""
+        train, val, test, kicks = core._load_k_splits()
         monkeypatch.setattr(
             core,
-            "_load_dst_splits",
-            lambda: (
-                _make_dst_split(seed=4, season=2023),
-                _make_dst_split(seed=5, season=2024),
-                _make_dst_split(seed=6, season=2025),
-            ),
+            "_load_k_splits",
+            lambda: (train, val, test.drop(columns="recent_team"), kicks),
         )
-        monkeypatch.setattr(DEFAULT_STATE, "cache", {})
-        monkeypatch.chdir(tmp_path)
-
         core._load_base_data_locked()
-
         results = current_cache()["results"]
         k_rows = results[results["position"] == "K"]
-        assert len(k_rows) == 2
-        # headshot_url falls back to empty string for K (line 931)
+        assert len(k_rows) == len(test)
         assert (k_rows["headshot_url"] == "").all()
-        # recent_team is missing from the K frame and isn't a fantasy_points
-        # format column, so it falls back to NaN (line 933)
         assert k_rows["recent_team"].isna().all()
 
 
-# ---------------------------------------------------------------------------
-# Bonus: targeted coverage for ``_round_or_none`` (lines 168, 171-172).
-# Cheap and they live near the disk-loader in the missing-lines report.
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "value, expected",
+    [(None, None), ("not a number", None), (np.nan, None), (np.inf, None), (1.23456, 1.23)],
+)
+def test_round_or_none(value, expected):
+    from src.contracts.serialization import _round_or_none
 
-
-class TestRoundOrNoneEdgeCases:
-    """``_round_or_none`` is the formatter applied to actual + pred values
-    before JSON serialization. Its None / non-numeric / non-finite branches
-    were not covered by any existing test."""
-
-    def test_none_returns_none(self):
-        from src.contracts.serialization import _round_or_none
-
-        assert _round_or_none(None) is None
-
-    def test_string_returns_none(self):
-        """``float("foo")`` raises ValueError; the except returns None."""
-        from src.contracts.serialization import _round_or_none
-
-        assert _round_or_none("not a number") is None
-
-    def test_nan_returns_none(self):
-        """``np.isfinite(NaN)`` is False; the guard returns None."""
-        from src.contracts.serialization import _round_or_none
-
-        assert _round_or_none(float("nan")) is None
-
-    def test_inf_returns_none(self):
-        from src.contracts.serialization import _round_or_none
-
-        assert _round_or_none(float("inf")) is None
-
-    def test_finite_rounds_to_two_dp(self):
-        from src.contracts.serialization import _round_or_none
-
-        assert _round_or_none(1.23456) == 1.23
+    assert _round_or_none(value) == expected

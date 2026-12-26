@@ -67,56 +67,18 @@ def _result(
 # ---------------------------------------------------------------------------
 
 
-def test_module_and_public_api_importable():
-    """Guard against import/signature drift."""
-    for name in (
-        "VARIANTS",
-        "BASELINE_VARIANT",
-        "DEFAULT_POSITIONS",
-        "DEFAULT_SEEDS",
-        "DEFAULT_VARIANTS",
-        "_make_cfg",
-        "_execute_ridge_pca_job",
-        "_build_jobs",
-        "summarize_results",
-        "print_summary",
-        "main",
-    ):
-        assert hasattr(abl, name), f"missing {name}"
-
-
 def test_baseline_variant_is_none_pca():
     """'none' variant must map to pca_n=None (the no-PCA baseline)."""
     assert abl.BASELINE_VARIANT == "none"
     assert abl.VARIANTS[abl.BASELINE_VARIANT] is None
 
-
-def test_default_variants_all_present_in_variants_dict():
-    for key in abl.DEFAULT_VARIANTS:
-        assert key in abl.VARIANTS, f"DEFAULT_VARIANTS key {key!r} missing from VARIANTS"
+    assert next(iter(abl.VARIANTS)) == abl.BASELINE_VARIANT
 
 
-def test_default_variants_baseline_is_first():
-    assert abl.DEFAULT_VARIANTS[0] == abl.BASELINE_VARIANT
-
-
-# ---------------------------------------------------------------------------
-# _make_cfg — PCA cfg mutator
-# ---------------------------------------------------------------------------
-
-
-def test_make_cfg_baseline_sets_pca_none_and_disables_nonridge():
-    cfg = abl._make_cfg(_base_cfg(), pca_n=None)
-    assert cfg["ridge_pca_components"] is None
-    assert cfg["train_ridge"] is True
-    assert cfg["train_base_nn"] is False
-    assert cfg["train_attention_nn"] is False
-    assert cfg["train_lightgbm"] is False
-
-
-def test_make_cfg_sets_pca_n_for_pca_variants():
-    cfg = abl._make_cfg(_base_cfg(), pca_n=55)
-    assert cfg["ridge_pca_components"] == 55
+@pytest.mark.parametrize("pca_n", list(abl.VARIANTS.values()))
+def test_make_cfg_only_trains_ridge(pca_n):
+    cfg = abl._make_cfg(_base_cfg(), pca_n=pca_n)
+    assert cfg["ridge_pca_components"] == pca_n
     assert cfg["train_ridge"] is True
     assert cfg["train_base_nn"] is False
     assert cfg["train_attention_nn"] is False
@@ -131,51 +93,6 @@ def test_make_cfg_deep_copies_base():
     assert 999.0 not in base["ridge_alpha_grids"]["passing_yards"]
 
 
-def test_make_cfg_all_pca_variant_values():
-    """Every entry in VARIANTS maps to the expected int or None."""
-    for _key, pca_n in abl.VARIANTS.items():
-        cfg = abl._make_cfg(_base_cfg(), pca_n=pca_n)
-        assert cfg["ridge_pca_components"] == pca_n
-
-
-# ---------------------------------------------------------------------------
-# _build_jobs
-# ---------------------------------------------------------------------------
-
-
-def test_build_jobs_count_and_structure(monkeypatch):
-    monkeypatch.setattr(abl, "get_config", lambda pos: _base_cfg())
-    jobs = abl._build_jobs(
-        positions=["QB", "TE"],
-        seeds=[42, 43],
-        variants=["none", "pca55", "pca40"],
-    )
-    # 2 positions × 2 seeds × 3 variants = 12 jobs
-    assert len(jobs) == 12
-    assert all(j.run_fn is abl._execute_ridge_pca_job for j in jobs)
-    assert all(j.metadata["run_kind"] == "experiment" for j in jobs)
-
-
-def test_build_jobs_injects_pca_n_sentinel(monkeypatch):
-    monkeypatch.setattr(abl, "get_config", lambda pos: _base_cfg())
-    jobs = abl._build_jobs(
-        positions=["QB"],
-        seeds=[42],
-        variants=["none", "pca80"],
-    )
-    pca_values = {j.variant: j.base_cfg["_job_pca_n"] for j in jobs}
-    assert pca_values["none"] is None
-    assert pca_values["pca80"] == 80
-
-
-def test_build_jobs_does_not_mutate_base_cfg(monkeypatch):
-    base = _base_cfg()
-    monkeypatch.setattr(abl, "get_config", lambda pos: base)
-    abl._build_jobs(positions=["QB"], seeds=[42], variants=["none", "pca55"])
-    # _job_pca_n must not leak back into the original cfg dict.
-    assert "_job_pca_n" not in base
-
-
 @pytest.mark.parametrize("position", ["QB", "TE"])
 @pytest.mark.parametrize("variant", ["none", "pca55"])
 def test_execute_job_keeps_orchestration_metadata_out_of_typed_recipe(
@@ -183,10 +100,10 @@ def test_execute_job_keeps_orchestration_metadata_out_of_typed_recipe(
 ):
     from src.training.contracts import ResolvedRecipe, resolve_recipe
 
-    job = abl._build_jobs(positions=[position], seeds=[42], variants=[variant])[0]
+    job = abl.build_jobs([position], [42], [variant], abl._execute_ridge_pca_job)[0]
     pca_n = abl.VARIANTS[variant]
     frames = {name: pd.DataFrame({"holdout": [name]}) for name in ("train", "val", "test")}
-    monkeypatch.setattr(abl.pd, "read_parquet", lambda path: frames[Path(path).stem])
+    monkeypatch.setattr(pd, "read_parquet", lambda path: frames[Path(path).stem])
     calls = []
 
     def typed_runner(*, train_df, val_df, test_df, seed, config):
@@ -212,7 +129,7 @@ def test_execute_job_keeps_orchestration_metadata_out_of_typed_recipe(
     assert calls == ["val", "test"]
     assert result["metrics"] == {"val_mae": 1.0, "test_mae": 2.0, "pca_n": pca_n}
     assert result["metadata"]["pca_n"] == pca_n
-    assert job.base_cfg["_job_pca_n"] == pca_n
+    assert "_job_pca_n" not in job.base_cfg
     assert "ridge_pca_components" not in job.base_cfg
 
 
@@ -302,46 +219,6 @@ def test_summarize_results_baseline_never_consistent_improver():
     assert summary["QB"]["variants"]["none"]["consistent_improver"] is False
 
 
-# ---------------------------------------------------------------------------
-# CLI dry-run
-# ---------------------------------------------------------------------------
-
-
-def test_cli_dry_run_prints_plan_without_training(monkeypatch, capsys):
-    monkeypatch.setattr(abl, "get_config", lambda pos: _base_cfg())
-
-    def fail_run_grid(*args, **kwargs):
-        raise AssertionError("dry-run must not execute jobs")
-
-    monkeypatch.setattr(abl, "run_grid", fail_run_grid)
-
-    abl.main(["--dry-run", "--positions", "QB", "TE"])
-    out = capsys.readouterr().out
-
-    # 2 positions × len(DEFAULT_VARIANTS) variants × 1 default seed
-    expected = 2 * len(abl.DEFAULT_VARIANTS) * len(abl.DEFAULT_SEEDS)
-    assert f"Planned ablation jobs: {expected}" in out
-    assert "Experiment workers:" in out
-    assert "QB" in out
-    assert "TE" in out
-
-
-def test_cli_dry_run_single_position(monkeypatch, capsys):
-    monkeypatch.setattr(abl, "get_config", lambda pos: _base_cfg())
-    monkeypatch.setattr(abl, "run_grid", lambda *a, **kw: (_ for _ in ()).throw(AssertionError()))
-
-    abl.main(["--dry-run", "--positions", "QB", "--variants", "none,pca55"])
-    out = capsys.readouterr().out
-    # 1 position × 2 variants × 1 seed = 2
-    assert "Planned ablation jobs: 2" in out
-
-
-def test_cli_errors_if_baseline_variant_excluded(monkeypatch):
-    monkeypatch.setattr(abl, "get_config", lambda pos: _base_cfg())
-    with pytest.raises(SystemExit):
-        abl.main(["--positions", "QB", "--variants", "pca55,pca40"])
-
-
 def test_ridge_summary_pairs_only_matching_seeds():
     rows = [
         _result("QB", 42, "none", 100.0, 100.0),
@@ -391,7 +268,7 @@ def test_ridge_job_uses_native_frames_and_preserves_holdouts_and_seed(monkeypatc
         assert position not in ("K", "DST"), "native positions must not read shared skill splits"
         return frames[Path(path).stem]
 
-    monkeypatch.setattr(abl.pd, "read_parquet", read_frame)
+    monkeypatch.setattr(pd, "read_parquet", read_frame)
     calls = []
 
     def evaluate(*, train_df, val_df, test_df, seed, config):
@@ -409,7 +286,7 @@ def test_ridge_job_uses_native_frames_and_preserves_holdouts_and_seed(monkeypatc
         return evaluate
 
     monkeypatch.setattr(abl, "get_runner", runner)
-    job = AblationJob(position, 17, "none", "baseline", abl._execute_ridge_pca_job, _base_cfg(), {})
+    job = AblationJob(position, 17, "none", abl._execute_ridge_pca_job, _base_cfg(), {})
     result = abl._execute_ridge_pca_job(job)
     assert result["metrics"]["val_mae"] == 1.0
     assert result["metrics"]["test_mae"] == 2.0
@@ -454,7 +331,6 @@ def test_validation_scoring_preserves_cross_split_history(monkeypatch, position,
     frames = {"train": train, "val": val, "test": test}
     original = {name: frame.copy(deep=True) for name, frame in frames.items()}
     cfg = dict(get_config(position))
-    cfg["_job_pca_n"] = 30
 
     def prepare(tr, va, te):
         prepared = features.add_specific_features(tr.copy(), va.copy(), te.copy())
@@ -470,9 +346,9 @@ def test_validation_scoring_preserves_cross_split_history(monkeypatch, position,
         assert config.get("ridge_cv_folds", 4) == cfg.get("ridge_cv_folds", 4)
         return {"ridge_metrics": {"total": {"mae": 1.0}}}
 
-    monkeypatch.setattr(abl.pd, "read_parquet", lambda path: frames[Path(path).stem])
+    monkeypatch.setattr(pd, "read_parquet", lambda path: frames[Path(path).stem])
     monkeypatch.setattr(abl, "get_runner", lambda pos: run)
-    job = AblationJob(position, 42, "pca30", "PCA30", abl._execute_ridge_pca_job, cfg, {})
+    job = AblationJob(position, 42, "pca30", abl._execute_ridge_pca_job, cfg, {})
     abl._execute_ridge_pca_job(job)
     # Validation is scored with one copy of its player-weeks, so the model sees
     # precisely the history that the ordinary pipeline's validation frame sees.

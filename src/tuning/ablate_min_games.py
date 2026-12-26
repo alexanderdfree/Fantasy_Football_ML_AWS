@@ -28,7 +28,7 @@ needed).
 
 Two-phase protocol:
     # Phase 1 — deterministic Ridge+LGBM signal, full threshold curve, 1 seed
-    python -m src.tuning.ablate_min_games --positions RB WR
+    python -m src.tuning.ablate_min_games --positions RB WR --skip-nn
 
     # Phase 2 — confirm the best (NN/attention) model on the decisive pair
     python -m src.tuning.ablate_min_games --positions RB WR --variants thr1,thr6 --seeds 42,43,44,45,46,47,48,49
@@ -38,7 +38,7 @@ Variants
 Each variant encodes a min-games threshold:
   thr1  → min_games_per_season = 1
   thr3  → min_games_per_season = 3
-  thr6  → min_games_per_season = 6  (production default)
+  thr6  → min_games_per_season = 6  (reference threshold)
   thr8  → min_games_per_season = 8
 
 Notes:
@@ -55,33 +55,25 @@ Notes:
 
 from __future__ import annotations
 
-import argparse
 import copy
-import os
-import sys
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from src.config import SPLITS_DIR
-from src.shared.registry import ALL_POSITIONS, get_config, get_runner
+from src.shared.registry import get_config, get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
-    format_dry_run_table,
-    parse_seed_list,
-    resolve_max_workers,
-    run_grid,
-    select_variants,
-    write_history,
+    ablation_parser,
+    build_jobs,
+    finish_experiment,
+    run_experiment,
 )
 
 ABLATION_NAME = "min_games_filter"
-DEFAULT_LOG_DIR = os.path.join("logs", "ablations", ABLATION_NAME)
 DEFAULT_POSITIONS = ("RB", "WR")
-DEFAULT_SEEDS = (42,)
-BASELINE_VARIANT = "thr6"
 
 # Threshold variants: key -> min_games_per_season value
 VARIANTS: dict[str, int] = {
@@ -90,7 +82,6 @@ VARIANTS: dict[str, int] = {
     "thr6": 6,
     "thr8": 8,
 }
-DEFAULT_VARIANTS = ("thr1", "thr3", "thr6", "thr8")
 
 # Buckets printed in the headline tables (the rest feed the JSON + finer curve).
 KEY_BUCKETS = ["ALL", "would_filter(<6)", "kept(>=6)"]
@@ -221,7 +212,7 @@ def _execute_min_games_job(job: AblationJob) -> dict[str, Any]:
 
     if skip_nn:
         # Skip-nn fast path: the base NN ran at minimal epochs (degraded) and
-        # attention was skipped — report only the deterministic Ridge/LightGBM/ENet.
+        # attention was skipped — report only the deterministic Ridge/LightGBM.
         pred_cols = [c for c in pred_cols if "nn" not in _short(c)]
         buckets = {
             b: {k: v for k, v in rec.items() if k == "n" or k in pred_cols}
@@ -238,38 +229,6 @@ def _execute_min_games_job(job: AblationJob) -> dict[str, Any]:
         timings["phase_seconds"] = {k: float(v) for k, v in phase_seconds.items()}
 
     return {"metrics": metrics, "timings": timings, "metadata": run_metadata}
-
-
-def _build_jobs(
-    *,
-    positions: list[str],
-    seeds: list[int],
-    variants: list[str],
-    skip_nn: bool,
-) -> list[AblationJob]:
-    jobs: list[AblationJob] = []
-    for position in positions:
-        base_cfg = get_config(position)
-        for seed in seeds:
-            for variant_key in variants:
-                jobs.append(
-                    AblationJob(
-                        context_aware=True,
-                        position=position,
-                        seed=seed,
-                        variant=variant_key,
-                        label=f"thr={VARIANTS[variant_key]}",
-                        run_fn=_execute_min_games_job,
-                        base_cfg=base_cfg,
-                        metadata={"run_kind": "experiment", "skip_nn": skip_nn},
-                    )
-                )
-    return jobs
-
-
-# ---------------------------------------------------------------------------
-# Summary helpers (preserved from the original implementation)
-# ---------------------------------------------------------------------------
 
 
 def _aggregate_seeds(seed_runs: list[dict]) -> tuple[dict, list[str]]:
@@ -303,18 +262,11 @@ def _results_to_seed_runs(
     position: str,
     variant: str,
 ) -> list[dict]:
-    """Re-package AblationResult metrics back into the per-seed dict shape that
-    ``_aggregate_seeds`` and ``print_position_summary`` expect."""
-    runs = []
-    for r in results:
-        if r.position == position and r.variant == variant and r.error is None:
-            runs.append(
-                {
-                    "buckets": r.metrics.get("buckets", {}),
-                    "pred_cols": r.metrics.get("pred_cols", []),
-                }
-            )
-    return runs
+    return [
+        result.metrics
+        for result in results
+        if result.position == position and result.variant == variant and not result.error
+    ]
 
 
 def print_position_summary(
@@ -323,7 +275,7 @@ def print_position_summary(
     per_threshold: dict,
     baseline_threshold: int,
     train_rows_reliable: bool = True,
-) -> None:
+) -> dict:
     """Print position-level threshold comparison table.
 
     ``per_threshold`` maps each threshold int to a list of per-seed run-dicts
@@ -332,7 +284,7 @@ def print_position_summary(
     """
     thresholds = sorted(per_threshold)
     agg_by_thr = {thr: _aggregate_seeds(per_threshold[thr])[0] for thr in thresholds}
-    pred_cols = _aggregate_seeds(per_threshold[thresholds[0]])[1]
+    pred_cols = per_threshold[thresholds[0]][0]["pred_cols"]
     multi_seed = len(per_threshold[thresholds[0]]) > 1
     models = [_short(pc) for pc in pred_cols]
 
@@ -390,188 +342,63 @@ def print_position_summary(
             "    (filter HURTS low-volume if would_filter Δ>0 beyond noise AND kept Δ not meaningfully <0)"
         )
 
-
-def _summarize_results(
-    results: list[AblationResult],
-    positions: list[str],
-    variants: list[str],
-    baseline_threshold: int,
-    skip_nn: bool,
-) -> dict[str, Any]:
-    """Build the per-position summary dict written to history."""
-    out: dict[str, Any] = {}
-    for pos in positions:
-        thresholds = sorted(VARIANTS[v] for v in variants)
-        per_threshold: dict[int, list[dict]] = {}
-        for variant in variants:
-            thr = VARIANTS[variant]
-            seed_runs = _results_to_seed_runs(results, pos, variant)
-            if seed_runs:
-                per_threshold[thr] = seed_runs
-        if not per_threshold:
-            continue
-        out[pos] = {
-            "aggregated": {
-                thr: _aggregate_seeds(per_threshold[thr])[0]
-                for thr in thresholds
-                if thr in per_threshold
-            },
-        }
-    return out
+    return agg_by_thr
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    parser = ablation_parser(
+        __doc__, VARIANTS, log_dir=f"logs/ablations/{ABLATION_NAME}", positions=DEFAULT_POSITIONS
     )
     parser.add_argument(
-        "--positions",
-        nargs="+",
-        type=str.upper,
-        choices=ALL_POSITIONS,
-        default=list(DEFAULT_POSITIONS),
-        help="Positions to run (default: RB WR)",
-    )
-    parser.add_argument(
-        "--seeds",
-        default=",".join(str(s) for s in DEFAULT_SEEDS),
-        help=(
-            "Comma-separated seeds, same list across thresholds (default: 42). "
-            "Deterministic models show std~=0; spread is NN signal. "
-            "Use e.g. --seeds 42,43,44 for multi-seed A/Bs."
-        ),
-    )
-    parser.add_argument(
-        "--variants",
-        default=",".join(DEFAULT_VARIANTS),
-        help=(
-            "Comma-separated threshold variants to sweep, or 'all'. "
-            "Choices: thr1 thr3 thr6 thr8 (default: all four). "
-            "Example: --variants thr1,thr6"
-        ),
-    )
-    parser.add_argument(
-        "--baseline-threshold",
-        type=int,
-        default=6,
-        help="Threshold to diff against in the verdict (default: 6, production)",
+        "--baseline-threshold", type=int, default=6, help="Reference threshold for paired verdicts"
     )
     parser.add_argument(
         "--skip-nn",
         action="store_true",
-        help=(
-            "Phase-1 fast path: train only the production Ridge+LightGBM "
-            "(NN/attention skipped, not weakened). Deterministic and ~seed-invariant."
-        ),
-    )
-    parser.add_argument(
-        "--max-workers",
-        default="auto",
-        help=(
-            "Process workers for jobs. Use an integer or 'auto' "
-            "(default: local many-core CUDA -> 6, otherwise 1; pass 1 for clean timing)."
-        ),
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print the planned jobs without running them",
-    )
-    parser.add_argument(
-        "--no-history",
-        action="store_true",
-        help="Skip writing benchmark_history/ablations/",
-    )
-    parser.add_argument(
-        "--log-dir",
-        default=DEFAULT_LOG_DIR,
-        help=f"Directory for per-job logs (default: {DEFAULT_LOG_DIR})",
+        help="Report only Ridge and LightGBM. Skip attention and limit base NN to two epochs.",
     )
     args = parser.parse_args(argv)
+    baseline = f"thr{args.baseline_threshold}"
+    if baseline in VARIANTS and baseline not in args.variants:
+        args.variants.append(baseline)
 
-    try:
-        positions = args.positions
-        seeds = parse_seed_list(args.seeds)
-        variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    # Derive the baseline variant key from the --baseline-threshold integer.
-    baseline_threshold: int = args.baseline_threshold
-    baseline_variant_key = next((k for k, v in VARIANTS.items() if v == baseline_threshold), None)
-    if baseline_variant_key is not None and baseline_variant_key not in variants:
-        # Silently include baseline threshold in the variant set so paired verdicts work.
-        variants = list(variants) + [baseline_variant_key]
-
-    jobs = _build_jobs(
-        positions=positions,
-        seeds=seeds,
-        variants=variants,
-        skip_nn=args.skip_nn,
+    jobs = build_jobs(
+        args.positions, args.seeds, args.variants, _execute_min_games_job, skip_nn=args.skip_nn
     )
-
-    try:
-        max_workers = resolve_max_workers(args.max_workers, job_count=len(jobs))
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if args.dry_run:
-        print(format_dry_run_table(jobs))
-        print(f"\nExperiment workers: {max_workers} ({args.max_workers})")
-        print(f"Job logs: {args.log_dir}")
+    results = run_experiment(parser, args, jobs)
+    if results is None:
         return
 
-    print(f"\nRunning min-games filter ablation jobs ({len(jobs)} total)...")
-    results = run_grid(jobs, max_workers=max_workers, log_dir=args.log_dir, progress=True)
-
-    # Build per_threshold dicts for the summary printer (original shape).
-    for pos in positions:
-        per_threshold: dict[int, list[dict]] = {}
-        for variant in variants:
-            thr = VARIANTS[variant]
+    summary = {}
+    selected_thresholds = sorted(VARIANTS[v] for v in args.variants)
+    for pos in args.positions:
+        per_threshold = {}
+        for variant in args.variants:
             seed_runs = _results_to_seed_runs(results, pos, variant)
             if seed_runs:
-                per_threshold[thr] = seed_runs
-
-        # Train-row sentinel: load once per position for the selected thresholds.
-        cfg = get_config(pos)
-        selected_thresholds = sorted(VARIANTS[v] for v in variants)
+                per_threshold[VARIANTS[variant]] = seed_runs
+        if not per_threshold:
+            continue
         try:
-            train_rows, train_rows_reliable = _train_rows_by_threshold(cfg, selected_thresholds)
+            train_rows, reliable = _train_rows_by_threshold(get_config(pos), selected_thresholds)
         except Exception:  # noqa: BLE001 — sentinel is informational, never blocks results
             train_rows = {thr: -1 for thr in selected_thresholds}
-            train_rows_reliable = False
+            reliable = False
 
-        if per_threshold:
-            print_position_summary(
-                pos, train_rows, per_threshold, baseline_threshold, train_rows_reliable
+        summary[pos] = {
+            "aggregated": print_position_summary(
+                pos, train_rows, per_threshold, args.baseline_threshold, reliable
             )
-
-    errors = [r for r in results if r.error]
-    if errors:
-        for r in errors:
-            print(f"ERROR {r.position} seed={r.seed} variant={r.variant}: {r.error}")
-
-    if not args.no_history:
-        summary = _summarize_results(results, positions, variants, baseline_threshold, args.skip_nn)
-        write_history(
-            ABLATION_NAME,
-            results,
-            metadata={
-                "positions": positions,
-                "seeds": seeds,
-                "variants": variants,
-                "baseline_threshold": baseline_threshold,
-                "skip_nn": args.skip_nn,
-                "max_workers": max_workers,
-                "log_dir": args.log_dir,
-                "summary": summary,
-            },
-        )
-
-    if errors:
-        raise SystemExit(1)
+        }
+    finish_experiment(
+        ABLATION_NAME,
+        args,
+        results,
+        baseline_threshold=args.baseline_threshold,
+        skip_nn=args.skip_nn,
+        summary=summary,
+    )
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

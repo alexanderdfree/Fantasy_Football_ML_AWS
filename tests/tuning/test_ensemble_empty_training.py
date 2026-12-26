@@ -124,7 +124,7 @@ def test_actual_stacked_tuner_objective_rejects_underfilled_capture(setup, monke
     trial = SimpleNamespace(
         number=0, report=lambda *args: reports.append(args), should_prune=lambda: False
     )
-    objective = tune_nn._make_stacked_objective("QB", cfg, 42, 2, 1)
+    objective = tune_nn._make_objective("QB", cfg, 42, stacked_n=2, stacked_epochs=1)
     with pytest.raises(ValueError, match="Training loader.*no batches"):
         objective(trial)
     assert reports == []

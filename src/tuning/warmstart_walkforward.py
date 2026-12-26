@@ -101,7 +101,6 @@ def _run_arm(position, cfg, folds, seed, *, warm, epochs_warm):
     Returns a list of per-fold dicts with the total-fantasy-point metrics on
     each origin's held-out test season.
     """
-    targets = cfg["targets"]
     out = []
     prev_state = None
     for fold_idx, fold_train_df, fold_val_df, fold_test_df in folds:
@@ -129,18 +128,8 @@ def _run_arm(position, cfg, folds, seed, *, warm, epochs_warm):
         model, _scaler, _preds, metrics, _hist, _attn_cols = _train_attention_holdout(
             position,
             run_cfg,
-            targets,
             seed,
-            prep.X_train,
-            prep.X_val,
-            prep.X_test,
-            prep.y_train,
-            prep.y_val,
-            prep.y_test,
-            prep.train,
-            prep.val,
-            prep.test,
-            list(prep.feature_columns),
+            prep,
             opp_source_frames=(fold_train_df, fold_val_df, fold_test_df),
             init_state_dict=carry,
         )

@@ -14,7 +14,6 @@ from src.shared.position_pipeline import PipelineConfigError
 from src.shared.registry import get_config
 from src.training.context import RunContext, current_context, raw_data_dir, use_context
 from src.training.contracts import (
-    DatasetSplits,
     PreparedDataset,
     ResolvedRecipe,
     TrainingResult,
@@ -127,9 +126,11 @@ def test_all_position_adapters_forward_explicit_context(
     frame = pd.DataFrame({"a": [1.0]})
     if position in {"K", "DST"}:
         monkeypatch.setattr(
-            module,
-            "provide_dataset",
-            lambda *args, **kwargs: DatasetSplits(frame, frame, frame, {}),
+            "src.shared.position_data.provide_native_dataset",
+            lambda pos, cfg, **kwargs: (
+                (frame, frame) if cross_validation else (frame, frame, frame),
+                cfg,
+            ),
         )
     seen = {}
 
@@ -138,7 +139,10 @@ def test_all_position_adapters_forward_explicit_context(
         assert current_context() is context
         return "done"
 
-    monkeypatch.setattr(module, "run_cv_pipeline" if cross_validation else "run_pipeline", pipeline)
+    monkeypatch.setattr(
+        "src.shared.pipeline." + ("run_cv_pipeline" if cross_validation else "run_pipeline"),
+        pipeline,
+    )
     assert getattr(module, "run_cv" if cross_validation else "run")(context=context) == "done"
     assert seen["context"] is context
 

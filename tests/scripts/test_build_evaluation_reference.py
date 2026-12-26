@@ -1,7 +1,5 @@
 """Reference artifacts contain a complete pregame slate, never outcome-selected rows."""
 
-from types import SimpleNamespace
-
 import pandas as pd
 import pytest
 
@@ -11,23 +9,6 @@ from src.shared.evaluation_cohorts import REFERENCE_VERSION
 pytestmark = pytest.mark.unit
 
 
-def fake_sources(monkeypatch, nfl_rows, rw_rows):
-    skipped = frozenset({"QB", "RB", "TE", "K", "DST"})
-
-    def source(name, rows):
-        return SimpleNamespace(
-            name=name,
-            skipped=skipped,
-            load=lambda seasons: rows.copy(),
-            project=lambda raw, pos, scoring: raw.copy(),
-        )
-
-    monkeypatch.setattr(
-        "src.analysis.analysis_expert_comparison._build_experts",
-        lambda *args: [source("nflcom", nfl_rows), source("sleeper", rw_rows)],
-    )
-
-
 def rows():
     return pd.DataFrame(
         {
@@ -35,72 +16,49 @@ def rows():
             "season": 2025,
             "week": 1,
             "position": "WR",
-            "expert_pred_total": [20.0, 20.0, 10.0],
+            "receiving_yards": [200, 200, 100],
+            "receiving_tds": 0,
+            "fumbles_lost": 0,
+            "receptions": 0,
         }
     )
 
 
-def test_reference_is_rotowire_only_and_ties_are_deterministic(monkeypatch):
-    nfl, rw = rows(), rows()
-    rw.loc[2, "expert_pred_total"] = 40
-    nfl["expert_pred_total"] = [0.0, 1000.0, -5.0]  # NFL.com never moves a rank
-    fake_sources(monkeypatch, nfl, rw)
-    ref = builder.build_reference([2025])
-    assert ref.player_id.tolist() == ["c", "a", "b"]
-    assert ref.reference_rank.tolist() == [1, 2, 3]
-    assert ref.reference_pred.tolist() == [40, 20, 20]
+def fake_sources(monkeypatch, rw):
+    monkeypatch.setattr(builder, "load_sleeper_with_gsis_id", lambda seasons: rw)
+    monkeypatch.setattr(builder, "load_espn_with_gsis_id", lambda seasons: pd.DataFrame())
+
+
+def test_reference_uses_one_provider_per_position_and_deterministic_ties():
+    rw = rows().assign(receiving_yards=[200, 200, 400])
+    kickers = rows().assign(
+        position="K", fg_yard_points=[5, 7, 9], pat_points=0, fg_misses=0, xp_misses=0
+    )
+    ref = builder.build_reference(
+        [2025], rotowire_loader=lambda _: rw, espn_loader=lambda _: pd.concat([kickers, rows()])
+    )
+    assert set(ref.position) == {"WR", "K"}
+    for pos, provider, points in [("WR", "rotowire", [40, 20, 20]), ("K", "espn", [9, 7, 5])]:
+        group = ref[ref.position.eq(pos)]
+        assert group.player_id.tolist() == ["c", "a", "b"]
+        assert group.reference_rank.tolist() == [1, 2, 3]
+        assert group.reference_pred.tolist() == points
+        assert set(group.reference_source) == {provider}
     assert set(ref.reference_version) == {REFERENCE_VERSION}
-    assert set(ref.reference_source) == {"rotowire"}
     assert "fantasy_points" not in ref
 
 
-def test_missing_provider_does_not_change_reference_recipe(monkeypatch):
-    fake_sources(monkeypatch, rows(), rows().iloc[:2])
-    ref = builder.build_reference([2025])
-    assert set(ref.player_id) == {"a", "b"}
-
-
-def test_kicker_reference_uses_matching_espn_components_not_nfl_native_totals(monkeypatch):
-    def source(name, points):
-        return SimpleNamespace(
-            name=name,
-            skipped=frozenset(),
-            load=lambda seasons: rows().assign(expert_pred_total=points),
-            project=lambda raw, pos, scoring: raw.copy(),
-        )
-
-    monkeypatch.setattr(
-        "src.analysis.analysis_expert_comparison._build_experts",
-        lambda *args: [source("nflcom", [900, 800, 700]), source("espn", [5, 7, 9])],
+def test_missing_provider_does_not_change_reference_recipe():
+    ref = builder.build_reference(
+        [2025], rotowire_loader=lambda _: None, espn_loader=lambda _: rows()
     )
-    ref = builder.build_reference([2025])
-    assert set(ref.position) == {"K"}
-    assert set(ref.reference_source) == {"espn"}
-    assert ref.player_id.tolist() == ["c", "a", "b"]
-    assert ref.reference_pred.tolist() == [9, 7, 5]
+    assert ref.empty
 
 
-def test_nflcom_is_never_loaded_or_ranked_for_the_reference(monkeypatch):
-    def fail(seasons):
-        raise AssertionError("NFL.com must not be loaded for the reference")
-
-    rw = pd.concat([rows(), rows().assign(season=2023)], ignore_index=True)
-    skipped = frozenset({"QB", "RB", "TE", "K", "DST"})
-    sources = [
-        SimpleNamespace(name="nflcom", skipped=skipped, load=fail, project=lambda raw, *_: raw),
-        SimpleNamespace(
-            name="sleeper",
-            skipped=skipped,
-            load=lambda seasons: rw.copy(),
-            project=lambda raw, *_: raw.copy(),
-        ),
-    ]
-    monkeypatch.setattr(
-        "src.analysis.analysis_expert_comparison._build_experts", lambda *args: sources
-    )
-    ref = builder.build_reference([2023, 2025])
-    assert set(ref.season) == {2023, 2025}  # RotoWire's archive is usable from 2018
-    assert set(ref.reference_source) == {"rotowire"}
+def test_duplicate_player_week_rejected(monkeypatch):
+    fake_sources(monkeypatch, pd.concat([rows(), rows()]))
+    with pytest.raises(ValueError, match="Duplicate rotowire"):
+        builder.build_reference([2025])
 
 
 def test_publication_preserves_other_seasons_and_rejects_empty_replacement(tmp_path, monkeypatch):
@@ -142,7 +100,7 @@ def test_publication_preserves_other_recipe_versions(tmp_path, monkeypatch):
 
 def test_refresh_with_superset_loader_cache_does_not_duplicate_other_seasons(tmp_path, monkeypatch):
     cached = pd.concat([rows().assign(season=2024), rows()], ignore_index=True)
-    fake_sources(monkeypatch, cached, cached)
+    fake_sources(monkeypatch, cached)
     path = tmp_path / "reference.parquet"
     monkeypatch.setattr(builder, "reference_path", lambda: path)
     builder.write_reference([2024, 2025])
@@ -156,12 +114,12 @@ def test_refresh_with_superset_loader_cache_does_not_duplicate_other_seasons(tmp
 
 def test_partial_refresh_cannot_erase_archived_weeks(tmp_path, monkeypatch):
     complete = pd.concat([rows(), rows().assign(week=2)], ignore_index=True)
-    fake_sources(monkeypatch, complete, complete)
+    fake_sources(monkeypatch, complete)
     path = tmp_path / "reference.parquet"
     monkeypatch.setattr(builder, "reference_path", lambda: path)
     builder.write_reference([2025])
     before = path.read_bytes()
-    fake_sources(monkeypatch, rows(), rows())
+    fake_sources(monkeypatch, rows())
     with pytest.raises(ValueError, match="loses archived forecast coverage"):
         builder.write_reference([2025])
     assert path.read_bytes() == before
@@ -170,30 +128,20 @@ def test_partial_refresh_cannot_erase_archived_weeks(tmp_path, monkeypatch):
 def test_incomplete_provider_fetch_cannot_thin_the_reference(monkeypatch):
     partial = rows()
     partial.attrs["rotowire_fetch_complete_v1"] = False
-    fake_sources(monkeypatch, rows(), partial)
+    fake_sources(monkeypatch, partial)
     assert builder.build_reference([2025]).empty
 
 
-def test_loaders_receive_only_supported_seasons(monkeypatch):
-    calls = {}
-    skipped = frozenset({"QB", "RB", "TE", "K", "DST"})
+def test_loaders_receive_only_supported_seasons():
+    calls = []
 
-    def source(name):
-        def load(seasons):
-            calls[name] = seasons
-            return rows()
+    def load(seasons):
+        calls.append(seasons)
+        return rows()
 
-        return SimpleNamespace(
-            name=name, skipped=skipped, load=load, project=lambda raw, pos, scoring: raw.copy()
-        )
-
-    monkeypatch.setattr(
-        "src.analysis.analysis_expert_comparison._build_experts",
-        lambda *a: [source("nflcom"), source("sleeper")],
-    )
-    result = builder.build_reference([2017, 2025])
-    assert calls == {"sleeper": [2025]}  # NFL.com is not a reference source
+    result = builder.build_reference([2017, 2025], rotowire_loader=load, espn_loader=load)
+    assert calls == [[2025], [2025]]
     assert set(result.season) == {2025}
     calls.clear()
-    assert builder.build_reference([2012]).empty
-    assert calls == {}
+    assert builder.build_reference([2012], rotowire_loader=load, espn_loader=load).empty
+    assert calls == []

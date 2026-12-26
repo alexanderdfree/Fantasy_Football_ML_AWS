@@ -142,6 +142,7 @@ def test_remote_dispatch_preserves_selected_identity_for_every_position(tmp_path
         "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
         "TRACE": str(trace),
         "AWS_REGION": "us-east-1",
+        "EC2_TRAINER_INSTANCE_ID": "i-test",
         "POSITIONS": "QB RB",
         "SEED": "42",
         "FF_TRAIN_GIT_SHA": "a" * 40,

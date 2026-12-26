@@ -114,7 +114,7 @@ def test_submit_tune_job_builds_expected_command():
         "600",
     ]
     # S3_BUCKET / S3_DATA_PREFIX must be in env so tune_nn's
-    # _ensure_data_from_s3 can populate data/splits + data/raw inside the
+    # ensure_data_from_s3 can populate data/splits + data/raw inside the
     # container.
     env_keys = {e["name"] for e in overrides["environment"]}
     assert {

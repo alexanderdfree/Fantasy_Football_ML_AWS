@@ -521,7 +521,7 @@ def test_refresh_propagates_unreachable_and_keeps_artifact(monkeypatch, tmp_path
 
     monkeypatch.setattr(upcoming_week.espn_live, "next_unplayed_week", boom)
     with pytest.raises(espn_live.EspnUnreachableError):
-        upcoming_week.refresh_upcoming_week_cache(force=True)
+        upcoming_week.refresh_upcoming_week_cache()
     assert upcoming.read_cached_artifact() == good
 
 
@@ -595,32 +595,26 @@ def test_slow_refresh_observes_inactives_published_during_roster_fetch(monkeypat
         upcoming_week.practice_reports, "fetch_practice_report", check_remaining_roster
     )
     with pytest.raises(ReachedPractice):
-        upcoming_week.refresh_upcoming_week_cache(force=True)
+        upcoming_week.refresh_upcoming_week_cache()
 
 
 @pytest.mark.unit
 def test_publish_artifact_raises_when_configured_upload_fails(monkeypatch, tmp_path):
-    """A configured bucket + failed upload = builder failure (red CI), and the
-    signature stays uncommitted so the next run re-publishes."""
+    """A configured bucket requires a successful upload."""
     monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("FF_MODEL_S3_BUCKET", "some-bucket")
     monkeypatch.setattr(upcoming_week, "upload_artifact_to_s3", lambda: False)
-    monkeypatch.setattr(upcoming_week, "_last_signature", None)
     with pytest.raises(RuntimeError):
-        upcoming_week._publish_artifact({"available": True}, "sig-1")
-    assert upcoming_week._last_signature is None
+        upcoming_week._publish_artifact({"available": True})
     # The local artifact WAS written — the upload, not the build, failed.
     assert upcoming.read_cached_artifact() == {"available": True}
 
 
 @pytest.mark.unit
 def test_publish_artifact_best_effort_without_bucket(monkeypatch, tmp_path):
-    # No bucket (local/dev/tests): publish stays best-effort and commits the sig.
     monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("FF_MODEL_S3_BUCKET", raising=False)
-    monkeypatch.setattr(upcoming_week, "_last_signature", None)
-    upcoming_week._publish_artifact({"available": True}, "sig-2")
-    assert upcoming_week._last_signature == "sig-2"
+    upcoming_week._publish_artifact({"available": True})
     assert upcoming.read_cached_artifact() == {"available": True}
 
 
@@ -629,7 +623,7 @@ def test_main_fails_loudly_on_non_offseason_unavailable(monkeypatch):
     monkeypatch.setattr(
         upcoming_week,
         "refresh_upcoming_week_cache",
-        lambda force=False: {"available": False, "reason": "no_slate"},
+        lambda: {"available": False, "reason": "no_slate"},
     )
     with pytest.raises(SystemExit):
         upcoming_week.main()
@@ -637,7 +631,7 @@ def test_main_fails_loudly_on_non_offseason_unavailable(monkeypatch):
 
 @pytest.mark.unit
 def test_main_fails_loudly_when_no_artifact(monkeypatch):
-    monkeypatch.setattr(upcoming_week, "refresh_upcoming_week_cache", lambda force=False: None)
+    monkeypatch.setattr(upcoming_week, "refresh_upcoming_week_cache", lambda: None)
     with pytest.raises(SystemExit):
         upcoming_week.main()
 
@@ -647,13 +641,13 @@ def test_main_green_on_verified_offseason_and_on_success(monkeypatch):
     monkeypatch.setattr(
         upcoming_week,
         "refresh_upcoming_week_cache",
-        lambda force=False: {"available": False, "reason": "offseason"},
+        lambda: {"available": False, "reason": "offseason"},
     )
-    upcoming_week.main()  # verified offseason: green, nothing uploaded
+    upcoming_week.main()  # verified offseason
     monkeypatch.setattr(
         upcoming_week,
         "refresh_upcoming_week_cache",
-        lambda force=False: {"available": True, "season": 2026, "week": 1},
+        lambda: {"available": True, "season": 2026, "week": 1},
     )
     upcoming_week.main()  # normal success: green
 
@@ -732,21 +726,19 @@ def test_run_upcoming_inference_passes_season_context_and_slices_week(monkeypatc
     slate = pd.DataFrame({"recent_team": ["SEA"], "spread_line": [3.5], "total_line": [44.5]})
 
     tiny = pd.DataFrame({"player_id": ["old"], "season": [2024], "week": [1]})
-    monkeypatch.setattr(upcoming_week.core, "_ensure_base_data", lambda: None)
-    monkeypatch.setattr(
-        upcoming_week.app_pkg.current_state(), "cache", {"splits": {"RB": (tiny, tiny, tiny)}}
-    )
-
     captured = {}
     sentinel_prefix = upcoming_week._MODEL_PRED_PREFIXES[0]
 
-    def fake_apply(train, val, test, pos, results):
+    def fake_apply(train, val, test, pos, results, *, upcoming):
+        assert upcoming
         captured[pos] = test.copy()
-        results.loc[test.index, f"{sentinel_prefix}_pred"] = 7.0
+        results.loc[test.index, f"{sentinel_prefix}_pred_ppr"] = 7.0
 
     monkeypatch.setattr(upcoming_week.core, "_apply_position_models", fake_apply)
 
-    out = upcoming_week.run_upcoming_inference(frame, roster, slate, 2026, 4)
+    out = upcoming_week.run_upcoming_inference(
+        frame, roster, slate, 2026, 4, splits={"RB": (tiny, tiny, tiny)}
+    )
 
     # The models received the full season-to-date frame (weeks 1..W)...
     assert set(captured["RB"]["week"]) == {1, 2, 3, 4}
@@ -754,7 +746,7 @@ def test_run_upcoming_inference_passes_season_context_and_slices_week(monkeypatc
     assert len(out) == 1
     assert set(out["week"]) == {4}
     row = out.iloc[0]
-    assert float(row[f"{sentinel_prefix}_pred"]) == 7.0
+    assert float(row[f"{sentinel_prefix}_pred_ppr"]) == 7.0
     assert row["player_display_name"] == "A"
     assert float(row["spread_line"]) == 3.5
 
@@ -790,17 +782,10 @@ def test_special_teams_inference_receives_both_live_history_sources(monkeypatch)
         {},
         "changed",
     )
-    monkeypatch.setattr(upcoming_week.core, "_ensure_base_data", lambda: None)
-    monkeypatch.setattr(
-        upcoming_week.app_pkg.current_state(),
-        "cache",
-        {
-            "splits": {
-                "K": (k.assign(season=2023), k.assign(season=2024), k),
-                "DST": (dst.assign(season=2023), dst.assign(season=2024), dst),
-            }
-        },
-    )
+    splits = {
+        "K": (k.assign(season=2023), k.assign(season=2024), k),
+        "DST": (dst.assign(season=2023), dst.assign(season=2024), dst),
+    }
     calls = []
 
     def apply(train, val, test, pos, results, **kwargs):
@@ -819,7 +804,7 @@ def test_special_teams_inference_receives_both_live_history_sources(monkeypatch)
     roster = pd.DataFrame({"player_id": ["K1"], "espn_name": ["Live K"], "espn_id": ["1"]})
     slate = pd.DataFrame({"recent_team": ["SEA"], "spread_line": [3.5], "total_line": [45]})
     result = upcoming_week.run_upcoming_inference(
-        k.iloc[:0], roster, slate, 2026, 2, special_teams=bundle
+        k.iloc[:0], roster, slate, 2026, 2, splits=splits, special_teams=bundle
     )
     assert calls == ["K", "DST"]
     assert len(result) == 2 and set(result.week) == {2}
@@ -908,7 +893,7 @@ def test_refresh_scopes_live_schedules_without_relaxing_historical_replay(
             schedules([2026])
         assert not fetched
         with pytest.raises(ReachedLiveSchedule):
-            upcoming_week.refresh_upcoming_week_cache(force=True)
+            upcoming_week.refresh_upcoming_week_cache()
         assert fetched == [[2026]]
         assert snapshot.provider_replay_mode() == ("captured" if captured else "derived_only")
         with pytest.raises(error):
@@ -1031,11 +1016,13 @@ def test_build_upcoming_week_frame_ignores_same_week_completed_games_without_box
         ["season", "week", "team"]
     ].drop_duplicates()
     monkeypatch.setattr(upcoming_week, "CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(upcoming_week, "_history_cache", archived)
     monkeypatch.setattr(
-        upcoming_week, "_history_seasons", tuple(range(upcoming_week.SEASONS[0], 2026))
+        upcoming_week,
+        "load_raw_data",
+        lambda years, **kwargs: (
+            archived.copy() if years == upcoming_week.SEASONS else current.copy()
+        ),
     )
-    monkeypatch.setattr(upcoming_week, "load_raw_data", lambda *a, **k: current.copy())
     monkeypatch.setattr(upcoming_week, "load_team_week_stats", lambda *a, **k: teams.copy())
     monkeypatch.setattr(upcoming_week, "preprocess", lambda df: df.copy())
     monkeypatch.setattr(

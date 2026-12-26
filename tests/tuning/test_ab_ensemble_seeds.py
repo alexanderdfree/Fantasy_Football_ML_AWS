@@ -565,7 +565,7 @@ def test_tune_nn_env_dispatch_routes_to_batch_entry(monkeypatch):
     def _boom(*a, **k):
         raise AssertionError("must dispatch before any tune-path work")
 
-    monkeypatch.setattr(tune_nn, "_ensure_data_from_s3", _boom)
+    monkeypatch.setattr(tune_nn, "ensure_data_from_s3", _boom)
     monkeypatch.setattr(tune_nn, "_resolve_n_jobs", _boom)
     monkeypatch.setenv("FF_TUNE_ENSEMBLE_AB", "1")
     monkeypatch.setattr(sys, "argv", ["tune_nn", "rb", "--checkpoint-s3", "--seed", "42"])
@@ -656,7 +656,7 @@ def test_run_compare_batch_entry_env_knobs(monkeypatch):
         return {"position": position, "stacked_speedup_per_seed": 4.0}
 
     monkeypatch.setattr(ab, "run_compare", fake_compare)
-    monkeypatch.setattr("src.tuning.tune_nn._ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr("src.tuning._execution.ensure_data_from_s3", lambda: None)
     monkeypatch.delenv("S3_BUCKET", raising=False)
     monkeypatch.setenv("FF_COMPARE_SEEDS", "4")
     monkeypatch.setenv("FF_COMPARE_FIXED_EPOCHS", "30")
@@ -681,7 +681,7 @@ def test_run_batch_entry_env_knobs_and_parity_gate(monkeypatch):
         return {"position": position, "parity": {"ok": True, "worst_diff_over_spread": 0.001}}
 
     monkeypatch.setattr(ab, "run_ensemble_ab", fake_run)
-    monkeypatch.setattr("src.tuning.tune_nn._ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr("src.tuning._execution.ensure_data_from_s3", lambda: None)
     monkeypatch.delenv("S3_BUCKET", raising=False)
     monkeypatch.setenv("FF_ENSEMBLE_SEEDS", "4")
     monkeypatch.setenv("FF_ENSEMBLE_FIXED_EPOCHS", "7")

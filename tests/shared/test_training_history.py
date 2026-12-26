@@ -2,197 +2,139 @@
 dataloaders, trainer), plus loss-function and non-history dataloader coverage.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
+from src.shared import pipeline
 from src.shared.neural_net import MultiHeadNetWithHistory
 from src.shared.training import (
-    MultiHeadHistoryTrainer,
-    MultiHeadHistoryWithOppTrainer,
+    MultiHeadTrainer,
     MultiTargetDataset,
-    MultiTargetHistoryDataset,
-    MultiTargetHistoryWithOppDataset,
     MultiTargetLoss,
+    _GPUResidentBatcher,
     make_dataloaders,
-    make_history_dataloaders,
-    make_history_with_opp_dataloaders,
 )
 
 TARGETS = ["rushing_yards", "receiving_yards", "rushing_tds"]
 LOSS_WEIGHTS = {"rushing_yards": 1.0, "receiving_yards": 1.0, "rushing_tds": 1.0}
 
 
-def _make_padded_history(seq_lens, game_dim=3, max_seq_len=None):
-    """Helper: build (X_history, mask) from a list of real sequence lengths."""
-    n = len(seq_lens)
-    if max_seq_len is None:
-        max_seq_len = max(seq_lens)
-    X_h = np.zeros((n, max_seq_len, game_dim), dtype=np.float32)
-    mask = np.zeros((n, max_seq_len), dtype=bool)
-    for i, slen in enumerate(seq_lens):
-        X_h[i, :slen] = np.random.randn(slen, game_dim).astype(np.float32)
-        mask[i, :slen] = True
-    return X_h, mask
+@pytest.mark.unit
+@pytest.mark.parametrize("attention", [None, "flat", "nested"])
+def test_fit_selects_attention_settings_and_eager_nested_policy(monkeypatch, attention):
+    def capture(**kwargs):
+        return SimpleNamespace(train=lambda *args, **options: kwargs)
 
-
-# ---------------------------------------------------------------------------
-# MultiTargetHistoryDataset
-# ---------------------------------------------------------------------------
+    monkeypatch.setattr(pipeline, "MultiHeadTrainer", capture)
+    cfg = dict(
+        nn_lr=0.01,
+        nn_weight_decay=0.1,
+        nn_patience=2,
+        nn_epochs=1,
+        attn_lr=0.02,
+        attn_weight_decay=0.3,
+        attn_patience=4,
+        scheduler_type="plateau",
+        plateau_patience=1,
+        plateau_factor=0.5,
+        loss_weights={"a": 1},
+        huber_deltas={},
+        gated_targets=["a"],
+        attn_gate_weight=0.25,
+        epoch_callback=lambda *args: None,
+    )
+    fit = pipeline._run_nn_training(
+        model=torch.nn.Linear(3, 1),
+        train_loader=[],
+        val_loader=[],
+        cfg=cfg,
+        targets=["a"],
+        attention=attention,
+    )
+    group = fit["optimizer"].param_groups[0]
+    assert group["lr"] == (0.02 if attention else 0.01)
+    assert group["weight_decay"] == (0.3 if attention else 0.1)
+    assert fit["patience"] == (4 if attention else 2)
+    assert fit["epoch_callback"] is (cfg["epoch_callback"] if attention else None)
+    assert fit["criterion"].gated_targets == (["a"] if attention else [])
+    assert fit["criterion"].gate_weight == (0.25 if attention else 1.0)
+    assert fit["allow_cuda_graph"] == (attention != "nested")
 
 
 @pytest.mark.unit
-class TestMultiTargetHistoryDataset:
-    def test_length(self):
-        X_s = np.random.randn(10, 5).astype(np.float32)
-        X_h, mask = _make_padded_history([3] * 10, game_dim=3, max_seq_len=8)
-        y = {"t1": np.random.randn(10).astype(np.float32)}
-        ds = MultiTargetHistoryDataset(X_s, X_h, mask, y)
-        assert len(ds) == 10
-
-    def test_getitem_types_and_shapes(self):
-        X_s = np.random.randn(5, 4).astype(np.float32)
-        X_h, mask = _make_padded_history([3] * 5, game_dim=2, max_seq_len=8)
-        y = {"t1": np.random.randn(5).astype(np.float32)}
-        ds = MultiTargetHistoryDataset(X_s, X_h, mask, y)
-        static, history, sample_mask, targets = ds[0]
-        assert isinstance(static, torch.Tensor)
-        assert isinstance(history, torch.Tensor)
-        assert isinstance(sample_mask, torch.Tensor)
-        assert isinstance(targets, dict)
-        assert static.shape == (4,)
-        assert history.shape == (8, 2)  # max_seq_len × game_dim
-        assert sample_mask.shape == (8,)
-        assert sample_mask.dtype == torch.bool
-        # First 3 positions are real, rest are padding
-        assert sample_mask[:3].all()
-        assert not sample_mask[3:].any()
-
-    def test_padding_is_zero(self):
-        X_s = np.random.randn(2, 4).astype(np.float32)
-        X_h, mask = _make_padded_history([2, 5], game_dim=3, max_seq_len=5)
-        y = {"t1": np.random.randn(2).astype(np.float32)}
-        ds = MultiTargetHistoryDataset(X_s, X_h, mask, y)
-        _, h0, m0, _ = ds[0]
-        # Sample 0 has 2 real games; positions 2-4 are padding zeros
-        assert (h0[2:] == 0).all()
-        assert not m0[2:].any()
-
-
-# ---------------------------------------------------------------------------
-# make_history_dataloaders
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestMakeHistoryDataloaders:
-    def test_returns_two_loaders(self, history_data_factory):
-        X_s, X_h, mask, y = history_data_factory(64)
-        X_vs, X_vh, vmask, yv = history_data_factory(16)
-        train_loader, val_loader = make_history_dataloaders(
-            X_s, X_h, mask, y, X_vs, X_vh, vmask, yv, batch_size=32
+@pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize("kind", ["static", "history", "opponent", "kicks", "kicks_with_games"])
+def test_forward_inputs_and_targets_stay_aligned(kind, resident, monkeypatch):
+    """Exercise both batching paths on CPU, including padding and the validation tail."""
+    if resident:
+        monkeypatch.setattr(
+            "src.shared.training._gpu_resident_device", lambda _: torch.device("cpu")
         )
-        assert train_loader is not None
-        assert val_loader is not None
 
-    def test_batch_unpacks_correctly(self, history_data_factory):
-        X_s, X_h, mask, y = history_data_factory(64)
-        X_vs, X_vh, vmask, yv = history_data_factory(16)
-        train_loader, _ = make_history_dataloaders(
-            X_s, X_h, mask, y, X_vs, X_vh, vmask, yv, batch_size=32
-        )
-        statics, padded, masks, targets = next(iter(train_loader))
-        assert statics.dim() == 2
-        assert padded.dim() == 3
-        assert masks.dim() == 2
-        assert isinstance(targets, dict)
+    n = 7
+    rows = np.arange(n, dtype=np.float64)
+    static = np.column_stack((rows, -rows))
+    history = np.zeros((n, 5, 3))
+    history[:, :2] = rows[:, None, None] + 1
+    mask = history[:, :, 0] > 0
+    inputs = (static, history, mask)
+    if kind == "static":
+        inputs = (static,)
+    elif kind == "opponent":
+        inputs += (np.ones((n, 7, 2)), np.ones((n, 7), dtype=bool))
+    elif kind.startswith("kicks"):
+        kicks = np.repeat(history[:, :, None, :], 4, axis=2)
+        inputs = (static, kicks, mask, kicks[:, :, :, 0] > 0)
+        if kind == "kicks_with_games":
+            inputs += (history,)
 
-    def test_mask_dtype_is_bool(self, history_data_factory):
-        X_s, X_h, mask, y = history_data_factory(64)
-        X_vs, X_vh, vmask, yv = history_data_factory(16)
-        train_loader, _ = make_history_dataloaders(
-            X_s, X_h, mask, y, X_vs, X_vh, vmask, yv, batch_size=32
-        )
-        _, _, masks, _ = next(iter(train_loader))
-        assert masks.dtype == torch.bool
-
-    def test_batches_share_max_seq_len_across_loader(self, history_data_factory):
-        """Static padding: every batch has the same sequence length (max_seq_len),
-        not a batch-local max. This is what removes per-batch padding work."""
-        X_s, X_h, mask, y = history_data_factory(64, max_seq_len=8)
-        X_vs, X_vh, vmask, yv = history_data_factory(16, max_seq_len=8)
-        train_loader, _ = make_history_dataloaders(
-            X_s, X_h, mask, y, X_vs, X_vh, vmask, yv, batch_size=16
-        )
-        seq_lens = {batch[1].shape[1] for batch in train_loader}
-        assert seq_lens == {8}
-
-
-# ---------------------------------------------------------------------------
-# make_dataloaders — non-history variant, batching edge cases
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestMakeDataloaders:
-    def _make_flat_data(self, n, input_dim=4, targets=TARGETS):
-        rng = np.random.default_rng(42)
-        X = rng.standard_normal((n, input_dim)).astype(np.float32)
-        y = {t: rng.standard_normal(n).astype(np.float32) for t in targets}
-        return X, y
-
-    def test_batch_size_1(self):
-        X_tr, y_tr = self._make_flat_data(8)
-        X_val, y_val = self._make_flat_data(4)
-        train_loader, val_loader = make_dataloaders(X_tr, y_tr, X_val, y_val, batch_size=1)
-        X_batch, y_batch = next(iter(train_loader))
-        assert X_batch.shape == (1, 4)
-        # Train loader uses drop_last=True so a dataset of 8 yields 8 batches of size 1
-        assert sum(1 for _ in train_loader) == 8
-
-    def test_batch_size_larger_than_dataset_yields_one_partial_val_batch(self):
-        """Val loader uses drop_last=False so a single partial batch is returned."""
-        X_tr, y_tr = self._make_flat_data(16)
-        X_val, y_val = self._make_flat_data(4)
-        _, val_loader = make_dataloaders(X_tr, y_tr, X_val, y_val, batch_size=32)
-        batches = list(val_loader)
-        assert len(batches) == 1
-        X_batch, _ = batches[0]
-        assert X_batch.shape == (4, 4)  # 4 samples, 4 features
-
-    def test_batch_size_larger_than_train_dataset_drops_all(self):
-        """Train loader uses drop_last=True so an oversized batch drops the partial."""
-        X_tr, y_tr = self._make_flat_data(4)
-        X_val, y_val = self._make_flat_data(4)
-        train_loader, _ = make_dataloaders(X_tr, y_tr, X_val, y_val, batch_size=32)
-        assert sum(1 for _ in train_loader) == 0
-
-    def test_empty_dataset_raises_on_iteration(self):
-        """Empty training data must not silently produce a mis-shaped batch.
-
-        The CPU ``DataLoader`` path surfaces a clear error; the GPU-resident
-        batcher (used when CUDA is available) instead yields zero batches. Accept
-        either outcome, but reject a silent non-empty result.
-        """
-        X_tr = np.zeros((0, 4), dtype=np.float32)
-        y_tr = {t: np.zeros(0, dtype=np.float32) for t in TARGETS}
-        X_val, y_val = self._make_flat_data(4)
-        try:
-            train_loader, _ = make_dataloaders(X_tr, y_tr, X_val, y_val, batch_size=4)
-            n_batches = sum(1 for _ in train_loader)
-        except (ValueError, RuntimeError):
-            pass  # CPU path: surfaced a clear error, as intended.
+    X = static if kind == "static" else inputs
+    targets = {"t1": rows}
+    train, val = make_dataloaders(X, targets, X, targets, batch_size=3)
+    assert isinstance(train, _GPUResidentBatcher) == resident
+    assert len(train) == 2
+    assert len(val) == 3
+    for loader in (train, val):
+        seen = []
+        for *features, y in loader:
+            assert y["t1"].dtype == torch.float32
+            ids = y["t1"].long().numpy()
+            seen.extend(ids)
+            for x, expected in zip(features, inputs, strict=True):
+                dtype = torch.bool if expected.dtype == np.bool_ else torch.float32
+                torch.testing.assert_close(x, torch.tensor(expected[ids], dtype=dtype))
+        if loader is train:
+            assert len(set(seen)) == 6
         else:
-            assert n_batches == 0  # GPU-resident path: no error, but no batches either.
+            assert seen == list(range(n))
 
-    def test_shuffle_false_val_loader_is_reproducible(self):
-        """Val loader has shuffle=False; two iterations must yield identical order."""
-        X_tr, y_tr = self._make_flat_data(16)
-        X_val, y_val = self._make_flat_data(8)
-        _, val_loader = make_dataloaders(X_tr, y_tr, X_val, y_val, batch_size=4)
-        pass1 = torch.cat([x for x, _ in val_loader])
-        pass2 = torch.cat([x for x, _ in val_loader])
-        torch.testing.assert_close(pass1, pass2)
+
+@pytest.mark.unit
+def test_misaligned_history_raises_before_iteration():
+    with pytest.raises(ValueError, match="must share N"):
+        MultiTargetDataset((np.zeros((4, 3)), np.zeros((3, 5, 2))), {"t1": np.zeros(4)})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("batch_size", [1, 4, 32])
+def test_batch_size_edges_and_reproducible_validation(batch_size):
+    x = np.arange(32).reshape(8, 4)
+    y = {"sample": x[:, 0]}
+    train, val = make_dataloaders(x, y, x, y, batch_size=batch_size)
+    assert len(list(train)) == len(x) // batch_size
+    for _ in range(2):
+        batches = list(val)
+        assert len(batches) == (len(x) + batch_size - 1) // batch_size
+        torch.testing.assert_close(torch.cat([b[0] for b in batches]), torch.Tensor(x))
+
+
+@pytest.mark.unit
+def test_empty_training_data_rejected_by_cpu_sampler():
+    with pytest.raises(ValueError, match="num_samples"):
+        make_dataloaders(np.empty((0, 4)), {}, np.ones((1, 4)), {})
 
 
 # ---------------------------------------------------------------------------
@@ -419,12 +361,12 @@ class TestMultiTargetLoss:
 
 
 # ---------------------------------------------------------------------------
-# MultiHeadHistoryTrainer (integration)
+# HistoryTraining (integration)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
-class TestMultiHeadHistoryTrainer:
+class TestHistoryTraining:
     @pytest.fixture
     def setup_trainer(self, history_data_factory):
         np.random.seed(42)
@@ -433,8 +375,8 @@ class TestMultiHeadHistoryTrainer:
         X_ts, X_th, tr_mask, y_train = history_data_factory(64)
         X_vs, X_vh, v_mask, y_val = history_data_factory(16)
 
-        train_loader, val_loader = make_history_dataloaders(
-            X_ts, X_th, tr_mask, y_train, X_vs, X_vh, v_mask, y_val, batch_size=32
+        train_loader, val_loader = make_dataloaders(
+            (X_ts, X_th, tr_mask), y_train, (X_vs, X_vh, v_mask), y_val, batch_size=32
         )
 
         model = MultiHeadNetWithHistory(
@@ -452,7 +394,7 @@ class TestMultiHeadHistoryTrainer:
         criterion = MultiTargetLoss(target_names=TARGETS, loss_weights=LOSS_WEIGHTS)
         device = torch.device("cpu")
 
-        trainer = MultiHeadHistoryTrainer(
+        trainer = MultiHeadTrainer(
             model,
             optimizer,
             scheduler,
@@ -463,17 +405,12 @@ class TestMultiHeadHistoryTrainer:
         )
         return trainer, train_loader, val_loader
 
-    def test_train_returns_history(self, setup_trainer):
+    def test_training_history_and_learning(self, setup_trainer):
         trainer, train_loader, val_loader = setup_trainer
-        history = trainer.train(train_loader, val_loader, n_epochs=10)
+        history = trainer.train(train_loader, val_loader, n_epochs=20)
         assert isinstance(history, dict)
-        assert "train_loss" in history
-        assert "val_loss" in history
-        assert len(history["train_loss"]) <= 10
-
-    def test_history_keys_complete(self, setup_trainer):
-        trainer, train_loader, val_loader = setup_trainer
-        history = trainer.train(train_loader, val_loader, n_epochs=5)
+        assert 1 <= len(history["train_loss"]) <= 20
+        assert history["train_loss"][0] > history["train_loss"][-1]
         expected_keys = {
             "train_loss",
             "val_loss",
@@ -489,11 +426,6 @@ class TestMultiHeadHistoryTrainer:
             "val_rmse_rushing_tds",
         }
         assert expected_keys.issubset(set(history.keys()))
-
-    def test_losses_decrease(self, setup_trainer):
-        trainer, train_loader, val_loader = setup_trainer
-        history = trainer.train(train_loader, val_loader, n_epochs=20)
-        assert history["train_loss"][0] > history["train_loss"][-1]
 
     def test_best_checkpoint_loaded_on_normal_completion(self, setup_trainer):
         """Training without early-stopping still restores the best checkpoint.
@@ -517,25 +449,13 @@ class TestAttentionEntropyRegulariserWiring:
     """Trainer must add ``model.attention_entropy_loss()`` to the criterion
     output when the model exposes it with a non-zero coefficient."""
 
-    @pytest.fixture(autouse=True)
-    def _force_eager_cuda_graph(self, monkeypatch):
-        # The entropy regulariser adds a second backward, incompatible with
-        # CUDA-graph capture (autodetect-ON for sm_80+ since #889). These tests
-        # build CPU-device trainers, but cuda_graph_enabled() keys off the host
-        # GPU, so on a local sm_80+ box capture is attempted and errors with
-        # "backward through the graph a second time". Force eager — production is
-        # unaffected (attn_entropy_coeff=0.0 in every config; the live Batch CE
-        # is T4/sm_75 with graphs off). Continues #571's test-side dev-box fix
-        # that #889's autodetect-ON re-broke.
-        monkeypatch.setenv("FF_CUDA_GRAPH", "0")
-
     def _build(self, history_data_factory, *, coeff: float):
         np.random.seed(0)
         torch.manual_seed(0)
         X_ts, X_th, tr_mask, y_train = history_data_factory(32)
         X_vs, X_vh, v_mask, y_val = history_data_factory(16)
-        train_loader, val_loader = make_history_dataloaders(
-            X_ts, X_th, tr_mask, y_train, X_vs, X_vh, v_mask, y_val, batch_size=32
+        train_loader, val_loader = make_dataloaders(
+            (X_ts, X_th, tr_mask), y_train, (X_vs, X_vh, v_mask), y_val, batch_size=32
         )
         model = MultiHeadNetWithHistory(
             static_dim=5,
@@ -552,7 +472,7 @@ class TestAttentionEntropyRegulariserWiring:
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=3)
         criterion = MultiTargetLoss(target_names=TARGETS, loss_weights=LOSS_WEIGHTS)
         return (
-            MultiHeadHistoryTrainer(
+            MultiHeadTrainer(
                 model,
                 optimizer,
                 scheduler,
@@ -610,108 +530,33 @@ class TestAttentionEntropyRegulariserWiring:
 
 
 # ---------------------------------------------------------------------------
-# Opp-history dataset / trainer
+# Two-branch attention
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-class TestMultiTargetHistoryWithOppDataset:
-    def test_length_and_item_tuple(self):
-        X_s = np.random.randn(6, 4).astype(np.float32)
-        X_h, h_mask = _make_padded_history([3] * 6, game_dim=3, max_seq_len=5)
-        X_o, o_mask = _make_padded_history([4] * 6, game_dim=5, max_seq_len=7)
-        y = {"t1": np.random.randn(6).astype(np.float32)}
-        ds = MultiTargetHistoryWithOppDataset(X_s, X_h, h_mask, X_o, o_mask, y)
-        assert len(ds) == 6
-        s, h, hm, o, om, t = ds[2]
-        assert s.shape == (4,)
-        assert h.shape == (5, 3)
-        assert hm.shape == (5,) and hm.dtype == torch.bool
-        assert o.shape == (7, 5)
-        assert om.shape == (7,) and om.dtype == torch.bool
-        assert "t1" in t
-
-    def test_length_mismatch_raises(self):
-        with pytest.raises(ValueError, match="opp history len"):
-            MultiTargetHistoryWithOppDataset(
-                np.zeros((4, 3), dtype=np.float32),
-                np.zeros((4, 5, 2), dtype=np.float32),
-                np.zeros((4, 5), dtype=bool),
-                np.zeros((3, 5, 2), dtype=np.float32),  # wrong length
-                np.zeros((3, 5), dtype=bool),
-                {"t1": np.zeros(4, dtype=np.float32)},
-            )
-
-
-@pytest.mark.unit
-class TestMultiHeadHistoryWithOppTrainer:
-    def _build_trainer(self, model):
-        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=3, factor=0.5)
-        criterion = MultiTargetLoss(target_names=TARGETS, loss_weights=LOSS_WEIGHTS)
-        return MultiHeadHistoryWithOppTrainer(
-            model, optimizer, scheduler, criterion, torch.device("cpu"), target_names=TARGETS
-        )
-
-    def test_forward_batch_passes_opp_tensors(self):
-        """Forward batch unpacks the 6-tuple and calls the model with both
-        histories, producing all target keys."""
-        torch.manual_seed(0)
-        model = MultiHeadNetWithHistory(
-            static_dim=4,
-            game_dim=3,
-            target_names=TARGETS,
-            backbone_layers=[8],
-            opp_game_dim=5,
-        )
-        trainer = self._build_trainer(model)
-        batch = (
-            torch.randn(4, 4),
-            torch.randn(4, 6, 3),
-            torch.ones(4, 6, dtype=torch.bool),
-            torch.randn(4, 5, 5),
-            torch.ones(4, 5, dtype=torch.bool),
-            {t: torch.randn(4) for t in TARGETS},
-        )
-        preds, y = trainer._forward_batch(batch)
-        for t in TARGETS:
-            assert t in preds
-            assert preds[t].shape == (4,)
-
-    def test_train_one_epoch_end_to_end(self):
-        """End-to-end: dataloader → ``trainer.train`` for one epoch runs
-        without shape/device errors and reports finite losses."""
-        torch.manual_seed(0)
-        np.random.seed(0)
-        X_s = np.random.randn(32, 4).astype(np.float32)
-        seq_lens = np.random.randint(1, 5, size=32).tolist()
-        X_h, h_mask = _make_padded_history(seq_lens, game_dim=3, max_seq_len=5)
-        X_o, o_mask = _make_padded_history(seq_lens, game_dim=5, max_seq_len=5)
-        y = {t: np.random.randn(32).astype(np.float32) for t in TARGETS}
-
-        train_loader, val_loader = make_history_with_opp_dataloaders(
-            X_s,
-            X_h,
-            h_mask,
-            X_o,
-            o_mask,
-            y,
-            X_s,
-            X_h,
-            h_mask,
-            X_o,
-            o_mask,
-            y,
-            batch_size=8,
-        )
-        model = MultiHeadNetWithHistory(
-            static_dim=4,
-            game_dim=3,
-            target_names=TARGETS,
-            backbone_layers=[8],
-            opp_game_dim=5,
-        )
-        trainer = self._build_trainer(model)
-        history = trainer.train(train_loader, val_loader, n_epochs=1)
-        assert np.isfinite(history["train_loss"][0])
-        assert np.isfinite(history["val_loss"][0])
+def test_opponent_history_forward_and_fit(history_data_factory):
+    torch.manual_seed(0)
+    np.random.seed(0)
+    x, history, mask, y = history_data_factory(32, static_dim=4)
+    _, opponent, opp_mask, _ = history_data_factory(32, game_dim=5, max_seq_len=6)
+    inputs = x, history, mask, opponent, opp_mask
+    train, val = make_dataloaders(inputs, y, inputs, y, batch_size=8)
+    model = MultiHeadNetWithHistory(
+        static_dim=4, game_dim=3, target_names=TARGETS, backbone_layers=[8], opp_game_dim=5
+    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    trainer = MultiHeadTrainer(
+        model,
+        optimizer,
+        torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer),
+        MultiTargetLoss(target_names=TARGETS, loss_weights=LOSS_WEIGHTS),
+        torch.device("cpu"),
+        target_names=TARGETS,
+    )
+    predictions, _ = trainer._forward_batch(next(iter(train)))
+    for t in TARGETS:
+        assert predictions[t].shape == (8,)
+    result = trainer.train(train, val, n_epochs=1)
+    assert np.isfinite(result["train_loss"][0])
+    assert np.isfinite(result["val_loss"][0])

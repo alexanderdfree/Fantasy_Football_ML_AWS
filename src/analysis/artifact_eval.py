@@ -1,8 +1,7 @@
 """Artifact-eval mode: score the most-recent SAVED model artifacts on the
 held-out TEST split, WITHOUT retraining.
 
-The read-only diagnostics (``src.analysis.tier_expert_comparison``,
-``src.analysis.cohort_analysis``) historically call ``src.{pos}.run_pipeline.run()``
+Read-only cohort diagnostics historically called ``src.{pos}.run_pipeline.run()``
 to obtain a ``test_df`` with per-row predictions — but ``run()`` *retrains* each
 pipeline from scratch (slow on CPU, and it measures freshly-fit models rather than
 the *served* artifacts; NN/Attn differ run-to-run by seed/device). This module
@@ -38,37 +37,11 @@ import pandas as pd
 import torch
 
 from src.shared.aggregate_targets import predictions_to_fantasy_points
-from src.shared.registry import INFERENCE_REGISTRY
+from src.shared.registry import get_inference_spec
 
 
 def _device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def _make_total_fn(pos: str, targets: list[str], reg: dict, scoring_format: str):
-    """Return ``preds_dict -> total`` matching pipeline/serving aggregation.
-
-    K uses a sign-vectored raw sum (``target_signs``); QB/RB/WR/TE/DST route
-    through ``predictions_to_fantasy_points`` so totals are on the fantasy-point
-    scale that ranking metrics compare like-for-like.
-    """
-    signs = reg.get("target_signs")
-    if signs is not None:
-        return lambda preds: sum(preds[t] * signs.get(t, 1.0) for t in targets)
-    return lambda preds: predictions_to_fantasy_points(pos, preds, scoring_format=scoring_format)
-
-
-def attach_predictions(
-    pos_test: pd.DataFrame, name: str, preds: dict, targets: list[str], total_fn
-) -> None:
-    """Attach ``pred_{name}_total`` + ``pred_{name}_{target}`` columns in place.
-
-    Mirrors the column shape ``src.shared.pipeline`` writes onto ``test_df`` so
-    the cohort/tier diagnostics consume the frame unchanged.
-    """
-    pos_test[f"pred_{name}_total"] = total_fn(preds)
-    for t in targets:
-        pos_test[f"pred_{name}_{t}"] = preds[t]
 
 
 def _producer_model_dir(pos: str) -> str:
@@ -153,7 +126,7 @@ def build_test_df_from_artifacts(
     """Use the same prediction adapter as serving, including nested K history."""
     from src.analysis.prediction_reuse import predict_reusing
 
-    reg = dict(INFERENCE_REGISTRY[pos])
+    reg = get_inference_spec(pos)
     reg["model_dir"] = resolve_model_dir(pos, reg, model_dir)
     if pos == "K" and kick_history is None:
         from src.k.data import load_kicks
@@ -257,13 +230,13 @@ def validate_reconstruction(
         return _skip(f"recorded MAE is PPR; scoring_format={scoring_format!r}")
     if "pred_ridge_total" not in test_df.columns:
         return _skip("pred_ridge_total absent (Ridge load failed?)")
-    targets = list(INFERENCE_REGISTRY[pos.upper()].get("targets", []))
+    targets = list(get_inference_spec(pos.upper()).get("targets", []))
     have_targets = bool(targets) and all(t in test_df.columns for t in targets)
     if not have_targets and "fantasy_points" not in test_df.columns:
         return _skip("neither target columns nor fantasy_points present")
 
     if model_dir is None:
-        model_dir = resolve_model_dir(pos, INFERENCE_REGISTRY[pos.upper()])
+        model_dir = resolve_model_dir(pos, get_inference_spec(pos.upper()))
     metrics_path = os.path.join(model_dir, "benchmark_metrics.json")
     if not os.path.exists(metrics_path):
         return _skip(

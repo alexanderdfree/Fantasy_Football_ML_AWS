@@ -47,10 +47,10 @@ def _make_results_frame(n: int = 6) -> pd.DataFrame:
             "season": [2025] * n,
             "week": list(range(1, n + 1)),
             "fantasy_points": np.linspace(5, 15, n),
-            "ridge_pred": [0.0] * n,
-            "nn_pred": [0.0] * n,
-            "attn_nn_pred": [np.nan] * n,
-            "lgbm_pred": [np.nan] * n,
+            "ridge_pred_ppr": [0.0] * n,
+            "nn_pred_ppr": [0.0] * n,
+            "attn_nn_pred_ppr": [np.nan] * n,
+            "lgbm_pred_ppr": [np.nan] * n,
         }
     )
 
@@ -86,7 +86,7 @@ def _stub_app(monkeypatch, stub_prediction_models):
 @pytest.mark.integration
 def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch):
     """K's ``attn_history_structure == "nested"`` branch must
-    fire end-to-end, producing attn_nn_pred values on the results frame."""
+    fire end-to-end, producing attn_nn_pred_ppr values on the results frame."""
     from src.k import features as k_features
 
     history_batches = []
@@ -127,7 +127,7 @@ def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch)
         "train_lightgbm": False,
     }
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"K": reg})
+    monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
     current_cache().clear()
 
     results = _make_results_frame(n=6)
@@ -139,8 +139,8 @@ def test_apply_position_models_k_nested_attention_branch(_stub_app, monkeypatch)
     )
     core._apply_position_models(df, df, df, "K", results)
 
-    # K's attention must populate attn_nn_pred for every row.
-    assert results["attn_nn_pred"].notna().all()
+    # K's attention must populate attn_nn_pred_ppr for every row.
+    assert results["attn_nn_pred_ppr"].notna().all()
     assert len(history_batches) == 1
     assert history_batches[0][0].shape == (6, 2, 3, 1)
     assert np.any(history_batches[0][0]) and np.any(history_batches[0][1])
@@ -173,7 +173,7 @@ def test_apply_position_models_k_nested_attention_missing_kicks_df_raises(_stub_
         "train_lightgbm": False,
     }
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"K": reg})
+    monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
     current_cache().clear()
     # Intentionally NOT setting k_kicks_df.
 
@@ -182,14 +182,14 @@ def test_apply_position_models_k_nested_attention_missing_kicks_df_raises(_stub_
     core._apply_position_models(df, df, df, "K", results)
 
     # Ridge + NN still populated (their paths succeeded); attn NaN'd.
-    assert results["attn_nn_pred"].isna().all()
-    assert results["ridge_pred"].notna().all() and results["nn_pred"].notna().all()
+    assert results["attn_nn_pred_ppr"].isna().all()
+    assert results["ridge_pred_ppr"].notna().all() and results["nn_pred_ppr"].notna().all()
     assert "kick history" in current_cache()["position_load_errors"]["K_attn_nn"]
 
 
 @pytest.mark.integration
 def test_apply_position_models_lgbm_load_failure_leaves_lgbm_pred_nan(monkeypatch, _stub_app):
-    """LGBM load exception → ``lgbm_pred`` stays NaN, ridge/nn unaffected."""
+    """LGBM load exception → ``lgbm_pred_ppr`` stays NaN, ridge/nn unaffected."""
 
     class _BadLGBM:
         def __init__(self, **kwargs):
@@ -210,22 +210,22 @@ def test_apply_position_models_lgbm_load_failure_leaves_lgbm_pred_nan(monkeypatc
         "get_feature_columns_fn": lambda: ["f0"],
         "aggregate_fn": lambda preds: preds["passing_yards"],
         "model_dir": "dir",
-        "nn_file": "nn.pt",
+        "nn_file": "qb_multihead_nn.pt",
         "nn_kwargs": {},
         "train_attention_nn": False,
         "train_lightgbm": True,
     }
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"QB": reg})
+    monkeypatch.setattr(core, "get_inference_spec", lambda pos: reg)
 
     results = pd.DataFrame(
         {
             "position": ["QB"] * 4,
             "fantasy_points": [10.0] * 4,
-            "ridge_pred": [0.0] * 4,
-            "nn_pred": [0.0] * 4,
-            "attn_nn_pred": [np.nan] * 4,
-            "lgbm_pred": [np.nan] * 4,
+            "ridge_pred_ppr": [0.0] * 4,
+            "nn_pred_ppr": [0.0] * 4,
+            "attn_nn_pred_ppr": [np.nan] * 4,
+            "lgbm_pred_ppr": [np.nan] * 4,
         }
     )
     df = pd.DataFrame(
@@ -245,9 +245,9 @@ def test_apply_position_models_lgbm_load_failure_leaves_lgbm_pred_nan(monkeypatc
     current_cache().clear()
     core._apply_position_models(df, df, df, "QB", results)
     # Ridge + NN succeeded (fake returns zeros); lgbm NaN due to load failure.
-    assert results["ridge_pred"].notna().all()
-    assert results["nn_pred"].notna().all()
-    assert results["lgbm_pred"].isna().all()
+    assert results["ridge_pred_ppr"].notna().all()
+    assert results["nn_pred_ppr"].notna().all()
+    assert results["lgbm_pred_ppr"].isna().all()
 
 
 # --------------------------------------------------------------------------
@@ -294,75 +294,44 @@ def test_ensure_position_loaded_noop_if_in_failed_set(monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def _arch_pc(scheduler_type: str = "plateau", **overrides):
-    """Build a tiny PositionConfig sized for _position_arch_payload tests."""
-    from src.shared.position_config import PositionConfig
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("scheduler", "expected"),
+    [
+        ("cosine_warm_restarts", "CosineAnnealingWarmRestarts"),
+        ("onecycle", "OneCycleLR"),
+        ("plateau", "ReduceLROnPlateau"),
+        ("constant", "constant"),
+    ],
+)
+def test_position_arch_scheduler(scheduler, expected):
+    from dataclasses import replace
 
-    kwargs = {
-        "name": "QB",
-        "targets": ["passing_yards"],
-        "specific_features": ["f_spec"],
-        "nn_backbone_layers": [32, 16],
-        "nn_head_hidden": 16,
-        "nn_dropout": 0.1,
-        "nn_lr": 1e-3,
-        "nn_weight_decay": 0.0,
-        "nn_epochs": 10,
-        "nn_batch_size": 32,
-        "nn_patience": 5,
-        "huber_deltas": {"passing_yards": 25.0},
-        "loss_weights": {"passing_yards": 1.0},
-        "ridge_alpha_grids": {"passing_yards": [1.0]},
-        "scheduler_type": scheduler_type,
+    from src.qb.config import POSITION_CONFIG
+
+    config = replace(POSITION_CONFIG, scheduler_type=scheduler)
+    assert expected in routes._position_arch_payload(config)["scheduler"]
+
+
+@pytest.mark.integration
+def test_position_arch_feature_groups():
+    from dataclasses import replace
+
+    from src.qb.config import POSITION_CONFIG
+
+    config = replace(
+        POSITION_CONFIG,
+        specific_features=["pos_specific"],
+        include_features={"rolling": ["r1", "r2"], "ewma": ["e1"]},
+        attn_history_stats=["passing_yards", "rushing_yards"],
+    )
+    payload = routes._position_arch_payload(config)
+    assert payload["feature_count"] == 4
+    assert payload["features"] == {
+        **config.include_features,
+        "specific": ["pos_specific"],
+        "attention_history": ["passing_yards", "rushing_yards"],
     }
-    kwargs.update(overrides)
-    return PositionConfig(**kwargs)
-
-
-@pytest.mark.integration
-def test_position_arch_payload_cosine_warm_restarts_scheduler():
-
-    pc = _arch_pc(
-        scheduler_type="cosine_warm_restarts",
-        cosine_t0=10,
-        cosine_t_mult=2,
-        cosine_eta_min=1e-5,
-    )
-    payload = routes._position_arch_payload(pc, include_features=["a", "b"])
-    assert "CosineAnnealingWarmRestarts" in payload["scheduler"]
-
-
-@pytest.mark.integration
-def test_position_arch_payload_onecycle_scheduler():
-
-    pc = _arch_pc(scheduler_type="onecycle", onecycle_max_lr=0.01, onecycle_pct_start=0.3)
-    payload = routes._position_arch_payload(pc, include_features=["a"])
-    assert "OneCycleLR" in payload["scheduler"]
-
-
-@pytest.mark.integration
-def test_position_arch_payload_plateau_scheduler():
-
-    pc = _arch_pc(scheduler_type="plateau")
-    payload = routes._position_arch_payload(pc, include_features=["a"])
-    assert payload["scheduler"] == "ReduceLROnPlateau"
-
-
-@pytest.mark.integration
-def test_position_arch_payload_include_features_as_dict():
-    """When include_features is a {category: [...]} dict, the grouped layout
-    is preserved + 'specific' is injected if missing."""
-
-    pc = _arch_pc(specific_features=["pos_specific"])
-    payload = routes._position_arch_payload(
-        pc, include_features={"rolling": ["r1", "r2"], "ewma": ["e1"]}
-    )
-    features = payload["features"]
-    assert "rolling" in features
-    assert "ewma" in features
-    # 'specific' is injected into the grouped dict since it wasn't a key.
-    assert "specific" in features
-    assert features["specific"] == ["pos_specific"]
 
 
 # --------------------------------------------------------------------------
@@ -485,8 +454,10 @@ def test_load_k_splits_delegates_to_k_data_helpers(monkeypatch):
     )
     monkeypatch.setattr(core.k_features, "compute_features", lambda df: None)
 
-    # POSITION_REGISTRY['K']['compute_targets_fn'] — stub to pass-through.
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"K": {"compute_targets_fn": lambda df: df}})
+    # get_inference_spec('K')['compute_targets_fn'] — stub to pass-through.
+    monkeypatch.setattr(
+        core, "get_inference_spec", lambda pos: {"compute_targets_fn": lambda df: df}
+    )
 
     train, val, test, out_kicks = core._load_k_splits()
     assert out_kicks is kicks_df
@@ -512,7 +483,9 @@ def test_load_dst_splits_filters_by_season(monkeypatch):
     monkeypatch.setattr(core.dst_data, "build_data", build_data)
     monkeypatch.setattr(core.dst_features, "compute_features", lambda df: None)
 
-    monkeypatch.setattr(core, "POSITION_REGISTRY", {"DST": {"compute_targets_fn": lambda df: df}})
+    monkeypatch.setattr(
+        core, "get_inference_spec", lambda pos: {"compute_targets_fn": lambda df: df}
+    )
 
     train, val, test = core._load_dst_splits()
     # 2025 is TEST_SEASONS
@@ -608,25 +581,3 @@ def test_model_architecture_error_handler_returns_json_500(client, monkeypatch):
     body = resp.get_json()
     assert "error" in body
     assert "arch payload exploded" not in body["error"]
-
-
-@pytest.mark.integration
-def test_position_arch_payload_unknown_scheduler_falls_back_to_str():
-    """Unknown scheduler_type → str(value) so the UI shows whatever was set."""
-
-    pc = _arch_pc(scheduler_type="constant")
-    payload = routes._position_arch_payload(pc, include_features=["a"])
-    assert payload["scheduler"] == "constant"
-
-
-@pytest.mark.integration
-def test_position_arch_payload_attn_history_appended_when_provided():
-    """`attn_history` arg surfaces under features.attention_history for the UI."""
-
-    pc = _arch_pc(scheduler_type="plateau")
-    payload = routes._position_arch_payload(
-        pc,
-        include_features=["a"],
-        attn_history=["passing_yards", "rushing_yards"],
-    )
-    assert payload["features"]["attention_history"] == ["passing_yards", "rushing_yards"]

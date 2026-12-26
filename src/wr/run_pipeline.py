@@ -1,48 +1,20 @@
-"""End-to-end WR position model pipeline."""
+"""Run the WR holdout or expanding-window pipeline."""
 
-import os
-import sys
+from functools import partial
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
 
-from src.shared.pipeline import run_cv_pipeline, run_pipeline
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from src.shared import run_pipeline_factory
 from src.shared.position_pipeline import build_pipeline_config
-from src.shared.run_pipeline_factory import cli_main
-from src.training.context import runner_context
 from src.wr.config import POSITION_CONFIG
 
 CONFIG = build_pipeline_config("WR", POSITION_CONFIG)
-
-
-@runner_context
-def run(train_df=None, val_df=None, test_df=None, seed=42, config=None, *, context=None):
-    return run_pipeline(
-        "WR",
-        config or CONFIG,
-        train_df,
-        val_df,
-        test_df,
-        seed,
-        **({"context": context} if context is not None else {}),
-    )
-
-
-@runner_context
-def run_cv(full_df=None, test_df=None, seed=42, config=None, *, context=None):
-    return run_cv_pipeline(
-        "WR",
-        config or CONFIG,
-        full_df,
-        test_df,
-        seed,
-        **({"context": context} if context is not None else {}),
-    )
-
+run = partial(run_pipeline_factory.run, "WR")
+run_cv = partial(run_pipeline_factory.run_cv, "WR")
 
 if __name__ == "__main__":
-    cli_main(
-        position_name="WR",
-        default_config=CONFIG,
-        run_fn=run,
-        run_cv_fn=run_cv,
-    )
+    run_pipeline_factory.cli_main("WR", run, run_cv)

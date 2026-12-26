@@ -17,7 +17,6 @@ import torch
 from torch import nn
 
 from src.shared.training import (
-    MultiHeadNestedHistoryTrainer,
     MultiHeadTrainer,
     MultiTargetLoss,
     _gpu_resident_device,
@@ -93,7 +92,7 @@ class TestGPUResidentBatcher:
             assert y_batch["target_a"].shape == (batch_size,)
 
     def test_multi_feature_tuple(self):
-        """Mirrors ``make_history_dataloaders``: (X_static, X_history, mask) + y_dict."""
+        """Attention input: (X_static, X_history, mask) + y_dict."""
         n, static_dim, max_seq, game_dim, batch_size = 8, 3, 4, 2, 4
         X_static = torch.randn(n, static_dim)
         X_history = torch.randn(n, max_seq, game_dim)
@@ -298,21 +297,6 @@ class TestGraphedTrainStep:
         history = trainer.train(batcher, val_loader, n_epochs=2)
         assert len(history["train_loss"]) == 2
 
-    def test_full_step_gating_noops_for_nested_k_trainer(self, monkeypatch):
-        _, _, batcher, model, criterion = self._tiny_setup()
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        trainer = MultiHeadNestedHistoryTrainer(
-            model=model,
-            optimizer=optimizer,
-            scheduler=torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer),
-            criterion=criterion,
-            device=torch.device("cpu"),
-            target_names=["a", "b"],
-            patience=3,
-        )
-        monkeypatch.setenv("FF_CUDA_GRAPH_FULL", "1")
-        assert trainer._maybe_graph_full_step(batcher) is False
-
 
 @pytest.mark.unit
 class TestGraphedValPass:
@@ -371,7 +355,7 @@ class TestGraphedValPass:
         # comp_sums normally preallocated by build(); do it manually on CPU.
         f0 = tuple(t.narrow(0, 0, 4) for t in feats)
         y0 = {k: v.narrow(0, 0, 4) for k, v in y.items()}
-        _, comps = gv._criterion._compute_loss_components_capturable(gv._model(*f0), y0)
+        _, comps = gv._criterion._compute_loss_components(gv._model(*f0), y0, capturable=True)
         gv.comp_sums = {k: torch.zeros((), dtype=torch.float32) for k in comps}
         with torch.no_grad():
             gv._run_body()
@@ -381,7 +365,9 @@ class TestGraphedValPass:
             for i in range(2):
                 fb = tuple(t.narrow(0, i * 4, 4) for t in feats)
                 yb = {k: v.narrow(0, i * 4, 4) for k, v in y.items()}
-                combined, _ = gv._criterion._compute_loss_components_capturable(gv._model(*fb), yb)
+                combined, _ = gv._criterion._compute_loss_components(
+                    gv._model(*fb), yb, capturable=True
+                )
                 loss_sum += combined.float()
         assert gv.loss_sum.item() == pytest.approx(loss_sum.item(), rel=1e-6)
         for k in ("a", "b"):

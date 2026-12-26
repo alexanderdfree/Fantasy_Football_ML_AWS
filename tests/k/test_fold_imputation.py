@@ -14,7 +14,7 @@ CONTEXT = ["total_line", "implied_team_total"]
 @pytest.fixture
 def native_sources(tmp_path, monkeypatch):
     from src import config
-    from src.k import data, run_pipeline
+    from src.k import data
 
     seasons = list(range(2019, 2025))
     weekly = pd.DataFrame(
@@ -58,7 +58,6 @@ def native_sources(tmp_path, monkeypatch):
 
     monkeypatch.setattr(data, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(data, "load_data", load)
-    monkeypatch.setattr(run_pipeline, "load_data", load)
     monkeypatch.setattr(
         data,
         "reconstruct_kicker_kicks_from_pbp",
@@ -126,7 +125,9 @@ def test_public_cv_preserves_missing_context_until_each_real_fold(native_sources
 
     inspected = []
 
-    def inspect_cv(position, cfg, full, test, seed):
+    from src.config import TRAIN_SEASONS, VAL_SEASONS
+
+    def inspect_cv(position, cfg, full, test, seed, *, context):
         assert position == "K" and seed == 7
         missing = full.season.eq(2019) & full.week.eq(1)
         assert full.loc[missing, CONTEXT].isna().all().all()
@@ -137,8 +138,8 @@ def test_public_cv_preserves_missing_context_until_each_real_fold(native_sources
                 assert prepared.train.loc[mask, column].eq(train[column].median()).all()
             inspected.append(prepared)
         # Shared CV uses this same config at its final refit boundary.
-        train = full[full.season.isin(native.TRAIN_SEASONS)]
-        val = full[full.season.isin(native.VAL_SEASONS)]
+        train = full[full.season.isin(TRAIN_SEASONS)]
+        val = full[full.season.isin(VAL_SEASONS)]
         final = _prepare_position_data(position, cfg, train, val, test)
         mask = final.train.season.eq(2019) & final.train.week.eq(1)
         for column in CONTEXT:
@@ -146,7 +147,7 @@ def test_public_cv_preserves_missing_context_until_each_real_fold(native_sources
         return "checked"
 
     original_fill = native.CONFIG["fill_nans_fn"]
-    monkeypatch.setattr(native, "run_cv_pipeline", inspect_cv)
+    monkeypatch.setattr("src.shared.pipeline.run_cv_pipeline", inspect_cv)
     assert native.run_cv(seed=7) == "checked"
     assert len(inspected) == 4
     assert native.CONFIG["fill_nans_fn"] is original_fill

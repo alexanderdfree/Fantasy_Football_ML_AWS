@@ -332,28 +332,11 @@ def test_attention_memo_uses_frame_content_and_honors_disable(monkeypatch, chang
 
     # Stop at the model boundary: exercise the real memo branch without training.
     monkeypatch.setattr(pipeline_mod, "build_game_history_arrays", history)
-    monkeypatch.setattr(pipeline_mod, "_train_attention_nn", lambda *args, **kwargs: (None,) * 5)
     frame = pd.DataFrame({"a": [1.0, 2.0]})
 
     def run_attention():
-        matrix = frame[["a"]].to_numpy()
-        return pipeline_mod._train_attention_holdout(
-            "RB",
-            cfg,
-            [],
-            42,
-            matrix,
-            matrix,
-            matrix,
-            {},
-            {},
-            {},
-            frame,
-            frame,
-            frame,
-            ["a"],
-            (frame, frame, frame),
-        )
+        frames = (frame, frame, frame)
+        return pipeline_mod._flat_histories("RB", cfg, frames, frames)
 
     run_attention()
     run_attention()

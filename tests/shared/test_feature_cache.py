@@ -84,6 +84,17 @@ class TestCacheKey:
             position, df.copy(), df.copy(), None, cfg
         )
 
+    def test_bound_filter_identity_includes_position(self):
+        from functools import partial
+
+        from src.shared.position_data import filter_to_position
+
+        def identity(pos):
+            return feature_cache._callable_fingerprint(partial(filter_to_position, pos_code=pos))
+
+        assert identity("RB") == identity("RB")
+        assert identity("QB") != identity("RB")
+
     def test_same_inputs_yield_same_key(self):
         df = _toy_df()
         cfg = _toy_cfg()

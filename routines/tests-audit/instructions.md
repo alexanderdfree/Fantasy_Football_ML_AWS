@@ -252,7 +252,7 @@ Layer A test-shard auditor scopes (each per-position scope pairs the tests with
 the production config/fixtures they stand in for):
 
 1. QB tests auditor: `tests/qb/`, cross-checked against `src/qb/config.py`
-   (`CONFIG_TINY` vs `POSITION_CONFIG`), `src/qb/features.py`, `src/qb/targets.py`
+   (`CONFIG_TINY` vs `POSITION_CONFIG`), `src/qb/features.py`, `src/shared/position_data.py`
 2. RB tests auditor: `tests/rb/`, cross-checked against `src/rb/{config,features,targets}.py`
 3. WR tests auditor: `tests/wr/`, cross-checked against `src/wr/{config,features,targets}.py`
 4. TE tests auditor: `tests/te/`, cross-checked against `src/te/{config,features,targets}.py`

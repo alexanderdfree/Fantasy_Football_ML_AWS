@@ -60,6 +60,7 @@ import numpy as np
 import pandas as pd
 
 from src.tuning.ab_harness import Variant, ab_main
+from src.tuning.team_week import add_static_features
 
 POSITIONS = ["WR", "TE", "RB"]
 SEEDS = [42, 123, 7]
@@ -162,20 +163,6 @@ def _inject_qb_context(train, val, test):
 
 
 # --------------------------------------------------------------------------- #
-# Config mutators — static branch only (current-week team state, non-temporal)
-# --------------------------------------------------------------------------- #
-def _make_whitelister(cols):
-    def _mut(cfg):
-        get_cols = cfg["get_feature_columns_fn"]
-        cfg["get_feature_columns_fn"] = lambda: [*get_cols(), *cols]
-        if "attn_static_features" in cfg:
-            cfg["attn_static_features"] = [*cfg["attn_static_features"], *cols]
-        return cfg
-
-    return _mut
-
-
-# --------------------------------------------------------------------------- #
 # Metric — per-model overall MAE/bias/RMSE + qbout-cohort bias/MAE/n
 # --------------------------------------------------------------------------- #
 def metric_fn(result, position):
@@ -209,21 +196,21 @@ VARIANTS = [
     ),
     Variant(
         "+qb_out",
-        cfg_mutator=_make_whitelister(_EVENT),
+        cfg_mutator=add_static_features(_EVENT),
         frame_injector=_inject_qb_context,
         expect_ridge_identical=False,  # a real feature MUST move Ridge
         label="+team_qb_out + team_qb_vacated_role (event: expected starter missing)",
     ),
     Variant(
         "+qb_quality",
-        cfg_mutator=_make_whitelister(_QUALITY),
+        cfg_mutator=add_static_features(_QUALITY),
         frame_injector=_inject_qb_context,
         expect_ridge_identical=False,
         label="+team_expected_qb_role (continuous quality of the QB actually playing)",
     ),
     Variant(
         "+both",
-        cfg_mutator=_make_whitelister(_ALL_COLS),
+        cfg_mutator=add_static_features(_ALL_COLS),
         frame_injector=_inject_qb_context,
         expect_ridge_identical=False,
         label="+event + quality (all three QB-context columns)",

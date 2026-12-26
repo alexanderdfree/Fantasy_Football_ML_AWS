@@ -1,7 +1,7 @@
 """Elite-vs-field head-to-head: every one of our models vs each expert, per tier.
 
 :mod:`src.analysis.analysis_expert_comparison` adjudicates our **attention NN** vs
-each expert (NFL.com, Sleeper/RotoWire) on matched player-weeks. This script answers
+each expert (RotoWire, FFToday, ESPN) on matched player-weeks. This script answers
 a different question raised by the scoring-tier diagnostic
 (:mod:`src.analysis.cohort_analysis` ``scoring_tier``): on the **a-priori elite /
 top-drafted slice**, how do **all** of our models (Ridge / NN / Attention NN /
@@ -33,8 +33,8 @@ from src.analysis.analysis_expert_comparison import (
     _EXPERT_PRED_COL,
     _KEY_COLS,
     _build_experts,
+    load_experts,
 )
-from src.analysis.build_comparison_summary import _normalize_keys
 from src.analysis.cohort_analysis import (
     ACTUAL,
     TIER_BUCKET,
@@ -46,12 +46,13 @@ from src.analysis.cohort_analysis import (
 from src.analysis.comparison_frames import (
     common_forecast_frames,
     comparison_actuals,
+    normalize_keys,
     position_frames,
     prior_component_means,
 )
 from src.config import TEST_SEASONS
 from src.data.split import read_splits
-from src.shared.expert_eligibility import filter_eligible_forecasts
+from src.shared.comparison_scoring import EXCLUDED_SOURCES
 
 DEFAULT_POSITIONS = ["QB", "RB", "WR", "TE"]
 EVAL_SEASONS_DEFAULT = tuple(TEST_SEASONS) if TEST_SEASONS else (2025,)
@@ -89,15 +90,17 @@ def compare_position(
         (name, base.rename(columns={col: "pred_total"})) for name, col in models.items()
     ]
     for src in experts:
-        if pos in src.skipped or expert_raws.get(src.name) is None:
+        if (
+            src.name.lower() in EXCLUDED_SOURCES.get(pos, {})
+            or pos in src.skipped
+            or expert_raws.get(src.name) is None
+        ):
             continue
         proj = src.project(expert_raws[src.name], pos, "ppr")
-        if proj is not None:
-            proj = filter_eligible_forecasts(proj, src.name, pos)
         if proj is None or proj.empty:
             print(f"\n  {pos} vs {src.label}: no projections; skipping.")
             continue
-        expert = _normalize_keys(proj[[*_KEY_COLS, _EXPERT_PRED_COL]])
+        expert = normalize_keys(proj[[*_KEY_COLS, _EXPERT_PRED_COL]])
         joined = base.merge(expert, on=_KEY_COLS, how="inner", validate="one_to_one")
         if joined.empty:
             print(f"\n  {pos} vs {src.label}: no matched player-weeks; skipping.")
@@ -157,15 +160,8 @@ def main(argv: list[str] | None = None) -> None:
         print("Syncing latest model artifacts from S3 ...", flush=True)
         sync_models_from_s3()
 
-    experts = _build_experts(None, None)
-    expert_raws: dict = {}
-    for src in experts:
-        print(f"Loading {src.label} projections for {sorted(eval_set)} ...", flush=True)
-        try:
-            expert_raws[src.name] = src.load(sorted(eval_set))
-        except (RuntimeError, OSError, ValueError, KeyError) as e:
-            print(f"  WARN: {src.label} load failed ({type(e).__name__}: {e}); skipping expert")
-            expert_raws[src.name] = None
+    experts = _build_experts()
+    expert_raws = load_experts(experts, sorted(eval_set))
 
     for pos in positions:
         frames = position_frames(pos, (train_df, val_df, test_df_all))

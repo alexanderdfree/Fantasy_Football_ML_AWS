@@ -14,18 +14,12 @@ manifest's ``stable`` slot:
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from unittest import mock
 
 import pytest
 
-PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-
 from src.shared.smoke_test import SmokeTestFailed
-from tests.batch.test_train import _FakeS3Producer
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 
@@ -64,7 +58,7 @@ def test_smoke_pass_advances_stable_on_first_upload(
     points at the new key (== current), making the output eligible for serving."""
     from src.batch.train import upload_artifacts
 
-    fake_s3 = _FakeS3Producer()
+    fake_s3 = MemoryS3()
     mock_boto.return_value = fake_s3
     mock_smoke.return_value = None  # success — no exception
 
@@ -92,7 +86,7 @@ def test_smoke_fail_pins_stable_to_old_value(
     ``previous`` advance as usual; the broken artifact is in S3 for triage."""
     from src.batch.train import upload_artifacts
 
-    fake_s3 = _FakeS3Producer()
+    fake_s3 = MemoryS3()
     mock_boto.return_value = fake_s3
 
     d = tmp_path / "model"
@@ -136,7 +130,7 @@ def test_smoke_fail_first_run_leaves_stable_null(mock_smoke, mock_boto, tmp_path
     fails closed until a successful smoke test establishes an approved stable."""
     from src.batch.train import upload_artifacts
 
-    fake_s3 = _FakeS3Producer()
+    fake_s3 = MemoryS3()
     mock_boto.return_value = fake_s3
     mock_smoke.side_effect = SmokeTestFailed("simulated load error")
 
@@ -161,7 +155,7 @@ def test_smoke_fail_does_not_block_upload_completion(
     gate the ``stable`` pointer advance."""
     from src.batch.train import upload_artifacts
 
-    fake_s3 = _FakeS3Producer()
+    fake_s3 = MemoryS3()
     mock_boto.return_value = fake_s3
     mock_smoke.side_effect = SmokeTestFailed("simulated")
 
@@ -191,7 +185,7 @@ def test_unexpected_smoke_exception_is_treated_as_failure(
     couldn't validate."""
     from src.batch.train import upload_artifacts
 
-    fake_s3 = _FakeS3Producer()
+    fake_s3 = MemoryS3()
     mock_boto.return_value = fake_s3
     mock_smoke.side_effect = ImportError("torch not installed in some weird env")
 
@@ -219,7 +213,7 @@ def test_smoke_pass_after_prior_failure_recovers_stable(
     fresh predictions again on the next ECS task restart."""
     from src.batch.train import upload_artifacts
 
-    fake_s3 = _FakeS3Producer()
+    fake_s3 = MemoryS3()
     mock_boto.return_value = fake_s3
 
     d = tmp_path / "model"

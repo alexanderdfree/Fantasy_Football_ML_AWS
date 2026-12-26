@@ -1,96 +1,85 @@
-"""Shared data helpers for QB/RB/WR/TE.
-
-Each of those positions has a near-identical ``data.py``: a
-``filter_to_position`` (filter rows + drop ``pos_*`` one-hot columns) and,
-for RB/WR/TE, a ``compute_team_<pos>_totals`` aggregator over
-``(recent_team, season, week)``. This module factors the duplicated logic
-into a generic implementation so per-position ``data.py`` files only have
-to declare the position code and the aggregation column list.
-
-K and DST data.py have genuinely position-specific workflows (PBP
-reconstruction for K, team-level pre-build for DST) and intentionally do
-not consume the filtering helpers above.
-
-The offline-diagnostics helpers at the bottom (``load_position_frames``,
-``prepare_native_ablation``) load each position's train/val/test frames the
-way its ``run()`` does — the shared parquet splits for QB/RB/WR/TE and the
-native K/DST builders — so ablations and analyses can hand explicit frames
-to ``run_pipeline`` without re-implementing a position's loader.
-"""
+"""Production position inputs shared by training, prediction and diagnostics."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from functools import partial
 
 import pandas as pd
 
-from src.config import SPLITS_DIR, TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
-
-# Position encoding columns dropped by ``filter_to_position`` after filtering.
-# Kept centralized so adding a new skill position only requires updating
-# this list in one place.
-_POS_ONE_HOT_COLS = ["pos_QB", "pos_RB", "pos_WR", "pos_TE"]
-
-
-def drop_position_encodings(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop ``pos_QB`` / ``pos_RB`` / ``pos_WR`` / ``pos_TE`` columns in-place.
-
-    Returns the same DataFrame for chaining. Safe to call when the columns
-    are absent (no-op).
-    """
-    df.drop(columns=[c for c in _POS_ONE_HOT_COLS if c in df.columns], inplace=True)
-    return df
+from src.config import SCORING, SPLITS_DIR, TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
+from src.shared.aggregate_targets import POSITION_TARGET_MAP, predictions_to_fantasy_points
+from src.shared.comparison_truth import attach_comparison_actuals, comparison_source_availability
 
 
 def filter_to_position(df: pd.DataFrame, pos_code: str) -> pd.DataFrame:
-    """Filter a featured DataFrame to a single position and strip ``pos_*`` columns.
-
-    Must be called AFTER ``build_features()`` and AFTER ``temporal_split()``
-    so team-level / opponent-level features are computed from the full
-    multi-position frame.
-    """
-    pos_df = df[df["position"] == pos_code].copy()
-    drop_position_encodings(pos_df)
-    return pos_df
+    """Filter after the temporal split, then remove one-hot position indicators."""
+    selected = df[df["position"] == pos_code].copy()
+    selected.drop(
+        columns=[f"pos_{pos}" for pos in POSITION_TARGET_MAP], errors="ignore", inplace=True
+    )
+    return selected
 
 
-def compute_team_position_totals(
-    full_pos_df: pd.DataFrame,
-    aggregations: Mapping[str, tuple[str, str]],
-) -> pd.DataFrame:
-    """Aggregate per-position team totals grouped by ``(recent_team, season, week)``.
+def compute_offense_targets(df: pd.DataFrame, position: str) -> pd.DataFrame:
+    """Preserve raw observation availability before zero-filling training heads."""
+    df = df.copy()
+    available = comparison_source_availability(df, position)
+    targets = POSITION_TARGET_MAP[position]
+    for name in targets:
+        if name != "fumbles_lost":
+            df[name] = df[name].fillna(0)
+    df["fumbles_lost"] = (
+        df["sack_fumbles_lost"].fillna(0)
+        + df["rushing_fumbles_lost"].fillna(0)
+        + df["receiving_fumbles_lost"].fillna(0)
+    )
 
-    ``aggregations`` maps the output column name to a ``(source_column,
-    agg_func)`` pair, mirroring pandas' ``DataFrame.agg(**kwargs)`` form.
-    E.g. ``{"team_rb_carries": ("carries", "sum")}``.
-    """
+    # Compare to the full PPR total by backing out unmodeled contributions.
+    # TE diagnostic frames can omit non-target columns. Both receiver groups
+    # also accept standalone target frames without an upstream total.
+    if "fantasy_points" in df or position in ("QB", "RB"):
+        preds = {name: df[name].to_numpy() for name in targets}
+        residual = df["fantasy_points"] - predictions_to_fantasy_points(position, preds, "ppr")
+        for name, weight in SCORING.items():
+            if name not in targets and (position != "TE" or name in df):
+                residual = residual - df[name].fillna(0) * weight
+        n_bad = (residual.abs() > 0.01).sum()
+        if n_bad:
+            print(
+                f"WARNING: {n_bad} {position} rows have target decomposition discrepancy > 0.01 pts"
+            )
+
+    # nflverse also counts two-point conversions. They are absent from SCORING.
+    if "fantasy_points_ppr" in df:
+        n_mismatch = ((df["fantasy_points"] - df["fantasy_points_ppr"]).abs() > 0.5).sum()
+        if n_mismatch:
+            print(f"INFO: {n_mismatch} rows differ from nflverse fantasy_points_ppr by > 0.5 pts")
+    return attach_comparison_actuals(df, position, available)
+
+
+def compute_team_rb_totals(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate all backs in each game before the minimum-games filter."""
     return (
-        full_pos_df.groupby(["recent_team", "season", "week"])
-        .agg(**dict(aggregations))
+        df.groupby(["recent_team", "season", "week"])
+        .agg(team_rb_carries=("carries", "sum"), team_rb_targets=("targets", "sum"))
         .reset_index()
     )
 
 
-# --------------------------------------------------------------------------- #
-# Position-native train/validation/test frames for offline diagnostics
-# --------------------------------------------------------------------------- #
-
-
-def _native_frame(pos: str) -> pd.DataFrame:
+def _native_frame(pos: str, *, impute_context: bool = True) -> pd.DataFrame:
+    """Build full K/DST histories before any season or minimum-games filtering."""
     if pos == "K":
-        from src.k.data import load_data
+        from src.k.data import load_data as load
         from src.k.features import compute_features
         from src.k.targets import compute_targets
-
-        frame = compute_targets(load_data())
     elif pos == "DST":
-        from src.dst.data import build_data
+        from src.dst.data import build_data as load
         from src.dst.features import compute_features
         from src.dst.targets import compute_targets
-
-        frame = compute_targets(build_data())
     else:
         raise ValueError(f"No native data loader for position: {pos}")
+
+    frame = compute_targets(load() if impute_context else load(impute_context=False))
     compute_features(frame)
     return frame
 
@@ -106,33 +95,71 @@ def _native_splits(pos: str, frame: pd.DataFrame):
     )
 
 
-def load_position_frames(pos: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Load train/val/test frames exactly as each position's run() does."""
-    if pos in ("QB", "RB", "WR", "TE"):
-        return (
-            pd.read_parquet(f"{SPLITS_DIR}/train.parquet"),
-            pd.read_parquet(f"{SPLITS_DIR}/val.parquet"),
-            pd.read_parquet(f"{SPLITS_DIR}/test.parquet"),
+def load_position_frames(pos: str, *, impute_context: bool = True):
+    """Load holdout frames without building unused attention histories."""
+    if pos in POSITION_TARGET_MAP:
+        return tuple(
+            pd.read_parquet(f"{SPLITS_DIR}/{name}.parquet") for name in ("train", "val", "test")
         )
     if pos in ("K", "DST"):
-        return _native_splits(pos, _native_frame(pos))
+        return _native_splits(pos, _native_frame(pos, impute_context=impute_context))
     raise ValueError(f"Unknown position: {pos}")
 
 
-def prepare_native_ablation(pos: str):
-    """Return native frames and the same runtime config used by K/DST run().
+def _fill_fold_context(train, val, test, feature_cols, *, impute, fill_nans_fn):
+    frames = [impute(frame, fit_on=train) for frame in (train, val, test)]
+    return fill_nans_fn(*frames, feature_cols)
 
-    Capture K's kick history before training-row filtering, as its canonical
-    runner does. KEEP and CUT can then pass distinct frames to run_pipeline
-    without losing the nested attention history or reloading uncut splits.
-    """
+
+def with_fold_imputation(pos, cfg):
+    """Fit deferred Vegas context on each fold's own training rows, including refits."""
+    if pos == "K":
+        from src.k.data import impute_context_from_train
+    else:
+        from src.dst.data import impute_context_from_train
+
+    fill = partial(
+        _fill_fold_context, impute=impute_context_from_train, fill_nans_fn=cfg["fill_nans_fn"]
+    )
+    return {**cfg, "fill_nans_fn": fill}
+
+
+def native_frame_and_config(pos, cfg, *, cross_validation=False):
+    """Bind runtime state over the full native frame, including pre-filter kick history."""
+    frame = _native_frame(pos, impute_context=not cross_validation)
+    if cross_validation:
+        cfg = with_fold_imputation(pos, cfg)
+    if pos == "K":
+        from src.k.config import POSITION_CONFIG
+        from src.k.data import load_kicks
+        from src.k.features import build_nested_kick_history
+
+        stats = list(cfg.get("attn_kick_stats", POSITION_CONFIG.attn_kick_stats))
+        history = partial(
+            build_nested_kick_history,
+            kicks_df=load_kicks(frame),
+            kick_stats=stats,
+            max_games=cfg.get("attn_max_games", POSITION_CONFIG.attn_max_games),
+            max_kicks_per_game=cfg.get(
+                "attn_max_kicks_per_game", POSITION_CONFIG.attn_max_kicks_per_game
+            ),
+        )
+        cfg = {**cfg, "attn_kick_stats": stats, "attn_history_builder_fn": history}
+    return frame, cfg
+
+
+def provide_native_dataset(pos, cfg, *, cross_validation=False):
+    """Return pipeline arguments and the bound config for K or DST."""
+    frame, cfg = native_frame_and_config(pos, cfg, cross_validation=cross_validation)
+    if cross_validation:
+        # K's holdout-only games filter must not run before expanding-window CV.
+        train = frame[frame["season"].isin(TRAIN_SEASONS + VAL_SEASONS)].copy()
+        test = frame[frame["season"].isin(TEST_SEASONS)].copy()
+        return (train, test), cfg
+    return _native_splits(pos, frame), cfg
+
+
+def prepare_native_ablation(pos: str):
     from src.shared.registry import get_config
 
-    frame = _native_frame(pos)
-    cfg = dict(get_config(pos))
-    if pos == "K":
-        from src.k.data import load_kicks
-        from src.k.run_pipeline import _build_kick_history_closure
-
-        cfg["attn_history_builder_fn"] = _build_kick_history_closure(cfg, load_kicks(frame))
-    return _native_splits(pos, frame), cfg
+    return provide_native_dataset(pos, dict(get_config(pos)))

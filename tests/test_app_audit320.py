@@ -64,109 +64,35 @@ def test_wiki_resolves_repo_and_registered_doc_links():
 # ---------------------------------------------------------------------------
 
 
-def _stub_base_data_loaders(monkeypatch, n_skill=4, n_k=3, n_dst=3):
-    """Stub the QB/RB/WR/TE parquet reads + K/DST split loaders so
-    ``_load_base_data_locked`` runs without on-disk artifacts. The skill-position
-    frames carry the suffixed columns; the K/DST frames carry ONLY the unsuffixed
-    ``fantasy_points`` (mirroring the real splits) so we exercise the F37 mirror
-    branch.
-    """
-
-    def _skill_frame(_path):
-        return pd.DataFrame(
-            {
-                "player_id": [f"S{i}" for i in range(n_skill)],
-                "player_display_name": [f"Skill {i}" for i in range(n_skill)],
-                "position": ["QB", "RB", "WR", "TE"][:n_skill],
-                "recent_team": ["KC"] * n_skill,
-                "season": [2025] * n_skill,
-                "week": list(range(1, n_skill + 1)),
-                "headshot_url": [""] * n_skill,
-                "season_type": ["REG"] * n_skill,
-                "fantasy_points": np.linspace(10, 20, n_skill),
-                "fantasy_points_half_ppr": np.linspace(9, 18, n_skill),
-                "fantasy_points_standard": np.linspace(8, 16, n_skill),
-            }
-        )
-
-    monkeypatch.setattr(core.pd, "read_parquet", lambda path: _skill_frame(path))
-    # _compute_scoring_formats is a no-op when the suffixed cols already exist.
-
-    def _k_frame(n):
-        return pd.DataFrame(
-            {
-                "player_id": [f"K{i}" for i in range(n)],
-                "player_display_name": [f"Kicker {i}" for i in range(n)],
-                "position": ["K"] * n,
-                "recent_team": ["KC"] * n,
-                "season": [2025] * n,
-                "week": list(range(1, n + 1)),
-                "headshot_url": [""] * n,
-                # NOTE: only the unsuffixed PPR column — K splits don't carry
-                # the suffixed ones.
-                "fantasy_points": np.array([7.0, 11.0, 4.0])[:n],
-            }
-        )
-
-    def _dst_frame(n):
-        return pd.DataFrame(
-            {
-                "player_id": [f"D{i}" for i in range(n)],
-                "player_display_name": [f"Defense {i}" for i in range(n)],
-                "position": ["DST"] * n,
-                "recent_team": ["SF"] * n,
-                "season": [2025] * n,
-                "week": list(range(1, n + 1)),
-                "headshot_url": [""] * n,
-                "fantasy_points": np.array([12.0, 3.0, 8.0])[:n],
-            }
-        )
-
-    k_df = _k_frame(n_k)
-    dst_df = _dst_frame(n_dst)
-    monkeypatch.setattr(
-        core, "_load_k_splits", lambda: (k_df, k_df, k_df, pd.DataFrame({"x": [1]}))
+def test_kdst_scoring_and_missing_forecast_columns(monkeypatch, tmp_path):
+    """Scoring is invariant across K/DST formats. Missing predictions stay NaN."""
+    monkeypatch.setattr(DEFAULT_STATE, "cache", {})
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "sc"))
+    skill = pd.DataFrame(
+        {
+            "player_id": ["qb"],
+            "position": ["QB"],
+            "season": [2025],
+            "week": [1],
+            "fantasy_points": [10.0],
+            "fantasy_points_half_ppr": [9.0],
+            "fantasy_points_standard": [8.0],
+        }
     )
-    monkeypatch.setattr(core, "_load_dst_splits", lambda: (dst_df, dst_df, dst_df))
-
-
-class TestKDstScoringColumns:
-    def test_kdst_suffixed_columns_equal_ppr(self, monkeypatch, tmp_path):
-        """K/DST scoring is format-invariant (no reception term), so the
-        half_ppr/standard columns must exist and equal the PPR ``fantasy_points``
-        — confirming the mirror is correct, not a fabricated bug."""
-
-        monkeypatch.setattr(DEFAULT_STATE, "cache", {})
-        monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "sc"))
-        _stub_base_data_loaders(monkeypatch)
-
-        core._load_base_data_locked()
-        results = current_cache()["results"]
-
-        for pos in ("K", "DST"):
-            rows = results[results["position"] == pos]
-            assert len(rows) > 0
-            # All three formats present and identically equal for K/DST.
-            assert (rows["fantasy_points_half_ppr"] == rows["fantasy_points"]).all()
-            assert (rows["fantasy_points_standard"] == rows["fantasy_points"]).all()
-            # And not silently NaN — these feed the "actual" display in non-PPR
-            # scoring views.
-            assert rows["fantasy_points_half_ppr"].notna().all()
-            assert rows["fantasy_points_standard"].notna().all()
-
-    def test_all_pred_columns_init_nan(self, monkeypatch, tmp_path):
-        """F33: every model pred column inits to NaN (uniform failure sentinel)."""
-
-        monkeypatch.setattr(DEFAULT_STATE, "cache", {})
-        monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path / "sc"))
-        _stub_base_data_loaders(monkeypatch)
-
-        core._load_base_data_locked()
-        results = current_cache()["results"]
-        for prefix in ("ridge", "nn", "attn_nn", "lgbm"):
-            assert results[f"{prefix}_pred"].isna().all()
-            for fmt in ("ppr", "half_ppr", "standard"):
-                assert results[f"{prefix}_pred_{fmt}"].isna().all()
+    k = skill[["player_id", "position", "season", "week", "fantasy_points"]].assign(
+        player_id="k", position="K", fantasy_points=7.0
+    )
+    dst = k.assign(player_id="defense", position="DST", fantasy_points=3.0)
+    monkeypatch.setattr(core, "_load_base_splits", lambda: (skill, skill, skill))
+    monkeypatch.setattr(core, "_load_k_splits", lambda: (k, k, k, pd.DataFrame()))
+    monkeypatch.setattr(core, "_load_dst_splits", lambda: (dst, dst, dst))
+    monkeypatch.setattr(core, "_apply_expert_predictions", lambda results: None)
+    core._load_base_data_locked()
+    results = current_cache()["results"].set_index("position")
+    for fmt, qb_actual in (("ppr", 10.0), ("half_ppr", 9.0), ("standard", 8.0)):
+        assert results[core._actual_col(fmt)].to_dict() == {"QB": qb_actual, "K": 7.0, "DST": 3.0}
+        for model in ("ridge", "nn", "attn_nn", "lgbm"):
+            assert results[f"{model}_pred_{fmt}"].isna().all()
 
 
 # ---------------------------------------------------------------------------

@@ -1,11 +1,6 @@
-"""Unit tests for src/batch/train.py's --mode=tune dispatch.
+"""Worker dispatch must preserve GPU preflight, Optuna defaults and Spot checkpoints."""
 
-The actual tune execution is mocked — we only verify that train.py builds
-the right sys.argv before delegating to tune_nn.main().
-"""
-
-from __future__ import annotations
-
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -20,164 +15,39 @@ def configured_worker_bucket(monkeypatch):
     monkeypatch.setenv("S3_BUCKET", "test-bucket")
 
 
-def test_mode_tune_delegates_to_tune_nn_with_forwarded_args(monkeypatch):
-    """--mode=tune must call src.tuning.tune_nn.main() after rewriting sys.argv
-    to the tune CLI shape with --checkpoint-s3 always enabled."""
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "train",
-            "--position",
-            "RB",
-            "--mode",
-            "tune",
-            "--seed",
-            "7",
-            "--n-trials",
-            "5",
-            "--timeout",
-            "300",
-        ],
-    )
-    # Skip GPU assertion (no CUDA in the test env) and the actual tune call.
-    with (
-        patch("src.batch.train._assert_gpu") as mock_assert_gpu,
-        patch("src.tuning.tune_nn.main") as mock_tune_main,
-    ):
-        train.main()
-
-    mock_assert_gpu.assert_called_once_with("RB", force=True)
-    mock_tune_main.assert_called_once_with()
-    # Verify sys.argv was rewritten to the tune CLI shape (tune_nn.main reads
-    # it via argparse). --checkpoint-s3 must always be set in Batch dispatch.
-    import sys as _sys
-
-    assert _sys.argv == [
-        "tune_nn",
-        "RB",
-        "--checkpoint-s3",
-        "--seed",
-        "7",
-        "--n-trials",
-        "5",
-        "--timeout",
-        "300",
-    ]
-
-
-def test_mode_tune_without_n_trials_or_timeout(monkeypatch):
-    """Optional --n-trials and --timeout should be omitted from forwarded
-    argv so tune_nn uses its own defaults."""
-    monkeypatch.setattr(
-        "sys.argv",
-        ["train", "--position", "QB", "--mode", "tune"],
-    )
-    with patch("src.batch.train._assert_gpu"), patch("src.tuning.tune_nn.main"):
-        train.main()
-    import sys as _sys
-
-    assert _sys.argv == ["tune_nn", "QB", "--checkpoint-s3", "--seed", "42"]
-
-
-def test_mode_tune_forwards_parallel_backend_and_n_jobs(monkeypatch):
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "train",
-            "--position",
-            "K",
-            "--mode",
-            "tune",
-            "--parallel-backend",
-            "auto",
-            "--n-jobs",
-            "3",
-        ],
-    )
-    with patch("src.batch.train._assert_gpu") as mock_assert_gpu, patch("src.tuning.tune_nn.main"):
-        train.main()
-    import sys as _sys
-
-    mock_assert_gpu.assert_called_once_with("K", force=True)
-    assert _sys.argv == [
-        "tune_nn",
-        "K",
-        "--checkpoint-s3",
-        "--seed",
-        "42",
-        "--parallel-backend",
-        "auto",
-        "--n-jobs",
-        "3",
-    ]
-
-
 @pytest.mark.parametrize(
-    "conflicting",
+    "pos,seed,options",
     [
-        ["--ablation", "rb-gate"],
-        ["--dry-run"],
+        ("RB", "7", ["--n-trials", "5", "--timeout", "300"]),
+        ("QB", None, []),
+        ("K", None, ["--parallel-backend", "auto", "--n-jobs", "3"]),
+        ("DST", None, ["--n-trials", "5"]),
     ],
 )
-def test_mode_tune_rejects_conflicting_flags(monkeypatch, conflicting):
-    """--mode=tune is mutually exclusive with --ablation / --dry-run.
-    The dispatcher should error out instead of running a half-pipeline."""
-    pos = "RB" if conflicting[0] == "--ablation" else "QB"
-    monkeypatch.setattr(
-        "sys.argv",
-        ["train", "--position", pos, "--mode", "tune"] + conflicting,
-    )
-    with pytest.raises(SystemExit):
+def test_batch_tune_arguments(monkeypatch, pos, seed, options):
+    argv = ["train", "--position", pos, "--mode", "tune", *options]
+    if seed:
+        argv.extend(["--seed", seed])
+    monkeypatch.setattr(sys, "argv", argv)
+    with patch.object(train, "_assert_gpu") as check, patch("src.tuning.tune_nn.main") as tune:
         train.main()
+    check.assert_called_once_with(pos, force=True)
+    tune.assert_called_once_with([pos, "--checkpoint-s3", "--seed", seed or "42", *options])
+    assert sys.argv is argv
 
 
-@pytest.mark.parametrize("pos", ["K", "DST"])
-def test_mode_tune_accepts_k_and_dst(monkeypatch, pos):
-    """K and DST gained ``run(config=...)`` in PR 3, so the --mode=tune
-    dispatch must accept them and forward through to tune_nn.main()."""
-    monkeypatch.setattr(
-        "sys.argv",
-        ["train", "--position", pos, "--mode", "tune", "--n-trials", "5"],
-    )
-    with patch("src.batch.train._assert_gpu"), patch("src.tuning.tune_nn.main") as mock_tune_main:
+@pytest.mark.parametrize("conflict", [["--ablation", "rb-gate"], ["--dry-run"], ["--branch", "nn"]])
+def test_mode_tune_rejects_conflicting_flags(monkeypatch, conflict):
+    monkeypatch.setattr(sys, "argv", ["train", "--position", "RB", "--mode", "tune", *conflict])
+    with pytest.raises(SystemExit) as exc:
         train.main()
-    mock_tune_main.assert_called_once_with()
-    import sys as _sys
-
-    assert _sys.argv == [
-        "tune_nn",
-        pos,
-        "--checkpoint-s3",
-        "--seed",
-        "42",
-        "--n-trials",
-        "5",
-    ]
+    assert exc.value.code == 2
 
 
-def test_mode_train_dry_run_skips_tune_dispatch(monkeypatch):
-    """--dry-run on the default --mode=train path must NOT invoke the tune
-    dispatch — it should run through _dry_run_artifacts and exit. Asserted
-    by ensuring tune_nn.main is never called."""
-    monkeypatch.setattr("sys.argv", ["train", "--position", "RB", "--dry-run"])
-    with (
-        patch("src.batch.train._dry_run_artifacts") as mock_dry,
-        patch("src.batch.train.os.makedirs"),
-        patch("src.tuning.tune_nn.main") as mock_tune_main,
-    ):
+def test_default_dry_run_never_tunes(monkeypatch, tmp_path):
+    monkeypatch.setenv("MODEL_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["train", "--position", "RB", "--dry-run"])
+    with patch.object(train, "_dry_run_artifacts") as dry, patch("src.tuning.tune_nn.main") as tune:
         train.main()
-    mock_dry.assert_called_once()
-    mock_tune_main.assert_not_called()
-
-
-def test_mode_defaults_to_train(monkeypatch):
-    """argparse default for --mode must be 'train' so existing launch.py
-    callers (which don't pass --mode) continue to hit the training path."""
-    monkeypatch.setattr("sys.argv", ["train", "--position", "QB", "--dry-run"])
-    with (
-        patch("src.batch.train._dry_run_artifacts"),
-        patch("src.batch.train.os.makedirs"),
-        patch("src.tuning.tune_nn.main") as mock_tune_main,
-    ):
-        train.main()
-    mock_tune_main.assert_not_called()
+    dry.assert_called_once()
+    tune.assert_not_called()

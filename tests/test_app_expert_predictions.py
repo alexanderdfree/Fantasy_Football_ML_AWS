@@ -34,8 +34,8 @@ def test_espn_joins_all_formats_and_leaves_missing_players_null():
     assert rb.espn_pred_ppr == 16
     assert rb.espn_pred_half_ppr == 15
     assert rb.espn_pred_standard == 14
-    assert pd.isna(results.iloc[1].espn_pred)
-    assert pd.notna(results.iloc[2].espn_pred)
+    assert pd.isna(results.iloc[1].espn_pred_ppr)
+    assert pd.notna(results.iloc[2].espn_pred_ppr)
     assert results.attrs["espn_complete"] is True
 
 
@@ -192,7 +192,6 @@ def test_apply_expert_predictions_joins_sources_and_formats():
     for source in ("nflcom", "rotowire"):
         for scoring in ("ppr", "half_ppr", "standard"):
             assert f"{source}_pred_{scoring}" in results.columns
-        assert f"{source}_pred" in results.columns
 
     rb = results.set_index("player_id").loc["RB1"]
     nfl_ppr = predictions_to_fantasy_points("RB", _rb_projection(4.0), "ppr")[0]
@@ -203,8 +202,6 @@ def test_apply_expert_predictions_joins_sources_and_formats():
     assert rb["nflcom_pred_standard"] == pytest.approx(round(nfl_standard, 2))
     assert rb["rotowire_pred_ppr"] == pytest.approx(round(rw_ppr, 2))
     assert rb["rotowire_pred_standard"] == pytest.approx(round(rw_standard, 2))
-    assert rb["nflcom_pred"] == pytest.approx(rb["nflcom_pred_ppr"])
-    assert rb["rotowire_pred"] == pytest.approx(rb["rotowire_pred_ppr"])
 
     k = results.set_index("player_id").loc["K1"]
     assert k["nflcom_pred_ppr"] == pytest.approx(8.5)
@@ -266,14 +263,8 @@ def test_apply_expert_predictions_loader_failure_leaves_stable_null_columns():
     core._apply_expert_predictions(
         results, nflcom_loader=_boom, rotowire_loader=_boom, espn_loader=_boom
     )
-    assert results.espn_pred.isna().all()
-    assert results.attrs["espn_complete"] is False
-
-    for source in ("nflcom", "rotowire"):
+    for source in ("nflcom", "rotowire", "espn"):
+        assert results.attrs[f"{source}_complete"] is False
         for scoring in ("ppr", "half_ppr", "standard"):
-            col = f"{source}_pred_{scoring}"
-            assert col in results.columns
-            assert results[col].isna().all()
-        alias = f"{source}_pred"
-        assert alias in results.columns
-        assert results[alias].isna().all()
+            assert results[f"{source}_pred_{scoring}"].isna().all()
+            assert results[f"{source}_comparison_pred_{scoring}"].isna().all()

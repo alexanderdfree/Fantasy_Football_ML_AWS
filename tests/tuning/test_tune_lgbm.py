@@ -7,7 +7,7 @@ refactor doesn't silently break the on-EC2 retune flow:
   * ``main()`` accepts ``--print-best`` for unknown positions without
     crashing (the argparse boundary is the cheapest integration point),
   * ``_format_config_lines`` emits the lowercase ``lgbm_*=...`` kwarg form
-    that ``build_position_config()`` consumes (regression guard for M6).
+    that ``PositionConfig()`` consumes (regression guard for M6).
 """
 
 from __future__ import annotations
@@ -27,15 +27,8 @@ from src.tuning import tune_lgbm
 pytestmark = pytest.mark.unit
 
 
-def test_module_imports_cleanly():
-    """Module-level imports succeed without env vars or S3 contact."""
-    assert hasattr(tune_lgbm, "main")
-    assert hasattr(tune_lgbm, "_format_config_lines")
-    assert hasattr(tune_lgbm, "_prepare_cv_folds")
-
-
 def test_format_config_lines_emits_lowercase_kwarg_form():
-    """Regression guard for M6: output must match build_position_config kwargs.
+    """Regression guard for M6: output must match PositionConfig kwargs.
 
     Pre-M6 the helper emitted uppercase ``{POS}_LGBM_*`` constants targeting
     a config-file layout that never shipped. The factory currently consumes
@@ -49,6 +42,7 @@ def test_format_config_lines_emits_lowercase_kwarg_form():
         "objective": "huber",
     }
     out = tune_lgbm._format_config_lines("QB", best)
+    assert "POSITION_CONFIG = PositionConfig(...)" in out
     # Lowercase form, comma-terminated for direct paste.
     assert "lgbm_n_estimators=1500," in out
     assert "lgbm_num_leaves=31," in out
@@ -102,14 +96,14 @@ def test_print_best_handles_missing_study(capsys, monkeypatch, tmp_path):
     soft error instead of crashing — the per-position loop continues so a
     follow-up position with a valid study still prints.
 
-    Skip ``_ensure_data_from_s3`` so the test doesn't reach for boto3.
+    Skip ``ensure_data_from_s3`` so the test doesn't reach for boto3.
     ``chdir`` to ``tmp_path`` so the relative ``sqlite:///tune_lgbm_qb.db``
     storage path resolves to an empty tmp dir rather than the project root
     (which may carry a real tuning study from a prior interactive
     ``tune_lgbm.py`` run — that file would make this test see real trial
     data and fail the "no saved study" assertion).
     """
-    monkeypatch.setattr(tune_lgbm, "_ensure_data_from_s3", lambda: None)
+    monkeypatch.setattr(tune_lgbm, "ensure_data_from_s3", lambda: None)
     monkeypatch.delenv("LGBM_N_JOBS", raising=False)
     monkeypatch.chdir(tmp_path)
     with patch("sys.argv", ["tune_lgbm.py", "QB", "--print-best"]):

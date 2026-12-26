@@ -17,6 +17,30 @@ def _require(condition, message):
         raise RuntimeError(message)
 
 
+def _check_metrics(trainer, history, callbacks):
+    """Two-head probe oracle, shared by CPU replay and the real CUDA check."""
+    # Per-row squared errors are [1, 1, 1, 100] for a and four times that for b.
+    expected = {
+        "val_loss": 103.0,
+        "val_loss_a": 25.75,
+        "val_loss_b": 103.0,
+        "val_mae_a": 3.25,
+        "val_mae_b": 6.5,
+    }
+    for name, value in expected.items():
+        _require(history[name] == [value, value], f"{name}={history[name]}, expected {value}")
+    _require(
+        trainer.scheduler.best == expected["val_loss"], "Plateau scheduler lost the sample mean"
+    )
+    # The pruner follows the checkpoint metric, (2 * 3.25 + 0.5 * 6.5) / 2.5.
+    _require(callbacks == list(enumerate(history["val_selection_metric"])), "Wrong callback scores")
+    scores = [trainer.best_val_metric, *history["val_selection_metric"]]
+    _require(
+        len(scores) == 3 and all(abs(v - 3.9) < 1e-6 for v in scores),
+        "Weighted-MAE selection changed",
+    )
+
+
 def _check_batch_size(device, batch_size):
     import torch
     from torch import nn
@@ -74,21 +98,7 @@ def _check_batch_size(device, batch_size):
     _require(graph.loss_sum.is_cuda, "Validation accumulators are not on CUDA")
     _require(graph._n_fixed == 4 // batch_size * batch_size, "Wrong captured prefix length")
     _require(graph._rem == 4 % batch_size, "Wrong eager tail length")
-    expected = {
-        "val_loss": 103.0,
-        "val_loss_a": 25.75,
-        "val_loss_b": 103.0,
-        "val_mae_a": 3.25,
-        "val_mae_b": 6.5,
-    }
-    for name, value in expected.items():
-        _require(
-            history[name] == [value, value],
-            f"batch_size={batch_size}: {name}={history[name]}, expected {value}",
-        )
-    _require(callbacks == [(0, 103.0), (1, 103.0)], "Callback did not receive the sample mean")
-    _require(trainer.scheduler.best == 103.0, "Plateau scheduler did not receive the sample mean")
-    _require(abs(float(trainer.best_val_metric) - 3.9) < 1e-6, "Weighted-MAE selection changed")
+    _check_metrics(trainer, history, callbacks)
     torch.testing.assert_close(model.gain, torch.ones_like(model.gain), rtol=0, atol=0)
     return {
         f"batch{batch_size}_loss": history["val_loss"][0],

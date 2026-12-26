@@ -87,7 +87,7 @@ toggle them. Per-fix images would put baseline and candidate on different Spot h
 A thin no-fit checker (`src/analysis/audit_fix_gate.py`, to be written with the spec)
 mirrors `src/tuning/repair_gate.py` identity checks: equal `dataset_id`,
 `evaluation_data_id`, `code_id`, GPU name/sm/graph flag, cohort `n` and
-`cohort_hash`, complete sample counts (`src/analysis/repair_evidence.py`). Per
+`cohort_hash`, complete sample counts (`src/tuning/repair_gate.py`). Per
 affected (position, family): mean paired ΔMAE < 0 and ΔRMSE < 0 on `all`, ≤ 0 on
 both protected cohorts. Unaffected families must sit within the `baseline_rep`
 noise floor. Outcomes: improves → the held PR may merge with the metric claim;

@@ -10,64 +10,18 @@ from botocore.exceptions import ClientError
 
 from src.artifacts import model_sync, publication, receipts, source
 from src.artifacts.intent import reserve_intent
-from src.orchestration.datasets import canonical_bytes, content_id
+from src.artifacts.storage import canonical_bytes, content_id
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 OLDER, NEWER = "a" * 40, "b" * 40
-
-
-class Store:
-    def __init__(self):
-        self.objects, self.metadata, self.deleted = {}, {}, []
-
-    def get_object(self, Bucket, Key):
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        body = self.objects[Key]
-        return {"Body": io.BytesIO(body), "ETag": hashlib.sha256(body).hexdigest()}
-
-    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **kwargs):
-        prior = self.objects.get(Key)
-        if (
-            IfMatch is not None and (prior is None or hashlib.sha256(prior).hexdigest() != IfMatch)
-        ) or (IfNoneMatch == "*" and prior is not None):
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.objects[Key] = Body
-        self.metadata[Key] = kwargs.get("Metadata", {})
-
-    def upload_file(self, path, bucket, key, ExtraArgs=None):
-        self.objects[key] = Path(path).read_bytes()
-        self.metadata[key] = (ExtraArgs or {}).get("Metadata", {})
-
-    def download_file(self, bucket, key, path):
-        Path(path).write_bytes(self.get_object(bucket, key)["Body"].read())
-
-    def get_paginator(self, operation):
-        assert operation == "list_objects_v2"
-        store = self
-
-        class Paginator:
-            def paginate(self, Bucket, Prefix):
-                yield {
-                    "Contents": [
-                        {"Key": key} for key in list(store.objects) if key.startswith(Prefix)
-                    ]
-                }
-
-        return Paginator()
-
-    def delete_objects(self, Bucket, Delete):
-        for entry in Delete["Objects"]:
-            self.objects.pop(entry["Key"], None)
-            self.deleted.append(entry["Key"])
-        return {}
 
 
 @pytest.fixture
 def world(monkeypatch):
     from src.batch import train
 
-    s3 = Store()
+    s3 = MemoryS3()
     actual = [OLDER]
     monkeypatch.setattr(source, "image_source_sha", lambda: actual[0])
     monkeypatch.setattr(publication, "image_source_sha", lambda: actual[0])
@@ -157,11 +111,11 @@ def test_remote_unidentified_data_requires_explicit_legacy_mode(world, monkeypat
 
 
 def model_directory(root, metrics, label):
-    from src.shared.registry import INFERENCE_REGISTRY
+    from src.shared.registry import get_inference_spec
 
     directory = root / label
     directory.mkdir()
-    registry = INFERENCE_REGISTRY["RB"]
+    registry = get_inference_spec("RB")
     files = [registry["nn_file"], "nn_scaler.pkl", "nn_scaler_meta.json"]
     if registry.get("train_attention_nn"):
         files += [

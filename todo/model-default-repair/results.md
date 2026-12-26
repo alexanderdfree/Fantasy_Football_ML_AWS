@@ -91,7 +91,9 @@ The numerical function and checkpoint-policy helpers remain experimental code on
 
 ## Reproduce the summaries
 
-Read-only aggregation from the immutable manifest downloads (no model fitting):
+Use a separate checkout of the archived reporter and its tests
+at `90498539e6d6` to aggregate the immutable
+manifest downloads without fitting models.
 
 ```sh
 python -m src.analysis.model_default_repair_report --kind weights --input-dir <manifest-directory> --pattern "wr-dev-*-8cfd3959-*-manifest.json" --output weights.json

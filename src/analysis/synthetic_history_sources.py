@@ -231,8 +231,8 @@ def _manifest(
                 "analysis/synthetic_history_sources.py",
                 f"{lower}/config.py",
                 f"{lower}/features.py",
-                f"{lower}/data.py",
-                f"{lower}/targets.py",
+                "shared/position_pipeline.py",
+                *(("dst/data.py", "dst/targets.py") if position == "DST" else ()),
                 *extra_code_paths,
                 *SOURCE_LOADER_PATHS,
             )

@@ -41,9 +41,9 @@ from src.evaluation.metrics import (
     per_model_metrics,
     prediction_columns,
 )
-from src.rb.data import compute_team_rb_totals  # noqa: E402
 from src.shared.error_analysis import compute_stratum_metrics  # noqa: E402
 from src.shared.feature_build import rolling_agg, safe_divide  # noqa: E402
+from src.shared.position_data import compute_team_rb_totals  # noqa: E402
 
 LGBM = "LightGBM"
 PEERS = ["Ridge", "NN", "Attention NN"]

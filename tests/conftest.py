@@ -212,8 +212,7 @@ def _synthetic_results(seed: int = 42, n_per_position: int = 4) -> pd.DataFrame:
 
     Columns mirror what `_get_data()` produces: player identifiers, weekly
     actuals, scoring format breakouts (PPR / half / standard for both actuals
-    and per-model predictions), and the legacy unsuffixed prediction columns
-    that older tests still read.
+    and per-model predictions).
     """
     rng = np.random.default_rng(seed)
     positions = ["QB", "RB", "WR", "TE", "K", "DST"]
@@ -260,14 +259,6 @@ def _synthetic_results(seed: int = 42, n_per_position: int = 4) -> pd.DataFrame:
                     "fantasy_points": actual,
                     "fantasy_points_standard": actual * fmt_multipliers["standard"],
                     "fantasy_points_half_ppr": actual * fmt_multipliers["half_ppr"],
-                    # Legacy unsuffixed pred columns kept as PPR aliases.
-                    "ridge_pred": base_ridge,
-                    "nn_pred": base_nn,
-                    "attn_nn_pred": base_attn,
-                    "lgbm_pred": base_lgbm,
-                    "nflcom_pred": base_nflcom,
-                    "rotowire_pred": base_rotowire,
-                    "espn_pred": base_espn,
                 }
                 if pos == "DST":
                     # Schema 10 has independent comparison totals. Their
@@ -475,7 +466,7 @@ def stub_prediction_models(monkeypatch, tmp_path):
     monkeypatch.setattr(predictor.joblib, "load", lambda path: dummy_scaler)
 
     def checkpoint(path, *args, **kwargs):
-        (reg,) = core.POSITION_REGISTRY.values()  # These fixtures use one position.
+        reg = core.get_inference_spec(os.path.basename(path).split("_", 1)[0].upper())
         family = "attn_nn" if os.path.basename(path) == reg.get("attn_nn_file") else "nn"
         schema = predictor.legacy_schema(reg, family)
         return wrap_state_dict({}, schema.features, schema.targets)

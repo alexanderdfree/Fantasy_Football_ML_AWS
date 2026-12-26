@@ -350,9 +350,9 @@ def test_empty_cache_is_explicit_and_json_safe(monkeypatch):
 class TestReleaseChangelog:
     @pytest.fixture(autouse=True)
     def _fresh_cache(self):
-        timeline.reset_release_cache()
+        timeline.load_release_changelog.cache_clear()
         yield
-        timeline.reset_release_cache()
+        timeline.load_release_changelog.cache_clear()
 
     def test_committed_file_matches_schema(self):
         path = os.path.join(os.path.dirname(timeline.__file__), "release_changelog.json")

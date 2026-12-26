@@ -1,12 +1,12 @@
 """Optuna-based hyperparameter tuning for LightGBM across positions.
 
 Usage:
-    python tune_lgbm.py QB                     # tune one position
-    python tune_lgbm.py QB RB WR TE K DST      # tune all LGBM-enabled positions
-    python tune_lgbm.py RB --n-trials 100      # more trials
-    python tune_lgbm.py RB --timeout 3600      # time limit in seconds
-    python tune_lgbm.py RB --seeds 42          # quick single-seed smoke run
-    python tune_lgbm.py RB --print-best        # print best params from saved study
+    python -m src.tuning.tune_lgbm QB                     # tune one position
+    python -m src.tuning.tune_lgbm QB RB WR TE K DST      # tune all LGBM-enabled positions
+    python -m src.tuning.tune_lgbm RB --n-trials 100      # more trials
+    python -m src.tuning.tune_lgbm RB --timeout 3600      # time limit in seconds
+    python -m src.tuning.tune_lgbm RB --seeds 42          # quick single-seed smoke run
+    python -m src.tuning.tune_lgbm RB --print-best        # print best params from saved study
 """
 
 import argparse
@@ -29,11 +29,14 @@ import pandas as pd
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
 
-from src.config import SPLITS_DIR
+from src.config import SPLITS_DIR, TRAIN_SEASONS
 from src.data.split import expanding_window_folds
 from src.shared.evaluation import compute_ranking_metrics, compute_target_metrics
 from src.shared.models import LightGBMMultiTarget
 from src.shared.pipeline import _prepare_position_data, _reporting_frame, _reporting_scored
+from src.shared.position_data import load_position_frames
+from src.shared.registry import get_config
+from src.tuning._execution import ensure_data_from_s3
 from src.tuning.history import append_tuning_run
 
 _DEFAULT_SEEDS = (42, 43, 44)
@@ -41,62 +44,6 @@ _OBJECTIVE_VERSION = "ppr_rmse_v1"
 _OBJECTIVE_NAME = "mean_cv_ppr_rmse_across_folds_and_seeds"
 
 
-def _ensure_data_from_s3():
-    """Download train/val/test splits and data/raw/ from S3 when ``S3_BUCKET``
-    is set and the local files are missing.
-
-    Lets tune_lgbm.py run inside the training container (which has no baked-in
-    data) by reusing the same boto3 + ETag-cache helpers as ``src/batch/train.py``.
-    No-op locally when ``S3_BUCKET`` isn't set or when the files already exist
-    — callers with their own ``data/splits`` layout aren't affected.
-    """
-    bucket = os.environ.get("S3_BUCKET")
-    if not bucket:
-        return
-    prefix = os.environ.get("S3_DATA_PREFIX", "data")
-
-    # Local import so ``python tune_lgbm.py --print-best`` can run on machines
-    # that don't have boto3 + full src/batch/train deps, e.g. offline inspection.
-    from src.batch.train import download_data, sync_raw_data
-
-    if os.environ.get("FF_DATA_RELEASE") != "legacy":
-        # A populated cache is not evidence of matching provenance. Hydrate
-        # the sealed raw+split release together, checking every local checksum.
-        download_data(bucket, prefix, SPLITS_DIR)
-        return
-
-    splits_needed = not all(
-        os.path.exists(os.path.join(SPLITS_DIR, f))
-        for f in ("train.parquet", "val.parquet", "test.parquet")
-    )
-    if splits_needed:
-        print(f"[tune_lgbm] Downloading splits from s3://{bucket}/{prefix}/ to {SPLITS_DIR}/")
-        download_data(bucket, prefix, SPLITS_DIR)
-    else:
-        print(f"[tune_lgbm] Splits already present at {SPLITS_DIR}/")
-
-    if not os.path.isdir("data/raw") or not any(
-        f.endswith(".parquet") for f in os.listdir("data/raw")
-    ):
-        print(f"[tune_lgbm] Syncing data/raw/ from s3://{bucket}/data/raw/")
-        sync_raw_data(bucket)
-    else:
-        print("[tune_lgbm] data/raw/ already populated")
-
-
-# ---------------------------------------------------------------------------
-# Position config loading
-# ---------------------------------------------------------------------------
-
-
-def _get_position_config(pos):
-    """Import and return the CONFIG dict for a position."""
-    from src.shared.registry import get_config
-
-    return get_config(pos.upper())
-
-
-# ---------------------------------------------------------------------------
 # Seeded objective + local core-pool helpers
 # ---------------------------------------------------------------------------
 
@@ -231,36 +178,15 @@ def _prepare_cv_folds(pos, cfg):
         (X_train, X_val, y_train_dict, y_val_dict, feature_cols) tuples.
     """
     print(f"\nPreparing CV folds for {pos}...")
-    if pos == "K":
-        # Kickers use a PBP-reconstructed dataset (2015+), not the general splits.
-        from src.k.data import load_data, season_split
-        from src.k.features import compute_features
-        from src.k.run_pipeline import with_fold_imputation
-        from src.k.targets import compute_targets
+    if pos in ("K", "DST"):
+        from src.shared.position_data import with_fold_imputation
 
-        k_df = load_data(impute_context=False)
-        cfg = with_fold_imputation(cfg)
-        k_df = compute_targets(k_df)
-        compute_features(k_df)
-        train_df, val_df, _ = season_split(k_df)
+        train_df, val_df, _ = load_position_frames(pos, impute_context=False)
+        cfg = with_fold_imputation(pos, cfg)
         full_df = pd.concat([train_df, val_df], ignore_index=True)
-        folds = expanding_window_folds(full_df, min_train_season=2015)
-    elif pos == "DST":
-        # DST builds team-level data internally, not from the general splits.
-        from src.config import TRAIN_SEASONS, VAL_SEASONS
-        from src.dst.data import build_data
-        from src.dst.features import compute_features
-        from src.dst.run_pipeline import with_fold_imputation
-        from src.dst.targets import compute_targets
-
-        dst_df = build_data(impute_context=False)
-        cfg = with_fold_imputation(cfg)
-        dst_df = compute_targets(dst_df)
-        compute_features(dst_df)
-        train_df = dst_df[dst_df["season"].isin(TRAIN_SEASONS)].copy()
-        val_df = dst_df[dst_df["season"].isin(VAL_SEASONS)].copy()
-        full_df = pd.concat([train_df, val_df], ignore_index=True)
-        folds = expanding_window_folds(full_df, min_train_season=min(TRAIN_SEASONS))
+        folds = expanding_window_folds(
+            full_df, min_train_season=2015 if pos == "K" else min(TRAIN_SEASONS)
+        )
     else:
         train_df = pd.read_parquet(f"{SPLITS_DIR}/train.parquet")
         val_df = pd.read_parquet(f"{SPLITS_DIR}/val.parquet")
@@ -454,32 +380,7 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
     print(f"  {pos} Before/After Comparison on Holdout Test (2025), seeds={list(seeds)}")
     print(f"{'=' * 70}")
 
-    if pos == "K":
-        from src.k.data import load_data, season_split
-        from src.k.features import compute_features
-        from src.k.targets import compute_targets
-
-        k_df = load_data()
-        k_df = compute_targets(k_df)
-        compute_features(k_df)
-        train_df, val_df, test_df = season_split(k_df)
-    elif pos == "DST":
-        from src.config import TEST_SEASONS, TRAIN_SEASONS, VAL_SEASONS
-        from src.dst.data import build_data
-        from src.dst.features import compute_features
-        from src.dst.targets import compute_targets
-
-        dst_df = build_data()
-        dst_df = compute_targets(dst_df)
-        compute_features(dst_df)
-        train_df = dst_df[dst_df["season"].isin(TRAIN_SEASONS)].copy()
-        val_df = dst_df[dst_df["season"].isin(VAL_SEASONS)].copy()
-        test_df = dst_df[dst_df["season"].isin(TEST_SEASONS)].copy()
-    else:
-        train_df = pd.read_parquet(f"{SPLITS_DIR}/train.parquet")
-        val_df = pd.read_parquet(f"{SPLITS_DIR}/val.parquet")
-        test_df = pd.read_parquet(f"{SPLITS_DIR}/test.parquet")
-
+    train_df, val_df, test_df = load_position_frames(pos)
     targets = cfg["targets"]
 
     prepared = _prepare_position_data(pos, cfg, train_df, val_df, test_df)
@@ -647,16 +548,7 @@ def _run_comparison(pos, cfg, best_params, seeds: tuple[int, ...] = _DEFAULT_SEE
 
 
 def _format_config_lines(pos, best_params):
-    """Format tuned params as ``build_position_config()`` kwargs.
-
-    Emits the lowercase ``lgbm_*`` keyword form (e.g. ``lgbm_n_estimators=1500``)
-    that ``src/{pos.lower()}/config.py``'s ``POSITION_CONFIG = build_position_config(...)``
-    call accepts. Earlier revisions emitted uppercase ``{POS}_LGBM_*`` constants
-    targeting a config-file layout that no longer exists — those constants have
-    never been referenced anywhere in src/.
-    """
-    # All LightGBM kwargs accepted by build_position_config that this script
-    # tunes. Keep ordered for readable pasting.
+    """Render LightGBM overrides for the position's PositionConfig."""
     param_keys = [
         "n_estimators",
         "learning_rate",
@@ -673,7 +565,7 @@ def _format_config_lines(pos, best_params):
 
     lines = [
         f"# Tuned LightGBM params for {pos} — paste into "
-        f"src/{pos.lower()}/config.py's build_position_config(...) call:"
+        f"POSITION_CONFIG = PositionConfig(...) in src/{pos.lower()}/config.py"
     ]
     for param in param_keys:
         if param in best_params:
@@ -771,7 +663,7 @@ def main():
     # Pull splits + raw data from S3 when running in the container. No-op
     # locally if the files already exist.
     if not args.print_best:
-        _ensure_data_from_s3()
+        ensure_data_from_s3()
 
     all_results = {}
 
@@ -803,7 +695,7 @@ def main():
                     print(f"No saved study for {pos}: {e}")
                 continue
 
-            cfg = _get_position_config(pos)
+            cfg = get_config(pos.upper())
             t0 = time.time()
 
             # Prepare data once
@@ -885,7 +777,7 @@ def main():
         # survive a --rm container. The retune workflow downloads the JSON
         # from S3; operators paste the lowercase ``lgbm_*=...`` lines emitted
         # by ``_format_config_lines`` into the position's
-        # ``build_position_config(...)`` call (no auto-rewrite step exists).
+        # ``PositionConfig(...)`` call (no auto-rewrite step exists).
         bucket = os.environ.get("S3_BUCKET")
         if bucket:
             import boto3

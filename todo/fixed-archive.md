@@ -1,5 +1,8 @@
 # Fixed archive — index
 
+### [FIXED] Experiment launch accepted incompatible grids and rejected two attention variants
+[Read the incident record](fixed-archive/experiment-dispatch-2026-12.md).
+
 ### [FIXED] Dashboard wiki source links used the placeholder GitHub owner
 [Read the incident record](fixed-archive/wiki-github-owner-2026-12.md).
 

@@ -30,18 +30,11 @@ Variant names are bare identifiers so the ab-batch.yml `only` input accepts them
 
 from __future__ import annotations
 
-import os
-
-import numpy as np
 import pandas as pd
 
-# NB: keep module-level imports to os/numpy/pandas/ab_harness only. launch_ab
-# imports this spec on the lightweight GitHub launcher runner (to size the grid)
-# where the training deps are absent — a top-level `from src.data import
-# nfl_source` pulls nflreadpy and crashes the launcher (ModuleNotFoundError).
-# The PBP/cache helpers are imported inside _build_team_week_table, which only
-# runs inside the full-deps Batch container. Pinned by test_ab_proe_pace.
 from src.tuning.ab_harness import Variant, ab_main
+from src.tuning.team_week import add_static_features, inject_team_weeks
+from src.tuning.team_week import metric_fn as metric_fn
 
 POSITIONS = ["QB", "RB", "WR", "TE"]  # frame injection is QB/RB/WR/TE-only
 SEEDS = [42, 123, 7]
@@ -74,16 +67,7 @@ FEATURE_COLS = (
     "team_plays_pg_std",
 )
 
-# Investigation lineup sizes (ab_rolling_origin_rotowire._LINEUP_N) for the
-# position-appropriate regret metric.
-_LINEUP_N = {"QB": 12, "RB": 24, "WR": 30, "TE": 12}
 
-_CACHE_VERSION = "v1"
-
-
-# --------------------------------------------------------------------------- #
-# Team-week feature table (screen-local; ships to src/data/ only if this wins)
-# --------------------------------------------------------------------------- #
 def _aggregate_team_games(pbp: pd.DataFrame) -> pd.DataFrame:
     """Per (game_id, season, week, posteam) raw pace/tendency aggregates.
 
@@ -142,131 +126,35 @@ def _season_to_date_shift(games: pd.DataFrame) -> pd.DataFrame:
     return tbl
 
 
-def _build_team_week_table(seasons: list[int], cache_dir: str | None = None) -> pd.DataFrame:
-    """Cached (recent_team, season, week) → season-to-date PROE/pace features."""
-    # Deferred (see the module-header note): these pull training deps absent on
-    # the launcher runner, and only this function runs in the Batch container.
-    from src.config import CACHE_DIR
+def _build_team_week_table(seasons):
     from src.data import nfl_source
-    from src.data.cache_io import atomic_write_parquet, cache_signature
-    from src.training.context import raw_data_dir
 
-    cache_dir = cache_dir or raw_data_dir(CACHE_DIR)
-    os.makedirs(cache_dir, exist_ok=True)
-    sig = cache_signature(sorted(set(int(s) for s in seasons)))
-    cache_path = f"{cache_dir}/proe_pace_teamweek_{_CACHE_VERSION}_{sig}.parquet"
-    if os.path.exists(cache_path):
-        cached = pd.read_parquet(cache_path)
-        if set(FEATURE_COLS) <= set(cached.columns):
-            return cached
-
-    pbp = nfl_source.pbp_data(sorted(set(int(s) for s in seasons)), list(_PBP_COLS))
+    pbp = nfl_source.pbp_data(seasons, list(_PBP_COLS))
     missing = _REQUIRED_PBP - set(pbp.columns)
     if missing:
         raise RuntimeError(
             f"PBP feed is missing required columns {sorted(missing)} — pbp_data drops "
             "absent columns silently, so failing loud instead of zeroing the feature."
         )
-    tbl = _season_to_date_shift(_aggregate_team_games(pbp))
-    atomic_write_parquet(tbl, cache_path)
-    return tbl
+    return _season_to_date_shift(_aggregate_team_games(pbp))
 
 
-# --------------------------------------------------------------------------- #
-# Variant plumbing
-# --------------------------------------------------------------------------- #
 def _inject_proe(train, val, test):
-    """Left-join the team-week table onto all three general frames.
-
-    Row order and count are preserved (m:1 left merge on a unique team-week
-    key); frames arrive RangeIndexed from parquet, so merge's index reset is a
-    no-op. Missing keys / openers stay NaN for fill_nans.
-    """
-    seasons = sorted(
-        set(train["season"].unique()) | set(val["season"].unique()) | set(test["season"].unique())
+    return inject_team_weeks(
+        (train, val, test), "proe_pace_teamweek_v1", FEATURE_COLS, _build_team_week_table
     )
-    tbl = _build_team_week_table([int(s) for s in seasons])
-    key = ["recent_team", "season", "week"]
-    out = []
-    for df in (train, val, test):
-        merged = df.merge(tbl, on=key, how="left", validate="m:1")
-        if len(merged) != len(df):
-            raise RuntimeError("proe_pace injector changed row count — key not unique?")
-        out.append(merged)
-    return tuple(out)
-
-
-def _mut_whitelist(cfg: dict) -> dict:
-    """Feed the new columns to Ridge/LightGBM/NN-static AND the attention static
-    branch (season-to-date team rates are non-windowed → static-eligible)."""
-    base = cfg["get_feature_columns_fn"]
-    cfg["get_feature_columns_fn"] = lambda base=base: [*base(), *FEATURE_COLS]
-    if "attn_static_features" in cfg:
-        cfg["attn_static_features"] = [
-            *cfg["attn_static_features"],
-            *[c for c in FEATURE_COLS if c not in cfg["attn_static_features"]],
-        ]
-    return cfg
 
 
 VARIANTS = [
     Variant("baseline"),
     Variant(
         "proe_pace",
-        cfg_mutator=_mut_whitelist,
+        cfg_mutator=add_static_features(FEATURE_COLS),
         frame_injector=_inject_proe,
         expect_ridge_identical=False,  # a real feature must move Ridge (else it didn't take)
         label="B2 bundle: PROE + neutral pass rate + neutral pace + plays/game (season-to-date)",
     ),
 ]
-
-
-# --------------------------------------------------------------------------- #
-# Metric — ordering first, MAE as the guard
-# --------------------------------------------------------------------------- #
-def _regret(df: pd.DataFrame, col: str, n: int) -> float:
-    """Per-week optimal-lineup shortfall, mean over weeks (mirrors
-    ab_rolling_origin_rotowire._regret; inlined to avoid its module imports)."""
-    regrets = []
-    for _, g in df.groupby("week"):
-        gg = g[g[col].notna()]
-        if len(gg) < n:
-            continue
-        opt = gg.nlargest(n, "fantasy_points")["fantasy_points"].sum()
-        got = gg.nlargest(n, col)["fantasy_points"].sum()
-        regrets.append(opt - got)
-    return float(np.mean(regrets)) if regrets else float("nan")
-
-
-def metric_fn(result: dict, position: str) -> dict[str, dict[str, float]]:
-    from src.evaluation.metrics import MODELS, available_models, per_model_metrics
-    from src.shared.evaluation import compute_ranking_metrics
-
-    df = result["test_df"]
-    models = available_models(df)
-    overall = per_model_metrics(df, models)
-    lineup_n = _LINEUP_N.get(position, 12)
-
-    elite = result.get("cohorts", {}).get("elite_top24", {})
-
-    out: dict[str, dict[str, float]] = {}
-    for name in models:
-        col = MODELS[name]
-        row: dict[str, float] = {"mae": overall[name]["mae"]}
-        rank = compute_ranking_metrics(df, pred_col=col, top_k=12)
-        row["hit12"] = rank["season_avg_hit_rate"]
-        row["spearman"] = rank["season_avg_spearman"]
-        row["regret12"] = _regret(df, col, 12)
-        row["regret_lineup"] = _regret(df, col, lineup_n)
-        cell = elite.get("models", {}).get(name, {})
-        available = elite.get("status") == "available" and bool(cell.get("n"))
-        row["elite24_available"] = float(available)
-        row["elite24_n"] = float(cell.get("n", 0) or 0)
-        if available:
-            row["elite24_mae"] = float(cell["mae"])
-            row["elite24_bias"] = float(cell["bias"])
-        out[name] = row
-    return out
 
 
 if __name__ == "__main__":

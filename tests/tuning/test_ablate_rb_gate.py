@@ -6,7 +6,6 @@ refactor doesn't break the ablation CLI without warning.  The actual pipeline
 out of scope for unit tests.
 
 Tests cover:
-- module-level API surface (attributes present, importable without pipeline)
 - variant cfg-mutators: deep-copy isolation + gated_targets non-empty
 - per-variant semantics (A=huber, D=hurdle_poisson)
 - decision-table helper (``print_summary``) on synthetic rows
@@ -26,16 +25,6 @@ pytestmark = pytest.mark.unit
 # ---------------------------------------------------------------------------
 # Module API surface
 # ---------------------------------------------------------------------------
-
-
-def test_module_imports_cleanly():
-    assert hasattr(ablate_rb_gate, "VARIANTS")
-    assert hasattr(ablate_rb_gate, "main")
-    assert hasattr(ablate_rb_gate, "print_summary")
-    # run_variant is no longer exported (replaced by _execute_rb_gate_job);
-    # check the new public surface instead.
-    assert hasattr(ablate_rb_gate, "_build_jobs")
-    assert hasattr(ablate_rb_gate, "_results_to_rows")
 
 
 def test_variants_dict_has_all_six_variants():
@@ -406,7 +395,7 @@ def test_results_to_rows_skips_errors():
 
 
 def test_results_to_rows_variant_order():
-    """Rows must follow _VARIANT_ORDER (A,B,C,D,E,Bf) regardless of input order."""
+    """Rows must follow VARIANTS order (A,B,C,D,E,Bf) regardless of input order."""
     results = [
         _make_result("E", 42, 7.15, 0.70),
         _make_result("A", 42, 7.25, 0.85),
@@ -414,36 +403,3 @@ def test_results_to_rows_variant_order():
     ]
     rows = ablate_rb_gate._results_to_rows(results)
     assert [r["variant"] for r in rows] == ["A", "C", "E"]
-
-
-# ---------------------------------------------------------------------------
-# _build_jobs: job construction smoke test (no pipeline run)
-# ---------------------------------------------------------------------------
-
-
-def test_build_jobs_count():
-    """_build_jobs produces exactly positions × seeds × variants jobs."""
-    from unittest.mock import patch
-
-    stub_cfg = dict(_BASE_CFG)
-    with patch("src.tuning.ablate_rb_gate.get_config", return_value=stub_cfg):
-        jobs = ablate_rb_gate._build_jobs(
-            positions=["RB"],
-            seeds=[42, 43],
-            variants=["A", "B"],
-        )
-    assert len(jobs) == 4  # 1 pos × 2 seeds × 2 variants
-    variants_seen = {j.variant for j in jobs}
-    assert variants_seen == {"A", "B"}
-    seeds_seen = {j.seed for j in jobs}
-    assert seeds_seen == {42, 43}
-
-
-def test_build_jobs_run_fn_is_callable():
-    """Every job must carry a callable run_fn."""
-    from unittest.mock import patch
-
-    stub_cfg = dict(_BASE_CFG)
-    with patch("src.tuning.ablate_rb_gate.get_config", return_value=stub_cfg):
-        jobs = ablate_rb_gate._build_jobs(positions=["RB"], seeds=[42], variants=["C"])
-    assert all(callable(j.run_fn) for j in jobs)

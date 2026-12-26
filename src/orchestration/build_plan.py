@@ -12,11 +12,11 @@ from pathlib import Path
 from src.artifacts.intent import reserve_intent, validate_intent
 from src.artifacts.model_sync import load_publication_manifest
 from src.artifacts.source import read_source, register_source
+from src.artifacts.storage import content_id
 from src.orchestration.datasets import (
     DATA_RELEASE_FORMAT,
     LEGACY_DATASET_FORMAT,
     DatasetError,
-    content_id,
     load_dataset,
     put_immutable_json,
     read_json,

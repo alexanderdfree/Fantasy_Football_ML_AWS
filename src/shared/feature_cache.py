@@ -32,6 +32,7 @@ import pickle
 import tempfile
 import threading
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +59,7 @@ _PREPARATION_SOURCES = (
     "src/contracts/feature_names.py",
     "src/shared/team_box_score.py",
     "src/shared/position_data.py",
+    "src/shared/aggregate_targets.py",
     "src/shared/position_config.py",
     "src/features/engineer.py",
     "src/features/roster_availability.py",
@@ -144,6 +146,15 @@ def _config_fingerprint(cfg: dict) -> dict:
 
 def _callable_fingerprint(fn: Callable) -> dict:
     """Identify a callback's implementation, including closure/default values."""
+    if isinstance(fn, partial):
+        return {
+            "partial": _callable_fingerprint(fn.func),
+            "args": fn.args,
+            "kwargs": {
+                key: _callable_fingerprint(value) if callable(value) else value
+                for key, value in fn.keywords.items()
+            },
+        }
     code = getattr(fn, "__code__", None) or getattr(type(fn).__call__, "__code__", None)
     return {
         "module": getattr(fn, "__module__", None),
@@ -170,6 +181,8 @@ def _recipe_fingerprint(position: str, cfg: dict) -> dict:
     paths.add(_SOURCE_ROOT / "src" / position.lower() / "config.py")
     for name in _CALLBACK_KEYS:
         callback = cfg[name]
+        if isinstance(callback, partial):
+            callback = callback.func
         source = inspect.getsourcefile(callback if inspect.isfunction(callback) else type(callback))
         if source is not None:
             paths.add(Path(source))

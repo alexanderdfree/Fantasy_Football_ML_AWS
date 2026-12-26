@@ -1,6 +1,6 @@
 # Model-default repair evidence
 
-This directory archives the 2026-09-17 campaign. This extraction includes only
+This directory archives the 2026-09-17 campaign. The original extraction included only
 the read-only reporter and promotion checker, their no-fit tests, and evidence.
 Experimental trainers and selection policies remain on the diagnostic branch
 at `98f0cd22c1b9fdf49cc6b805b52559c6f05d2399`; they are not enabled on main.
@@ -88,7 +88,7 @@ cohort metrics, restored checkpoint evidence and saved-inference comparisons.
 
 ## Read-only tools
 
-`src.analysis.model_default_repair_report` reproduces the development summaries
+The archived reporter (`90498539e6d6:src/analysis/model_default_repair_report.py`) reproduces the development summaries
 from downloaded, content-addressed manifests; commands are in [results.md](results.md).
 `src.tuning.repair_gate` checks a complete paired confirmation matrix and fails
 closed. Its CLI takes `records.json --candidate NAME --affected affected.json

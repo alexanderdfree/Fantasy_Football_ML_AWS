@@ -37,7 +37,6 @@ from src.tuning.feature_groups import (
     EXTENDED_FAMILIES,
     SKILL_POSITIONS,
     build_drop_variants,
-    main_effects,
     screenable_skill_families,
     skill_family_columns,
 )
@@ -54,19 +53,6 @@ _GROUP_COLS = skill_family_columns(SCREENED_FAMILIES, SKILL_POSITIONS, drop_empt
 # include_features set, so the all-drop PB arm would leave 0 features — skip it.
 VARIANTS, ROW_DROPS = build_drop_variants(_GROUP_COLS, full_feature_set=True)
 BASELINE = "baseline"
-
-
-def feature_main_effects(
-    variant_seed_value: dict[str, dict[int, float]],
-) -> dict[str, dict[str, float]]:
-    """High-minus-low main effect per screened family (MAE or RMSE values).
-
-    Thin wrapper over :func:`feature_groups.main_effects` bound to this spec's
-    design (``ROW_DROPS`` / ``SCREENED_FAMILIES``); pass the per-variant
-    ``{seed: value}`` map for the model+metric you care about (extract it with
-    ``feature_groups.extract_variant_seed_metric``).
-    """
-    return main_effects(variant_seed_value, ROW_DROPS, SCREENED_FAMILIES)
 
 
 if __name__ == "__main__":

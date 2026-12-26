@@ -206,20 +206,6 @@ class PreparedDataset:
 
 
 @dataclass(frozen=True)
-class DatasetSplits:
-    """Common provider result; nested kick context remains an explicit binding."""
-
-    train: Any
-    val: Any
-    test: Any
-    bindings: Mapping[str, Any]
-
-    @property
-    def frames(self):
-        return self.train, self.val, self.test
-
-
-@dataclass(frozen=True)
 class TrainingResult(Mapping[str, Any]):
     _values: Mapping[str, Any]
     recipe: ResolvedRecipe

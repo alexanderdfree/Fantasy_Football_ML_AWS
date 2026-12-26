@@ -3,7 +3,7 @@
 These functions aren't exercised by the position-level E2E tests because
 E2E goes through ``run_pipeline`` which only hits the onecycle+ridge path.
 Direct tests target the uncovered branches: onecycle/cosine/plateau
-scheduler dispatch + the unknown-scheduler ValueError, and the ``_attn_saved_static_cols`` attention-artifact
+scheduler dispatch + the unknown-scheduler ValueError, and the ``_attention_static_inputs`` attention-artifact
 metadata resolver (#1432).
 """
 
@@ -160,37 +160,32 @@ def test_build_scheduler_unknown_raises():
 
 
 # --------------------------------------------------------------------------
-# _attn_saved_static_cols — attention checkpoint/scaler metadata (#1432)
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_attn_saved_static_cols_filters_flat_path():
-    """Flat path (``attn_static_from_df`` unset/False — QB/RB/WR/TE/DST):
-    ``_train_attention_nn`` fit the scaler on the get_attn_static_columns-
-    filtered subset, so the saved metadata must be that subset (in base
-    feature order), NOT the full base feature list ``_train_attention_holdout``
-    returns — otherwise ``n_features`` over-reports and
-    ``assert_scaler_matches`` fails at serving load. This is the resolver
-    ``run_pipeline`` AND ``run_cv_pipeline`` both save through."""
-    from src.shared.pipeline import _attn_saved_static_cols
+@pytest.mark.parametrize("from_df", [False, True])
+def test_attention_columns_match_scaler_inputs(from_df):
+    from types import SimpleNamespace
 
-    feature_cols = ["prior_a", "rolling_b", "matchup_c", "ewma_d"]
-    cfg = {"attn_static_features": ["matchup_c", "prior_a"]}
-    # Filtered to the whitelist, preserving feature_cols order.
-    assert _attn_saved_static_cols(cfg, feature_cols) == ["prior_a", "matchup_c"]
+    import pandas as pd
 
+    from src.shared.pipeline import _attention_static_inputs
 
-@pytest.mark.unit
-def test_attn_saved_static_cols_from_df_passthrough():
-    """from-df path (``attn_static_from_df=True`` — K): the nested trainer fit
-    on ``attn_feature_cols`` as-is (already ``cfg["attn_static_features"]``),
-    so the resolver must NOT re-filter."""
-    from src.shared.pipeline import _attn_saved_static_cols
-
-    cols = ["kick_dist_a", "kick_dist_b"]
-    cfg = {"attn_static_from_df": True, "attn_static_features": ["kick_dist_a"]}
-    assert _attn_saved_static_cols(cfg, cols) == cols
+    frame = pd.DataFrame({"prior": [1.0], "rolling": [2.0], "matchup": [3.0]})
+    data = SimpleNamespace(
+        train=frame,
+        val=frame,
+        test=frame,
+        X_train=frame.values,
+        X_val=frame.values,
+        X_test=frame.values,
+        feature_columns=tuple(frame),
+    )
+    cfg = {"attn_static_features": ["matchup", "prior"], "attn_static_from_df": from_df}
+    cols, matrices = _attention_static_inputs(data, cfg)
+    assert cols == (["matchup", "prior"] if from_df else ["prior", "matchup"])
+    for matrix in matrices:
+        np.testing.assert_array_equal(matrix, frame[cols].values)
 
 
 @pytest.mark.unit

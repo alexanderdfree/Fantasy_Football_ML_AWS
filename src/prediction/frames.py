@@ -10,9 +10,9 @@ import pandas as pd
 from src.config import MIN_GAMES_PER_SEASON
 from src.contracts.api import MODEL_SOURCES, SCORING_FORMATS
 from src.contracts.serialization import _actual_col
-from src.prediction.bundle import bundled_families, canonical_json
+from src.prediction.bundle import ModelBundle, bundled_families, canonical_json
 from src.prediction.predictor import Predictor
-from src.shared.aggregate_targets import TARGET_UNITS
+from src.shared.aggregate_targets import TARGET_UNITS, predictions_to_fantasy_points
 from src.shared.feature_build import build_position_features
 
 
@@ -23,7 +23,21 @@ class PositionPredictions:
     totals: dict[str, dict[str, np.ndarray]]
     errors: dict[str, str]
     details: dict
-    bundle_ids: dict[str, str]
+    bundles: dict[str, ModelBundle]
+
+    @property
+    def bundle_ids(self):
+        return {family: bundle.bundle_id for family, bundle in self.bundles.items()}
+
+
+def score_formats(position, predictions, targets, *, legacy_signs=None):
+    """Use the same fantasy scoring on fresh and cached raw predictions."""
+    if legacy_signs is not None:
+        value = sum(predictions[t] * legacy_signs.get(t, 1.0) for t in targets)
+        return dict.fromkeys(SCORING_FORMATS, value)
+    return {
+        fmt: predictions_to_fantasy_points(position, predictions, fmt) for fmt in SCORING_FORMATS
+    }
 
 
 def prepare_position_frame(position, train, val, test, spec, *, fitted_state=None):
@@ -152,7 +166,7 @@ def predict_position(
         opponent_weekly = pd.concat([train, val, test], ignore_index=True)
     raw = {}
     totals = {}
-    identities = {}
+    used_bundles = {}
     for family, predictor in loaded.items():
         try:
             inputs = predictor.inputs_from_frame(
@@ -160,15 +174,13 @@ def predict_position(
             )
             predictions = predictor.predict_raw(inputs)
             signs = spec.get("target_signs") if predictor.bundle is None else None
-            if signs is not None:
-                value = sum(predictions[t] * signs.get(t, 1.0) for t in predictor.schema.targets)
-                scored = {fmt: value for fmt in SCORING_FORMATS}
-            else:
-                scored = {fmt: predictor.score(predictions, fmt) for fmt in SCORING_FORMATS}
+            scored = score_formats(
+                position, predictions, predictor.schema.targets, legacy_signs=signs
+            )
             raw[family] = predictions
             totals[family] = scored
             if predictor.bundle is not None:
-                identities[family] = predictor.bundle.bundle_id
+                used_bundles[family] = predictor.bundle
         except Exception as exc:
             errors[f"{position}_{family}"] = repr(exc)
     return PositionPredictions(
@@ -177,5 +189,5 @@ def predict_position(
         totals,
         errors,
         _details(prepared, raw, totals, len(features), preparation["targets"]),
-        identities,
+        used_bundles,
     )

@@ -1,7 +1,4 @@
-"""Regression tests for the ``gh pr <subcommand>`` matcher in
-``.claude/hooks/lib.sh`` (parity twin of ``.codex/hooks/lib.sh``).
-
-``claude_command_invokes_gh_pr_subcommand`` is the most safety-critical shell in
+"""The shared gh pr command matcher is the most safety-critical shell in
 the hook suite: ``pre-pr.sh`` blocks ``gh pr create`` on it (a false positive
 exits 2 and *wedges the session*, #894), and ``post-pr-create.sh`` /
 ``post-pr-merge.sh`` fire their autonomous workflows on it (a false positive on a
@@ -25,11 +22,11 @@ import pytest
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LIB = REPO_ROOT / ".claude" / "hooks" / "lib.sh"
+LIB = REPO_ROOT / "scripts" / "agent-hooks-lib.sh"
 
 # Source lib.sh and call the matcher with positional args so the command string
 # is passed verbatim (no shell re-quoting of the payload under test).
-_SCRIPT = 'source "$1"; claude_command_invokes_gh_pr_subcommand "$2" "$3"'
+_SCRIPT = 'source "$1"; agent_hooks_command_invokes_gh_pr_subcommand "$2" "$3"'
 
 
 def _invokes(subcmd: str, cmd: str) -> int:
@@ -57,6 +54,12 @@ _CREATE_MATCH = [
     "gh pr create --fill",
     "gh pr create --title x --body y",
     "foo && gh pr create",
+    "git status # comment\ngh pr create --fill",
+    "false || gh pr create",
+    "foo & gh pr create",
+    "env GH_TOKEN=example gh pr create --fill",
+    "X=x /usr/bin/env -i -u GH_HOST --chdir /tmp GH_TOKEN=example gh pr create",
+    "git add -A; gh pr create --draft",
     "gh pr create | cat",
     "gh pr create; echo done",
     "GH_TOKEN=x gh pr create",  # leading VAR=val assignment is skipped
@@ -87,6 +90,13 @@ _CREATE_NO_MATCH = [
     "gh pr list",  # different subcommand
     "gh pr merge",  # different subcommand
     "gh issue create",  # not `pr`
+    "echo gh pr create",
+    "env -u gh pr create",
+    "env --chdir",
+    "bash -lc 'gh pr create --fill'",
+    "gh pr list  # was: gh pr create",
+    'rg -n "post-pr|gh pr create|codex review" .codex',
+    "# gh pr create\n git status --short",
     "ls -la",  # no gh at all
     "grep -r 'gh pr create' .",
 ]
@@ -102,6 +112,10 @@ def test_create_ignores_non_invocations(cmd: str) -> None:
 _MERGE_MATCH = [
     "gh pr merge",
     "gh pr merge 123 --squash",
+    "gh pr merge 12 --squash --admin",
+    "GH_TOKEN=example gh pr merge 7 --squash",
+    "env GH_TOKEN=example gh pr merge 7 --squash",
+    "/opt/homebrew/bin/gh pr merge 7 --squash",
     "gh pr checks 1 && gh pr merge 1 --squash",
     "gh pr merge --help; gh pr merge 1 --squash",  # a later segment really merges
     "gh pr merge 1 --squash && gh pr view --help",  # help belongs to another segment
@@ -109,6 +123,9 @@ _MERGE_MATCH = [
 _MERGE_NO_MATCH = [
     'grep "gh pr merge" file',
     "# gh pr merge 123",
+    "echo gh pr merge",
+    "bash -lc 'gh pr merge 5 --squash'",
+    "gh pr list  # was: gh pr merge",
     "gh pr create",  # create is not merge
     "gh pr view 1",
     "gh pr merge --help",  # prints usage; merges nothing
@@ -124,28 +141,6 @@ def test_merge_matches_real_invocations(cmd: str) -> None:
 @pytest.mark.parametrize("cmd", _MERGE_NO_MATCH)
 def test_merge_ignores_non_invocations(cmd: str) -> None:
     assert _invokes("merge", cmd) == 1, f"expected NO-MATCH for: {cmd!r}"
-
-
-# --- Public wrappers the hooks actually call. -------------------------------
-@pytest.mark.parametrize(
-    ("fn", "cmd", "expected"),
-    [
-        ("claude_command_invokes_gh_pr_create", "gh pr create", 0),
-        ("claude_command_invokes_gh_pr_create", 'echo "gh pr create"', 1),
-        ("claude_command_invokes_gh_pr_merge", "gh pr merge 1 --squash", 0),
-        ("claude_command_invokes_gh_pr_merge", "gh pr create", 1),
-        ("claude_command_invokes_gh_pr_merge", "gh pr merge --help", 1),
-    ],
-)
-def test_public_wrappers(fn: str, cmd: str, expected: int) -> None:
-    result = subprocess.run(
-        ["bash", "-c", f'source "$1"; {fn} "$2"', "_", str(LIB), cmd],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == expected, (
-        f"{fn}({cmd!r}) -> {result.returncode}, expected {expected}; stderr={result.stderr!r}"
-    )
 
 
 def test_heredoc_body_is_known_limitation() -> None:

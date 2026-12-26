@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import os
-import threading
+from functools import cache
 
 import numpy as np
 import pandas as pd
@@ -70,36 +70,17 @@ MODEL_LABELS = {
 _RELEASE_CHANGELOG_PATH = os.path.join(os.path.dirname(__file__), "release_changelog.json")
 _RELEASE_REQUIRED_KEYS = {"version", "date", "family", "model", "title", "summary", "mae"}
 
-_releases_lock = threading.Lock()
-_releases_cache: list[dict] | None = None
 
-
+@cache
 def load_release_changelog() -> list[dict]:
-    """Committed release entries, newest first. Malformed entries are dropped
-    (defensive: the file is owner-edited by hand)."""
-    global _releases_cache
-    if _releases_cache is not None:
-        return _releases_cache
-    with _releases_lock:
-        if _releases_cache is not None:
-            return _releases_cache
-        try:
-            with open(_RELEASE_CHANGELOG_PATH) as fh:
-                raw = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            raw = []
-        entries = [
-            e for e in raw if isinstance(e, dict) and _RELEASE_REQUIRED_KEYS.issubset(e.keys())
-        ]
-        _releases_cache = sorted(entries, key=lambda e: str(e.get("date", "")), reverse=True)
-        return _releases_cache
-
-
-def reset_release_cache() -> None:
-    """Test hook."""
-    global _releases_cache
-    with _releases_lock:
-        _releases_cache = None
+    """Read valid owner-curated entries newest first, once per worker."""
+    try:
+        with open(_RELEASE_CHANGELOG_PATH) as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries = [e for e in raw if isinstance(e, dict) and _RELEASE_REQUIRED_KEYS.issubset(e)]
+    return sorted(entries, key=lambda e: str(e["date"]), reverse=True)
 
 
 def _matched_metrics(frame, scoring, sources, experts):

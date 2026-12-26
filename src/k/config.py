@@ -182,15 +182,11 @@ POSITION_CONFIG = PositionConfig(
     # 2015-2025 dataset: more data allows a larger model.
     nn_backbone_layers=[64, 32],
     nn_head_hidden=16,
-    nn_dropout=0.25,
     # All 4 K heads are non-negative raw counts/points; signs are applied
     # only in the final fantasy total aggregation, not in per-head outputs.
     nn_non_negative_targets=set(_TARGETS),
     nn_lr=3e-4,
     nn_weight_decay=2e-4,
-    nn_epochs=250,
-    nn_batch_size=128,
-    nn_patience=30,
     # All heads switched Huber -> MSE to chase the elite tail uniformly.
     head_losses={t: "mse" for t in _TARGETS},
     # Weight = 1/delta = 0.5 (delta harmonized to 2.0); gradient-matched to the
@@ -203,15 +199,10 @@ POSITION_CONFIG = PositionConfig(
     onecycle_pct_start=0.3,
     # === Attention NN (nested: per-kick inner pool, per-game outer) ===
     # Outer attention mirrors RB's proven d_model=32 / n_heads=2.
-    train_attention_nn=True,
-    attn_d_model=32,
-    attn_n_heads=2,
     attn_encoder_hidden_dim=32,
     attn_max_seq_len=None,
-    attn_positional_encoding=True,
     attn_dropout=0.05,
     attn_lr=2e-3,
-    attn_weight_decay=5e-5,
     attn_batch_size=512,
     attn_patience=20,
     attn_onecycle_max_lr=2e-3,
@@ -223,17 +214,8 @@ POSITION_CONFIG = PositionConfig(
     attn_max_kicks_per_game=10,
     attn_kick_stats=_ATTN_KICK_STATS,
     opp_attn_max_seq_len=None,
-    train_lightgbm=True,
     lgbm_n_estimators=300,
-    lgbm_learning_rate=0.05,
     lgbm_num_leaves=15,
-    lgbm_max_depth=-1,
-    lgbm_subsample=0.8,
-    lgbm_colsample_bytree=0.8,
-    lgbm_reg_lambda=2.0,
-    lgbm_reg_alpha=0.1,
-    lgbm_min_child_samples=30,
-    lgbm_min_split_gain=0.0,
     lgbm_objective="regression",
     seasons=_SEASONS,
     # Both the K-specific split and shared preparation use the same threshold.

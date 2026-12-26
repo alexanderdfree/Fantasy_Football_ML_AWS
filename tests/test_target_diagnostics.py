@@ -1,11 +1,11 @@
 """Target diagnostics must compare the production scoring contract."""
 
-import importlib
-
 import pandas as pd
 import pytest
 
 from src.data.preprocessing import preprocess
+from src.shared.position_pipeline import build_position_callables
+from src.shared.registry import position_config
 
 
 @pytest.mark.unit
@@ -35,8 +35,8 @@ def test_conversion_rows_use_canonical_scoring(position, conversion, corruption,
         ]
     )
     frame = preprocess(raw)
-    compute_targets = importlib.import_module(f"src.{position}.targets").compute_targets
-    targets = importlib.import_module(f"src.{position}.config").POSITION_CONFIG.targets
+    compute_targets = build_position_callables(position.upper())["compute_targets_fn"]
+    targets = position_config(position.upper()).targets
     without_conversion = compute_targets(preprocess(raw.assign(**{conversion: 0.0})))
     capsys.readouterr()
 

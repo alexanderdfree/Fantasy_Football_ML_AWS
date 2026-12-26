@@ -49,84 +49,24 @@ jobs:
           INPUT_POSITIONS: ${{ github.event.inputs.positions }}
         run: |
           set -eu
-          ALL="QB RB WR TE K DST"
-
-          # Dispatch with explicit input → use verbatim (break-glass).
-          # Dispatch with empty input → retrain all (legacy semantics,
-          # e.g. "retrain after data refresh").
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            if [ -n "$INPUT_POSITIONS" ]; then
-              # Allow-list each token before emitting it: this output is consumed
-              # downstream as `for POS in $POSITIONS; do ff-train $POS` on the EC2
-              # trainer, so an unvalidated dispatch input (e.g. "QB; curl … | sh")
-              # would be shell-injected under the SSM document's IAM role (#350 F23).
-              for _pos in $INPUT_POSITIONS; do
-                case "$_pos" in
-                  QB|RB|WR|TE|K|DST) ;;
-                  *) echo "Invalid position in dispatch input: '$_pos'" >&2; exit 1 ;;
-                esac
-              done
-              echo "Dispatch override: $INPUT_POSITIONS"
-              echo "positions=$INPUT_POSITIONS" >> "$GITHUB_OUTPUT"
-            else
-              echo "Dispatch with empty input → all positions."
-              echo "positions=$ALL" >> "$GITHUB_OUTPUT"
-            fi
+          # Manual dispatch overrides the diff. Empty input and a root
+          # commit select every position. Emit only validated single-line data.
+          if [ "$EVENT" = workflow_dispatch ] || ! git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from src.scripts.scope_positions import ALL_POSITIONS
+          raw = os.environ["INPUT_POSITIONS"] if os.environ["EVENT"] == "workflow_dispatch" else ""
+          positions = raw.split() if raw else ALL_POSITIONS
+          if not positions or set(positions).difference(ALL_POSITIONS):
+              raise SystemExit("Invalid position in dispatch input")
+          print("positions=" + " ".join(positions))
+          PY
             exit 0
           fi
 
-          # workflow_run: diff the merged commit against its first parent.
-          # Defensive: on a degenerate repo with no parent, default to all.
-          # Resolve HEAD^ up front so both the [docs-only] walk (below) and
-          # the diff (further down) can use it as the base.
-          if ! git rev-parse --verify HEAD^ >/dev/null 2>&1; then
-            echo "No parent commit — defaulting to all positions."
-            echo "positions=$ALL" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Opt-in: any commit in HEAD^..HEAD whose subject line contains
-          # `[docs-only]` signals the author asserts the diff has no
-          # behavioural impact (comment / docstring / import-reorder only)
-          # and skips training. Mirrors tests.yml's detect job and
-          # pre-pr.sh — same trust contract: CI cannot verify the assertion,
-          # the author owns correctness.
-          #
-          # Per-commit subject-line scan — the awk filter keeps line 1 (the
-          # commit subject) and any `* `-prefixed line (squash-merge
-          # constituent subject) and drops prose body lines. Previous flat
-          # grep against the full %B false-positived on commits that
-          # *described* the [docs-only] mechanism in prose body text
-          # (e.g. perf PR #293 / e802a47 got skipped because a constituent
-          # CI commit's body wrote "the [docs-only] opt-in now also clears…").
-          # Iterating per-commit (rather than cat'ing the whole range into
-          # one stream) also prevents a body line of commit N+1 looking like
-          # a subject of commit N due to lack of separators in
-          # `git log --format=%B`. The range walk (vs HEAD-only) matters for
-          # non-squash merges and direct multi-commit pushes to main, where
-          # the [docs-only] tag may live in a constituent commit subject
-          # rather than the merge commit itself.
-          #
-          # NOTE: this job is NOT exposed to the false-green bug that
-          # tests.yml's pull_request detect had (TODO.md, 2026-05-29). That one
-          # ran on the synthetic refs/pull/N/merge commit and ranged from a
-          # lagging github.event.pull_request.base.sha, so `base.sha..HEAD`
-          # swept in unrelated main commits merged after the PR's base. This
-          # job runs only on workflow_run (post-merge) / workflow_dispatch —
-          # HEAD is a REAL main commit and HEAD^ is its genuine predecessor, so
-          # HEAD^..HEAD scopes to exactly what the squash/merge landed. Do NOT
-          # "fix" this to `HEAD^2 --not HEAD^1`: that would drop the merge
-          # commit's own subject on a non-squash merge, and break outright on
-          # the linear squash-merge case (the common one), where HEAD has no
-          # second parent.
-          docs_only=false
-          for sha in $(git log --format=%H HEAD^..HEAD); do
-            if git log -1 --format=%B "$sha" | awk 'NR==1 || /^\* /' | grep -qF '[docs-only]'; then
-              docs_only=true
-              break
-            fi
-          done
-          if [ "$docs_only" = "true" ]; then
+          # Unlike a PR merge preview this is a real merge or squash.
+          # Its own subject and those of the merged commits both count.
+          if bash scripts/docs-only.sh HEAD^..HEAD; then
             echo "[docs-only] detected in HEAD^..HEAD subject line(s) — skipping training."
             echo "positions=" >> "$GITHUB_OUTPUT"
             exit 0
@@ -136,7 +76,7 @@ jobs:
           # lists both paths, which can only widen the scope.
           files=$(git diff --name-only --no-renames HEAD^ HEAD)
           echo "Changed files:"
-          printf '  %s\n' $files
+          printf '%s\n' "$files"
 
           # Pure-stdlib helper, no pip install needed; ubuntu-latest ships
           # python3. Empty stdout = nothing model-relevant changed → train

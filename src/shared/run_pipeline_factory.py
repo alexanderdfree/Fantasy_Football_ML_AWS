@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 import importlib
 import os
-from collections.abc import Callable
 from typing import Any
 
 from src.shared.position import Position
+from src.training.context import runner_context
 
 _TINY_OVERRIDES: dict[str, Any] = {
     "nn_backbone_layers": [8, 8],
@@ -50,13 +50,40 @@ def build_tiny_config(position: str) -> dict:
     return cfg
 
 
-def cli_main(
-    *,
-    position_name: str,
-    default_config: dict,
-    run_fn: Callable[..., Any],
-    run_cv_fn: Callable[..., Any],
-) -> None:
+@runner_context
+def run(position, train_df=None, val_df=None, test_df=None, seed=42, config=None, *, context=None):
+    from src.shared.pipeline import run_pipeline
+    from src.shared.registry import get_config
+
+    return run_pipeline(
+        position, config or get_config(position), train_df, val_df, test_df, seed, context=context
+    )
+
+
+@runner_context
+def run_cv(position, full_df=None, test_df=None, seed=42, config=None, *, context=None):
+    from src.shared.pipeline import run_cv_pipeline
+    from src.shared.registry import get_config
+
+    return run_cv_pipeline(
+        position, config or get_config(position), full_df, test_df, seed, context=context
+    )
+
+
+@runner_context
+def run_native(position, seed=42, config=None, *, context=None, cross_validation=False):
+    """K and DST own their inputs and expose seed as the first positional argument."""
+    from src.shared.pipeline import run_cv_pipeline, run_pipeline
+    from src.shared.position_data import provide_native_dataset
+    from src.shared.registry import get_config
+
+    cfg = get_config(position) if config is None else config
+    frames, cfg = provide_native_dataset(position, cfg, cross_validation=cross_validation)
+    pipeline = run_cv_pipeline if cross_validation else run_pipeline
+    return pipeline(position, cfg, *frames, seed, context=context)
+
+
+def cli_main(position, run, run_cv):
     """All positions support holdout and expanding-window cross-validation."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--cv", action="store_true", help="Use expanding-window CV")
@@ -74,8 +101,6 @@ def cli_main(
     args = parser.parse_args()
     if args.device is not None:
         os.environ["FF_DEVICE"] = args.device
-    config = build_tiny_config(position_name) if args.tiny else default_config
-    if args.cv:
-        run_cv_fn(config=config)
-    else:
-        run_fn(config=config)
+    config = build_tiny_config(position) if args.tiny else None
+    runner = run_cv if args.cv else run
+    runner(config=config)

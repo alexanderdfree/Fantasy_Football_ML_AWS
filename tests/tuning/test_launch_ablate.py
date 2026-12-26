@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.tuning import launch_ablate
-from src.tuning.ablate_batch import cell_result_key, selected_variants
+from src.tuning.ab_batch import cell_result_key, selected_variants
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("launch_bucket")]
 
@@ -140,6 +140,24 @@ def test_collect_results_reconstructs_and_flags_missing():
     assert rows[("selfattn", 42)].error is None
     assert rows[("selfattn", 42)].metrics == {"attn_fp_mae": 4.1}
     assert "no result" in rows[("baseline", 42)].error  # missing -> flagged
+
+
+def test_collector_rejects_another_cells_metrics():
+    s3 = MagicMock()
+    s3.get_object.return_value["Body"].read.return_value = json.dumps(
+        {"position": "TE", "variant": "baseline", "seed": 42, "metrics": {"mae": 4.0}}
+    ).encode()
+    rows = launch_ablate.collect_results(
+        positions=["QB"],
+        variants=["baseline"],
+        seeds=[42],
+        bucket="b",
+        s3_prefix="ablation_runs",
+        run_id="r1",
+        s3_client=s3,
+    )
+    assert rows["QB"][0].error
+    assert not rows["QB"][0].metrics
 
 
 def test_report_calls_print_summary_per_position(monkeypatch):

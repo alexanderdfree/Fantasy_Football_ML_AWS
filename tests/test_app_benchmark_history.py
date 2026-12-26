@@ -20,58 +20,32 @@ import src.serving.benchmark_history as benchmark_history
 pytestmark = pytest.mark.integration
 
 
-def _write_run(history_dir, *, ts, sha, pr=None, results, backend="ec2"):
-    entry = {
-        "run_id": f"{ts}_{sha}",
-        "timestamp": ts,
-        "git_hash": sha,
-        "note": f"EC2 auto-run ({sha})",
-        "backend": backend,
-        "instance_type": "g4dn.xlarge (On-Demand)",
-        "positions": [r["position"] for r in results],
-        "results": results,
-    }
+def _write_run(history_dir, *, results, ts="2026-05-19T22:47:20", sha="abc1234", pr=None):
+    entry = {"run_id": f"{ts}_{sha}", "timestamp": ts, "git_hash": sha, "results": results}
     if pr is not None:
         entry["pr_number"] = pr
-    path = history_dir / f"{ts.replace(':', '-')}_{sha}.json"
-    path.write_text(json.dumps(entry))
-    return path
+    (history_dir / f"{ts.replace(':', '-')}_{sha}.json").write_text(json.dumps(entry))
 
 
 @pytest.fixture
-def history_client(app_module, tmp_path, monkeypatch):
-    """Flask test client wired to a tmp benchmark_history/ dir."""
+def history_client(client, tmp_path, monkeypatch):
     history_dir = tmp_path / "benchmark_history"
     history_dir.mkdir()
     monkeypatch.setattr(benchmark_history, "_benchmark_history_dir", lambda: str(history_dir))
-    # Clear the mtime-keyed cache so a previous test's load doesn't shadow
-    # this one (cache is module-global; mtime usually differs across tmp
-    # dirs anyway but resetting is explicit and cheap).
     monkeypatch.setattr(benchmark_history, "_BENCHMARK_HISTORY_CACHE", None)
-    app_module.app.config["TESTING"] = True
-    with app_module.app.test_client() as c:
-        yield c, history_dir
+    return client, history_dir
 
 
-class TestEmpty:
-    def test_returns_200_with_no_rows_when_dir_empty(self, history_client):
-        client, _ = history_client
-        r = client.get("/api/benchmark_history")
-        assert r.status_code == 200
-        body = r.get_json()
-        assert body["rows"] == []
-        assert body["repo_slug"]  # any non-empty slug
-
-    def test_returns_200_when_dir_missing(self, app_module, monkeypatch):
-        # Simulate a brand-new container that hasn't synced yet.
-        monkeypatch.setattr(
-            benchmark_history, "_benchmark_history_dir", lambda: "/nonexistent/path"
-        )
-        app_module.app.config["TESTING"] = True
-        with app_module.app.test_client() as c:
-            r = c.get("/api/benchmark_history")
-        assert r.status_code == 200
-        assert r.get_json()["rows"] == []
+@pytest.mark.parametrize("missing", [False, True])
+def test_empty_history(history_client, missing):
+    client, history_dir = history_client
+    if missing:
+        history_dir.rmdir()
+    response = client.get("/api/benchmark_history")
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["rows"] == []
+    assert body["repo_slug"]
 
 
 def test_accepted_retry_replaces_only_its_failed_run_presentation(history_client, monkeypatch):
@@ -130,257 +104,72 @@ class TestRowShape:
         assert rows[0]["pr_number"] == 199
         assert rows[1]["timestamp"] == "2026-04-01T12:00:00"
 
-    def test_mae_pills_carry_position_and_value(self, history_client):
-        """Partial run (K-only): six pills per model in canonical order; the
-        untrained positions carry ``mae=None`` so the frontend can render
-        them as ``--``."""
+    @pytest.mark.parametrize(
+        "results, elapsed",
+        [
+            (
+                [
+                    {
+                        "position": "K",
+                        "ridge_mae": 6.668,
+                        "nn_mae": 7.133,
+                        "attn_nn_mae": 7.12,
+                        "lgbm_mae": 7.188,
+                        "elapsed_sec": 84.0,
+                    }
+                ],
+                84.0,
+            ),
+            (
+                [
+                    {"position": "QB", "ridge_mae": 4.1, "nn_mae": 3.9, "elapsed_sec": 50.0},
+                    {"position": "RB", "ridge_mae": 5.2, "nn_mae": 4.8, "elapsed_sec": 70.0},
+                ],
+                120.0,
+            ),
+            ([{"position": "K", "ridge_mae": 6.5}], 0.0),
+        ],
+    )
+    def test_partial_runs_keep_six_positions_for_each_model(self, history_client, results, elapsed):
         client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-19T22:47:20",
-            sha="dff43fb",
-            pr=199,
-            results=[
-                {
-                    "position": "K",
-                    "ridge_mae": 6.668,
-                    "nn_mae": 7.133,
-                    "attn_nn_mae": 7.12,
-                    "lgbm_mae": 7.188,
-                    "elapsed_sec": 84.0,
-                },
-            ],
-        )
+        _write_run(history_dir, results=results)
         row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        assert row["ridge"] == [
-            {"position": "QB", "mae": None},
-            {"position": "RB", "mae": None},
-            {"position": "WR", "mae": None},
-            {"position": "TE", "mae": None},
-            {"position": "K", "mae": 6.668},
-            {"position": "DST", "mae": None},
-        ]
-        assert row["nn"] == [
-            {"position": "QB", "mae": None},
-            {"position": "RB", "mae": None},
-            {"position": "WR", "mae": None},
-            {"position": "TE", "mae": None},
-            {"position": "K", "mae": 7.133},
-            {"position": "DST", "mae": None},
-        ]
-        assert row["attn_nn"] == [
-            {"position": "QB", "mae": None},
-            {"position": "RB", "mae": None},
-            {"position": "WR", "mae": None},
-            {"position": "TE", "mae": None},
-            {"position": "K", "mae": 7.12},
-            {"position": "DST", "mae": None},
-        ]
-        assert row["lgbm"] == [
-            {"position": "QB", "mae": None},
-            {"position": "RB", "mae": None},
-            {"position": "WR", "mae": None},
-            {"position": "TE", "mae": None},
-            {"position": "K", "mae": 7.188},
-            {"position": "DST", "mae": None},
-        ]
-        assert row["total_elapsed_sec"] == 84.0
-        assert row["training_skipped"] is False
-
-    def test_multi_position_run_stacks_pills(self, history_client):
-        """Partial QB+RB run: trained positions carry their numeric MAEs,
-        the other four positions are emitted as ``mae=None`` placeholders."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-01T10:00:00",
-            sha="abc1234",
-            pr=180,
-            results=[
-                {"position": "QB", "ridge_mae": 4.1, "nn_mae": 3.9, "elapsed_sec": 50.0},
-                {"position": "RB", "ridge_mae": 5.2, "nn_mae": 4.8, "elapsed_sec": 70.0},
-            ],
-        )
-        row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        assert row["ridge"] == [
-            {"position": "QB", "mae": 4.1},
-            {"position": "RB", "mae": 5.2},
-            {"position": "WR", "mae": None},
-            {"position": "TE", "mae": None},
-            {"position": "K", "mae": None},
-            {"position": "DST", "mae": None},
-        ]
-        assert row["positions"] == ["QB", "RB"]
-        assert row["total_elapsed_sec"] == 120.0
-        assert row["training_skipped"] is False
-
-    def test_missing_model_mae_rendered_as_null(self, history_client):
-        """K and DST runs historically had no attn_nn/lgbm MAE; modern partial
-        runs only train one position. Either way, every (position, model) pair
-        absent from ``results`` surfaces as ``mae=None`` so the frontend can
-        render ``--`` uniformly."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-19T22:47:20",
-            sha="abc1234",
-            pr=199,
-            results=[{"position": "K", "ridge_mae": 6.5, "elapsed_sec": 80.0}],
-        )
-        row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        # Ridge: K has data, the other five positions are nulled.
-        assert row["ridge"] == [
-            {"position": "QB", "mae": None},
-            {"position": "RB", "mae": None},
-            {"position": "WR", "mae": None},
-            {"position": "TE", "mae": None},
-            {"position": "K", "mae": 6.5},
-            {"position": "DST", "mae": None},
-        ]
-        # NN / Attn NN / LGBM had no MAE at all for K (old-format file) — every
-        # pill across all six positions is None.
-        for model in ("nn", "attn_nn", "lgbm"):
-            assert row[model] == [
-                {"position": "QB", "mae": None},
-                {"position": "RB", "mae": None},
-                {"position": "WR", "mae": None},
-                {"position": "TE", "mae": None},
-                {"position": "K", "mae": None},
-                {"position": "DST", "mae": None},
-            ], f"unexpected {model} pills: {row[model]!r}"
-
-
-class TestSkippedTraining:
-    """Legacy sentinel JSON files that may still arrive from S3
-    for [docs-only] or no-model-relevant-path commits. The shape is empty
-    ``results`` plus a top-level ``training_skipped: true`` flag, and the row
-    should surface as six all-null pills across every model."""
-
-    def test_skipped_training_entry_renders_all_null(self, history_client):
-        client, history_dir = history_client
-        ts = "2026-05-21T18:00:00"
-        sha = "abcdef0"
-        path = history_dir / f"{ts.replace(':', '-')}_{sha}.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "run_id": f"{ts}_{sha}",
-                    "timestamp": ts,
-                    "git_hash": sha,
-                    "note": "Training skipped — docs-only commit",
-                    "results": [],
-                    "positions": [],
-                    "training_skipped": True,
-                    "pr_number": 999,
-                }
-            )
-        )
-        row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        assert row["training_skipped"] is True
-        assert row["positions"] == []
+        trained = {r["position"]: r for r in results}
         for model in ("ridge", "nn", "attn_nn", "lgbm"):
             assert row[model] == [
-                {"position": "QB", "mae": None},
-                {"position": "RB", "mae": None},
-                {"position": "WR", "mae": None},
-                {"position": "TE", "mae": None},
-                {"position": "K", "mae": None},
-                {"position": "DST", "mae": None},
-            ], f"unexpected {model} pills: {row[model]!r}"
-        assert row["total_elapsed_sec"] == 0.0
-
-    def test_empty_results_without_flag_still_marked_skipped(self, history_client):
-        """Older sentinel files (or any file with empty results) should be
-        flagged as skipped even without the explicit ``training_skipped`` key,
-        so the UI can rely on a single field rather than two."""
-        client, history_dir = history_client
-        ts = "2026-05-21T18:30:00"
-        sha = "deadbee"
-        path = history_dir / f"{ts.replace(':', '-')}_{sha}.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "timestamp": ts,
-                    "git_hash": sha,
-                    "results": [],
-                }
-            )
-        )
-        row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        assert row["training_skipped"] is True
+                {"position": p, "mae": trained.get(p, {}).get(f"{model}_mae")}
+                for p in ("QB", "RB", "WR", "TE", "K", "DST")
+            ]
+        assert row["positions"] == list(trained)
+        assert row["total_elapsed_sec"] == elapsed
+        assert row["training_skipped"] is False
+        # Old imports without a PR link back to the commit.
+        assert row["pr_number"] is None and row["git_hash"] == "abc1234"
 
 
-class TestPrFallback:
-    def test_pr_number_null_when_field_absent(self, history_client):
-        """Old benchmark files don't have pr_number — endpoint returns null
-        so the JS can fall back to a commit-SHA link instead."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-19T22:47:20",
-            sha="dff43fb",
-            results=[{"position": "K", "ridge_mae": 6.5, "elapsed_sec": 80.0}],
-            # No pr= arg → no pr_number field in the file.
-        )
-        row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        assert row["pr_number"] is None
-        assert row["git_hash"] == "dff43fb"
+@pytest.mark.parametrize("flags", [{}, {"training_skipped": True}])
+def test_empty_runs_are_skipped(history_client, flags):
+    client, history_dir = history_client
+    (history_dir / "sentinel.json").write_text(json.dumps({"results": [], **flags}))
+    row = client.get("/api/benchmark_history").get_json()["rows"][0]
+    assert row["training_skipped"] is True
+    assert row["positions"] == []
+    for model in ("ridge", "nn", "attn_nn", "lgbm"):
+        assert row[model] == [
+            {"position": p, "mae": None} for p in ("QB", "RB", "WR", "TE", "K", "DST")
+        ]
+    assert row["total_elapsed_sec"] == 0.0
 
 
-class TestRobustness:
-    def test_malformed_file_is_skipped(self, history_client):
-        """A corrupt JSON shouldn't 500 the whole tab — silently skip it."""
-        client, history_dir = history_client
-        (history_dir / "bad.json").write_text("{ not valid json")
-        _write_run(
-            history_dir,
-            ts="2026-05-19T22:47:20",
-            sha="abc1234",
-            pr=199,
-            results=[{"position": "K", "ridge_mae": 6.5, "elapsed_sec": 80.0}],
-        )
-        rows = client.get("/api/benchmark_history").get_json()["rows"]
-        assert len(rows) == 1
-        assert rows[0]["git_hash"] == "abc1234"
-
-    def test_non_json_files_ignored(self, history_client):
-        client, history_dir = history_client
-        (history_dir / "notes.txt").write_text("ignore me")
-        (history_dir / "scratch.json.tmp").write_text("{}")
-        _write_run(
-            history_dir,
-            ts="2026-05-19T22:47:20",
-            sha="abc1234",
-            pr=199,
-            results=[{"position": "K", "ridge_mae": 6.5, "elapsed_sec": 80.0}],
-        )
-        rows = client.get("/api/benchmark_history").get_json()["rows"]
-        assert len(rows) == 1
-
-    def test_nan_mae_is_filtered_safely(self, history_client):
-        """``float('nan')`` from a malformed pipeline result shouldn't end
-        up in the JSON (browsers reject NaN). _safe_num converts to None,
-        which the row payload surfaces as a ``mae=None`` pill so the
-        frontend renders ``--``."""
-        client, history_dir = history_client
-        path = history_dir / "2026-05-01T10-00-00_abc.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "timestamp": "2026-05-01T10:00:00",
-                    "git_hash": "abc1234",
-                    "results": [{"position": "QB", "ridge_mae": 4.1, "nn_mae": None}],
-                }
-            )
-        )
-        row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        # QB ridge has a numeric MAE; QB nn is null (input had None); the
-        # other five positions are null across every model.
-        assert row["ridge"][0] == {"position": "QB", "mae": 4.1}
-        assert row["nn"][0] == {"position": "QB", "mae": None}
-        # Spot-check one of the untrained positions to confirm padding.
-        assert row["ridge"][5] == {"position": "DST", "mae": None}
-        assert row["nn"][5] == {"position": "DST", "mae": None}
+def test_malformed_and_non_json_files_ignored(history_client):
+    client, history_dir = history_client
+    (history_dir / "bad.json").write_text("{ not valid json")
+    (history_dir / "notes.txt").write_text("ignore me")
+    (history_dir / "scratch.json.tmp").write_text("{}")
+    _write_run(history_dir, results=[{"position": "K", "ridge_mae": 6.5}])
+    rows = client.get("/api/benchmark_history").get_json()["rows"]
+    assert len(rows) == 1
+    assert rows[0]["git_hash"] == "abc1234"
 
 
 class TestRepoSlugResolution:
@@ -392,23 +181,14 @@ class TestRepoSlugResolution:
     BENCHMARK_REPO_SLUG would otherwise silently break every History row's
     link without a log line; the warning surfaces that to the operator."""
 
-    def test_unset_falls_back_to_default(self, app_module):
+    @pytest.mark.parametrize("value", [None, "", "   "])
+    def test_missing_slug_falls_back(self, value):
         assert (
-            benchmark_history._resolve_repo_slug(None)
+            benchmark_history._resolve_repo_slug(value)
             == benchmark_history._BENCHMARK_REPO_SLUG_DEFAULT
         )
 
-    def test_empty_string_falls_back_to_default(self, app_module):
-        assert (
-            benchmark_history._resolve_repo_slug("")
-            == benchmark_history._BENCHMARK_REPO_SLUG_DEFAULT
-        )
-        assert (
-            benchmark_history._resolve_repo_slug("   ")
-            == benchmark_history._BENCHMARK_REPO_SLUG_DEFAULT
-        )
-
-    def test_well_formed_slug_passes_through(self, app_module):
+    def test_well_formed_slug_passes_through(self):
         assert benchmark_history._resolve_repo_slug("alice/foo-bar") == "alice/foo-bar"
         assert benchmark_history._resolve_repo_slug("Org_42/repo.name") == "Org_42/repo.name"
         # Whitespace is stripped before matching.
@@ -427,7 +207,7 @@ class TestRepoSlugResolution:
             "javascript:alert(1)",  # scheme injection attempt
         ],
     )
-    def test_malformed_slug_falls_back_with_warning(self, app_module, hostile, caplog):
+    def test_malformed_slug_falls_back_with_warning(self, hostile, caplog):
         with caplog.at_level("WARNING", logger="src.serving.app"):
             resolved = benchmark_history._resolve_repo_slug(hostile)
         assert resolved == benchmark_history._BENCHMARK_REPO_SLUG_DEFAULT
@@ -496,216 +276,62 @@ class TestCaching:
         )
 
 
-class TestPerTargetDetail:
-    """Detailed mode (History tab) reads a flattened ``per_target`` map on each
-    pill. It's attached only when the source result carries ``{model}_per_target``
-    (a ``{target: {mae, r2}}`` block); otherwise the key is omitted so the
-    at-a-glance pill stays exactly ``{position, mae}`` and the exact-equality
-    assertions in TestRowShape keep passing untouched."""
-
-    def test_per_target_attached_when_present(self, history_client):
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-20T10:00:00",
-            sha="aaa1111",
-            pr=242,
-            results=[
-                {
-                    "position": "QB",
-                    "ridge_mae": 6.5,
-                    "ridge_per_target": {
-                        "passing_yards": {"mae": 67.618, "r2": 0.352},
-                        "passing_tds": {"mae": 0.86, "r2": 0.091},
-                    },
+@pytest.mark.parametrize(
+    "metrics, expected",
+    [
+        ({}, {}),
+        ({"ridge_per_target": {}}, {}),
+        ({"ridge_rmse": 8.1}, {"rmse": 8.1}),
+        ({"ridge_rmse": float("nan")}, {}),
+        (
+            {
+                "ridge_per_target": {
+                    "passing_yards": {"mae": 67.6182, "r2": 0.352},
+                    "passing_tds": {"mae": 0.86, "r2": 0.091},
+                    "rushing_tds": {"mae": float("nan")},
+                    "fumbles_lost": {"mae": None},
                 }
-            ],
-        )
-        qb_ridge = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        # MAE-only, r2 dropped, rounded to 3dp.
-        assert qb_ridge == {
-            "position": "QB",
-            "mae": 6.5,
-            "per_target": {"passing_yards": 67.618, "passing_tds": 0.86},
-        }
-
-    def test_per_target_omitted_when_absent(self, history_client):
-        """A run with the total ``ridge_mae`` but no ``ridge_per_target`` keeps the
-        pill at exactly {position, mae} — the regression guard for the existing
-        exact-equality tests."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-20T10:00:00",
-            sha="aaa1111",
-            pr=242,
-            results=[{"position": "QB", "ridge_mae": 6.5}],
-        )
-        assert client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0] == {
-            "position": "QB",
-            "mae": 6.5,
-        }
-
-    def test_per_target_omitted_for_untrained_position(self, history_client):
-        """Partial K-only run: the five untrained positions carry neither a
-        numeric mae nor a per_target key across every model; the trained K cell
-        carries detail only for the model whose source had per_target."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-20T10:00:00",
-            sha="aaa1111",
-            pr=242,
-            results=[
-                {
-                    "position": "K",
-                    "ridge_mae": 6.5,
-                    "ridge_per_target": {"fg_yard_points": {"mae": 3.1, "r2": 0.2}},
-                }
-            ],
-        )
-        row = client.get("/api/benchmark_history").get_json()["rows"][0]
-        for model in ("ridge", "nn", "attn_nn", "lgbm"):
-            assert row[model][0] == {"position": "QB", "mae": None}
-        k_ridge = row["ridge"][4]
-        assert k_ridge["position"] == "K"
-        assert k_ridge["per_target"] == {"fg_yard_points": 3.1}
-        assert "per_target" not in row["nn"][4]
-
-    def test_per_target_nan_or_none_mae_dropped(self, history_client):
-        """Per-target entries whose mae is NaN/None are scrubbed by _safe_num and
-        dropped from the flattened map (browsers reject NaN; the frontend would
-        otherwise render ``undefined``)."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-20T10:00:00",
-            sha="aaa1111",
-            pr=242,
-            results=[
-                {
-                    "position": "QB",
-                    "ridge_mae": 6.5,
-                    "ridge_per_target": {
-                        "passing_yards": {"mae": 67.6, "r2": 0.3},
-                        "passing_tds": {"mae": None, "r2": 0.1},
-                        "rushing_tds": {"mae": float("nan"), "r2": 0.0},
-                    },
-                }
-            ],
-        )
-        qb_ridge = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        assert qb_ridge["per_target"] == {"passing_yards": 67.6}
-
-    def test_per_target_empty_dict_omitted(self, history_client):
-        """An empty ``ridge_per_target: {}`` is treated as 'no detail' — the key
-        is omitted so detailed mode falls back to the total for that cell."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-05-20T10:00:00",
-            sha="aaa1111",
-            pr=242,
-            results=[{"position": "QB", "ridge_mae": 6.5, "ridge_per_target": {}}],
-        )
-        pill = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        assert "per_target" not in pill
-
-
-class TestRmseMetric:
-    """The History tab's MAE/RMSE toggle reads an additive ``rmse`` on each pill
-    plus a parallel ``per_target_rmse`` map. Both surface only when the source run
-    carries them — runs predating rmse omit them, so the at-a-glance pill stays
-    exactly ``{position, mae}`` and the frontend renders the RMSE view as ``--``."""
-
-    def test_rmse_attached_when_present(self, history_client):
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-06-01T10:00:00",
-            sha="rms1111",
-            pr=300,
-            results=[{"position": "QB", "ridge_mae": 6.5, "ridge_rmse": 8.1}],
-        )
-        qb_ridge = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        assert qb_ridge == {"position": "QB", "mae": 6.5, "rmse": 8.1}
-
-    def test_rmse_omitted_when_absent(self, history_client):
-        """A run with mae but no rmse keeps the pill at exactly {position, mae} —
-        the backward-compat guard for the exact-equality tests in TestRowShape."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-06-01T10:00:00",
-            sha="rms2222",
-            pr=300,
-            results=[{"position": "QB", "ridge_mae": 6.5}],
-        )
-        qb_ridge = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        assert qb_ridge == {"position": "QB", "mae": 6.5}
-        assert "rmse" not in qb_ridge
-
-    def test_nan_rmse_is_omitted(self, history_client):
-        """``float('nan')`` rmse is scrubbed by _safe_num and dropped (browsers
-        reject NaN), same as the mae path."""
-        client, history_dir = history_client
-        path = history_dir / "2026-06-01T10-00-00_rms3.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "timestamp": "2026-06-01T10:00:00",
-                    "git_hash": "rms3333",
-                    "results": [{"position": "QB", "ridge_mae": 6.5, "ridge_rmse": float("nan")}],
-                }
-            )
-        )
-        qb_ridge = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        assert qb_ridge == {"position": "QB", "mae": 6.5}
-
-    def test_per_target_rmse_attached_when_present(self, history_client):
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-06-01T10:00:00",
-            sha="rms4444",
-            pr=300,
-            results=[
-                {
-                    "position": "QB",
-                    "ridge_mae": 6.5,
-                    "ridge_rmse": 8.1,
-                    "ridge_per_target": {
-                        "passing_yards": {"mae": 67.6, "rmse": 88.2, "r2": 0.35},
-                        "passing_tds": {"mae": 0.86, "rmse": 1.1, "r2": 0.09},
-                    },
-                }
-            ],
-        )
-        qb_ridge = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        # MAE map and the parallel RMSE map, both r2-stripped and rounded.
-        assert qb_ridge["per_target"] == {"passing_yards": 67.6, "passing_tds": 0.86}
-        assert qb_ridge["per_target_rmse"] == {"passing_yards": 88.2, "passing_tds": 1.1}
-
-    def test_per_target_rmse_omitted_when_absent(self, history_client):
-        """Old-format per_target ({mae, r2}, no rmse) yields the MAE map but no
-        rmse map, so detailed mode under the RMSE toggle renders ``--``."""
-        client, history_dir = history_client
-        _write_run(
-            history_dir,
-            ts="2026-06-01T10:00:00",
-            sha="rms5555",
-            pr=300,
-            results=[
-                {
-                    "position": "QB",
-                    "ridge_mae": 6.5,
-                    "ridge_per_target": {"passing_yards": {"mae": 67.6, "r2": 0.35}},
-                }
-            ],
-        )
-        qb_ridge = client.get("/api/benchmark_history").get_json()["rows"][0]["ridge"][0]
-        assert qb_ridge["per_target"] == {"passing_yards": 67.6}
-        assert "per_target_rmse" not in qb_ridge
+            },
+            {"per_target": {"passing_yards": 67.618, "passing_tds": 0.86}},
+        ),
+        (
+            {
+                "ridge_rmse": 8.1,
+                "ridge_per_target": {
+                    "passing_yards": {"mae": 67.6, "rmse": 88.2, "r2": 0.35},
+                    "passing_tds": {"mae": 0.86, "rmse": 1.1},
+                    "fumbles_lost": {"rmse": float("nan")},
+                },
+            },
+            {
+                "rmse": 8.1,
+                "per_target": {"passing_yards": 67.6, "passing_tds": 0.86},
+                "per_target_rmse": {"passing_yards": 88.2, "passing_tds": 1.1},
+            },
+        ),
+    ],
+)
+def test_metric_maps_preserve_only_available_values(history_client, metrics, expected):
+    """Older runs can omit RMSE or all detail. Missing totals still occupy a position."""
+    client, history_dir = history_client
+    _write_run(
+        history_dir,
+        results=[
+            {
+                "position": "QB",
+                "ridge_mae": 6.5,
+                "nn_mae": None,
+                "attn_nn_mae": float("nan"),
+                **metrics,
+            }
+        ],
+    )
+    row = client.get("/api/benchmark_history").get_json()["rows"][0]
+    assert row["ridge"][0] == {"position": "QB", "mae": 6.5, **expected}
+    for model in ("nn", "attn_nn", "lgbm"):
+        assert row[model][0] == {"position": "QB", "mae": None}
+    for model in ("ridge", "nn", "attn_nn", "lgbm"):
+        assert row[model][4] == {"position": "K", "mae": None}
 
 
 class TestTargetMaps:

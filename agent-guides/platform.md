@@ -47,7 +47,7 @@ hardware and quotas.
 
 Separate **seed stacking** from **graph capture**. Production uses the
 unstacked trainer, which can replay CUDA graphs on sm_80+. CPU, Apple MPS,
-T4 and the nested attention trainer skip capture. Check the training log to
+T4 and the nested attention model skip capture. Check the training log to
 confirm which stage actually engaged.
 
 | Override | Effect |

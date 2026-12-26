@@ -1,85 +1,13 @@
-"""Ridge-only Principal-Component-Regression (PCR) ablation for any position.
+"""Compare Ridge principal-component counts using production position loaders.
 
-WHY THIS EXISTS
----------------
-The 2026-05 feature-collinearity audit (PR #594, ``analysis_feature_audit.py``)
-showed QB/TE feed a ~1e15-condition matrix straight into Ridge (no
-``ridge_pca_components`` set), while WR/RB/DST run PCA-before-Ridge. Open
-question: does adding PCA-before-Ridge to QB/TE actually lower test MAE, or does
-tuned Ridge's L2 already handle the conditioning so PCA only adds bias?
+Each job fits Ridge on the training split, with the full set of schedule and
+position features. It evaluates both validation and test seasons, including
+history features computed across split boundaries. A recommendation requires
+lower MAE on both seasons against the no-PCA baseline.
 
-PCA feeds ONLY the Ridge path (verified: NN/attention/LightGBM consume the raw
-scaled+clipped features — see ``src/shared/pipeline.py`` ``_cpu_branch`` vs
-``_gpu_branch``). Ridge is deterministic. So a Ridge-only A/B at several
-``pca_n`` is an EXACT validation — no NN seed noise, no GPU needed.
-
-WHY IT GOES THROUGH ``run_pipeline`` (do NOT hand-roll the feature matrix)
--------------------------------------------------------------------------
-A standalone sweep that loads the split + calls ``add_specific_features``
-directly (like ``src/wr/benchmark_ridge_variants.py``) MISSES the
-weather/Vegas/contextual columns (``is_dome``, ``implied_opp_total``,
-``wind_adjusted``, ``is_divisional``, ``temp_adjusted``). Those are merged in by
-``merge_schedule_features`` INSIDE ``build_position_features`` at pipeline time —
-they are NOT in the base parquet splits. A hand-rolled sweep crashes with
-``KeyError: ['is_dome', ...] not in index`` (or, worse, silently audits a
-matrix missing 5 production features). This harness calls the real
-``run_pipeline`` with a Ridge-only config override, so the feature matrix is
-byte-identical to what production Ridge sees. (This is the training/inference
-drift CLAUDE.md warns about — don't reintroduce it.)
-
-PERFORMANCE — READ BEFORE RUNNING (this once hung for an hour)
--------------------------------------------------------------
-``_tune_ridge_alphas_cv`` fans every alpha over ``joblib.Parallel(n_jobs=-1,
-prefer="threads")``, and each Ridge solve calls multi-threaded BLAS. Run
-WITHOUT thread caps, that oversubscribes (joblib threads x BLAS threads) and
-thrashes. ALWAYS run with:
-
-    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-    VECLIB_MAXIMUM_THREADS=1 python -m src.tuning.ablate_ridge_pca --positions QB TE
-
-With caps, one Ridge-only ``run_pipeline`` call is ~30-90s (alpha tuning is the
-cost). The full default sweep = 2 positions x N pca_n x 2 seasons (val+test)
-calls; budget accordingly, or narrow ``--variants``.
-
-DATA — needs CURRENT splits (the local symlink is usually stale)
----------------------------------------------------------------
-Reads ``data/splits/{train,val,test}.parquet`` (relative ``SPLITS_DIR``). In a
-worktree ``data/splits`` is typically a symlink to the parent's STALE shared
-splits (missing recently-added features -> ``KeyError`` in feature building).
-Rebuild fresh splits into a LOCAL dir first (do NOT write through the symlink —
-it corrupts the parent's shared data):
-
-    test -L data/splits && rm data/splits        # remove ONLY the symlink
-    mkdir -p data/splits
-    OPENBLAS_NUM_THREADS=1 python - <<'PY'
-    from src.data.loader import load_raw_data
-    from src.data.preprocessing import preprocess
-    from src.features.engineer import build_features
-    from src.data.split import temporal_split
-    temporal_split(build_features(preprocess(load_raw_data())))   # uses cached data/raw
-    PY
-
-Restore the symlink afterwards if you want the shared splits back.
-
-VAL + TEST (robustness against single-season noise)
----------------------------------------------------
-``run_pipeline`` evaluates Ridge on whatever ``test_df`` you pass, and Ridge
-fits on TRAIN only (val is for NN early-stopping, which is off here). So this
-harness gets BOTH holdout seasons faithfully: once with the real 2025 test, and
-once passing the 2024 val frame AS the test frame. A pca_n only "wins" if it
-beats the no-PCA baseline on BOTH seasons (don't headline a single-season flip).
-Both MAEs are stored in a single AblationResult so the decision table can apply
-the consistent-improver rule in one pass.
-
-DECIDING / SHIPPING
--------------------
-Report is val_MAE + test_MAE at each pca_n, delta vs None. Ship a config change
-(add ``ridge_pca_components=<n>`` to ``src/{pos}/config.py``) ONLY if a single
-pca_n improves BOTH seasons by more than benchmark noise AND Ridge is the served
-(best) model for that position in the latest ``benchmark_history`` — otherwise it
-burns a full GPU retrain (config edits scope a full retrain; there is no
-Ridge-only production retrain path) for a gain the served prediction never sees.
-See the TODO.md note "[OPEN] PCA-before-Ridge for QB/TE" for the full handoff.
+Run with bounded BLAS threads because alpha selection already parallelizes the
+solves. Check split provenance in agent-guides/environment.md before fitting.
+The default positions follow the QB/TE collinearity investigation in TODO.md.
 
 Usage::
 
@@ -93,38 +21,25 @@ Usage::
 
 from __future__ import annotations
 
-import argparse
 import copy
 import functools
-import os
-import sys
 from typing import Any
 
-import pandas as pd
-
-from src.config import SPLITS_DIR
-from src.shared.registry import ALL_POSITIONS, get_config, get_runner
+from src.shared.position_data import load_position_frames
+from src.shared.registry import get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
-    format_dry_run_table,
+    ablation_parser,
+    build_jobs,
+    finish_experiment,
     mean_std,
     paired_deltas,
-    parse_seed_list,
-    resolve_max_workers,
-    run_grid,
-    select_variants,
-    write_history,
+    run_experiment,
 )
 
 ABLATION_NAME = "ridge_pca"
-DEFAULT_LOG_DIR = os.path.join("logs", "ablations", ABLATION_NAME)
 DEFAULT_POSITIONS = ("QB", "TE")
-# Ridge is deterministic — seed noise is zero, so a single seed is sufficient.
-# Multi-seed is preserved so the harness is consistent with the runner shape
-# and a caller can confirm determinism by passing multiple seeds and checking
-# that std≈0 in the output.
-DEFAULT_SEEDS = (42,)
 BASELINE_VARIANT = "none"
 
 # Default pca_n values to sweep (None = no-PCA baseline, always first). Chosen
@@ -141,7 +56,6 @@ VARIANTS: dict[str, int | None] = {
     "pca30": 30,
     "pca20": 20,
 }
-DEFAULT_VARIANTS = tuple(VARIANTS.keys())
 
 
 def _make_cfg(
@@ -169,10 +83,8 @@ def _execute_ridge_pca_job(job: AblationJob) -> dict[str, Any]:
     test — and stores both MAEs in ``metrics`` so the decision table can apply
     the consistent-improver rule without needing a second job.
     """
-    # The picklable job payload carries orchestration metadata that is not a
-    # training recipe field. Preserve it on the job, outside the typed runner.
-    base_cfg = dict(job.base_cfg)
-    pca_n: int | None = base_cfg.pop("_job_pca_n", None)
+    base_cfg = job.base_cfg
+    pca_n = VARIANTS[job.variant]
     if job.position in ("K", "DST"):
         from src.shared.pipeline import run_pipeline
         from src.shared.position_data import prepare_native_ablation
@@ -184,9 +96,7 @@ def _execute_ridge_pca_job(job: AblationJob) -> dict[str, Any]:
         run_fn = functools.partial(run_pipeline, job.position, cfg)
     else:
         cfg = _make_cfg(base_cfg, pca_n)
-        train = pd.read_parquet(f"{SPLITS_DIR}/train.parquet")
-        val = pd.read_parquet(f"{SPLITS_DIR}/val.parquet")
-        test = pd.read_parquet(f"{SPLITS_DIR}/test.parquet")
+        train, val, test = load_position_frames(job.position)
         run_fn = functools.partial(get_runner(job.position), config=cfg)
 
     # Val-as-test: ridge fits on train, evaluates on val frame (2024 season).
@@ -225,45 +135,8 @@ def _execute_ridge_pca_job(job: AblationJob) -> dict[str, Any]:
             else None
         ),
     }
-    metadata = dict(job.metadata)
-    metadata["pca_n"] = pca_n
+    metadata = {"pca_n": pca_n, "variant_label": f"pca_n={pca_n}"}
     return {"metrics": metrics, "timings": timings, "metadata": metadata}
-
-
-def _build_jobs(
-    *,
-    positions: list[str],
-    seeds: list[int],
-    variants: list[str],
-) -> list[AblationJob]:
-    jobs: list[AblationJob] = []
-    for position in positions:
-        base_cfg = get_config(position)
-        for seed in seeds:
-            for variant_key in variants:
-                pca_n = VARIANTS[variant_key]
-                # Inject pca_n into base_cfg via a private sentinel key so the
-                # spawned worker process can recover it without a closure
-                # (closures are not picklable across ProcessPoolExecutor workers).
-                job_cfg = dict(base_cfg)
-                job_cfg["_job_pca_n"] = pca_n
-                jobs.append(
-                    AblationJob(
-                        context_aware=True,
-                        position=position,
-                        seed=seed,
-                        variant=variant_key,
-                        label=f"pca_n={pca_n}",
-                        run_fn=_execute_ridge_pca_job,
-                        base_cfg=job_cfg,
-                        metadata={
-                            "run_kind": "experiment",
-                            "pca_n": pca_n,
-                            "variant_label": f"pca_n={pca_n}",
-                        },
-                    )
-                )
-    return jobs
 
 
 def summarize_results(
@@ -402,107 +275,23 @@ def print_summary(summary: dict[str, Any], variants: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__.split("\n")[0],
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "--positions",
-        nargs="+",
-        type=str.upper,
-        choices=ALL_POSITIONS,
-        default=list(DEFAULT_POSITIONS),
-        help="Positions to run (default: QB TE)",
-    )
-    parser.add_argument(
-        "--seeds",
-        default=",".join(str(s) for s in DEFAULT_SEEDS),
-        help=(
-            "Comma-separated seeds (default: 42; Ridge is deterministic so "
-            "std≈0 — add seeds to confirm)"
-        ),
-    )
-    parser.add_argument(
-        "--variants",
-        default=None,
-        help=(
-            "Comma-separated variant keys or 'all'. "
-            f"Available: {', '.join(VARIANTS)}. Default: all."
-        ),
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Print the plan without training")
-    parser.add_argument("--no-history", action="store_true", help="Do not write history JSON")
-    parser.add_argument(
-        "--max-workers",
-        default="auto",
-        help=(
-            "Process workers. Use an integer or 'auto' "
-            "(default: local CUDA box -> up to 6; otherwise 1). "
-            "Ridge-only is CPU-bound so fan-out is beneficial."
-        ),
-    )
-    parser.add_argument(
-        "--log-dir",
-        default=DEFAULT_LOG_DIR,
-        help=f"Directory for per-job logs (default: {DEFAULT_LOG_DIR})",
+    parser = ablation_parser(
+        __doc__.splitlines()[0],
+        VARIANTS,
+        log_dir=f"logs/ablations/{ABLATION_NAME}",
+        positions=DEFAULT_POSITIONS,
+        required_baseline=BASELINE_VARIANT,
     )
     args = parser.parse_args(argv)
-
-    try:
-        positions = args.positions
-        seeds = parse_seed_list(args.seeds)
-        variants = select_variants(args.variants, VARIANTS, DEFAULT_VARIANTS)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if BASELINE_VARIANT not in variants:
-        parser.error(
-            f"'{BASELINE_VARIANT}' (no-PCA baseline) must be included so "
-            "consistent-improver deltas can be computed"
-        )
-
-    jobs = _build_jobs(positions=positions, seeds=seeds, variants=variants)
-    try:
-        max_workers = resolve_max_workers(args.max_workers, job_count=len(jobs))
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if args.dry_run:
-        print(format_dry_run_table(jobs))
-        print(f"\nExperiment workers: {max_workers} ({args.max_workers})")
-        print(f"Job logs: {args.log_dir}")
+    jobs = build_jobs(args.positions, args.seeds, args.variants, _execute_ridge_pca_job)
+    results = run_experiment(parser, args, jobs)
+    if results is None:
         return
-
-    print("\nRunning Ridge-PCR ablation jobs...")
-    results = run_grid(jobs, max_workers=max_workers, log_dir=args.log_dir, progress=True)
-
-    summary = summarize_results(results, variants=variants)
-    print_summary(summary, variants=variants)
+    summary = summarize_results(results, variants=args.variants)
+    print_summary(summary, variants=args.variants)
     print("\nABLATION_DONE")
-
-    if not args.no_history:
-        write_history(
-            ABLATION_NAME,
-            results,
-            metadata={
-                "positions": positions,
-                "seeds": seeds,
-                "variants": variants,
-                "max_workers": max_workers,
-                "log_dir": args.log_dir,
-                "summary": summary,
-            },
-        )
-
-    errors = [result for result in results if result.error]
-    if errors:
-        for result in errors:
-            print(
-                f"ERROR {result.position} seed={result.seed} "
-                f"variant={result.variant}: {result.error}"
-            )
-        raise SystemExit(1)
+    finish_experiment(ABLATION_NAME, args, results, summary=summary)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

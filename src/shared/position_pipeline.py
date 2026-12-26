@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from src.config import MIN_GAMES_PER_SEASON
@@ -74,30 +75,22 @@ def validate_pipeline_config(cfg: dict[str, Any], *, context: str = "") -> None:
 def build_position_callables(pos: str) -> dict[str, Callable]:
     """Resolve a position's data/features/targets callables by convention."""
     pos_lower = pos.lower()
-    data_mod = importlib.import_module(f"src.{pos_lower}.data")
     features_mod = importlib.import_module(f"src.{pos_lower}.features")
-    targets_mod = importlib.import_module(f"src.{pos_lower}.targets")
+    if pos in (Position.K, Position.DST):
+        filter_fn = importlib.import_module(f"src.{pos_lower}.data").filter_to_position
+        targets_fn = importlib.import_module(f"src.{pos_lower}.targets").compute_targets
+    else:
+        from src.shared.position_data import compute_offense_targets, filter_to_position
+
+        filter_fn = partial(filter_to_position, pos_code=pos)
+        targets_fn = partial(compute_offense_targets, position=pos)
     return {
-        "filter_fn": data_mod.filter_to_position,
-        "compute_targets_fn": targets_mod.compute_targets,
+        "filter_fn": filter_fn,
+        "compute_targets_fn": targets_fn,
         "add_features_fn": features_mod.add_specific_features,
         "fill_nans_fn": features_mod.fill_nans,
         "get_feature_columns_fn": features_mod.get_feature_columns,
     }
-
-
-def _rb_classification_targets(pc: PositionConfig) -> dict[str, Any]:
-    """RB picks one of three TD-model variants by ``TD_MODEL_TYPE``."""
-    if pc.td_model_type == "ordinal":
-        return pc.ordinal_targets
-    if pc.td_model_type == "gated_ordinal":
-        return pc.gated_ordinal_targets
-    return {}
-
-
-def _rb_two_stage_targets(pc: PositionConfig) -> dict[str, Any]:
-    """RB's two_stage_targets are only active under TD_MODEL_TYPE=='two_stage'."""
-    return pc.two_stage_targets if pc.td_model_type == "two_stage" else {}
 
 
 # These fields pass through unchanged for every position. Keep the allowlist
@@ -228,8 +221,11 @@ def build_pipeline_config(
     if pos == Position.DST:
         cfg["poisson_targets"] = pc.poisson_targets
     if pos == Position.RB:
-        cfg["two_stage_targets"] = _rb_two_stage_targets(pc)
-        cfg["classification_targets"] = _rb_classification_targets(pc)
+        cfg["two_stage_targets"] = pc.two_stage_targets if pc.td_model_type == "two_stage" else {}
+        cfg["classification_targets"] = {
+            "ordinal": pc.ordinal_targets,
+            "gated_ordinal": pc.gated_ordinal_targets,
+        }.get(pc.td_model_type, {})
 
     cfg.update(overrides)
     validate_pipeline_config(cfg, context=pos)

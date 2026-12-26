@@ -11,8 +11,9 @@ from src.data.providers import snapshot as providers
 from src.orchestration import datasets
 from src.prediction import build_snapshot, comparison_snapshot, historical
 from src.shared import evaluation_cohorts
+from tests.artifacts.storage import MemoryS3 as S3
 from tests.maintenance.test_activation import cache_files
-from tests.maintenance.test_contracts import S3, models
+from tests.maintenance.test_contracts import models
 
 pytestmark = pytest.mark.unit
 

@@ -51,8 +51,8 @@ retained in linked records and apply to their recorded regime.
   FP32 results.
   The `cond_proj` layer changes checkpoint shape. Check the training config,
   recorded [bundle](../src/prediction/bundle.py) constructor arguments and
-  legacy [registry](../src/shared/registry.py) paths
-  (`_flat_attn_kwargs_static` and `_nested_attn_kwargs_static`) together.
+  legacy [registry](../src/shared/registry.py) reconstruction together. Both
+  training and reconstruction use [attention_kwargs](../src/shared/position_config.py).
   See the per-position results, trade-offs and rejection evidence in [ADR-0004](../docs/adr/0004-attention-over-game-history.md#changelog)
   and [the experiment record](../todo/fixed-archive/tested-attention-architecture-default-off-extensions-prs-109-121-6-rejected-f1bf1cff.md).
 
@@ -102,9 +102,8 @@ retained in linked records and apply to their recorded regime.
   early-stopping/model selection; they are metric changes. Per-epoch `randperm`
   transfer is safe but negligible. The [2026-06-22 gate evidence](../todo/gpu_launch_bound_levers.md#epoch-boundary-evidence)
   retains the 1.5–5.7 s/position, <3–5% overhead and <0.3 s maximum savings on an
-  orchestration-bound run. K/DST graphing remains blocked by the positional,
-  all-tensor `make_graphed_callables` contract versus nested keyword histories
-  and `None` leaves. Reopen only with a profile showing materially large
+  orchestration-bound run. K nested attention stays eager even with positional
+  inputs. Enabling capture needs CUDA validation of each supported history shape. Reopen only with a profile showing materially large
   epoch-boundary overhead.
 
 ## CI and serving

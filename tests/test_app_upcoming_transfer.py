@@ -233,13 +233,12 @@ def test_exhausted_transient_download_preserves_last_good(s3, tmp_path, good):
 
 
 @pytest.mark.parametrize("succeed", [True, False])
-def test_publication_retries_same_built_bytes_and_only_commits_after_success(
+def test_publication_retries_same_built_bytes_and_surfaces_failure(
     monkeypatch, tmp_path, good, succeed
 ):
     monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("FF_MODEL_S3_BUCKET", BUCKET)
     monkeypatch.setenv("FF_MODEL_S3_PREFIX", "models")
-    monkeypatch.setattr(upcoming_week, "_last_signature", "old")
     monkeypatch.setattr(transfer.time, "sleep", Mock())
     client = Mock()
     monkeypatch.setattr(transfer, "_client", lambda: client)
@@ -258,12 +257,10 @@ def test_publication_retries_same_built_bytes_and_only_commits_after_success(
 
     client.put_object.side_effect = put
     if succeed:
-        upcoming_week._publish_artifact(good, "new")
-        assert upcoming_week._last_signature == "new"
+        upcoming_week._publish_artifact(good)
     else:
         with pytest.raises(RuntimeError, match="S3 upload failed"):
-            upcoming_week._publish_artifact(good, "new")
-        assert upcoming_week._last_signature == "old"
+            upcoming_week._publish_artifact(good)
     assert len(attempts) == 3 and all(body == encoded(good) for body in attempts)
     assert transfer.time.sleep.call_count == 2
 

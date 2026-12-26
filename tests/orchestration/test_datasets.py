@@ -9,39 +9,11 @@ from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 
+from src.artifacts.storage import canonical_bytes, content_id
 from src.orchestration import datasets
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
-
-
-class MemoryS3:
-    def __init__(self):
-        self.objects = {}
-
-    def get_object(self, Bucket, Key):
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        body = self.objects[Key]
-        return {"Body": io.BytesIO(body), "ETag": hashlib.sha256(body).hexdigest()}
-
-    def head_object(self, Bucket, Key):
-        return {"ContentLength": len(self.get_object(Bucket, Key)["Body"].read())}
-
-    def put_object(self, Bucket, Key, Body, **kwargs):
-        if kwargs.get("IfNoneMatch") == "*" and Key in self.objects:
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        if kwargs.get("IfMatch") and (
-            Key not in self.objects
-            or hashlib.sha256(self.objects[Key]).hexdigest() != kwargs["IfMatch"]
-        ):
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.objects[Key] = Body
-
-    def upload_file(self, path, bucket, key):
-        self.objects[key] = Path(path).read_bytes()
-
-    def download_file(self, bucket, key, path):
-        Path(path).write_bytes(self.get_object(bucket, key)["Body"].read())
 
 
 PRODUCER_HASHES = {"src/config.py": "a" * 64}
@@ -66,12 +38,12 @@ def write_release(s3, producer_hashes=PRODUCER_HASHES, *, files=None):
             for name, body in files.items()
         },
     }
-    selected = datasets.content_id(manifest)
+    selected = content_id(manifest)
     base = f"data/releases/{selected}"
-    s3.objects[f"{base}/manifest.json"] = datasets.canonical_bytes(manifest)
+    s3.objects[f"{base}/manifest.json"] = canonical_bytes(manifest)
     for name, body in files.items():
         s3.objects[f"{base}/{name}"] = body
-    pointer = datasets.canonical_bytes({"schema_version": 1, "release_id": selected})
+    pointer = canonical_bytes({"schema_version": 1, "release_id": selected})
     s3.objects[f"data/by-producer/{manifest['data_producer_sha256']}/manifest.json"] = pointer
     s3.objects["data/manifest.json"] = pointer
     return selected
@@ -149,7 +121,7 @@ def test_manifest_rejects_unsafe_destinations(published, path):
     manifest = datasets.load_dataset(s3, "bucket", selected)
     manifest["files"][0]["path"] = path
     with pytest.raises(datasets.DatasetError, match="Unsafe"):
-        datasets.validate_manifest(manifest, datasets.content_id(manifest))
+        datasets.validate_manifest(manifest, content_id(manifest))
 
 
 def test_wrong_manifest_digest_is_rejected(published):
@@ -191,11 +163,9 @@ def test_legacy_dataset_requires_explicit_immutable_format(tmp_path, monkeypatch
         s3.objects[key] = body
         files.append({"path": name, "key": key, "sha256": digest, "bytes": len(body)})
     manifest = {"schema_version": 1, "source_id": "a" * 64, "files": files}
-    selected = datasets.content_id(manifest)
-    s3.objects[f"datasets/manifests/{selected}.json"] = datasets.canonical_bytes(manifest)
-    s3.objects[f"datasets/sources/{'a' * 64}.json"] = datasets.canonical_bytes(
-        {"dataset_id": selected}
-    )
+    selected = content_id(manifest)
+    s3.objects[f"datasets/manifests/{selected}.json"] = canonical_bytes(manifest)
+    s3.objects[f"datasets/sources/{'a' * 64}.json"] = canonical_bytes({"dataset_id": selected})
     with pytest.raises(ClientError):
         datasets.load_dataset(s3, "bucket", selected)
     assert datasets.load_dataset(s3, "bucket", selected, data_format="dataset-v1") == manifest

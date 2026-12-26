@@ -22,11 +22,12 @@ def utc_now_iso() -> str:
     return datetime.datetime.now(datetime.UTC).replace(tzinfo=None).isoformat(timespec="seconds")
 
 
-def get_git_hash() -> str:
+def get_git_hash(repo_root=None) -> str:
     try:
         return (
             subprocess.check_output(
                 ["git", "rev-parse", "--short", "HEAD"],
+                cwd=repo_root,
                 stderr=subprocess.DEVNULL,
             )
             .decode()
@@ -36,7 +37,7 @@ def get_git_hash() -> str:
         return "unknown"
 
 
-def _run_filename(run_entry: dict) -> str:
+def run_filename(run_entry: dict) -> str:
     # Colons in ISO timestamps are kept inside JSON bodies but stripped from
     # filenames so the directory plays nicely with shell globs and `find`.
     stem = run_entry.get("run_id") or run_entry.get("timestamp") or "run"
@@ -67,7 +68,7 @@ def append_to_history(
     os.makedirs(history_dir, exist_ok=True)
     if pr_number is not None:
         run_entry = {**run_entry, "pr_number": int(pr_number)}
-    path = os.path.join(history_dir, _run_filename(run_entry))
+    path = os.path.join(history_dir, run_filename(run_entry))
     tmp = f"{path}.tmp"
     with open(tmp, "w") as f:
         json.dump(run_entry, f, indent=2, default=_json_default)

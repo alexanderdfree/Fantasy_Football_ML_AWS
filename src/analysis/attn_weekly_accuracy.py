@@ -28,22 +28,19 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from src.config import POSITIONS  # noqa: E402
-from src.evaluation.metrics import (  # noqa: E402
+from src.analysis.comparison_frames import attach_offense_experts, comparison_actuals
+from src.config import POSITIONS
+from src.evaluation.metrics import (
     ACTUAL,
     available_models,
     per_model_metrics,
 )
+from src.shared.comparison_scoring import comparison_model_totals
 
 # The four trained models we compare; ATTN is the subject of the study.
 MODELS = {
@@ -55,16 +52,8 @@ MODELS = {
 ATTN = "Attention NN"
 PEERS = ["Ridge", "NN", "LightGBM"]
 
-# Expert projection sources (opt-in via --experts). NFL.com covers QB/RB/WR/TE/K
-# (no DST); Sleeper covers QB/RB/WR/TE/DST (no K). Both are re-scored to the same
-# PPR fantasy_points the models target. Columns are attached by attach_experts().
-EXPERTS = {
-    "NFL.com": "pred_nflcom_total",
-    "Sleeper": "pred_sleeper_total",
-}
+EXPERTS = {"ESPN": "pred_espn_total", "RotoWire": "pred_rotowire_total"}
 MODELS_AND_EXPERTS = {**MODELS, **EXPERTS}
-# Offense skill positions are the only ones BOTH experts project, so they are the
-# fair common ground for a single all-lines-comparable weekly chart.
 OFFENSE = ["QB", "RB", "WR", "TE"]
 
 # Week-phase buckets across an 18-game regular season + playoffs.
@@ -74,7 +63,7 @@ EARLY, MID, LATE = "early (W1-4)", "mid (W5-13)", "late (W14+)"
 # --------------------------------------------------------------------------- #
 # Pipeline driving / caching
 # --------------------------------------------------------------------------- #
-def _run_position(pos: str, seed: int) -> pd.DataFrame:
+def _run_position(pos: str, seed: int, expert_scoring: str | None) -> pd.DataFrame:
     """Run one position's production pipeline and return its test_df slice."""
     from src.analysis.reused_run import run_position
 
@@ -85,7 +74,16 @@ def _run_position(pos: str, seed: int) -> pd.DataFrame:
     keep = ["position", "seed", "player_id", "season", "week", ACTUAL] + [
         c for c in MODELS.values() if c in df.columns
     ]
-    # Keep a couple of role/volume columns when present for richer subgrouping.
+    if expert_scoring and pos in OFFENSE:
+        # Keep native PPR for model-only summaries. Certify and rescore the
+        # comparison before raw heads and missing-actual masks are discarded.
+        matched = comparison_actuals(
+            comparison_model_totals(df, pos, expert_scoring, rescore=True), pos, expert_scoring
+        )
+        for col in [ACTUAL, *MODELS.values()]:
+            if col in matched:
+                df[f"shared_{col}"] = matched[col]
+                keep.append(f"shared_{col}")
     return df[[c for c in keep if c in df.columns]].reset_index(drop=True)
 
 
@@ -97,7 +95,7 @@ def _collect_error(task, exc):
     return RuntimeError(f"{task[0]} seed={task[1]} failed: {exc}")
 
 
-def collect(positions, seeds, cache_dir: str | None) -> pd.DataFrame:
+def collect(positions, seeds, cache_dir: str | None, expert_scoring=None) -> pd.DataFrame:
     """Gather per-row test predictions for every (position, seed), with cache."""
     # Legacy position/seed filenames cannot establish data/code identity.
     # --cache now selects the shared verified store; old parquets are ignored.
@@ -109,7 +107,7 @@ def collect(positions, seeds, cache_dir: str | None) -> pd.DataFrame:
         from src.tuning.ab_harness import resolve_jobs
         from src.tuning.ablation_runner import _cap_worker_threads
 
-        tasks = [(pos, seed) for pos in positions for seed in seeds]
+        tasks = [(pos, seed, expert_scoring) for pos in positions for seed in seeds]
         frames = run_tasks(
             tasks,
             _collect_position,
@@ -136,59 +134,6 @@ def collect(positions, seeds, cache_dir: str | None) -> pd.DataFrame:
         else:
             os.environ["FF_RESULT_CACHE_DIR"] = previous
     return pd.concat(frames, ignore_index=True)
-
-
-# --------------------------------------------------------------------------- #
-# Expert projections (NFL.com + Sleeper), opt-in
-# --------------------------------------------------------------------------- #
-def attach_experts(df: pd.DataFrame, scoring_format: str = "ppr") -> pd.DataFrame:
-    """Left-merge NFL.com + Sleeper projected totals (same PPR scoring) onto df.
-
-    Reuses the project repo's expert loaders/projectors so the projections land
-    in the exact fantasy_points scale the models target, and inherit their
-    placeholder filtering (unprojected roster rows are already dropped, so a
-    non-null expert column means a genuine projection). Adds ``pred_nflcom_total``
-    and ``pred_sleeper_total``; rows a source does not project stay NaN.
-    """
-    from src.analysis.analysis_expert_comparison import (
-        _project_nflcom_expert,
-        _project_sleeper_to_ppr,
-    )
-    from src.data.expert_sources import load_sleeper_with_gsis_id
-    from src.data.nflcom_loader import load_nflcom_with_gsis_id
-
-    seasons = sorted(int(s) for s in df["season"].unique())
-    print(f"  loading expert projections for seasons {seasons} ...", flush=True)
-    nfl_raw = load_nflcom_with_gsis_id(seasons=seasons)
-    sleeper_raw = load_sleeper_with_gsis_id(seasons=seasons)
-
-    def _projected(raw, project_fn, out_col):
-        parts = []
-        for pos in df["position"].unique():
-            proj = project_fn(raw, pos, scoring_format)
-            if proj is None or proj.empty:
-                continue
-            parts.append(proj.rename(columns={"expert_pred_total": out_col}))
-        if not parts:
-            return pd.DataFrame(columns=["player_id", "season", "week", out_col])
-        out = pd.concat(parts, ignore_index=True)[["player_id", "season", "week", out_col]]
-        out["player_id"] = out["player_id"].astype(str)
-        out["season"] = out["season"].astype(int)
-        out["week"] = out["week"].astype(int)
-        return out.drop_duplicates(["player_id", "season", "week"])
-
-    df = df.copy()
-    df["player_id"] = df["player_id"].astype(str)
-    df["season"] = df["season"].astype(int)
-    df["week"] = df["week"].astype(int)
-    nfl = _projected(nfl_raw, _project_nflcom_expert, EXPERTS["NFL.com"])
-    sleeper = _projected(sleeper_raw, _project_sleeper_to_ppr, EXPERTS["Sleeper"])
-    df = df.merge(nfl, on=["player_id", "season", "week"], how="left")
-    df = df.merge(sleeper, on=["player_id", "season", "week"], how="left")
-    n_nfl = int(df[EXPERTS["NFL.com"]].notna().sum())
-    n_sl = int(df[EXPERTS["Sleeper"]].notna().sum())
-    print(f"  matched: NFL.com {n_nfl}/{len(df)} rows, Sleeper {n_sl}/{len(df)} rows")
-    return df
 
 
 # --------------------------------------------------------------------------- #
@@ -399,28 +344,19 @@ def _plot_weekly(
 
 
 def _section_experts_weekly(df, out, figdir):
-    """Week-by-week chart of the 4 models + NFL.com + Sleeper on the common subset.
-
-    Experts only project startable players, so MAE here runs higher than the
-    full-population numbers above; every line is computed on the identical
-    matched subset (offense skill positions, rows BOTH experts project) so the
-    six lines are directly comparable.
-    """
-    out.append("## Week-by-week: 4 models + NFL.com + Sleeper (matched subset)\n")
-    n_col, s_col = EXPERTS["NFL.com"], EXPERTS["Sleeper"]
-    if n_col not in df.columns or s_col not in df.columns:
+    """Grade the independent archives and all models on identical offense rows."""
+    out.append("## Weekly errors for models, ESPN and RotoWire on matched offense rows\n")
+    if not set(EXPERTS.values()).issubset(df.columns):
         out.append("_Expert columns absent — run with `--experts`._\n")
         return
-    sub = df[df["position"].isin(OFFENSE)].dropna(subset=[n_col, s_col]).copy()
+    sub = df[df.position.isin(OFFENSE)].copy()
+    columns = [ACTUAL, *MODELS_AND_EXPERTS.values()]
+    sub = sub.loc[np.isfinite(sub[columns]).all(axis=1)]
     if sub.empty:
-        out.append("_No player-weeks with both NFL.com and Sleeper projections._\n")
+        out.append("_No player-weeks with all model, ESPN and RotoWire forecasts._\n")
         return
     out.append(
-        f"Common ground = offense skill positions {OFFENSE} where both experts "
-        f"project (NFL.com has no DST, Sleeper has no K). "
-        f"Matched rows/seed: {len(sub) // sub['seed'].nunique()}. "
-        "MAE is higher than the full-population sections because experts only "
-        "cover high-volume startable players.\n"
+        f"Matched rows per seed on shared scoring components: {len(sub) // sub['seed'].nunique()}.\n"
     )
     agg = _metric_by(sub, ["week"], "mae", MODELS_AND_EXPERTS)
     bias = _metric_by(sub, ["week"], "bias", MODELS_AND_EXPERTS)
@@ -451,7 +387,7 @@ def _section_experts_weekly(df, out, figdir):
             out,
             models=MODELS_AND_EXPERTS,
             fname="weekly_models_vs_experts.png",
-            title="models vs NFL.com & Sleeper (matched offense subset)",
+            title="models vs ESPN & RotoWire (matched offense subset)",
         )
 
 
@@ -469,10 +405,13 @@ def main() -> None:
     p.add_argument(
         "--experts",
         action="store_true",
-        help="also overlay NFL.com + Sleeper projections (needs network on first fetch)",
+        help="also overlay ESPN + RotoWire projections (needs network on first fetch)",
     )
     p.add_argument(
-        "--scoring", default="ppr", help="scoring format for experts (ppr/half_ppr/standard)"
+        "--scoring",
+        default="ppr",
+        choices=("ppr", "half_ppr", "standard"),
+        help="shared format for expert comparisons",
     )
     args = p.parse_args()
     if args.fresh:
@@ -482,10 +421,8 @@ def main() -> None:
     seeds = [int(s) for s in str(args.seeds).split(",") if s.strip()]
     print(f"Positions: {positions}  Seeds: {seeds}")
 
-    df = collect(positions, seeds, args.cache)
+    df = collect(positions, seeds, args.cache, args.scoring if args.experts else None)
     print(f"Collected {len(df)} prediction rows across {df['position'].nunique()} positions.")
-    if args.experts:
-        df = attach_experts(df, args.scoring)
 
     out: list[str] = [
         "# Week-by-week & subgroup accuracy — Attention NN focus\n",
@@ -496,7 +433,12 @@ def main() -> None:
     _section_attn_position(df, out)
     _section_weekly(df, out, args.figdir)
     if args.experts:
-        _section_experts_weekly(df, out, args.figdir)
+        keys = ["position", "seed", "player_id", "season", "week"]
+        matched = df.loc[df.position.isin(OFFENSE), keys].copy()
+        for col in [ACTUAL, *MODELS.values()]:
+            matched[col] = df.get(f"shared_{col}", np.nan)
+        matched = matched.dropna(subset=[ACTUAL])
+        _section_experts_weekly(attach_offense_experts(matched, args.scoring), out, args.figdir)
     _section_score_tier(df, out)
     _section_week_phase(df, out)
 

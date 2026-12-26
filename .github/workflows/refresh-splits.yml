@@ -71,7 +71,6 @@ on:
       - "src/training/context.py"
       - "requirements.txt"
       - "src/scripts/build_evaluation_reference.py"
-      - "src/analysis/analysis_expert_comparison.py"
       - ".github/workflows/refresh-splits.yml"
 
 concurrency:
@@ -535,30 +534,29 @@ jobs:
             "s3://${S3_BUCKET}/splits-rebuild-markers/failed/${GITHUB_SHA}.txt" \
             --region "${AWS_REGION}" --no-cli-pager
 
+      # Use one open issue for consecutive failures and close it on recovery.
+      # GitHub search tokenizes punctuation, so require an exact title match.
+      - name: Find stale-splits alert
+        id: alert
+        if: "!cancelled()"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "[refresh-splits] run failed — S3 splits going stale"
+        run: |
+          existing=$(gh issue list --state open --search 'refresh-splits run failed in:title' \
+            --json number,title --jq "[.[] | select(.title == \"$TITLE\")][0].number" || true)
+          echo "number=$existing" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
       - name: File issue on failure (stale-splits alert)
-        # A failed run here means data/splits/ in S3 silently lags main until
-        # some later run succeeds — exactly what happened 2026-06-08→10, when
-        # 7 consecutive runs failed the verify gate and nobody noticed for two
-        # days (PRs #1061/#1082 whitelisted a training-time-computed col
-        # without extending the carve-out map). File/refresh ONE open issue so
-        # the failure lands in the issue backlog (picked up by the scheduled
-        # audit / solve-issues flow) instead of an unread CI email. Placed
-        # last-but-one so ``if: failure()`` sees a failure in ANY earlier step
-        # (regen, verify gate, S3 upload, ECS kick). Best-effort throughout:
-        # alerting must never mask or alter the original failure.
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EXISTING: ${{ steps.alert.outputs.number }}
+          TITLE: ${{ steps.alert.outputs.title }}
         run: |
-          set +e
-          TITLE="[refresh-splits] run failed — S3 splits going stale"
           BODY=$(printf 'Refresh-splits run failed: %s\n\nS3 data/splits/ now lags main until a refresh-splits run succeeds.\nIf the "Verify engineered columns present" step failed: a whitelisted training-time-computed column is likely missing from the runtime_added_per_pos carve-out map (see the workflow comment and tests/test_refresh_splits_workflow.py).' "$RUN_URL")
-          # Word-match search to find candidates, then exact-title filter in
-          # jq — GitHub search tokenizes away brackets/punctuation, so an
-          # exact match must happen client-side or a similarly-worded issue
-          # could absorb the alert.
-          EXISTING=$(gh issue list --state open --search 'refresh-splits run failed in:title' --json number,title --jq "[.[] | select(.title == \"$TITLE\")][0].number" 2>/dev/null)
           if [ -n "$EXISTING" ]; then
             gh issue comment "$EXISTING" --body "$BODY" || true
           else
@@ -572,10 +570,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RELEASE_ID: ${{ steps.publish.outputs.release_id }}
+          EXISTING: ${{ steps.alert.outputs.number }}
         run: |
-          set +e
-          TITLE="[refresh-splits] run failed — S3 splits going stale"
-          EXISTING=$(gh issue list --state open --search 'refresh-splits run failed in:title' --json number,title --jq "[.[] | select(.title == \"$TITLE\")][0].number" 2>/dev/null)
           if [ -n "$EXISTING" ]; then
             BODY=$(printf 'Main refreshed the S3 splits in %s and published data release %s.' "$RUN_URL" "$RELEASE_ID")
             gh issue close "$EXISTING" --comment "$BODY" || true

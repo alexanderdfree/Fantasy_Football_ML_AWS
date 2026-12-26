@@ -82,13 +82,13 @@ def comparison_fixture() -> dict:
                             "reference_version": REFERENCE_VERSION,
                         }
                     )
-    metadata = {"experts_meta": {"espn": {"label": "ESPN", "note": "Synthetic fixture forecasts."}}}
+    metadata = {"espn": {"label": "ESPN", "note": "Synthetic fixture forecasts."}}
     owner = state.ServingState(cache={"results": pd.DataFrame(records)})
     app = app_module.create_app(serving_state=owner)
     with (
         patch.object(core, "_ensure_metrics", return_value=None),
         patch.object(comparison, "load_reference", return_value=pd.DataFrame(references)),
-        patch.object(comparison, "_load_comparison_experts", return_value=metadata),
+        patch.object(comparison, "EXPERTS_META", metadata),
         app.test_client() as client,
     ):
         response = client.get("/api/comparison")

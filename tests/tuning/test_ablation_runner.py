@@ -20,7 +20,7 @@ def _ok_job(job: ar.AblationJob) -> dict:
     return {
         "metrics": {"value": float(job.seed), "nested": {"mae": float(job.seed) + 0.5}},
         "timings": {"elapsed": float(job.seed) / 10.0},
-        "metadata": {"seen_label": job.label},
+        "metadata": {"seen_variant": job.variant},
     }
 
 
@@ -33,7 +33,6 @@ def _job(seed: int, variant: str = "baseline", run_fn=_ok_job) -> ar.AblationJob
         position="QB",
         seed=seed,
         variant=variant,
-        label=variant,
         run_fn=run_fn,
         base_cfg={"x": 1},
         metadata={"run_kind": "test"},
@@ -45,12 +44,11 @@ def test_parse_seed_list_and_variant_selection():
     with pytest.raises(ValueError, match="at least one seed"):
         ar.parse_seed_list("")
 
-    available = {"baseline": object(), "alt": object()}
-    assert ar.select_variants(None, available, ("baseline",)) == ["baseline"]
-    assert ar.select_variants("all", available, ("baseline",)) == ["baseline", "alt"]
-    assert ar.select_variants("baseline,alt", available, ("baseline",)) == ["baseline", "alt"]
-    with pytest.raises(ValueError, match="unknown variant"):
-        ar.select_variants("missing", available, ("baseline",))
+    parser = ar.ablation_parser("example", {"baseline": {}, "alt": {}}, log_dir=None)
+    assert parser.parse_args([]).variants == ["baseline", "alt"]
+    assert parser.parse_args(["--variants", "alt"]).variants == ["alt"]
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--variants", "missing"])
 
 
 def test_run_grid_serial_preserves_order_and_metadata():
@@ -60,7 +58,7 @@ def test_run_grid_serial_preserves_order_and_metadata():
     assert results[0].metrics["value"] == 2.0
     assert results[0].timings["elapsed"] == 0.2
     assert results[0].metadata["run_kind"] == "test"
-    assert results[0].metadata["seen_label"] == "a"
+    assert results[0].metadata["seen_variant"] == "a"
 
 
 def test_run_grid_captures_job_errors():
@@ -222,20 +220,63 @@ def test_cap_worker_threads_bounds_lgbm_only_under_fanout(monkeypatch):
     assert os.environ["LGBM_N_JOBS"] == "4"
 
 
-def test_write_history_payload_shape(tmp_path):
-    result = ar.run_grid([_job(42)])[0]
-    path = ar.write_history(
-        "unit_ablation",
-        [result],
-        metadata={"summary": {"QB": {"ok": True}}},
-        history_dir=str(tmp_path),
-    )
+@pytest.mark.parametrize(
+    ("module", "flags", "count"),
+    [
+        ("attn_arch", ["--position", "RB", "--seeds", "42,43"], 18),
+        ("attn_arch", ["--variants", "alibi,seqdrop"], 3),
+        ("batch_lr", [], 90),
+        ("batch_lr", ["--ridge-sentinel-preflight", "--positions", "QB", "RB"], 34),
+        ("injury_features", [], 8),
+        ("min_games", ["--variants", "thr1"], 4),
+        ("rb_gate", ["--seeds", "42,43", "--variants", "A,C"], 4),
+        ("ridge_pca", [], 16),
+        ("ridge_pca", ["--positions", "QB", "--variants", "none,pca55"], 2),
+    ],
+)
+def test_eager_dry_runs_preserve_experiment_grids(module, flags, count, monkeypatch, capsys):
+    import importlib
 
-    with open(path) as f:
-        payload = json.load(f)
+    def unexpected(*args, **kwargs):
+        pytest.fail("dry run attempted training or history write")
 
+    monkeypatch.setattr(ar, "run_grid", unexpected)
+    monkeypatch.setattr(ar, "append_ablation_run", unexpected)
+    importlib.import_module(f"src.tuning.ablate_{module}").main(["--dry-run", *flags])
+    out = capsys.readouterr().out
+    assert f"Planned ablation jobs: {count}\n" in out
+    assert "Experiment workers:" in out
+
+
+@pytest.mark.parametrize(
+    ("module", "variant"),
+    [("ridge_pca", "pca55"), ("batch_lr", "b2_lr1"), ("injury_features", "without")],
+)
+def test_required_baseline_validated_before_dispatch(module, variant):
+    import importlib
+
+    with pytest.raises(SystemExit, match="2"):
+        importlib.import_module(f"src.tuning.ablate_{module}").main(
+            ["--dry-run", "--variants", variant]
+        )
+
+
+def test_experiment_records_failures_before_propagating(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    parser = ar.ablation_parser("example", {"baseline": {}}, log_dir=None, positions=["QB"])
+    args = parser.parse_args(["--max-workers", "1", "--seeds", "42,43"])
+    results = ar.run_experiment(parser, args, [_job(42), _job(43, run_fn=_bad_job)])
+    with pytest.raises(SystemExit, match="1"):
+        ar.finish_experiment("unit_ablation", args, results, summary={"QB": {"ok": False}})
+    (path,) = (tmp_path / "benchmark_history" / "ablations").glob("*.json")
+    payload = json.loads(path.read_text())
     assert payload["kind"] == "ablation"
     assert payload["name"] == "unit_ablation"
-    assert payload["summary"] == {"QB": {"ok": True}}
+    assert payload["summary"] == {"QB": {"ok": False}}
+    assert payload["max_workers"] == 1
+    assert payload["seeds"] == [42, 43]
+    assert payload["positions"] == ["QB"]
+    assert payload["variants"] == ["baseline"]
     assert payload["results"][0]["position"] == "QB"
     assert payload["results"][0]["metrics"]["value"] == 42.0
+    assert "boom" in payload["results"][1]["error"]

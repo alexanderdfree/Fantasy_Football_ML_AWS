@@ -257,14 +257,14 @@ def test_run_cell_isolates_outputs_and_restores_cwd(tmp_path, monkeypatch):
         captured["cwd"] = os.getcwd()
         captured["seed"] = seed
         # The pipeline writes here unconditionally; prove it lands in the tmp cwd.
-        os.makedirs("k/outputs/models", exist_ok=True)
-        with open("k/outputs/models/sentinel.txt", "w") as f:
+        os.makedirs("qb/outputs/models", exist_ok=True)
+        with open("qb/outputs/models/sentinel.txt", "w") as f:
             f.write("x")
         assert os.path.isdir("data/splits")  # data symlinked in
         return _fake_result(mae_offset=1.0)
 
     res = H.run_cell(
-        Cell("K", "baseline", 7),
+        Cell("QB", "baseline", 7),
         Variant("baseline"),
         H.default_metric_fn,
         data_dir=str(data_dir),
@@ -277,7 +277,7 @@ def test_run_cell_isolates_outputs_and_restores_cwd(tmp_path, monkeypatch):
     assert captured["cwd"] != orig_cwd
     assert os.getcwd() == orig_cwd
     # nothing leaked into the working dir (the tmp cell dir was cleaned up)
-    assert not (work / "k").exists()
+    assert not (work / "qb").exists()
 
 
 def test_run_cell_threads_injected_frames(tmp_path, monkeypatch):
@@ -297,7 +297,7 @@ def test_run_cell_threads_injected_frames(tmp_path, monkeypatch):
         return _fake_result()
 
     H.run_cell(
-        Cell("K", "v", 1),
+        Cell("QB", "v", 1),
         Variant("v", frame_injector=injector),
         H.default_metric_fn,
         data_dir=str(data_dir),
@@ -318,7 +318,7 @@ def test_run_cell_no_injector_passes_none(tmp_path, monkeypatch):
         return _fake_result()
 
     H.run_cell(
-        Cell("K", "baseline", 1),
+        Cell("QB", "baseline", 1),
         Variant("baseline"),
         H.default_metric_fn,
         data_dir=str(data_dir),
@@ -327,46 +327,35 @@ def test_run_cell_no_injector_passes_none(tmp_path, monkeypatch):
     assert seen["frames"] == (None, None, None)  # run() loads internally
 
 
-def test_run_cell_kdst_signature_takes_no_frames(tmp_path, monkeypatch):
-    # K/DST run() is run(seed, config) — no train/val/test. A cfg-only variant
-    # must call it without frame args (else "multiple values for 'seed'").
-    data_dir = tmp_path / "data"
-    _write_tiny_splits(data_dir)
-    monkeypatch.chdir(tmp_path)
-    seen = {}
+@pytest.mark.parametrize("position", ["K", "DST"])
+def test_run_cell_uses_native_runner_without_injecting_frames(position, tmp_path, monkeypatch):
+    frames = (object(), object(), object())
+    calls = []
 
-    def kdst_run(seed=42, config=None):  # the K/DST shape
-        seen["seed"] = seed
-        seen["cfg"] = config
+    def provide(pos, cfg, *, cross_validation):
+        assert pos == position and not cross_validation
+        assert cfg["nn_dropout"] == 0.0
+        return frames, cfg
+
+    def train(pos, cfg, train, val, test, seed, *, context):
+        assert (train, val, test) == frames
+        assert context.seed == seed == 9 and context.reuse_results
+        calls.append(pos)
         return _fake_result()
 
-    res = H.run_cell(
-        Cell("K", "v", 9),
-        Variant("v", cfg_mutator=lambda c: {**c, "nn_dropout": 0.0}),
-        H.default_metric_fn,
-        data_dir=str(data_dir),
-        run_fn=kdst_run,
-    )
-    assert res["ok"] and seen["seed"] == 9
-    assert seen["cfg"]["nn_dropout"] == 0.0
-
-
-def test_run_cell_frame_injector_on_kdst_raises(tmp_path, monkeypatch):
-    data_dir = tmp_path / "data"
-    _write_tiny_splits(data_dir)
-    monkeypatch.chdir(tmp_path)
-
-    def kdst_run(seed=42, config=None):
-        return _fake_result()
-
+    monkeypatch.setattr("src.shared.position_data.provide_native_dataset", provide)
+    monkeypatch.setattr("src.shared.pipeline.run_pipeline", train)
+    cell = Cell(position, "v", 9)
+    variant = Variant("v", cfg_mutator=lambda c: {**c, "nn_dropout": 0.0})
+    assert H.run_cell(cell, variant, H.default_metric_fn, data_dir=str(tmp_path))["ok"]
     with pytest.raises(ValueError, match="can't inject"):
         H.run_cell(
-            Cell("DST", "v", 1),
+            cell,
             Variant("v", frame_injector=lambda *f: f),
             H.default_metric_fn,
-            data_dir=str(data_dir),
-            run_fn=kdst_run,
+            data_dir=str(tmp_path),
         )
+    assert calls == [position]
 
 
 def test_run_cell_captures_failure(tmp_path, monkeypatch):

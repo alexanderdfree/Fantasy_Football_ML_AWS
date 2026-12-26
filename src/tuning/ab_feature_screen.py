@@ -17,7 +17,6 @@ from src.tuning.ab_harness import ab_main
 from src.tuning.feature_groups import (
     CORE_FAMILIES,
     build_drop_variants,
-    main_effects,
     skill_family_columns,
 )
 
@@ -27,13 +26,6 @@ SCREENED_FAMILIES = CORE_FAMILIES
 VARIANTS, ROW_DROPS = build_drop_variants(
     skill_family_columns(SCREENED_FAMILIES), disable_pca=False
 )
-
-
-def feature_main_effects(
-    variant_seed_mae: dict[str, dict[int, float]],
-) -> dict[str, dict[str, float]]:
-    """Mean within-seed MAE when a family is dropped minus when it is kept."""
-    return main_effects(variant_seed_mae, ROW_DROPS, SCREENED_FAMILIES)
 
 
 if __name__ == "__main__":

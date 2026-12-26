@@ -74,18 +74,10 @@ def test_batch_selection_timeout_never_accepts_legacy_markers_or_mutable_splits(
     legacy_marker, monkeypatch
 ):
     from src.orchestration.datasets import select_dataset
-    from tests.orchestration.test_datasets import PRODUCER_HASHES, MemoryS3
+    from tests.artifacts.storage import MemoryS3
+    from tests.orchestration.test_datasets import PRODUCER_HASHES
 
-    class TrackedS3(MemoryS3):
-        def __init__(self):
-            super().__init__()
-            self.reads = []
-
-        def get_object(self, Bucket, Key):  # noqa: N803
-            self.reads.append(Key)
-            return super().get_object(Bucket, Key)
-
-    s3 = TrackedS3()
+    s3 = MemoryS3()
     monkeypatch.setattr(
         "src.scripts.wait_data_release.producer_hashes_at_revision",
         lambda *a, **kw: PRODUCER_HASHES,

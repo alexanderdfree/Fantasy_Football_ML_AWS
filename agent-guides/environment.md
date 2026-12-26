@@ -29,7 +29,7 @@
 New hooks that resolve tools should follow the same worktree search order,
 including both `bin/` and `Scripts/` layouts. A checkout-only search can
 silently skip formatting (#1232, #1241). Claude, Codex and Gemini delegate
-to [agent_hooks_format_python](../scripts/agent-hooks-lib.sh), which also
+to [the shared edit handler](../scripts/agent_edit.py), which also
 limits edits to Python files in the active checkout.
 
 ## Troubleshooting test runs

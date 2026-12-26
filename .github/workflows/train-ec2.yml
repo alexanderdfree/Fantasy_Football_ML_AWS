@@ -112,7 +112,7 @@ jobs:
             echo "Set EC2_TRAINER_INSTANCE_ID to a valid instance ID in repository secrets. Run infra/ec2/launch-instance.sh first."
             exit 1
           fi
-          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "EC2_TRAINER_INSTANCE_ID=$ID" >> "$GITHUB_ENV"
 
       - name: Wait for compatible published training data
         id: data-release
@@ -133,42 +133,8 @@ jobs:
 
       - name: Start instance (no-op if already running)
         run: |
-          aws ec2 start-instances --instance-ids "${{ steps.inst.outputs.id }}" --region "$AWS_REGION" >/dev/null
-          aws ec2 wait instance-running --instance-ids "${{ steps.inst.outputs.id }}" --region "$AWS_REGION"
-
-      - name: Wait for SSM agent online
-        run: |
-          for i in $(seq 1 30); do
-            STATUS=$(aws ssm describe-instance-information \
-              --filters "Key=InstanceIds,Values=${{ steps.inst.outputs.id }}" \
-              --region "$AWS_REGION" \
-              --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null || echo "None")
-            if [ "$STATUS" = "Online" ]; then
-              echo "SSM online"
-              exit 0
-            fi
-            echo "SSM status: $STATUS (attempt $i/30)"
-            sleep 10
-          done
-          echo "Timed out waiting for SSM"
-          exit 1
-
-      - name: Verify bootstrap breadcrumb
-        run: |
-          CMD_ID=$(aws ssm send-command \
-            --targets "Key=InstanceIds,Values=${{ steps.inst.outputs.id }}" \
-            --document-name AWS-RunShellScript \
-            --parameters 'commands=["test -f /opt/ff/config/bootstrap-complete && cat /opt/ff/config/bootstrap-complete"]' \
-            --region "$AWS_REGION" --query Command.CommandId --output text)
-          aws ssm wait command-executed \
-            --command-id "$CMD_ID" \
-            --instance-id "${{ steps.inst.outputs.id }}" \
-            --region "$AWS_REGION"
-          aws ssm get-command-invocation \
-            --command-id "$CMD_ID" \
-            --instance-id "${{ steps.inst.outputs.id }}" \
-            --region "$AWS_REGION" \
-            --query StandardOutputContent --output text
+          bash infra/ec2/ssm.sh start
+          bash infra/ec2/ssm.sh bootstrap
 
       - name: Install current pinned-image ff-train wrapper
         # Bootstrap and warm hosts use the same checked-in wrapper template.
@@ -176,17 +142,7 @@ jobs:
         run: |
           python -m src.scripts.ec2_wrapper --region "$AWS_REGION" --bucket "$S3_BUCKET" \
             --output /tmp/ff-wrapper-ssm.json
-          CMD_ID=$(aws ssm send-command \
-            --targets "Key=InstanceIds,Values=${{ steps.inst.outputs.id }}" \
-            --document-name AWS-RunShellScript \
-            --parameters file:///tmp/ff-wrapper-ssm.json \
-            --region "$AWS_REGION" --query Command.CommandId --output text)
-          aws ssm wait command-executed \
-            --command-id "$CMD_ID" --instance-id "${{ steps.inst.outputs.id }}" --region "$AWS_REGION"
-          aws ssm get-command-invocation \
-            --command-id "$CMD_ID" --instance-id "${{ steps.inst.outputs.id }}" \
-            --region "$AWS_REGION" --query StandardOutputContent --output text
-
+          bash infra/ec2/ssm.sh bootstrap /tmp/ff-wrapper-ssm.json
 
       - name: Run training for all positions (sequential)
         id: train
@@ -198,8 +154,6 @@ jobs:
           FF_TRAIN_IMAGE_ID: ${{ steps.image.outputs.image_uri }}
           FF_LEGACY_RUN_ID: "ec2:${{ github.run_id }}:${{ github.run_attempt }}"
         run: |
-          STARTED_AT=$(date +%s)
-          echo "started_at=$STARTED_AT" >> "$GITHUB_OUTPUT"
           # Validate and quote every remote argument before JSON encoding.
           # One stable run ID is reused by all position retries in this attempt.
           python - <<'PYCODE'
@@ -217,64 +171,18 @@ jobs:
           with open("/tmp/ssm-params.json", "w") as stream:
               json.dump({"commands": ["; ".join(commands)], "executionTimeout": ["7800"]}, stream)
           PYCODE
-          CMD_ID=$(aws ssm send-command \
-            --targets "Key=InstanceIds,Values=${{ steps.inst.outputs.id }}" \
-            --document-name AWS-RunShellScript \
-            --comment "train-ec2 $FF_TRAIN_GIT_SHA" \
-            --parameters file:///tmp/ssm-params.json \
-            --cloud-watch-output-config "CloudWatchLogGroupName=/ff/training,CloudWatchOutputEnabled=true" \
-            --region "$AWS_REGION" --query Command.CommandId --output text)
-          echo "command_id=$CMD_ID" >> "$GITHUB_OUTPUT"
-          echo "Training command: $CMD_ID"
+          bash infra/ec2/ssm.sh submit "train-ec2 $FF_TRAIN_GIT_SHA" /tmp/ssm-params.json
 
-      - name: Wait for training to complete
-        run: |
-          # Manual poll loop. `aws ssm wait command-executed` has a hard-coded
-          # 20-attempt x 5s cap (~100s) that AWS_MAX_ATTEMPTS / --cli-read-timeout
-          # don't override, so long runs were being reported as failures even
-          # though the SSM command succeeded on the instance.
-          CMD_ID="${{ steps.train.outputs.command_id }}"
-          INST="${{ steps.inst.outputs.id }}"
-          deadline=$(( $(date +%s) + 7800 ))
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$CMD_ID" \
-              --instance-id "$INST" \
-              --region "$AWS_REGION" \
-              --query Status --output text)
-            case "$STATUS" in
-              Success)                    echo "Training succeeded"; exit 0 ;;
-              Cancelled|TimedOut|Failed)  echo "Training terminal: $STATUS"; exit 1 ;;
-              Pending|InProgress|Delayed) echo "Status: $STATUS -- sleeping 15s"; sleep 15 ;;
-              *)                          echo "Unknown status: $STATUS"; exit 1 ;;
-            esac
-          done
-          echo "Timed out after 130 min"
-          exit 1
+      - name: Wait for SSM command
+        run: bash infra/ec2/ssm.sh wait "${{ steps.train.outputs.command_id }}" "${{ steps.train.outputs.timeout }}" 15
 
-      - name: Cancel SSM training command on cancel/failure
+      - name: Cancel SSM command on cancel/failure
         if: (cancelled() || failure()) && steps.train.outputs.command_id != ''
-        run: |
-          # On GH cancel or local poll timeout, the SSM command keeps running
-          # on the instance and its bash process keeps the /var/lock/ff-train.lock
-          # flock held, blocking the next train run. Cancelling the SSM command
-          # lets SSM terminate that bash process, which closes FD 200 and
-          # releases the flock. `|| true` so an already-terminal command (cancel
-          # returns non-zero) is a no-op.
-          aws ssm cancel-command \
-            --command-id "${{ steps.train.outputs.command_id }}" \
-            --instance-ids "${{ steps.inst.outputs.id }}" \
-            --region "$AWS_REGION" || true
+        run: bash infra/ec2/ssm.sh cancel "${{ steps.train.outputs.command_id }}"
 
-      - name: Stream training output to Actions log
-        if: always()
-        run: |
-          aws ssm get-command-invocation \
-            --command-id "${{ steps.train.outputs.command_id }}" \
-            --instance-id "${{ steps.inst.outputs.id }}" \
-            --region "$AWS_REGION" \
-            --query '{Status:Status,StdOut:StandardOutputContent,StdErr:StandardErrorContent}' \
-            --output json
+      - name: Stream output to Actions log
+        if: always() && steps.train.outputs.command_id != ''
+        run: bash infra/ec2/ssm.sh logs "${{ steps.train.outputs.command_id }}"
 
       - name: Verify exact EC2 run artifacts
         env:
@@ -301,131 +209,16 @@ jobs:
           PYCODE
 
       - name: Append EC2 run to benchmark_history/
-        # MUST run before "Refresh ECS service" — the benchmark append also
-        # mirrors the JSON to s3://{bucket}/models/benchmark_history/ (see
-        # src/batch/benchmark.py::_maybe_upload_to_s3). The new ECS task's
-        # boot-time sync_benchmark_history_from_s3 reads that prefix, and
-        # the in-container result is cached for the task's lifetime (cache
-        # key is the dir mtime, which never bumps post-boot). Refreshing
-        # ECS before the new JSON exists in S3 means the History tab won't
-        # show this run until the next training run rolls the service.
         env:
-          # gh defaults to GITHUB_TOKEN; the PROTECTED_PUSH_TOKEN PAT used
-          # elsewhere is for `git push`, not API reads. Explicit here so a
-          # future addition of `gh ...` commands inherits the right token.
           GH_TOKEN: ${{ github.token }}
-          # src/batch/benchmark.py uploads each new history JSON to
-          # s3://{FF_MODEL_S3_BUCKET}/{FF_MODEL_S3_PREFIX}/benchmark_history/
-          # so the serving container can pull it at boot via
-          # sync_benchmark_history_from_s3. The ECS task def hardcodes the
-          # same names; mirroring the values here keeps the producer and
-          # consumer in sync without a second config surface.
-          FF_MODEL_S3_BUCKET: ${{ env.S3_BUCKET }}
-          FF_MODEL_S3_PREFIX: ${{ env.FF_MODEL_S3_PREFIX }}
-          POSITIONS: ${{ needs.detect.outputs.positions }}
-          # Branch + head SHA come from a workflow_run trigger whose payload
-          # is attacker-controllable (e.g. a fork that happens to share a
-          # branch name). CodeQL flags any direct ${{ }} interpolation into a
-          # ``run:`` block as a code-injection vector even when the upstream
-          # path filters look safe; routing through env vars makes the value
-          # a normal shell variable that downstream commands can quote.
-          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
-          HEAD_SHA: ${{ steps.image.outputs.image_sha }}
           FF_TRAIN_GIT_SHA: ${{ steps.image.outputs.image_sha }}
           FF_TRAIN_IMAGE_ID: ${{ steps.image.outputs.image_uri }}
           FF_LEGACY_RUN_ID: "ec2:${{ github.run_id }}:${{ github.run_attempt }}"
-        run: |
-          # Resolve the PR number from the merge commit so the serving UI's
-          # History tab can deep-link rows to GitHub. Direct pushes to main
-          # and squash-merge edge cases return empty — accept that and fall
-          # back to the SHA link client-side. Non-fatal: stay defensive so a
-          # GitHub API blip doesn't abort the benchmark append.
-          #
-          # ``.[0]``: a commit can be referenced by multiple PRs (backport
-          # branches, cherry-picks). We take the first, which is the merge
-          # PR for this single-trunk repo's actual flow. Revisit if we
-          # ever start backporting.
-          PR_NUMBER=""
-          if [ -n "$HEAD_SHA" ]; then
-            PR_NUMBER=$(gh api "/repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/pulls" \
-              --jq '.[0].number // empty' 2>/dev/null || true)
-          fi
-          # Rebase before appending so a concurrent push doesn't reject us later.
-          git fetch origin "$BRANCH"
-          git pull --rebase origin "$BRANCH"
-          PR_ARGS=()
-          if [ -n "$PR_NUMBER" ]; then
-            PR_ARGS=(--pr-number "$PR_NUMBER")
-            echo "Resolved PR #$PR_NUMBER for $HEAD_SHA"
-          else
-            echo "No PR resolved for $HEAD_SHA (direct push or workflow_dispatch)"
-          fi
-          # ``--git-hash "$HEAD_SHA"``: pin the recorded SHA to the image
-          # build SHA (``github.event.workflow_run.head_sha``), NOT
-          # ``$GITHUB_SHA``. On a workflow_run trigger ``$GITHUB_SHA`` is the
-          # run-LEVEL head_sha (current main HEAD when queued), which diverges
-          # from the image-build SHA on rapid back-to-back merges. ``$HEAD_SHA``
-          # is the stable image-build SHA that FF_TRAIN_GIT_SHA stamps into the
-          # metrics, so the recorded git_hash matches benchmark.py's coherency
-          # check. Manual dispatch uses the same explicitly selected image SHA.
-          # No current-workspace HEAD fallback is permitted here; see
-          # the TODO.md "Benchmark git_hash" archive entry for the failure mode.
-          NOTE_SHA="$HEAD_SHA"
-          NOTE_SHA="${NOTE_SHA::7}"
-          # --instance-type is now a FALLBACK: src/batch/benchmark.py derives the
-          # History-tab label at runtime from the gpu_name + cuda_graph_active
-          # fields src/batch/train.py stamps into benchmark_metrics.json (the EC2
-          # warm box is a g6/L4, sm_89 >= sm_80, so it derives
-          # "...(L4, On-Demand, CUDA-graph)"). This value only shows if GPU
-          # metadata is absent.
-          python -m src.batch.benchmark \
-            --download-only \
-            --backend ec2 \
-            --instance-type "g6.xlarge (On-Demand)" \
-            --positions $POSITIONS \
-            --note "EC2 auto-run (${NOTE_SHA})" \
-            --git-hash "$HEAD_SHA" \
-            "${PR_ARGS[@]}"
-
-      - name: Commit and push benchmark_history/
-        # Runs BEFORE the ECS refresh so a ``wait services-stable`` timeout
-        # can't drop the in-repo benchmark record (the pre-pr freshness gate
-        # reads the git copy, not just the S3 mirror). The refresh step below
-        # keeps no continue-on-error, so a real ECS failure still fails the run.
-        env:
-          # Same env-indirection rationale as the previous step.
-          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           HEAD_SHA: ${{ steps.image.outputs.image_sha }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add benchmark_history/
-          if git diff --cached --quiet -- benchmark_history/; then
-            echo "No history changes — skipping commit."
-            exit 0
-          fi
-          staged=$(git diff --cached --name-only)
-          unexpected=$(echo "$staged" | grep -v '^benchmark_history/' || true)
-          if [ -n "$unexpected" ]; then
-            echo "ERROR: unexpected staged paths (expected benchmark_history/ only):"
-            echo "$unexpected"
-            exit 1
-          fi
-          # Label with the image/head SHA the benchmark JSON pins, not the
-          # run-level GITHUB_SHA (diverges on rapid merges) — keeps
-          # `git log --grep <sha>` correlation intact.
-          MSG_SHA="$HEAD_SHA"
-          git commit -m "chore(ci): append EC2 benchmark run ${MSG_SHA::7}"
-          for attempt in 1 2 3; do
-            if git push origin HEAD:"refs/heads/$BRANCH"; then
-              echo "Push succeeded on attempt $attempt"
-              exit 0
-            fi
-            echo "Push attempt $attempt failed — rebasing and retrying"
-            git pull --rebase origin "$BRANCH"
-          done
-          echo "Push failed after 3 attempts"
-          exit 1
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          POSITIONS: ${{ needs.detect.outputs.positions }}
+          FF_MODEL_S3_BUCKET: ${{ env.S3_BUCKET }}
+        run: bash scripts/record-benchmark.sh ec2
 
       - name: Build and publish serving cache before rollout
         # Publish this identified run's approved models with its pinned canonical

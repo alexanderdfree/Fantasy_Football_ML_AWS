@@ -70,7 +70,11 @@ def history_inputs(monkeypatch, tmp_path):
                 current[["player_id", "season", "week"]].assign(
                     **{column: 0.0 for column in live.FF_OPP_FEATURE_COLUMNS}
                 ).to_parquet(f"{cache_dir}/ff_opportunity_{signature}.parquet")
-            return current.copy()
+            return (
+                pd.concat([old, current], ignore_index=True)
+                if seasons == live.SEASONS
+                else current.copy()
+            )
 
         teams = current.rename(columns={"recent_team": "team"})[
             ["season", "week", "team"]
@@ -79,8 +83,6 @@ def history_inputs(monkeypatch, tmp_path):
         monkeypatch.setattr(live, "load_team_week_stats", lambda *args, **kwargs: teams.copy())
         monkeypatch.setattr(live, "preprocess", lambda frame: frame.copy())
         monkeypatch.setattr(live, "CACHE_DIR", str(tmp_path))
-        monkeypatch.setattr(live, "_history_cache", old)
-        monkeypatch.setattr(live, "_history_seasons", tuple(range(live.SEASONS[0], season)))
         return current, schedule
 
     return prepare
@@ -365,15 +367,13 @@ def test_current_season_is_fresh_and_team_tokens_advance(monkeypatch, tmp_path, 
     monkeypatch.setattr(live, "load_team_week_stats", teams)
     monkeypatch.setattr(live, "preprocess", lambda df: df)
     monkeypatch.setattr(live, "CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(live, "_history_cache", None)
-    monkeypatch.setattr(live, "_history_seasons", None)
     one = live._load_history(2026, 1, schedule)
     two = live._load_history(2026, 1, schedule)
     assert set(one.player_id) == {"old", "A", "B"}
     pd.testing.assert_frame_equal(one, two)
     assert calls[0][0][-1] == 2025
-    assert calls[1][0] == calls[2][0] == [2026]
-    assert calls[1][1] != calls[2][1]  # no stale current-season file reuse
+    assert calls[1][0] == calls[3][0] == [2026]
+    assert calls[1][1] != calls[3][1]  # no stale current-season file reuse
     assert one.attrs["live_history_sources"]["snap_counts"] == "unavailable"
     assert one.attrs["live_history_sources"]["player_rows"] == 2
     assert one.attrs["live_history_sources"]["ff_opportunity"] == (
@@ -392,8 +392,6 @@ def test_current_season_missing_completed_team_fails(monkeypatch, tmp_path):
     old = pd.DataFrame(
         {"player_id": ["old"], "season": [2025], "week": [1], "recent_team": ["SEA"]}
     )
-    monkeypatch.setattr(live, "_history_cache", old)
-    monkeypatch.setattr(live, "_history_seasons", tuple(range(live.SEASONS[0], 2026)))
     monkeypatch.setattr(live, "preprocess", lambda df: df)
     monkeypatch.setattr(live, "load_raw_data", lambda *a, **k: old.iloc[:0])
     schedule = pd.DataFrame(
@@ -433,8 +431,6 @@ def test_rollover_publishes_intervening_history_to_fixed_consumers(monkeypatch, 
     monkeypatch.setattr(live, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(live.weather_features, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(live.weather_features, "_schedule_cache", pd.DataFrame())
-    monkeypatch.setattr(live, "_history_cache", None)
-    monkeypatch.setattr(live, "_history_seasons", None)
 
     def load(seasons, cache_dir=None):
         if seasons == live.SEASONS:
@@ -471,17 +467,15 @@ def test_inference_keeps_heldout_year_without_repeating_fit_years(monkeypatch):
     )
     train = pd.DataFrame({"season": [2023]})
     val = pd.DataFrame({"season": [2024]})
-    monkeypatch.setattr(live.core, "_ensure_base_data", lambda: None)
-    monkeypatch.setattr(
-        live.app_pkg.current_state(), "cache", {"splits": {"QB": (train, val, frame)}}
-    )
     seen = []
     monkeypatch.setattr(
-        live.core, "_apply_position_models", lambda tr, va, te, p, r: seen.extend(te.season)
+        live.core, "_apply_position_models", lambda tr, va, te, p, r, **kw: seen.extend(te.season)
     )
     roster = pd.DataFrame({"player_id": ["A"], "espn_name": ["A"], "espn_id": ["1"]})
     slate = pd.DataFrame({"recent_team": ["TEN"], "spread_line": [1.0], "total_line": [40.0]})
-    out = live.run_upcoming_inference(frame, roster, slate, 2026, 1)
+    out = live.run_upcoming_inference(
+        frame, roster, slate, 2026, 1, splits={"QB": (train, val, frame)}
+    )
     assert seen == [2025, 2026]
     assert out.season.tolist() == [2026]
 

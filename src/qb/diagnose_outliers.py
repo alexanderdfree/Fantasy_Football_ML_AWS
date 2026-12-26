@@ -34,11 +34,11 @@ from src.data.split import read_splits
 from src.qb.run_pipeline import CONFIG
 from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.feature_build import scale_and_clip
-from src.shared.models import RidgeMultiTarget
 from src.shared.pipeline import (
+    _fit_ridge,
     _prepare_position_data,
+    _select_ridge,
     _train_nn,
-    _tune_ridge_alphas_cv,
 )
 
 # OUTPUT_DIR is versioned at import time with a UTC timestamp so two runs
@@ -97,35 +97,11 @@ def _train_models(seed=42):
     # --- Ridge ---
     cfg = CONFIG
     targets = cfg["targets"]
-    best_alphas = _tune_ridge_alphas_cv(
-        prepared.X_train,
-        prepared.y_train,
-        prepared.train["season"].values,
-        targets=targets,
-        alpha_grids={t: cfg["ridge_alpha_grids"][t] for t in targets},
-        n_cv_folds=cfg.get("ridge_cv_folds", 4),
-        refine_points=cfg.get("ridge_refine_points", 5),
-        pca_n_components=cfg.get("ridge_pca_components"),
-        cfg=cfg,
-    )
+    best_alphas, _ = _select_ridge(prepared, cfg)
     print(f"Ridge alphas: {best_alphas}")
-    ridge_model = RidgeMultiTarget(target_names=targets, alpha=best_alphas)
-    ridge_model.fit(prepared.X_train, prepared.y_train)
+    ridge_model = _fit_ridge(prepared, cfg, best_alphas)
     ridge_preds = ridge_model.predict(prepared.X_test)
-
-    # --- NN (delegated to the shared training routine) ---
-    nn_model, nn_scaler, nn_preds, _nn_metrics, _history = _train_nn(
-        prepared.X_train,
-        prepared.X_val,
-        prepared.X_test,
-        prepared.y_train,
-        prepared.y_val,
-        prepared.y_test,
-        cfg,
-        targets,
-        seed,
-        feature_cols=feature_cols,
-    )
+    nn_model, nn_scaler, nn_preds, _nn_metrics, _history = _train_nn(prepared, cfg, seed)
     # The IG step backprops through ``nn_model``; pull its device once so
     # downstream tensors land on the right one without a second lookup.
     device = next(nn_model.parameters()).device

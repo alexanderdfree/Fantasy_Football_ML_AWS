@@ -8,24 +8,15 @@ import pytest
 from botocore.exceptions import ClientError
 
 from src.artifacts import source
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 
 
-class MemoryS3:
-    def __init__(self):
-        self.objects = {}
-
-    def put_object(self, *, Key, Body, IfNoneMatch, **_):
-        assert IfNoneMatch == "*"
-        if Key in self.objects:
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.objects[Key] = Body
-
-    def get_object(self, *, Key, **_):
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
+class SourceStore(MemoryS3):
+    def put_object(self, **kwargs):
+        assert kwargs["IfNoneMatch"] == "*"
+        return super().put_object(**kwargs)
 
 
 @pytest.fixture
@@ -49,7 +40,7 @@ def history(tmp_path):
 
 def test_registration_order_is_ancestry_even_when_old_finishes_last(history, monkeypatch):
     repo, _, parent, newer = history
-    s3 = MemoryS3()
+    s3 = SourceStore()
     new = source.register_source(s3, "b", "models", newer, repo)
     old = source.register_source(s3, "b", "models", parent, repo)
     assert new == {"source_sha": newer, "source_order": 2, "lineage": [newer, parent]}
@@ -64,7 +55,7 @@ def test_registration_order_is_ancestry_even_when_old_finishes_last(history, mon
 
 def test_registration_refuses_to_rewrite_an_immutable_record(history):
     repo, _, _, newer = history
-    s3 = MemoryS3()
+    s3 = SourceStore()
     key = source.source_key("models", newer)
     s3.objects[key] = b'{"source_order":999}'
     with pytest.raises(RuntimeError, match="disagrees with Git ancestry"):
@@ -77,7 +68,7 @@ def test_branch_source_requires_sandbox_prefix(history):
     git("checkout", "-b", "experiment", parent)
     git("commit", "--allow-empty", "-m", "branch")
     branch = git("rev-parse", "HEAD")
-    s3 = MemoryS3()
+    s3 = SourceStore()
     for prefix in ("models", "/models/"):
         with pytest.raises(RuntimeError, match="first-parent history"):
             source.register_source(s3, "b", prefix, branch, repo)
@@ -94,7 +85,7 @@ def test_shallow_history_cannot_establish_order(history):
     repo, _, _, newer = history
     (repo / ".git/shallow").write_text(newer + "\n")
     with pytest.raises(RuntimeError, match="full Git history"):
-        source.register_source(MemoryS3(), "b", "models", newer, repo)
+        source.register_source(SourceStore(), "b", "models", newer, repo)
 
 
 def test_runtime_request_cannot_relabel_baked_image(history, monkeypatch):
@@ -105,7 +96,7 @@ def test_runtime_request_cannot_relabel_baked_image(history, monkeypatch):
     assert source.image_source_sha(root=repo) == newer
     monkeypatch.setattr(source, "image_source_sha", lambda: newer)
     with pytest.raises(RuntimeError, match="disagrees with the actual"):
-        source.load_source(MemoryS3(), "b", "models", parent)
+        source.load_source(SourceStore(), "b", "models", parent)
 
 
 @pytest.mark.parametrize("value", ["latest", "abcdef0", "z" * 40, None])
@@ -126,7 +117,7 @@ def test_source_identity_requires_full_git_sha(value):
 )
 def test_malformed_source_fails_closed(record, monkeypatch):
     sha = "a" * 40
-    s3 = MemoryS3()
+    s3 = SourceStore()
     s3.objects[source.source_key("models", sha)] = json.dumps(record).encode()
     monkeypatch.setattr(source, "image_source_sha", lambda: sha)
     with pytest.raises(RuntimeError, match="Malformed"):
@@ -137,4 +128,4 @@ def test_missing_source_fails_before_training(monkeypatch):
     sha = "a" * 40
     monkeypatch.setattr(source, "image_source_sha", lambda: sha)
     with pytest.raises(RuntimeError, match="register the built image SHA"):
-        source.load_source(MemoryS3(), "b", "models", sha)
+        source.load_source(SourceStore(), "b", "models", sha)

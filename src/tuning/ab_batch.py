@@ -1,54 +1,20 @@
-"""AWS Batch container entry for the shared A/B harness ([ab_harness.py](ab_harness.py)).
+"""Batch execution and per-cell checkpointing for A/B and eager ablation jobs.
 
-Reached via ``FF_TUNE_AB_SPEC=<dotted spec module>`` in the Batch job
-environment: the training image's ENTRYPOINT is pinned to ``src.batch.train``,
-whose ``--mode=tune`` forwards a fixed argv into ``src.tuning.tune_nn.main``,
-which dispatches here before any Optuna work — the same env-flag route as
-``FF_TUNE_ENSEMBLE_AB`` / [ab_ensemble_seeds.py](ab_ensemble_seeds.py)
-(``containerOverrides.environment`` passes through the entrypoint untouched,
-and editing ``src/batch/train.py`` would fire a 6-position retrain).
-
-One Batch job == one position's slice of the A/B grid. The job runs that
-position's variant × seed cells **sequentially** through the harness's
-:func:`~src.tuning.ab_harness.run_cell` (chdir + tmp-dir isolated, identical
-to local execution — served ``{pos}/outputs`` are never written, no model
-artifact is uploaded, ``benchmark_history/`` is untouched) and uploads each
-cell's small result JSON to::
-
-    s3://$S3_BUCKET/$FF_AB_S3_PREFIX/$FF_AB_RUN_ID/cells/{POS}-{variant}-{seed}.json
-
-immediately on completion. A Spot reclaim therefore loses at most the
-in-flight cell: Batch's RETRY_STRATEGY reruns the job and the resume scan
-skips every cell whose JSON already landed (the same checkpoint philosophy as
-tune_nn's S3 study DB). Position-level fan-out is the parallel axis — one
-g6/L4 (g5/A10G fallback) Spot host per position, mirroring ADR-0015; cells
-stay sequential in-container because each cell is a *full* pipeline run
-(Ridge + LightGBM + both NNs) and the 4-vCPU job shape has no headroom for
-concurrent cells the way the 16-core local boxes do.
-
-Env contract (set by [launch_ab.py](launch_ab.py)):
-
-==================  =========================================================
-``FF_TUNE_AB_SPEC``  dotted spec module (required), e.g. ``src.tuning.ab_example``
-``FF_AB_RUN_ID``     run namespace under the S3 prefix (required)
-``FF_AB_S3_PREFIX``  S3 prefix for A/B runs (default ``ab_runs``)
-``FF_AB_SEEDS``      comma-separated seed override (default: spec ``SEEDS``)
-``FF_AB_ONLY``       comma-separated variant names (default: all variants;
-                     the baseline is always kept, mirroring ``--only``)
-``S3_BUCKET``        results + data bucket (required; same convention as the
-                     train/tune paths — also drives ``_ensure_data_from_s3``)
-==================  =========================================================
-
-Aggregation happens on the launcher via the harness's own ``aggregate()`` /
-``print_report()`` over the collected per-cell JSONs.
+Both launchers submit one position per job. Preserve each launcher’s environment,
+per-seed JSON and prefix. Stacked groups resume only when all members landed.
+Failures are reported to the collector and make the job exit nonzero.
 """
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
 import os
 import sys
 import time
+from dataclasses import asdict
+from types import ModuleType
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -70,6 +36,13 @@ ENV_ONLY = "FF_AB_ONLY"
 ENV_STACKED = "FF_AB_STACKED"
 ENV_STACKED_EPOCHS = "FF_AB_STACKED_EPOCHS"
 DEFAULT_S3_PREFIX = "ab_runs"
+
+ENV_MOD = "FF_TUNE_ABLATE_MOD"
+ABLATE_RUN_ID = "FF_ABLATE_RUN_ID"
+ABLATE_PREFIX = "FF_ABLATE_S3_PREFIX"
+ABLATE_SEEDS = "FF_ABLATE_SEEDS"
+ABLATE_VARIANTS = "FF_ABLATE_VARIANTS"
+DEFAULT_ABLATE_PREFIX = "ablation_runs"
 
 
 def cell_result_key(s3_prefix: str, run_id: str, cell_key: str) -> str:
@@ -122,71 +95,98 @@ def _provenance() -> dict:
     }
 
 
-def run_batch_entry(position: str) -> None:
-    """Run one position's A/B cells and checkpoint each result JSON to S3.
+def load_ablation_module(dotted: str) -> ModuleType:
+    """Reject incompatible local-only grids before submitting any paid work."""
+    module = importlib.import_module(dotted)
+    try:
+        inspect.signature(module._build_jobs).bind(position="RB", seeds=[], variants=[])
+        inspect.signature(module.print_summary).bind([], [], [])
+        if module.BASELINE not in module.VARIANTS or not module.ABLATION_NAME:
+            raise ValueError("missing baseline or name")
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise SystemExit(f"{dotted} is not Batch-runnable: {exc}") from exc
+    return module
 
-    Cell failures are recorded and
-    uploaded like successes so the launcher's aggregation can surface them;
-    the job still exits non-zero at the end so the Batch console shows red.
-    RETRY_STRATEGY exits (no retry) on task failures, so a deterministic
-    cell error doesn't burn Spot retries.
-    """
+
+def selected_variants(module: ModuleType, only: list[str] | None) -> list[str]:
+    """Use the same baseline-first grid in the job, manifest and collector."""
+    requested = only or list(module.VARIANTS)
+    unknown = [name for name in requested if name not in module.VARIANTS]
+    if unknown:
+        raise SystemExit(f"unknown variant(s) {unknown}; choose from {sorted(module.VARIANTS)}")
+    return [module.BASELINE, *(name for name in requested if name != module.BASELINE)]
+
+
+def run_batch_entry(position: str) -> None:
+    """Resolve the grid before data hydration and checkpoint each completed unit."""
     import boto3
 
-    spec_dotted = _require_env(ENV_SPEC)
-    run_id = _require_env(ENV_RUN_ID)
+    from src.tuning._execution import ensure_data_from_s3
+
+    dotted = os.environ.get(ENV_SPEC, "").strip()
+    if dotted:
+        run_id = _require_env(ENV_RUN_ID)
+        s3_prefix = os.environ.get(ENV_S3_PREFIX, "").strip() or DEFAULT_S3_PREFIX
+        os.environ.setdefault("FF_FEATURE_CACHE_DISABLE", "1")
+        spec = resolve_spec(
+            dotted,
+            positions=[position],
+            seeds=_split_env_csv(ENV_SEEDS),
+            only=_split_env_csv(ENV_ONLY),
+        )
+        stacked_epochs = int(os.environ.get(ENV_STACKED_EPOCHS) or DEFAULT_STACKED_EPOCHS)
+        if os.environ.get(ENV_STACKED, "").strip() == "1":
+            groups, cells = build_stacked_units(spec)
+            units = [*groups, *cells]
+        else:
+            units = build_cells(spec)
+    elif os.environ.get(ENV_MOD, "").strip():
+        from src.tuning.ablation_runner import _run_job, parse_seed_list
+
+        spec = None
+        dotted = _require_env(ENV_MOD)
+        run_id = _require_env(ABLATE_RUN_ID)
+        s3_prefix = os.environ.get(ABLATE_PREFIX, "").strip() or DEFAULT_ABLATE_PREFIX
+        module = load_ablation_module(dotted)
+        variants = selected_variants(module, _split_env_csv(ABLATE_VARIANTS))
+        seeds = parse_seed_list(_require_env(ABLATE_SEEDS))
+        units = module._build_jobs(position=position, seeds=seeds, variants=variants)
+        os.makedirs(".cache", exist_ok=True)
+    else:
+        raise SystemExit(f"Set {ENV_SPEC} or {ENV_MOD} for a Batch experiment")
+
     bucket = _require_env("S3_BUCKET")
-    s3_prefix = os.environ.get(ENV_S3_PREFIX, "").strip() or DEFAULT_S3_PREFIX
-    seeds = _split_env_csv(ENV_SEEDS)
-    only = _split_env_csv(ENV_ONLY)
-
-    # Match the default local A/B cache policy unless explicitly overridden.
-    os.environ.setdefault("FF_FEATURE_CACHE_DISABLE", "1")
-
-    from src.tuning.tune_nn import _ensure_data_from_s3
-
-    _ensure_data_from_s3()
-
-    spec = resolve_spec(spec_dotted, positions=[position], seeds=seeds, only=only)
+    ensure_data_from_s3()
     s3 = boto3.client("s3")
     done = _list_done_cells(s3, bucket, s3_prefix, run_id)
     provenance = _provenance()
     data_dir = os.path.abspath("data")
-
-    stacked = os.environ.get(ENV_STACKED, "").strip() == "1"
-    stacked_epochs = int(os.environ.get(ENV_STACKED_EPOCHS) or DEFAULT_STACKED_EPOCHS)
-    if stacked:
-        groups, cells = build_stacked_units(spec)
-        units = [*groups, *cells]
-    else:
-        units = build_cells(spec)
-    print(
-        f"[ab-batch] {position}: spec={spec_dotted} run_id={run_id} "
-        f"variants={list(spec.variants)} seeds={spec.seeds} stacked={stacked} "
-        f"epochs={stacked_epochs} -> {len(units)} units",
-        flush=True,
-    )
+    print(f"[ab-batch] {position}: {dotted} run_id={run_id} -> {len(units)} units", flush=True)
 
     failures = 0
     for i, work in enumerate(units, 1):
-        # Partial groups cannot be spliced. Resume only if every member landed.
-        keys = (
-            {Cell(work.position, work.variant, seed).key for seed in work.seeds}
-            if isinstance(work, Group)
-            else {work.key}
-        )
-        prefix = f"[ab-batch] {i}/{len(units)} {work.key}"
+        if isinstance(work, Group):
+            keys = {Cell(work.position, work.variant, seed).key for seed in work.seeds}
+            name = work.key
+        else:
+            name = Cell(work.position, work.variant, work.seed).key
+            keys = {name}
+        prefix = f"[ab-batch] {i}/{len(units)} {name}"
         if keys <= done:
             print(f"{prefix}: resume-skip", flush=True)
             continue
         print(f"{prefix}: running", flush=True)
         t0 = time.time()
-        results = run_unit(spec, work, data_dir, stacked_epochs)
+        if spec is None:
+            results = [asdict(_run_job(work, None, data_dir))]
+        else:
+            results = run_unit(spec, work, data_dir, stacked_epochs)
         elapsed = round(time.time() - t0, 1)
         for row in results:
             row["elapsed_sec"] = elapsed
             row["provenance"] = provenance
-            if not row["ok"]:
+            ok = not row["error"] if spec is None else row["ok"]
+            if not ok:
                 failures += 1
             key = cell_result_key(
                 s3_prefix, run_id, Cell(work.position, work.variant, row["seed"]).key
@@ -197,7 +197,7 @@ def run_batch_entry(position: str) -> None:
                 Body=json.dumps(row).encode(),
                 ContentType="application/json",
             )
-            tag = "ok" if row["ok"] else "FAILED"
+            tag = "ok" if ok else "FAILED"
             print(f"{prefix} {tag} in {elapsed}s -> s3://{bucket}/{key}", flush=True)
 
     print(f"[ab-batch] {position}: done, {failures} cell failure(s)", flush=True)

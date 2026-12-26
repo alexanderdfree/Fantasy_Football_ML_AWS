@@ -40,12 +40,13 @@ from pathlib import Path
 import boto3
 
 from src.batch import run_history
+from src.batch.job_definition import RETRY_STRATEGY, cpu_branch_environment
+from src.shared.registry import ALL_POSITIONS, CPU_ONLY_POSITIONS
 
 # --- Configuration (env-var overridable) ---------------------------------
 JOB_QUEUE = os.environ.get("FF_JOB_QUEUE", "ff-training-queue")
 JOB_QUEUE_CPU = os.environ.get("FF_JOB_QUEUE_CPU", "") or None
 JOB_DEFINITION = os.environ.get("FF_JOB_DEFINITION", "ff-training-job")
-TRAIN_GIT_SHA = os.environ.get("FF_TRAIN_GIT_SHA", "") or None
 # CPU job definition used by split cpu/merge branches. Legacy full-mode K/DST
 # routing still honors it when explicitly set, but production leaves it unset
 # unless --split is active so the full path remains GPU-backed.
@@ -69,29 +70,6 @@ JOB_DEFINITION_REVISION = os.environ.get("FF_JOB_DEFINITION_REVISION", "") or No
 # and the benchmark-history append was silently skipped. Unset (the default,
 # workstation runs) writes nothing.
 JOB_IDS_FILE = os.environ.get("FF_BATCH_JOB_IDS_FILE", "") or None
-# Optional CUDA-graph OVERRIDE, forwarded to the container only when
-# FF_CUDA_GRAPH is set in this launcher's environment. The container's
-# cuda_graph_enabled() (src/shared/utils.py) AUTODETECTS graphs ON for sm_80+
-# (both g6/L4 and g5/A10G qualify), so the production fan-out is graphed by
-# default with no value here. train-batch.yml threads the FF_BATCH_CUDA_GRAPH
-# repo variable as a fleet override: leave it unset for the autodetect default,
-# or set it to 0 to force the whole fan-out back to the eager path (e.g. a
-# bit-comparable A/B).
-# Graphs are ~1.5-1.8x on the launch-bound GPU branch (both the base/control NN
-# and the attention NN) but NOT bit-identical to eager (see
-# todo/gpu_launch_bound_levers.md, Lever A).
-FF_CUDA_GRAPH = os.environ.get("FF_CUDA_GRAPH", "") or None
-# Optional FULL-STEP CUDA-graph OVERRIDE: the wider gather+forward+loss+backward
-# capture (cuda_graph_full_enabled() in src/shared/utils.py) is ALSO autodetect-ON
-# for sm_80+ (and requires the base FF_CUDA_GRAPH gate). train-batch.yml threads
-# the FF_BATCH_CUDA_GRAPH_FULL repo variable as a SEPARATE fleet override: leave it
-# unset for the autodetect default, or set it to 0 to degrade the fan-out from the
-# full-step graph to the model-only graph (keeps the ~1.84x model-only win) without
-# forcing the whole path back to eager (which FF_BATCH_CUDA_GRAPH=0 would do).
-FF_CUDA_GRAPH_FULL = os.environ.get("FF_CUDA_GRAPH_FULL", "") or None
-
-from src.shared.registry import ALL_POSITIONS, CPU_ONLY_POSITIONS  # noqa: E402
-
 AWS_REGION = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
 BATCH_LOG_GROUP = "/aws/batch/job"
 
@@ -100,24 +78,6 @@ POLL_INTERVAL_SECONDS = 10
 # this script forever. ~3h is generous for a 6-position GPU sweep.
 WAIT_TIMEOUT_SECONDS = int(os.environ.get("FF_WAIT_TIMEOUT", 3 * 60 * 60))
 TERMINAL_STATES = {"SUCCEEDED", "FAILED"}
-
-# Retry Spot reclaims and transient ECR pull errors; don't retry deterministic
-# app failures. Mirrored as the job-definition fallback in
-# infra/batch/setup.sh + .github/workflows/batch-image.yml so submitters that
-# bypass this launcher (manual `aws batch submit-job`, future tools) get the
-# same protection — keep all three in sync.
-RETRY_STRATEGY = {
-    "attempts": 3,
-    "evaluateOnExit": [
-        # Spot interruption: host terminated by EC2 -> retry on a fresh pool
-        # (SPOT_PRICE_CAPACITY_OPTIMIZED picks one with low current reclaim risk).
-        {"onStatusReason": "Host EC2*", "action": "RETRY"},
-        # ECR pull blip / pull-through-cache miss: transient, retry.
-        {"onReason": "CannotPullContainerError*", "action": "RETRY"},
-        # Anything else: exit immediately so we see the real error.
-        {"onReason": "*", "action": "EXIT"},
-    ],
-}
 
 
 def launch_bucket(*, required: bool = True) -> str:
@@ -224,7 +184,7 @@ def resolve_launch_binding(batch, s3, positions, *, split=False, gpu_only=False)
         batch,
         s3,
         bucket,
-        sha=os.environ.get("FF_TRAIN_GIT_SHA") or TRAIN_GIT_SHA or "",
+        sha=os.environ.get("FF_TRAIN_GIT_SHA", ""),
         split=use_cpu and not only_cpu,
         name=JOB_DEFINITION_CPU if only_cpu else JOB_DEFINITION,
         cpu_name=JOB_DEFINITION_CPU or "ff-training-cpu-job",
@@ -261,27 +221,22 @@ def validate_local_publish(source_ref):
         )
 
 
-def _bound_definition(binding, position, branch="full"):
-    cpu = branch in {"cpu", "merge"} or (
-        branch == "full" and position in CPU_ONLY_POSITIONS and binding["cpu_definition"]
-    )
-    return binding["cpu_definition" if cpu else "gpu_definition"]
-
-
-def data_release_environment() -> list[dict[str, str]]:
-    """Forward one canonical release into every normal, tuning and A/B worker."""
+def _release_variables():
     from src.orchestration.datasets import bind_data_release
 
     selected = os.environ.get("FF_DATA_RELEASE")
     if not selected:
-        return []
+        return {}
     bind_data_release(selected)
-    names = (
-        ("FF_DATA_RELEASE",)
-        if selected == "legacy"
-        else ("FF_DATA_RELEASE", "FF_DATASET_ID", "FF_DATA_FORMAT")
-    )
-    return [{"name": name, "value": os.environ[name]} for name in names]
+    variables = {"FF_DATA_RELEASE": selected}
+    if selected != "legacy":
+        variables.update(FF_DATASET_ID=selected, FF_DATA_FORMAT=os.environ["FF_DATA_FORMAT"])
+    return variables
+
+
+def data_release_environment() -> list[dict[str, str]]:
+    """Forward the same canonical release to tuning and A/B workers."""
+    return [{"name": k, "value": v} for k, v in _release_variables().items()]
 
 
 def _use_cpu(position: str, branch: str) -> bool:
@@ -356,7 +311,7 @@ def validate_submission_source(positions, *, split=False, binding=None, branch=N
     for position in positions:
         for branch in branches:
             definition = (
-                _bound_definition(binding, position, branch)
+                binding["cpu_definition" if _use_cpu(position, branch) else "gpu_definition"]
                 if binding
                 else _job_definition_for(position, branch=branch)
             )
@@ -400,7 +355,7 @@ def prepare_submission(
 
         plan = load_plan(s3_client, launch_bucket(), plan_id)
         verify_plan_data_environment(plan)
-        return None  # The immutable plan supplies every exact job revision.
+        return plan
     binding = resolve_launch_binding(batch_client, s3_client, positions, split=split)
     if expected_source and binding["image_sha"] != expected_source:
         raise RuntimeError("Requested history SHA differs from the selected image")
@@ -430,128 +385,88 @@ def submit_job(
     plan_id, run_id, source_sha = require_training_identity()
     bucket = launch_bucket()
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
-    # int-seconds timestamp collides if two launches happen in the same second;
-    # a short uuid suffix makes the name unique without sacrificing readability.
-    timestamp = int(time.time())
-    suffix = uuid.uuid4().hex[:6]
-    job_definition = _job_definition_for(position, branch=branch)
     job_queue = _job_queue_for(position, branch=branch)
-    environment = [
-        {"name": "S3_BUCKET", "value": bucket},
-        {"name": "S3_DATA_PREFIX", "value": "data"},
-        {"name": "LOG_EVERY", "value": "1"},
-    ]
-    if history_run_id:
-        environment.append({"name": "FF_BENCHMARK_RUN_ID", "value": history_run_id})
-    if source_sha:
-        # Stamped into benchmark_metrics.json by train.py; benchmark.py uses
-        # it to surface per-position SHA divergence across a single run.
-        environment.append({"name": "FF_TRAIN_GIT_SHA", "value": source_sha})
+    environment = {
+        "S3_BUCKET": bucket,
+        "S3_DATA_PREFIX": "data",
+        "LOG_EVERY": "1",
+        "FF_TRAIN_GIT_SHA": source_sha,
+        "FF_BENCHMARK_RUN_ID": history_run_id,
+        "FF_CUDA_GRAPH": os.environ.get("FF_CUDA_GRAPH"),
+        "FF_CUDA_GRAPH_FULL": os.environ.get("FF_CUDA_GRAPH_FULL"),
+        "FF_MODEL_S3_PREFIX": os.environ.get("FF_MODEL_S3_PREFIX", "").strip(),
+    }
+    role = "cpu" if _use_cpu(position, branch) else "gpu"
     if plan_id:
+        from src.artifacts.storage import content_id
         from src.orchestration.build_plan import (
             load_plan,
             plan_data_format,
             verify_plan_data_environment,
         )
+        from src.orchestration.datasets import DATA_RELEASE_FORMAT
 
-        plan = load_plan(boto3.client("s3"), bucket, plan_id)
+        # The CLI loads one immutable plan before it starts the submission pool.
+        plan = binding if binding is not None else load_plan(boto3.client("s3"), bucket, plan_id)
         verify_plan_data_environment(plan)
         if (
-            plan["git_sha"] != source_sha
+            content_id(plan) != plan_id
+            or plan["git_sha"] != source_sha
             or seed != plan["seed"]
             or position not in plan["positions"]
         ):
             raise RuntimeError("Submission code, seed or position does not match build plan")
-        definition = plan["job_definitions"]["cpu" if _use_cpu(position, branch) else "gpu"]
+        definition = plan["job_definitions"][role]
         job_definition = definition["arn"]
-        if plan_data_format(plan) == "data-release-v1":
-            environment.extend(
-                item for item in data_release_environment() if item["name"] != "FF_DATASET_ID"
-            )
-        environment.extend(
-            [
-                {"name": "FF_BUILD_PLAN_ID", "value": plan_id},
-                {"name": "FF_DATASET_ID", "value": plan["dataset_id"]},
-                {"name": "FF_TRAIN_IMAGE_ID", "value": definition["image"]},
-                {"name": "FF_REQUIRE_BUILD_PLAN", "value": "1"},
-            ]
+        environment.update(
+            FF_BUILD_PLAN_ID=plan_id,
+            FF_DATASET_ID=plan["dataset_id"],
+            FF_TRAIN_IMAGE_ID=definition["image"],
+            FF_REQUIRE_BUILD_PLAN="1",
         )
-    elif run_id:
+        if plan_data_format(plan) == DATA_RELEASE_FORMAT:
+            environment.update(_release_variables())
+    else:
         binding = binding or resolve_launch_binding(
             batch, boto3.client("s3"), [position], split=branch != "full"
         )
         validate_submission_source([position], binding=binding, branch=branch)
         if not os.environ.get("FF_DATA_RELEASE"):
             raise RuntimeError("Select a compatible FF_DATA_RELEASE before submitting training")
-        environment.extend(data_release_environment())
-        job_definition = _bound_definition(binding, position, branch)
-        role = "cpu" if job_definition == binding.get("cpu_definition") else "gpu"
+        job_definition = binding[role + "_definition"]
         image_id = binding.get(role + "_image")
         declared_image = os.environ.get("FF_TRAIN_IMAGE_ID")
         if declared_image and declared_image != image_id:
             raise RuntimeError("Declared training image differs from the selected Batch revision")
-        if image_id:
-            environment.append({"name": "FF_TRAIN_IMAGE_ID", "value": image_id})
-        environment.append({"name": "FF_LEGACY_RUN_ID", "value": run_id})
-    if FF_CUDA_GRAPH:
-        # Override only — graphs autodetect ON for sm_80+ in the container, so a
-        # value is needed only to force the eager path (forward "0"). K's nested
-        # trainer no-ops capture regardless; cuda_graph_enabled() re-checks
-        # compute capability so a value on an ineligible GPU is inert.
-        environment.append({"name": "FF_CUDA_GRAPH", "value": FF_CUDA_GRAPH})
-    if FF_CUDA_GRAPH_FULL:
-        # Full-step capture override only — cuda_graph_full_enabled() autodetects
-        # ON for sm_80+, so a value is needed only to force "0" (degrade to the
-        # model-only graph; FF_CUDA_GRAPH=0 above is what kills graphs entirely).
-        environment.append({"name": "FF_CUDA_GRAPH_FULL", "value": FF_CUDA_GRAPH_FULL})
-    # Forward the model-artifact prefix into the container so an isolated
-    # benchmark run (FF_MODEL_S3_PREFIX=experiments/...) writes its tarball +
-    # manifest under that prefix instead of prod ``models/`` — the serving site
-    # only polls ``models/``, so an experiment can never hot-swap into prod.
-    model_prefix = os.environ.get("FF_MODEL_S3_PREFIX", "").strip()
-    if model_prefix:
-        environment.append({"name": "FF_MODEL_S3_PREFIX", "value": model_prefix})
+        environment.update(
+            _release_variables(), FF_TRAIN_IMAGE_ID=image_id, FF_LEGACY_RUN_ID=run_id
+        )
+
+    command = ["--position", position, "--seed", str(seed)]
+    key = position
     if branch != "full":
         if not split_run_id:
             raise RuntimeError("split_run_id is required for split branch jobs")
-        environment.append({"name": "FF_SPLIT_RUN_ID", "value": split_run_id})
-    if branch == "cpu":
-        environment.extend(
-            [
-                {"name": "FF_CPU_BRANCH_CORES", "value": "4"},
-                {"name": "FF_DEVICE", "value": "cpu"},
-                {"name": "LGBM_N_JOBS", "value": "1"},
-                {"name": "LOKY_MAX_CPU_COUNT", "value": "4"},
-                {"name": "OPENBLAS_NUM_THREADS", "value": "1"},
-                {"name": "OMP_NUM_THREADS", "value": "1"},
-                {"name": "MKL_NUM_THREADS", "value": "1"},
-                {"name": "NUMEXPR_NUM_THREADS", "value": "1"},
-            ]
-        )
-    command = ["--position", position, "--seed", str(seed)]
-    if branch != "full":
+        environment["FF_SPLIT_RUN_ID"] = split_run_id
         command.extend(["--branch", branch, "--split-run-id", split_run_id])
+        key = (position, branch)
+    if branch == "cpu":
+        environment.update(cpu_branch_environment(4))
 
+    label = _job_label(key)
     submit_kwargs = dict(
-        jobName=(
-            f"ff-{position.lower()}-{branch}-{timestamp}-{suffix}"
-            if branch != "full"
-            else f"ff-{position.lower()}-{timestamp}-{suffix}"
-        ),
+        jobName=f"ff-{label.lower().replace('/', '-')}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
         jobQueue=job_queue,
         jobDefinition=job_definition,
         retryStrategy=RETRY_STRATEGY,
         containerOverrides={
             "command": command,
-            "environment": environment,
+            "environment": [{"name": k, "value": v} for k, v in environment.items() if v],
         },
     )
     if depends_on:
         submit_kwargs["dependsOn"] = depends_on
-    response = batch.submit_job(**submit_kwargs)
-    job_id = response["jobId"]
-    key = (position, branch) if branch != "full" else position
-    label = f"{position}/{branch}" if branch != "full" else position
+    job_id = batch.submit_job(**submit_kwargs)["jobId"]
     print(f"[{label}] Submitted job {job_id} (queue: {job_queue}, definition: {job_definition})")
     return key, job_id
 
@@ -951,40 +866,106 @@ def _append_benchmark_history(positions, *, note, run_id=None):
         print(f"[benchmark_history] auto-append skipped: {e!r}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Launch AWS Batch training jobs")
-    parser.add_argument(
-        "--positions",
-        nargs="+",
-        default=ALL_POSITIONS,
-        choices=ALL_POSITIONS,
-        help="Positions to train",
-    )
-    parser.add_argument(
-        "--wait",
-        default="true",
-        help="Wait for jobs to complete (true/false)",
-    )
+def training_parser(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--positions", nargs="+", default=ALL_POSITIONS, choices=ALL_POSITIONS)
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print planned submissions and exit without touching AWS",
-    )
+    parser.add_argument("--pr-number", type=int, help="Associate this history row with a PR")
     parser.add_argument(
         "--wait-timeout",
         type=int,
-        default=None,
-        help=f"Override wait timeout in seconds (default: {WAIT_TIMEOUT_SECONDS})",
+        default=WAIT_TIMEOUT_SECONDS,
+        help=f"Wait timeout in seconds (default: {WAIT_TIMEOUT_SECONDS})",
     )
     parser.add_argument(
         "--skip-upload",
         action="store_true",
-        help=(
-            "Skip uploading data/splits/*.parquet (assume S3 already current). "
-            "Used by CI (train-batch.yml) where the runner has no local data."
-        ),
+        help="Use the selected image-compatible published release",
     )
+    parser.set_defaults(note="", git_hash=None)
+    return parser
+
+
+def launch_training(parser, args, *, split_run_id=None, wait=True, append_history=True):
+    """Bind, register and submit the same training request for both operator CLIs.
+
+    Return the history ID, downloadable positions and failure flag. Only the
+    launcher installs partial successes. A benchmark requires the entire run.
+    """
+    try:
+        _, _, source_sha = require_training_identity(allow_unresolved_source=True)
+        launch_bucket()
+    except RuntimeError as error:
+        parser.error(str(error))
+    if args.git_hash and source_sha and args.git_hash != source_sha:
+        parser.error("--git-hash must match FF_TRAIN_GIT_SHA when submitting training")
+    s3 = boto3.client("s3", region_name=AWS_REGION)
+    batch = boto3.client("batch", region_name=AWS_REGION)
+    binding = prepare_submission(
+        args.positions,
+        s3,
+        batch,
+        split=bool(split_run_id),
+        skip_upload=args.skip_upload,
+        expected_source=args.git_hash,
+    )
+    register_submission_source(s3)
+    run_id = None
+    if append_history:
+        run_id = register_history(
+            s3,
+            args.positions,
+            run_id=args.run_id,
+            pr_number=args.pr_number,
+            seed=args.seed,
+            note=args.note or "AWS Batch training run",
+        )
+        print(f"Training history run: {run_id}")
+
+    start = time.monotonic()
+    print(f"Submitting Batch jobs: {args.positions}")
+    job_ids, submit_failures = submit_positions(
+        args.positions,
+        _submit_split_for_position if split_run_id else submit_job,
+        args.seed,
+        batch_client=batch,
+        history_run_id=run_id,
+        binding=binding,
+        **({"split_run_id": split_run_id} if split_run_id else {}),
+    )
+    if JOB_IDS_FILE:
+        _write_job_ids_file(JOB_IDS_FILE, args.positions, job_ids)
+    if not wait:
+        print("\nJobs submitted. Use 'aws batch describe-jobs' to check status.")
+        if submit_failures:
+            print(f"ERROR: {len(submit_failures)} positions failed to submit: {submit_failures}")
+        return run_id, [], bool(submit_failures)
+
+    print(f"Waiting for {len(job_ids)} jobs (timeout {args.wait_timeout}s)...")
+    results = wait_for_jobs(job_ids, timeout_seconds=args.wait_timeout, batch_client=batch)
+    print(f"Batch wait finished after {time.monotonic() - start:.0f}s wall time")
+    # Every branch must succeed. Only full and merge jobs publish artifacts.
+    succeeded = []
+    for key, (status, _) in results.items():
+        if status == "SUCCEEDED" and (not split_run_id or key[1] == "merge"):
+            succeeded.append(key[0] if split_run_id else key)
+    failed = [k for k in job_ids if k not in results or results[k][0] == "FAILED"]
+    timed_out = [k for k, (status, _) in results.items() if status == "TIMED_OUT"]
+    if failed:
+        print(f"Failed positions: {failed}")
+    if timed_out:
+        print(f"Timed-out positions: {timed_out}")
+    return (
+        run_id,
+        succeeded,
+        bool(submit_failures or failed or timed_out or set(succeeded) != set(args.positions)),
+    )
+
+
+def main():
+    parser = training_parser("Launch AWS Batch training jobs")
+    parser.add_argument("--wait", default="true", help="Wait for jobs to complete (true/false)")
+    parser.add_argument("--dry-run", action="store_true", help="Print plan without touching AWS")
     parser.add_argument(
         "--append-history",
         default="true",
@@ -995,6 +976,7 @@ def main():
     )
     parser.add_argument(
         "--history-run-id",
+        dest="run_id",
         default=os.environ.get("FF_BENCHMARK_RUN_ID"),
         help="Unique history namespace; generated by default, pinned by CI per workflow attempt.",
     )
@@ -1003,7 +985,6 @@ def main():
         default="true",
         help="Also save the completed row locally after waiting (true/false); CI collects after rebasing.",
     )
-    parser.add_argument("--pr-number", type=int, default=None)
     parser.add_argument(
         "--split",
         action="store_true",
@@ -1017,7 +998,6 @@ def main():
     args = parser.parse_args()
     wait = args.wait.lower() == "true"
     append_history = args.append_history.lower() == "true"
-    wait_timeout = args.wait_timeout if args.wait_timeout is not None else WAIT_TIMEOUT_SECONDS
     split_run_id = args.split_run_id
     if args.split:
         if not split_run_id:
@@ -1029,103 +1009,22 @@ def main():
         _print_plan(args.positions, args.seed, split=args.split, split_run_id=split_run_id)
         return
 
-    try:
-        require_training_identity(allow_unresolved_source=True)
-        launch_bucket()
-    except RuntimeError as error:
-        parser.error(str(error))
-
-    # Shared boto3 clients — boto3 clients are thread-safe, no need per-thread.
-    s3_client = boto3.client("s3", region_name=AWS_REGION)
-    batch_client = boto3.client("batch", region_name=AWS_REGION)
-    binding = prepare_submission(
-        args.positions,
-        s3_client,
-        batch_client,
-        split=args.split,
-        skip_upload=args.skip_upload,
+    run_id, succeeded, failed = launch_training(
+        parser,
+        args,
+        split_run_id=split_run_id if args.split else None,
+        wait=wait,
+        append_history=append_history,
     )
-    register_submission_source(s3_client)
-    history_run_id = None
-    if append_history:
-        history_run_id = register_history(
-            s3_client,
-            args.positions,
-            run_id=args.history_run_id,
-            pr_number=args.pr_number,
-            seed=args.seed,
-        )
-        print(f"Training history run: {history_run_id}")
-
-    # Submit all positions in parallel
-    if args.split:
-        print(
-            f"Submitting split Batch jobs for {len(args.positions)} positions: "
-            f"{args.positions} (split_run_id={split_run_id})"
-        )
-    else:
-        print(f"Submitting {len(args.positions)} Batch jobs: {args.positions}")
-    job_ids, submit_failures = submit_positions(
-        args.positions,
-        _submit_split_for_position if args.split else submit_job,
-        args.seed,
-        batch_client=batch_client,
-        history_run_id=history_run_id,
-        binding=binding,
-        **({"split_run_id": split_run_id} if args.split else {}),
-    )
-
-    if JOB_IDS_FILE:
-        _write_job_ids_file(JOB_IDS_FILE, args.positions, job_ids)
-
-    if not wait:
-        print("\nJobs submitted. Use 'aws batch describe-jobs' to check status.")
-        # A submit failure leaves the position out of job_ids (and out of the
-        # wait-path results below), so it must fail loudly here too.
-        if submit_failures:
-            print(f"ERROR: {len(submit_failures)} positions failed to submit: {submit_failures}")
-            sys.exit(1)
-        return
-
-    # Wait for all jobs to complete
-    print(
-        f"\nWaiting for {len(job_ids)} jobs to complete (polling every {POLL_INTERVAL_SECONDS}s, timeout {wait_timeout}s)..."
-    )
-    results = wait_for_jobs(job_ids, timeout_seconds=wait_timeout, batch_client=batch_client)
-
-    # Only full and merge jobs publish artifacts. A failed branch still fails the run.
-    outputs = (
-        {key[0]: value for key, value in results.items() if key[1] == "merge"}
-        if args.split
-        else results
-    )
-    succeeded = [pos for pos, (status, _) in outputs.items() if status == "SUCCEEDED"]
-    failed = [key for key, (status, _) in results.items() if status == "FAILED"]
-    timed_out = [key for key, (status, _) in results.items() if status == "TIMED_OUT"]
+    if succeeded:
+        print(f"Downloading model artifacts for {succeeded}")
+        download_artifacts(succeeded)
+        if append_history and args.collect_history.lower() == "true":
+            _append_benchmark_history(args.positions, note="Standalone Batch run", run_id=run_id)
 
     if failed:
-        print(f"\nFailed positions: {failed}")
-    if timed_out:
-        # TIMED_OUT lands here when `wait_for_jobs` hits the wall-clock cap
-        # before Batch reports a terminal state — the job may still be
-        # running; failing it from this view prevents downstream artifact
-        # downloads but lets the operator decide whether to wait, cancel,
-        # or rerun.
-        print(f"\nTimed-out positions: {timed_out}")
-    if succeeded:
-        print(f"\nSucceeded: {succeeded}")
-        print("Downloading model artifacts...")
-        download_artifacts(succeeded, s3_client=s3_client)
-        if append_history and args.collect_history.lower() == "true":
-            _append_benchmark_history(
-                args.positions, note="Standalone Batch run", run_id=history_run_id
-            )
-
-    print("\nAll done.")
-
-    # Missing submissions never entered the wait loop. Fail them explicitly.
-    if failed or timed_out or submit_failures:
         sys.exit(1)
+    print("All done.")
 
 
 if __name__ == "__main__":

@@ -55,16 +55,6 @@ def start_artifact_download_poller(
     interval = _DOWNLOAD_INTERVAL_S if interval_s is None else interval_s
     if interval <= 0:
         return None
-    ev = stop_event or threading.Event()
+    from src.artifacts.model_sync import start_poller
 
-    def _loop():
-        while not ev.is_set():
-            try:
-                sync_artifact_from_s3()
-            except Exception as e:  # noqa: BLE001 - poller must never die
-                print(f"[upcoming_week] artifact sync failed: {e!r}")
-            ev.wait(interval)
-
-    t = threading.Thread(target=_loop, name="upcoming-week-sync", daemon=True)
-    t.start()
-    return t
+    return start_poller("upcoming-week-sync", sync_artifact_from_s3, interval, stop_event)

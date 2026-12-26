@@ -9,9 +9,12 @@ import pandas as pd
 import pytest
 
 from src.artifacts import serving_snapshot
+from src.artifacts.model_sync import POSITIONS
+from src.artifacts.storage import put_json
 from src.data import release
 from src.maintenance import control, storage, worker
-from tests.maintenance.test_contracts import S3, Dynamo, models
+from tests.artifacts.storage import MemoryS3 as S3
+from tests.maintenance.test_contracts import Dynamo, models
 from tests.test_data_release import producer  # noqa: F401
 
 pytestmark = pytest.mark.unit
@@ -159,8 +162,7 @@ def system(producer, tmp_path):
     old = release.publish_release(s3, "bucket", **producer)
     _, manifest = release.resolve_release(s3, "bucket", release_id=old)
     pins = models(s3)
-    for name, body in cache_files(b"old-cache").items():
-        (tmp_path / name).write_bytes(body)
+    serving_snapshot.publish_local(tmp_path, cache_files(b"old-cache"))
     token = serving_snapshot.SnapshotBuild(
         None, tuple((p, x["etag"], x["artifact"]["key"]) for p, x in pins.items()), None, old
     )
@@ -193,7 +195,7 @@ def system(producer, tmp_path):
         "data_release": candidate,
         "cache": staged(s3, request, candidate),
     }
-    storage.put_json(s3, "bucket", storage.run_key(request["run_id"], "result.json"), result)
+    put_json(s3, "bucket", storage.run_key(request["run_id"], "result.json"), result)
     return s3, ecs, settings, metadata, request, result, old
 
 
@@ -210,7 +212,7 @@ def test_begin_accepts_canonical_publisher_models_in_every_workflow(system, mode
         metadata,
     )
     request, _ = storage.get_json(s3, "bucket", begun["request_key"])
-    assert set(request["models"]) == set(storage.POSITIONS)
+    assert set(request["models"]) == set(POSITIONS)
     assert request["mode"] == mode
     assert request["kind"] == kind
 
@@ -238,7 +240,7 @@ def test_daily_scheduled_delivery_pins_once_and_reuses_request(system):
     assert control.begin(s3, ecs, settings, event, metadata) == first
     saved, _ = storage.get_json(s3, "bucket", first["request_key"])
     assert saved["data_release"] == old
-    assert set(saved["models"]) == set(storage.POSITIONS)
+    assert set(saved["models"]) == set(POSITIONS)
 
 
 def test_active_run_refuses_an_image_different_from_serving(system):
@@ -251,7 +253,7 @@ def test_active_run_refuses_an_image_different_from_serving(system):
 def test_shadow_completion_does_not_activate_or_publish_to_serving(system):
     s3, ecs, settings, metadata, request, result, old = system
     settings["mode"] = result["request"]["mode"] = "shadow"
-    storage.put_json(s3, "bucket", storage.run_key(request["run_id"], "result.json"), result)
+    put_json(s3, "bucket", storage.run_key(request["run_id"], "result.json"), result)
     before = {k: v for k, v in s3.objects.items() if not k.startswith("maintenance/")}
     outcome = control.finish(s3, Dynamo(), ecs, settings, request["run_id"])
     assert outcome["mode"] == "shadow"
@@ -287,7 +289,7 @@ def test_unchanged_data_still_validates_and_publishes_its_cache(system):
     s3, ecs, settings, metadata, request, result, old = system
     result["data_release"] = old
     result["cache"] = staged(s3, request, old)
-    storage.put_json(s3, "bucket", storage.run_key(request["run_id"], "result.json"), result)
+    put_json(s3, "bucket", storage.run_key(request["run_id"], "result.json"), result)
     control.finish(s3, Dynamo(), ecs, settings, request["run_id"])
     pointer, _ = storage.get_json(s3, "bucket", "models/predictions_cache/current.json")
     assert pointer != request["cache_pointer"]["value"]
@@ -318,7 +320,7 @@ def test_rollback_preserves_a_later_code_deployment(system):
 
 def test_model_change_blocks_activation_before_any_pointer_moves(system):
     s3, ecs, settings, metadata, request, result, old = system
-    storage.put_json(
+    put_json(
         s3,
         "bucket",
         "models/releases/v3/QB/manifest.json",
@@ -420,7 +422,7 @@ def test_expired_or_wrong_workflow_resume_requires_fresh_run(system):
         control.begin(s3, ecs, settings, event, metadata)
     event["kind"] = "weekly"
     request["created_at"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
-    storage.put_json(s3, "bucket", storage.run_key(request["run_id"], "request.json"), request)
+    put_json(s3, "bucket", storage.run_key(request["run_id"], "request.json"), request)
     with pytest.raises(ValueError, match="expired"):
         control.begin(s3, ecs, settings, event, metadata)
 
@@ -466,7 +468,7 @@ def test_lost_final_receipt_recovers_verified_rollout_without_redeploying(system
 
 def test_newer_snapshot_prevents_activation_before_any_data_write(system):
     s3, ecs, settings, metadata, request, result, old = system
-    storage.put_json(s3, "bucket", "models/predictions_cache/current.json", {"newer": True})
+    put_json(s3, "bucket", "models/predictions_cache/current.json", {"newer": True})
     before = copy.deepcopy(s3.objects)
     with pytest.raises(RuntimeError, match="newer serving snapshot"):
         control.finish(s3, Dynamo(), ecs, settings, request["run_id"])

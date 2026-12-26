@@ -31,17 +31,8 @@ def test_module_imports_production_symbols():
 
 
 def test_init_state_dict_hook_present_on_attention_path():
-    # The warm-start hook is the contract between the harness and production.
-    # Pin it on all three threaded functions so a refactor can't silently drop
-    # it (which would make the warm arm a no-op == cold).
-    for fn in (
-        P._train_attention_holdout,
-        P._train_attention_nn,
-        P._train_nested_attention_nn,
-    ):
-        params = inspect.signature(fn).parameters
-        assert "init_state_dict" in params, fn.__name__
-        assert params["init_state_dict"].default is None, fn.__name__
+    params = inspect.signature(P._train_attention_holdout).parameters
+    assert params["init_state_dict"].default is None
 
 
 def test_unsupported_position_errors():

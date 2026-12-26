@@ -58,7 +58,6 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 import warnings
@@ -363,15 +362,16 @@ def _resolve_position(pos: str, splits_dir: Path) -> dict:
     failure (e.g. a stale split missing a raw column needed by feature
     engineering) — the caller skips-and-continues.
     """
-    pl = pos.lower()
-    cfg = importlib.import_module(f"src.{pl}.config").POSITION_CONFIG
+    from src.shared.position_data import load_position_frames
+    from src.shared.registry import position_config
+
+    cfg = position_config(pos)
     static_cols = list(cfg.attn_static_features)
     pca_components = cfg.ridge_pca_components
     signal_target = SIGNAL_TARGETS.get(pos)
 
-    data_mod = importlib.import_module(f"src.{pl}.data")
-    feat_mod = importlib.import_module(f"src.{pl}.features")
     if pos not in {"K", "DST"}:
+        from src.shared.position_pipeline import build_position_callables
         from src.shared.weather_features import merge_schedule_features
 
         train_path = splits_dir / "train.parquet"
@@ -381,25 +381,17 @@ def _resolve_position(pos: str, splits_dir: Path) -> dict:
                 f"or pass --splits-dir at a checkout that has it."
             )
         df = pd.read_parquet(train_path)
-        df = data_mod.filter_to_position(df).copy()
+        callbacks = build_position_callables(pos)
+        df = callbacks["filter_fn"](df).copy()
         # Mirror build_position_features: weather/Vegas merge happens BEFORE
         # add_specific_features in production, or the weather_vegas static
         # columns would all be missing.
         merge_schedule_features(df, label="train")
         empty = df.iloc[:0].copy()
-        df, _, _ = feat_mod.add_specific_features(df, empty.copy(), empty.copy())
-        full_cols = feat_mod.get_feature_columns()
+        df, _, _ = callbacks["add_features_fn"](df, empty.copy(), empty.copy())
+        full_cols = callbacks["get_feature_columns_fn"]()
     else:
-        tgt_mod = importlib.import_module(f"src.{pl}.targets")
-        df = data_mod.load_data() if pos == "K" else data_mod.build_data()
-        df = tgt_mod.compute_targets(df)
-        feat_mod.compute_features(df)
-        if pos == "K":
-            df, _, _ = data_mod.season_split(df)
-        else:
-            from src.config import TRAIN_SEASONS
-
-            df = df[df["season"].isin(TRAIN_SEASONS)].copy()
+        df, _, _ = load_position_frames(pos)
         full_cols = list(cfg.all_features)
 
     return {

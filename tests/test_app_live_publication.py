@@ -50,7 +50,6 @@ def builder_boundary(monkeypatch, tmp_path):
     real_week_detector = espn_live.next_unplayed_week
     monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("FF_MODEL_S3_BUCKET", "unit-test-no-network")
-    monkeypatch.setattr(live, "_last_signature", "last-good-signature")
     good = {"available": True, "generated_at": "2026-09-09T12:00:00Z", "scoring": {"ppr": []}}
     live._write_artifact(good)
     uploads = Mock(return_value=True)
@@ -103,20 +102,18 @@ def builder_boundary(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("upload_ok", [True, False])
-def test_verified_offseason_is_published_and_failed_upload_does_not_commit_signature(
+def test_verified_offseason_requires_successful_publication(
     builder_boundary, monkeypatch, upload_ok
 ):
     monkeypatch.setattr(espn_live, "next_unplayed_week", lambda *args: None)
     builder_boundary.uploads.return_value = upload_ok
     if upload_ok:
-        result = live.refresh_upcoming_week_cache(force=True)
+        result = live.refresh_upcoming_week_cache()
         assert result["available"] is False
         assert result["reason"] == "offseason"
-        assert live._last_signature == "offseason"
     else:
         with pytest.raises(RuntimeError, match="S3 upload failed"):
-            live.refresh_upcoming_week_cache(force=True)
-        assert live._last_signature == "last-good-signature"
+            live.refresh_upcoming_week_cache()
     builder_boundary.uploads.assert_called_once_with()
     assert upcoming.read_cached_artifact()["reason"] == "offseason"
     builder_boundary.build.assert_not_called()
@@ -172,9 +169,8 @@ def test_unverified_injury_report_aborts_before_replacing_or_publishing(
         Mock(side_effect=AssertionError("Unverified injuries reached enrichment")),
     )
     with pytest.raises((ConnectionError, ValueError)):
-        live.refresh_upcoming_week_cache(force=True)
+        live.refresh_upcoming_week_cache()
     assert upcoming.read_cached_artifact() == builder_boundary.good
-    assert live._last_signature == "last-good-signature"
     builder_boundary.uploads.assert_not_called()
     builder_boundary.build.assert_not_called()
     request.assert_called_once()
@@ -189,7 +185,7 @@ def test_malformed_scoreboard_never_publishes_false_offseason(
     monkeypatch.setattr(espn_live, "next_unplayed_week", builder_boundary.detect_week)
     monkeypatch.setattr(espn_live, "_get_json", lambda *args: payload)
     with pytest.raises(espn_live.EspnUnreachableError):
-        live.refresh_upcoming_week_cache(force=True)
+        live.refresh_upcoming_week_cache()
     assert upcoming.read_cached_artifact() == builder_boundary.good
     builder_boundary.uploads.assert_not_called()
 
@@ -197,7 +193,7 @@ def test_malformed_scoreboard_never_publishes_false_offseason(
 def test_well_formed_empty_scoreboards_publish_verified_offseason(builder_boundary, monkeypatch):
     monkeypatch.setattr(espn_live, "next_unplayed_week", builder_boundary.detect_week)
     monkeypatch.setattr(espn_live, "_get_json", lambda *args: {"events": []})
-    result = live.refresh_upcoming_week_cache(force=True)
+    result = live.refresh_upcoming_week_cache()
     assert result["available"] is False
     assert result["reason"] == "offseason"
     builder_boundary.uploads.assert_called_once()
@@ -263,7 +259,7 @@ def test_partial_scheduled_team_roster_preserves_last_good_publication(
     partial = builder_boundary.roster.loc[builder_boundary.roster.recent_team.eq("KC")]
     monkeypatch.setattr(espn_live, "fetch_active_rosters", lambda *args, **kwargs: partial)
     with pytest.raises(RuntimeError, match="missing scheduled teams.*LAC"):
-        live.refresh_upcoming_week_cache(force=True)
+        live.refresh_upcoming_week_cache()
     assert upcoming.read_cached_artifact() == builder_boundary.good
     builder_boundary.uploads.assert_not_called()
     builder_boundary.build.assert_not_called()
@@ -284,10 +280,9 @@ def _stub_forecast_dependencies(monkeypatch, seen):
     monkeypatch.setattr(
         live, "_fetch_upcoming_expert_frames", lambda *args, **kwargs: (None, None, None)
     )
-    monkeypatch.setattr(live.core, "_ensure_base_data", lambda: None)
+    monkeypatch.setattr(live.core, "_prediction_splits", lambda: ({}, pd.DataFrame()))
     monkeypatch.setattr(live.core, "_compute_models_fingerprint", lambda: "test-models")
     monkeypatch.setattr(snapshot_runtime, "_degraded_positions", lambda: [])
-    monkeypatch.setattr(live.app_pkg.current_state(), "cache", {"k_kicks_df": pd.DataFrame()})
     special = SimpleNamespace(digest="special", source_status={})
     monkeypatch.setattr(
         live.upcoming_special_teams, "prepare_special_teams", lambda *args, **kwargs: special
@@ -363,7 +358,7 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
 
     monkeypatch.setattr(live, "build_upcoming_week_frame", build)
 
-    result = live.refresh_upcoming_week_cache(force=True)
+    result = live.refresh_upcoming_week_cache()
     assert "00-out" in set(practice.call_args.kwargs["identity_roster"]["player_id"])
     assert "00-out" not in set(practice.call_args.args[2]["player_id"])
     assert (
@@ -394,7 +389,7 @@ def test_one_injury_snapshot_drives_out_exclusion_and_status_in_published_six_po
     assert result["sources"]["roster"]["unresolved_players"][0]["espn_name"] == "Exempt Player"
     assert any(issue["source"] == "roster" for issue in result["data_quality"]["issues"])
     assert upcoming.read_cached_artifact() == result
-    assert live._last_signature == result["input_signature"]
+    assert len(result["input_signature"]) == 64
     builder_boundary.uploads.assert_called_once_with()
     request.assert_called_once()
 
@@ -474,7 +469,7 @@ def test_gameday_inactives_exclude_projected_player_and_stamp_ina_for_inheritanc
 
     monkeypatch.setattr(live, "build_upcoming_week_frame", build)
 
-    result = live.refresh_upcoming_week_cache(force=True)
+    result = live.refresh_upcoming_week_cache()
     assert "00-ina" not in set(seen["roster"]["player_id"])
     assert "00-ina" not in {row["player_id"] for row in result["scoring"]["ppr"]}
     avail = seen["availability"].set_index("player_id")

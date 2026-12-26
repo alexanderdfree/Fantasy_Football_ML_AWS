@@ -21,15 +21,18 @@ from src.config import MIN_GAMES_PER_SEASON, SPLITS_DIR
 from src.shared.evaluation import compute_metrics
 from src.shared.models import RidgeMultiTarget
 from src.shared.pipeline import _tune_ridge_alphas_cv
+from src.shared.position_pipeline import build_position_callables
 from src.shared.registry import get_config
 from src.wr.config import POSITION_CONFIG
-from src.wr.data import filter_to_position
 from src.wr.features import (
     add_specific_features,
     fill_nans,
     get_feature_columns,
 )
-from src.wr.targets import compute_targets
+
+_callbacks = build_position_callables("WR")
+filter_to_position = _callbacks["filter_fn"]
+compute_targets = _callbacks["compute_targets_fn"]
 
 RIDGE_ALPHA_GRIDS = POSITION_CONFIG.ridge_alpha_grids
 SPECIFIC_FEATURES = POSITION_CONFIG.specific_features

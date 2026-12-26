@@ -155,14 +155,21 @@ def test_image_revision_hashes_are_independent_of_advanced_checkout(producers, m
     retired = Path("src/analysis/sleeper_loader.py")
     retired.parent.mkdir()
     retired.write_text("# data producer in an older image")
-    git("add", "src/config.py", str(retired))
+    contract = Path("src/data/release.py")
+    contract.parent.mkdir()
+    contract.write_text(
+        f"DATA_PRODUCER_PATHS = {(*DATA_PRODUCER_PATHS, str(retired))!r}\n"
+        "raise AssertionError('must not execute')\n"
+    )
+    git("add", "src")
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "image")
     image = git("rev-parse", "HEAD")
     expected = {
         **data_producer_hashes(producers),
         str(retired): hashlib.sha256(retired.read_bytes()).hexdigest(),
     }
-    retired.unlink()
+    # A module can survive as a diagnostic even after the data path drops it.
+    contract.write_text(f"DATA_PRODUCER_PATHS = {DATA_PRODUCER_PATHS!r}\n")
     git(
         "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "retire shim"
     )
@@ -222,8 +229,6 @@ def test_validate_bucket_before_aws_access(name, job):
             text=True,
         )
         assert (result.returncode == 0) == (value == "example-bucket")
-    if job in ("ablate", "retune"):
-        assert any("-e S3_BUCKET=$S3_BUCKET" in step.get("run", "") for step in steps)
 
 
 @pytest.mark.parametrize(
@@ -238,12 +243,15 @@ def test_ec2_host_comes_from_a_validated_secret(name, job, tmp_path):
     for instance in ("", "not-an-instance", "i-12345678", "i-" + "a" * 17):
         result = subprocess.run(
             ["bash", "-e", "-c", step["run"]],
-            env={"ID": instance, "GITHUB_OUTPUT": str(outputs)},
+            env={"ID": instance, "GITHUB_ENV": str(outputs)},
             capture_output=True,
             text=True,
         )
         assert (result.returncode == 0) == instance.startswith("i-")
-    assert outputs.read_text().splitlines() == ["id=i-12345678", "id=i-" + "a" * 17]
+    assert outputs.read_text().splitlines() == [
+        "EC2_TRAINER_INSTANCE_ID=i-12345678",
+        "EC2_TRAINER_INSTANCE_ID=i-" + "a" * 17,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -254,7 +262,7 @@ def test_ec2_diagnostics_pin_the_selected_image_release_before_starting_the_host
     checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
     image = next(step for step in steps if step.get("id") == "img")
     gate = next(step for step in steps if "src.scripts.wait_data_release" in step.get("run", ""))
-    start = next(step for step in steps if "aws ec2 start-instances" in step.get("run", ""))
+    start = next(step for step in steps if "bash infra/ec2/ssm.sh start" in step.get("run", ""))
     assert steps.index(checkout) < steps.index(image) < steps.index(gate) < steps.index(start)
     assert checkout["with"]["fetch-depth"] == 0
     assert "src.scripts.resolve_training_image ec2" in image["run"]

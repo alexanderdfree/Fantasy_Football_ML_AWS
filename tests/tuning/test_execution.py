@@ -108,7 +108,7 @@ def test_worker_environment_precedes_entry_module_import_and_restores_parent(tmp
     "relative",
     [
         "src/tuning/ab_harness.py",
-        "src/tuning/ablate_batch.py",
+        "src/tuning/ab_batch.py",
         "src/analysis/analysis_feature_audit.py",
     ],
 )

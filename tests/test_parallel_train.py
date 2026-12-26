@@ -9,8 +9,6 @@ the integration smoke (a real ``--dry-run`` / small run) documented in SETUP.md.
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -157,7 +155,7 @@ def test_rolling_origin_workers_isolate_pipeline_artifacts(tmp_path, monkeypatch
     reference.write_text("shared reference")
     producer = tmp_path / pos.lower() / "outputs" / "models"
     producer.mkdir(parents=True)
-    model_name = registry.INFERENCE_REGISTRY[pos]["nn_file"]
+    model_name = registry.get_inference_spec(pos)["nn_file"]
     for name in (model_name, "nn_scaler.pkl"):
         (producer / name).write_text("production")
     observed = []
@@ -260,7 +258,7 @@ def test_record_and_sync_produces_one_consolidated_entry(tmp_path, monkeypatch, 
     monkeypatch.setattr(benchmark, "append_to_history", _fake_append)
 
     sync_calls = []
-    monkeypatch.setattr(benchmark, "_maybe_upload_to_s3", lambda p: sync_calls.append(p))
+    monkeypatch.setattr(benchmark, "upload_history", lambda p: sync_calls.append(p))
 
     summaries = [_fake_summary("QB", 6.3), _fake_summary("K", 1.1)]
     fingerprints = {"QB": "f" * 64, "K": "e" * 64, "WR": "d" * 64}

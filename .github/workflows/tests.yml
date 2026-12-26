@@ -56,6 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       shards: ${{ steps.scope.outputs.shards }}
+      frontend: ${{ steps.scope.outputs.frontend }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,25 +68,9 @@ jobs:
       - id: scope
         run: |
           set -eu
-          # Scope this change to the PR's OWN commits — not the full range
-          # between the PR's base and HEAD.
-          #
-          # On a pull_request event, actions/checkout checks out the synthetic
-          # merge commit refs/pull/N/merge ("Merge <pr-head> into <main-tip>").
-          # Its first parent (HEAD^1) is the *current* main tip and its second
-          # parent (HEAD^2) is the PR head, so the PR's own commits are exactly
-          # those reachable from HEAD^2 but not HEAD^1 — independent of how far
-          # main has advanced past the PR's base.
-          #
-          # We deliberately do NOT use github.event.pull_request.base.sha. It
-          # pins to the base recorded when the event fired, which lags the live
-          # main tip, so `base.sha..HEAD` sweeps in EVERY commit merged to main
-          # after this PR's base. If any of those unrelated commits carries a
-          # `[docs-only]` subject, the scan below would emit shards=[] and skip
-          # this PR's entire test fan-out while `tests-pass` still reports
-          # green: a false green. PR #367 hit exactly this on 2026-05-29 when
-          # PR #368's `[docs-only]` commit (0a17b4e) landed on main mid-review
-          # and fell inside 39aa8a6..<#367 merge head>. See TODO.md's archive.
+          # On a PR merge preview, exclude the current base (first parent)
+          # from the PR head. A stale event base can falsely skip tests when
+          # an unrelated tagged commit lands on main during review (#367).
           if git rev-parse --verify "HEAD^2" >/dev/null 2>&1; then
             # Merge commit: pull_request event (or a real merge pushed to main).
             commit_args=(HEAD^2 --not HEAD^1)
@@ -98,42 +83,27 @@ jobs:
             diff_args=(HEAD~1 HEAD)
           else
             # Root commit / no parent to diff against — run the full matrix.
-            echo 'shards=["QB","RB","WR","TE","K","DST","serving","shared"]' >> "$GITHUB_OUTPUT"
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from src.scripts.scope_positions import ALL_TEST_SHARDS
+          print("shards=" + json.dumps(ALL_TEST_SHARDS))
+          PY
             exit 0
           fi
-          # Opt-in: any commit in the range whose subject line contains
-          # `[docs-only]` signals the author asserts the diff has no
-          # behavioural impact (comment / docstring / import-reorder only).
-          # The default detect logic treats those as substantive because
-          # they touch .py files; this tag is the escape hatch. lint +
-          # detect still run as cheap sanity gates; only the per-shard
-          # test fan-out is skipped. `tests-pass` below treats
-          # `test=skipped` as success. Trust contract — CI cannot verify
-          # the assertion, the author owns correctness.
-          #
-          # Per-commit subject-line scan only — the awk filter keeps line 1
-          # and any `* `-prefixed bullet (squash-merge constituent subjects)
-          # and drops prose body lines. Previous flat-grep against the whole
-          # %B range false-positived on commits that *described* the
-          # [docs-only] mechanism in prose. Iterating per-commit (rather than
-          # cat'ing the whole range into one stream) prevents a body line of
-          # commit N+1 looking like a subject of commit N due to lack of
-          # separators in `git log --format=%B`.
-          docs_only=false
-          for sha in $(git log --format=%H "${commit_args[@]}"); do
-            if git log -1 --format=%B "$sha" | awk 'NR==1 || /^\* /' | grep -qF '[docs-only]'; then
-              docs_only=true
-              break
-            fi
-          done
-          if [ "$docs_only" = "true" ]; then
-            echo 'shards=[]' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # --no-renames: path listing needs no blob content (no lazy fetch under the
-          # partial clone); a rename lists both paths, which can only widen the scope.
+          # Use one diff for both gates. Keep the bundle check independent
+          # of the test-matrix opt-out. Renames must expose both paths.
           files=$(git diff --name-only --no-renames "${diff_args[@]}")
-          shards=$(printf '%s\n' "$files" | python3 -m src.scripts.scope_positions --mode test)
+          frontend=false
+          if grep -qE '^src/serving/(frontend/|static/js/app\.js)' <<< "$files"; then
+            frontend=true
+          fi
+          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
+          if bash scripts/docs-only.sh "${commit_args[@]}"; then
+            shards='[]'
+          else
+            shards=$(python3 -m src.scripts.scope_positions --mode test <<< "$files")
+          fi
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
 
   test:
@@ -220,65 +190,34 @@ jobs:
         id: shard
         run: |
           shard="${{ matrix.shard }}"
-          # History of the "node down: Not properly terminated" flake (#1056):
-          #   * #1057 capped the training-heavy shards to `-n 2` (from `-n auto`). The crashes
-          #     were a cumulative per-worker OOM on the ~15 GiB runner (no faulthandler dump =
-          #     SIGKILL/OOM), worst on `shared` where workers peaked together at the tail.
-          #   * #1068 + #1070 then addressed the two real per-worker drivers, so the `-n 2` cap
-          #     is no longer needed and we restore `-n auto` for throughput:
-          #       - #1068 `COVERAGE_CORE=sysmon` — the default C-trace core held the whole `src`
-          #         coverage map per worker (the dominant per-worker cost); sysmon slashes it.
-          #       - #1070 atomic data-loader cache writes — the `ArrowInvalid` partial-parquet
-          #         read (one worker reading a cache another was mid-write) that surfaced as a
-          #         "node down" on the reader. (The earlier "nproc loky CV processes" note was a
-          #         misread: those `python -u -c ...` procs are the xdist workers themselves;
-          #         the alpha-CV is `prefer="threads"`, no loky in the train path.)
-          # conftest caps math threads to 1/worker, so `-n auto` (= nproc workers) x 1 thread ==
-          # vCPUs — no oversubscription. If `shared` (heaviest) regresses to OOM, drop just it
-          # back to `jobs=2`.
-          if [ "$shard" = "serving" ]; then
-            # Serving suite (tests/test_app* and tests/serving/), own shard
-            # (#1056). No module-scoped trained fixtures and no pipeline TRAINING -> not an OOM
-            # source; -n auto + worksteal is safe (sidesteps the loadfile replacement-worker
-            # KeyError) and proven green.
-            # + the iOS client-contract fixture-currency gate (tests/test_client_fixture_generation.py):
-            # a serving-only PR changes the served payload it snapshots, so it must run here too
-            # (it also runs in the shared shard — cheap, and neither shard can skip it).
-            echo "paths=tests/test_app*.py tests/serving/ tests/test_client_fixture_generation.py" >> "$GITHUB_OUTPUT"
-            echo "cov=--cov=src.serving --cov=src" >> "$GITHUB_OUTPUT"
-            echo "dist=worksteal" >> "$GITHUB_OUTPUT"
-            echo "jobs=auto" >> "$GITHUB_OUTPUT"
-          elif [ "$shard" = "shared" ]; then
-            # tests/ root + shared/batch/scripts; ignore per-position dirs (own shards) AND
-            # the serving suite (its own shard). loadfile keeps tests/test_pipeline_e2e.py
-            # (module fixture, 6 pipelines) on ONE worker so each position trains once.
-            echo "paths=tests/ --ignore=tests/qb --ignore=tests/rb --ignore=tests/wr --ignore=tests/te --ignore=tests/k --ignore=tests/dst --ignore=tests/serving --ignore-glob=tests/test_app*.py" >> "$GITHUB_OUTPUT"
-            echo "cov=--cov=src" >> "$GITHUB_OUTPUT"
-            echo "dist=loadfile" >> "$GITHUB_OUTPUT"
-            echo "jobs=auto" >> "$GITHUB_OUTPUT"
-          else
-            shard_lower=$(echo "$shard" | tr '[:upper:]' '[:lower:]')
-            echo "paths=tests/${shard_lower}/" >> "$GITHUB_OUTPUT"
-            echo "cov=--cov=src.${shard_lower} --cov=src" >> "$GITHUB_OUTPUT"
-            # loadgroup (was loadfile): a position shard has THREE separate heavy files
-            # (test_pipeline_e2e.py, test_run_cv_pipeline.py, test_regression.py) that each build
-            # features + train Ridge/LGBM/NN. Under loadfile those 3 files land on 3 DIFFERENT
-            # workers and their per-worker training peaks OVERLAP at the tail -> the cross-file
-            # cumulative-OOM that SIGKILLs a worker ("node down", no faulthandler dump). The repo-
-            # root conftest.py groups every e2e/regression/integration item into the single
-            # `xdist_group("train")`, so loadgroup pins ALL heavy training onto ONE worker (at most
-            # one pipeline resident at a time, measured single-worker peak ~1.33 GiB << 15 GiB
-            # ceiling) while the ~10 light files keep parallelizing across the other workers. The
-            # heavy group dominates shard wall-clock anyway (one slow file), so the serialization
-            # cost is near-zero. See the loadgroup-OOM PR for the per-worker measurements.
-            echo "dist=loadgroup" >> "$GITHUB_OUTPUT"
-            echo "jobs=auto" >> "$GITHUB_OUTPUT"
-          fi
+          case "$shard" in
+            serving)
+              # Run fixture currency on both serving and shared changes.
+              paths="tests/test_app*.py tests/serving/ tests/test_client_fixture_generation.py"
+              cov="--cov=src.serving --cov=src"
+              dist=worksteal
+              ;;
+            shared)
+              # Keep the six-pipeline module fixture on one worker.
+              paths="tests/ --ignore=tests/qb --ignore=tests/rb --ignore=tests/wr --ignore=tests/te --ignore=tests/k --ignore=tests/dst --ignore=tests/serving --ignore-glob=tests/test_app*.py"
+              cov="--cov=src"
+              dist=loadfile
+              ;;
+            *)
+              # conftest groups memory-heavy pipeline tests together (#1056).
+              position=$(echo "$shard" | tr '[:upper:]' '[:lower:]')
+              paths="tests/$position/"
+              cov="--cov=src.$position --cov=src"
+              dist=loadgroup
+              ;;
+          esac
+          {
+            echo "paths=$paths"
+            echo "cov=$cov"
+            echo "dist=$dist"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Show runner CPU + memory topology
-        # Record the runner's real vCPU/core split AND total RAM so the -n2 OOM-headroom math
-        # (jobs above) is grounded and future-tunable. The flake is a memory ceiling, so RAM is
-        # the key number; nproc sets how many joblib/loky CV procs each training worker spawns.
         run: |
           echo "nproc=$(nproc)"
           lscpu | grep -E 'Model name|^CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)' || true
@@ -286,22 +225,14 @@ jobs:
           grep -E 'MemTotal|MemAvailable' /proc/meminfo || true
 
       - name: Run tests
-        # `-n ${jobs}` is `auto` for all shards now (the #1057 `-n 2` training-shard cap was
-        # lifted after #1068/#1070 fixed the OOM + parquet-race drivers; see the shard step).
-        # The rest is retained safety instrumentation so any FUTURE worker death is
-        # self-diagnosing instead of an opaque "node down":
-        #   * PYTHONFAULTHANDLER=1 + faulthandler_timeout=180 -> dump C+Python thread stacks on
-        #     a fatal signal or a >180s C-level hang (a clean SIGKILL/OOM leaves no dump, which
-        #     itself distinguishes OOM from segfault/hang).
-        #   * --max-worker-restart=0 -> a crashed worker fails fast (no replacement-restart
-        #     hang) and xdist names the test it was running.
-        # Threads stay 1/worker (conftest). The job-level timeout-minutes caps a true hang.
+        # Fail on worker loss and dump thread stacks on stalls. conftest
+        # limits math threads per worker, allowing full CPU parallelism.
         env:
           PYTHONFAULTHANDLER: "1"
         run: >-
           python -m pytest
           ${{ steps.shard.outputs.paths }}
-          -n ${{ steps.shard.outputs.jobs }} --dist=${{ steps.shard.outputs.dist }}
+          -n auto --dist=${{ steps.shard.outputs.dist }}
           --max-worker-restart=0
           -o faulthandler_timeout=180
           -ra
@@ -310,30 +241,13 @@ jobs:
           --cov-report=xml:coverage-${{ matrix.shard }}.xml
           --junitxml=junit-${{ matrix.shard }}.xml
 
-      # Pre-trust the Codecov CLI signing key so `gpg --verify` inside
-      # codecov-action doesn't emit "WARNING: This key is not certified
-      # with a trusted signature!" on every upload. The action imports the
-      # key but never assigns ownertrust; we do that here once per job.
-      # continue-on-error: this is purely cosmetic (warning suppression) and
-      # depends on keybase.io being reachable — the codecov uploads it supports
-      # are already fail_ci_if_error:false, so a keybase outage must NOT fail
-      # the whole test job (it was blocking every PR during a 2026-06 outage).
-      - name: Trust Codecov CLI verification key
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          KEY=$(curl -fsSL https://keybase.io/codecovsecurity/pgp_keys.asc)
-          echo "$KEY" | gpg --import
-          FPR=$(echo "$KEY" | gpg --show-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
-          echo "${FPR}:6:" | gpg --import-ownertrust
-
       - name: Upload coverage to Codecov
         # Codecov uploads must never fail the test job: dependabot branches get
         # no CODECOV_TOKEN (the CLI's "commit creating" auth step then errors on
         # protected branches), codecov infra can also flake, and the real
         # coverage gate is codecov's own commit status, not this step's exit
         # code. fail_ci_if_error:false does NOT cover that auth error, so guard
-        # the whole step (mirrors the "Trust Codecov CLI verification key" step).
+        # the whole step.
         continue-on-error: true
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
@@ -366,45 +280,19 @@ jobs:
   # sources or the bundle change, rebuild and require a byte-identical match.
   # Cheap no-op (no node setup) when neither changed.
   frontend-bundle:
+    needs: detect
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          # Partial clone: commits + trees only (history walks/diffs work); the ~200 MB of dead blobs are never downloaded.
-          filter: blob:none
-
-      - id: changed
-        run: |
-          set -eu
-          # Same PR-own-commits diff logic as `detect` above (HEAD^2 on the
-          # synthetic merge commit; single-parent fallback for pushes).
-          if git rev-parse --verify "HEAD^2" >/dev/null 2>&1; then
-            diff_args=(HEAD^1...HEAD^2)
-          elif git rev-parse --verify "HEAD~1" >/dev/null 2>&1; then
-            diff_args=(HEAD~1 HEAD)
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Assignment form so a failing `git diff` aborts under `set -e` instead of
-          # reading as "nothing changed" inside the `if`; --no-renames as in `detect`.
-          files=$(git diff --name-only --no-renames "${diff_args[@]}")
-          if printf '%s\n' "$files" | grep -qE '^src/serving/(frontend/|static/js/app\.js)'; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/setup-node@v7
-        if: steps.changed.outputs.changed == 'true'
+        if: needs.detect.outputs.frontend == 'true'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: src/serving/frontend/package-lock.json
 
       - name: Rebuild bundle and verify it matches the committed artifact
-        if: steps.changed.outputs.changed == 'true'
+        if: needs.detect.outputs.frontend == 'true'
         run: |
           set -eu
           npm ci --prefix src/serving/frontend

@@ -430,3 +430,73 @@ elif operation == 'list-role-policies':
         "executionRoleArn"
     ].split("/")[-1]
     assert not any(serving_role in call for call in calls if call[0] == "iam")
+
+
+def test_image_build_registers_both_families_and_pins_each_revision(tmp_path):
+    import yaml
+
+    from src.batch.job_definition import seed_definition
+
+    step = next(
+        step
+        for step in yaml.safe_load((_ROOT / ".github/workflows/batch-image.yml").read_text())[
+            "jobs"
+        ]["build-and-push"]["steps"]
+        if step.get("name") == "Register new job definition revision"
+    )
+    current = seed_definition("gpu", "role", "exec", "log", "region")
+    current["revision"] = 2
+    current["containerProperties"]["environment"] = [
+        {"name": "OMP_NUM_THREADS", "value": "12"},
+        {"name": "CUSTOM", "value": "keep"},
+    ]
+    (tmp_path / "current.json").write_text(json.dumps(current))
+    path = _stub_aws(
+        tmp_path,
+        """import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:2] == ["batch", "describe-job-definitions"]:
+    current = json.loads(Path("current.json").read_text())
+    current["jobDefinitionName"] = args[args.index("--job-definition-name") + 1]
+    print(json.dumps({"jobDefinitions": [current]}))
+elif args[:2] == ["batch", "register-job-definition"]:
+    d = json.loads(Path(args[args.index("--cli-input-json") + 1].removeprefix("file://")).read_text())
+    Path(d["jobDefinitionName"] + ".json").write_text(json.dumps(d))
+    print(3 if d["jobDefinitionName"] == "gpu" else 8)
+else:
+    assert args[:3] == ["s3", "cp", "-"]
+    with open("pins", "a") as stream:
+        print(args[3], sys.stdin.read(), file=stream)
+""",
+    )
+    (tmp_path / "src").symlink_to(_ROOT / "src", target_is_directory=True)
+    subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=tmp_path,
+        env=dict(
+            os.environ,
+            PATH=path,
+            AWS_REGION="region",
+            JOB_DEFINITION="gpu",
+            JOB_DEFINITION_CPU="cpu",
+            IMAGE_URI="registry:new",
+            GITHUB_SHA="abc",
+            S3_BUCKET="bucket",
+        ),
+        check=True,
+    )
+    assert (tmp_path / "pins").read_text().splitlines() == [
+        "s3://bucket/job-def-revisions/abc.txt 3",
+        "s3://bucket/job-def-revisions/cpu/abc.txt 8",
+    ]
+    for family in ("cpu", "gpu"):
+        result = json.loads((tmp_path / f"{family}.json").read_text())
+        assert "revision" not in result
+        container = result["containerProperties"]
+        assert container["image"] == "registry:new"
+        env = {v["name"]: v["value"] for v in container["environment"]}
+        assert env["CUSTOM"] == "keep" and env["OMP_NUM_THREADS"] == "1"
+        assert ("resourceRequirements" in container) == (family == "gpu")
+        if family == "cpu":
+            assert env["FF_DEVICE"] == "cpu" and container["memory"] == 7500

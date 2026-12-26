@@ -19,7 +19,6 @@ pipeline only when artifacts are missing or fail validation.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import math
 import os
@@ -38,8 +37,10 @@ from src.analysis.analysis_expert_comparison import (
     _KEY_COLS,
     ExpertSource,
     _build_experts,
+    _json_default,
+    fresh_model_predictions,
+    load_experts,
 )
-from src.analysis.analysis_nflcom_baseline import _json_default
 from src.analysis.cohort_analysis import (
     ASCENSION,
     ROOKIE_EARLY,
@@ -51,6 +52,7 @@ from src.analysis.cohort_analysis import (
 from src.analysis.comparison_frames import (
     common_forecast_frames,
     comparison_actuals,
+    normalize_keys,
     position_frames,
 )
 from src.analysis.significance import diebold_mariano_test, paired_bootstrap_metric_ci
@@ -58,11 +60,10 @@ from src.config import TEST_SEASONS
 from src.evaluation.metrics import compute_metrics
 from src.shared.comparison_scoring import (
     ACTUAL_BASIS,
-    comparison_model_totals,
+    EXCLUDED_SOURCES,
     score_forecast_components,
     scoring_components,
 )
-from src.shared.expert_eligibility import filter_eligible_forecasts
 
 ACTUAL_COL = "fantasy_points"
 PRED_COL = "pred_total"
@@ -133,17 +134,6 @@ class LocalExpertSpec:
 
 def _nan() -> float:
     return float("nan")
-
-
-def _normalise_keys(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    if "player_id" in out.columns:
-        out["player_id"] = out["player_id"].astype(str)
-    if "season" in out.columns:
-        out["season"] = out["season"].astype(int)
-    if "week" in out.columns:
-        out["week"] = out["week"].astype(int)
-    return out
 
 
 def parse_local_expert_spec(arg: str) -> LocalExpertSpec:
@@ -275,12 +265,10 @@ def local_expert_source(spec: LocalExpertSpec) -> ExpertSource:
 
 
 def build_expert_sources(
-    nflcom_loader=None,
-    sleeper_loader=None,
     local_experts: Sequence[LocalExpertSpec] | None = None,
 ) -> list[ExpertSource]:
     """Default experts plus optional approved local-file benchmark sources."""
-    experts = list(_build_experts(nflcom_loader, sleeper_loader))
+    experts = _build_experts()
     local_specs = tuple(local_experts or ())
     seen = {src.name.lower() for src in experts} | set(_RESERVED_LOCAL_SOURCE_NAMES)
     for spec in local_specs:
@@ -333,7 +321,7 @@ def error_metrics(df: pd.DataFrame) -> dict[str, float | int]:
 
 def actual_season_ranks(base_df: pd.DataFrame) -> pd.DataFrame:
     """Actual season-total rank table, one row per (season, player_id)."""
-    base = _normalise_keys(base_df)
+    base = normalize_keys(base_df)
     totals = (
         base.groupby(["season", "player_id"], as_index=False)[ACTUAL_COL]
         .sum()
@@ -347,7 +335,7 @@ def actual_season_ranks(base_df: pd.DataFrame) -> pd.DataFrame:
 
 def _source_with_actual_ranks(source_df: pd.DataFrame, base_df: pd.DataFrame) -> pd.DataFrame:
     ranks = actual_season_ranks(base_df)
-    out = _normalise_keys(source_df).merge(ranks, on=["season", "player_id"], how="left")
+    out = normalize_keys(source_df).merge(ranks, on=["season", "player_id"], how="left")
     return out
 
 
@@ -394,7 +382,7 @@ def season_selection_rows(
     top_ns: Sequence[int] = DEFAULT_TOP_NS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Season-total top-N overlap metrics plus hit/miss/false-positive player rows."""
-    source_df = _normalise_keys(source_df)
+    source_df = normalize_keys(source_df)
     actual = actual_season_ranks(base_df)
     pred = (
         source_df.groupby(["season", "player_id"], as_index=False)[PRED_COL]
@@ -489,8 +477,8 @@ def weekly_selection_rows(
     top_ns: Sequence[int] = DEFAULT_WEEKLY_NS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Weekly precision/hit-rate/Spearman/regret rows, skipping undersized weeks."""
-    source_df = _normalise_keys(source_df)
-    actual_df = _normalise_keys(base_df if base_df is not None else source_df)
+    source_df = normalize_keys(source_df)
+    actual_df = normalize_keys(base_df if base_df is not None else source_df)
     metric_rows: list[dict[str, Any]] = []
     miss_rows: list[dict[str, Any]] = []
     for (season, week), base_wk in actual_df.groupby(["season", "week"], sort=True):
@@ -838,8 +826,8 @@ def join_source_projection(
     pred_col: str,
 ) -> pd.DataFrame:
     """Join a projected source to model actual rows on exact player/season/week keys."""
-    base = _normalise_keys(base_df)
-    proj = _normalise_keys(projection)
+    base = normalize_keys(base_df)
+    proj = normalize_keys(projection)
     extra_cols = [
         c for c in proj.columns if c not in _KEY_COLS and c != pred_col and c not in base.columns
     ]
@@ -850,7 +838,7 @@ def join_source_projection(
 
 
 def model_source_frames(model_df: pd.DataFrame) -> list[tuple[SourceMeta, pd.DataFrame]]:
-    base = _normalise_keys(model_df)
+    base = normalize_keys(model_df)
     out: list[tuple[SourceMeta, pd.DataFrame]] = []
     for name, label, col in MODEL_SOURCES:
         if col not in base.columns:
@@ -870,13 +858,13 @@ def expert_source_frame(
     name = "rotowire" if source.name == "sleeper" else source.name
     label = "RotoWire" if source.name == "sleeper" else source.label
     meta = SourceMeta(name=name, label=label, kind="expert", native_col=_EXPERT_PRED_COL)
+    if reason := EXCLUDED_SOURCES.get(position, {}).get(source.name.lower()):
+        return meta, None, {"skipped": True, "reason": reason}
     if position in source.skipped:
         return meta, None, {"skipped": True, "reason": f"{label} has no {position} projections"}
     if raw_df is None:
         return meta, None, {"skipped": True, "reason": f"{label} projections unavailable"}
     projection = source.project(raw_df, position, scoring_format)
-    if projection is not None:
-        projection = filter_eligible_forecasts(projection, source.name, position)
     if projection is None or projection.empty:
         reason = projection.attrs.get("unavailable_reason") if projection is not None else None
         return (
@@ -916,7 +904,7 @@ def load_position_predictions(
 ) -> PredictionLoad:
     """Load model rows from artifacts when valid, else from a fresh pipeline run."""
     position = position.upper()
-    fresh_loader = fresh_loader or _fresh_model_predictions
+    fresh_loader = fresh_loader or fresh_model_predictions
     if from_artifacts:
         try:
             if artifact_builder is None:
@@ -959,16 +947,6 @@ def load_position_predictions(
             )
     fresh = fresh_loader(position, eval_seasons, scoring_format)
     return PredictionLoad(df=_filter_eval_seasons(fresh, eval_seasons), mode="fresh")
-
-
-def _fresh_model_predictions(
-    position: str, eval_seasons: Sequence[int], scoring_format: str
-) -> pd.DataFrame:
-    del eval_seasons
-    result = importlib.import_module(f"src.{position.lower()}.run_pipeline").run()
-    if "test_df" not in result:
-        raise KeyError(f"{position} run() result has no 'test_df'")
-    return comparison_model_totals(result["test_df"], position, scoring_format, rescore=True)
 
 
 def _filter_eval_seasons(df: pd.DataFrame, eval_seasons: Sequence[int]) -> pd.DataFrame:
@@ -1079,8 +1057,6 @@ def run_analysis(
     n_boot: int = 1000,
     seed: int = 0,
     model_preds_loader: Callable[[str, Sequence[int], str], pd.DataFrame] | None = None,
-    nflcom_loader=None,
-    sleeper_loader=None,
     local_experts: Sequence[LocalExpertSpec] | None = None,
 ) -> dict[str, Any]:
     """Run the diagnostic and write summary/report artifacts."""
@@ -1090,17 +1066,8 @@ def run_analysis(
     from src.data.split import read_splits
 
     train_df, val_df, test_df = read_splits()
-    experts = build_expert_sources(nflcom_loader, sleeper_loader, local_experts)
-    expert_raws: dict[str, pd.DataFrame | None] = {}
-    for src in experts:
-        try:
-            expert_raws[src.name] = src.load(list(eval_seasons))
-        except (RuntimeError, OSError, ValueError, KeyError) as exc:
-            print(
-                f"[topn_expert_gap] {src.label} load failed "
-                f"({type(exc).__name__}: {exc}); skipping this expert."
-            )
-            expert_raws[src.name] = None
+    experts = build_expert_sources(local_experts)
+    expert_raws = load_experts(experts, eval_seasons)
 
     metrics: list[dict[str, Any]] = []
     player_misses: list[dict[str, Any]] = []

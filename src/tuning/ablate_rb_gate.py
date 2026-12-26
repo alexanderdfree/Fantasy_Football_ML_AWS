@@ -29,27 +29,22 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import copy
-import sys
 from typing import Any
 
-from src.shared.registry import get_config, get_runner
+from src.shared.registry import get_runner
 from src.tuning.ablation_runner import (
     AblationJob,
     AblationResult,
-    format_dry_run_table,
+    ablation_parser,
+    build_jobs,
+    finish_experiment,
     mean_std,
-    parse_seed_list,
-    resolve_max_workers,
-    run_grid,
-    select_variants,
-    write_history,
+    run_experiment,
 )
 
 ABLATION_NAME = "rb_td_gate"
 DEFAULT_POSITIONS = ("RB",)
-DEFAULT_SEEDS = (42,)
 
 
 def _apply_variant_a(cfg: dict) -> dict:
@@ -158,15 +153,6 @@ VARIANTS: dict[str, tuple[str, Any]] = {
     "Bf": ("C + BCE gate on fumbles_lost (Poisson kept)", _apply_variant_bf),
 }
 
-# Ordered list used as the default run order and for sorted display.
-_VARIANT_ORDER = ["A", "B", "C", "D", "E", "Bf"]
-
-
-def _make_cfg(base_cfg: dict[str, Any], variant: str) -> dict[str, Any]:
-    """Deep-copy base_cfg and apply the named variant mutator."""
-    _label, fn = VARIANTS[variant]
-    return fn(base_cfg)
-
 
 def gate_metrics(result: dict, variant: str) -> dict[str, Any]:
     """Extract the same decision metrics for local and Batch gate comparisons."""
@@ -202,12 +188,12 @@ def gate_metrics(result: dict, variant: str) -> dict[str, Any]:
 
 def _execute_rb_gate_job(job: AblationJob) -> dict[str, Any]:
     """Run one seed × variant job and return the metrics/timings/metadata payload."""
-    cfg = _make_cfg(job.base_cfg, job.variant)
+    label, configure = VARIANTS[job.variant]
+    cfg = configure(job.base_cfg)
     run_fn = get_runner(job.position)
     result = run_fn(seed=job.seed, config=cfg)
 
     metrics = gate_metrics(result, job.variant)
-    label, _fn = VARIANTS[job.variant]
     timings: dict[str, Any] = {}
     phase_seconds = result.get("phase_seconds") or {}
     if phase_seconds.get("attn_nn_train") is not None:
@@ -246,7 +232,7 @@ def _results_to_rows(results: list[AblationResult]) -> list[dict[str, Any]]:
     )
 
     rows = []
-    for variant in _VARIANT_ORDER:
+    for variant in VARIANTS:
         variant_results = by_variant.get(variant)
         if not variant_results:
             continue
@@ -351,134 +337,16 @@ def print_summary(rows: list[dict]) -> None:
             )
 
 
-def _build_jobs(
-    *,
-    positions: list[str],
-    seeds: list[int],
-    variants: list[str],
-) -> list[AblationJob]:
-    jobs: list[AblationJob] = []
-    for position in positions:
-        base_cfg = get_config(position)
-        for seed in seeds:
-            for variant in variants:
-                label, _fn = VARIANTS[variant]
-                jobs.append(
-                    AblationJob(
-                        context_aware=True,
-                        position=position,
-                        seed=seed,
-                        variant=variant,
-                        label=label,
-                        run_fn=_execute_rb_gate_job,
-                        base_cfg=base_cfg,
-                        metadata={"run_kind": "experiment"},
-                    )
-                )
-    return jobs
-
-
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument(
-        "--positions",
-        nargs="+",
-        default=list(DEFAULT_POSITIONS),
-        help="Positions to run (default: RB)",
-    )
-    parser.add_argument(
-        "--seeds",
-        default=",".join(str(s) for s in DEFAULT_SEEDS),
-        help="Comma-separated seeds (default: 42)",
-    )
-    parser.add_argument(
-        "--variants",
-        default=None,
-        help="Comma-separated variants to run, or 'all' (default: all six A,B,C,D,E,Bf)",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Print the plan without training")
-    parser.add_argument(
-        "--no-history",
-        action="store_true",
-        help="Skip writing results to benchmark_history/ablations/",
-    )
-    parser.add_argument(
-        "--max-workers",
-        default="auto",
-        help=(
-            "Process workers. Use an integer or 'auto' "
-            "(default: local many-core CUDA -> 6, otherwise 1; pass 1 for clean timing)."
-        ),
-    )
-    parser.add_argument(
-        "--log-dir",
-        default=None,
-        help="Directory for per-job logs (default: no per-job logs)",
-    )
-    # Legacy single-seed shorthand kept for back-compat with old invocations.
-    parser.add_argument("--seed", type=int, default=None, help="Single seed override (use --seeds)")
-    parser.add_argument(
-        "--only",
-        choices=sorted(VARIANTS),
-        default=None,
-        help="Run a single variant only (shorthand for --variants X)",
-    )
+    parser = ablation_parser(__doc__, VARIANTS, log_dir=None, positions=DEFAULT_POSITIONS)
     args = parser.parse_args(argv)
-
-    # Resolve seed(s): --seed overrides --seeds for single-seed back-compat.
-    seeds_str = str(args.seed) if args.seed is not None else args.seeds
-    try:
-        seeds = parse_seed_list(seeds_str)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    # Resolve variants: --only takes precedence over --variants.
-    variants_raw = args.only if args.only is not None else args.variants
-    try:
-        variants = select_variants(variants_raw, VARIANTS, _VARIANT_ORDER)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    positions = [pos.upper() for pos in args.positions]
-
-    jobs = _build_jobs(positions=positions, seeds=seeds, variants=variants)
-    try:
-        max_workers = resolve_max_workers(args.max_workers, job_count=len(jobs))
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if args.dry_run:
-        print(format_dry_run_table(jobs))
-        print(f"\nExperiment workers: {max_workers} ({args.max_workers})")
-        if args.log_dir:
-            print(f"Job logs: {args.log_dir}")
+    jobs = build_jobs(args.positions, args.seeds, args.variants, _execute_rb_gate_job)
+    results = run_experiment(parser, args, jobs)
+    if results is None:
         return
-
-    results = run_grid(jobs, max_workers=max_workers, log_dir=args.log_dir, progress=True)
-
-    rows = _results_to_rows(results)
-    print_summary(rows)
-
-    if not args.no_history:
-        write_history(
-            ABLATION_NAME,
-            results,
-            metadata={
-                "positions": positions,
-                "seeds": seeds,
-                "variants": variants,
-                "max_workers": max_workers,
-            },
-        )
-
-    errors = [r for r in results if r.error]
-    if errors:
-        for r in errors:
-            print(f"ERROR {r.position} seed={r.seed} variant={r.variant}: {r.error}")
-        raise SystemExit(1)
+    print_summary(_results_to_rows(results))
+    finish_experiment(ABLATION_NAME, args, results)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

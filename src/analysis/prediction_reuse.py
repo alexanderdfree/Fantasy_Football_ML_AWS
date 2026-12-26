@@ -26,16 +26,14 @@ LOG = logging.getLogger(__name__)
 def predict_reusing(
     position, train, val, test, spec, *, kicks=None, opponent_weekly=None, device=None, fresh=False
 ):
-    from src.prediction.bundle import bundled_families
-    from src.prediction.frames import SCORING_FORMATS, _details, predict_position
-    from src.shared.aggregate_targets import predictions_to_fantasy_points
+    from src.prediction.frames import _details, predict_position, score_formats
 
     context = current_context() or RunContext.defaults()
     directory = Path(spec["model_dir"]).resolve()
 
     def identity():
         return {
-            "schema": 1,
+            "schema": 2,
             "kind": "prediction",
             "position": position,
             "models": {
@@ -64,19 +62,15 @@ def predict_reusing(
             if prediction.errors or identity() != before:
                 raise ValueError("Incomplete or changed prediction generation")
             # Totals/metrics belong to this evaluation, never to a cached report.
-            legacy = bundled_families(directory) is None
-            signs = spec.get("target_signs") if legacy else None
-            totals = {}
-            for family, raw in prediction.raw.items():
-                # Match fresh inference. Only legacy kicker signs override position scoring.
-                if signs is not None:
-                    value = sum(raw[target] * signs.get(target, 1.0) for target in spec["targets"])
-                    totals[family] = {fmt: value for fmt in SCORING_FORMATS}
-                else:
-                    totals[family] = {
-                        fmt: predictions_to_fantasy_points(position, raw, fmt)
-                        for fmt in SCORING_FORMATS
-                    }
+            totals = {
+                family: score_formats(
+                    position,
+                    raw,
+                    spec["targets"],
+                    legacy_signs=None if family in prediction.bundles else spec.get("target_signs"),
+                )
+                for family, raw in prediction.raw.items()
+            }
             details = _details(
                 prediction.frame,
                 prediction.raw,

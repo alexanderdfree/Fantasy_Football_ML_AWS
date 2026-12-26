@@ -284,19 +284,17 @@ def test_batch_raw_and_splits_pin_once(producer, monkeypatch, tmp_path):
     assert json.loads((tmp_path / "local/raw/.release.json").read_text())["release_id"] == rid
 
 
-@pytest.mark.parametrize("module", ["src.tuning.tune_nn", "src.tuning.tune_lgbm"])
-def test_tuning_checks_existing_cache_instead_of_skipping(module, monkeypatch):
-    import importlib
-
+def test_tuning_checks_existing_cache_instead_of_skipping(monkeypatch):
     from src.batch import train
+    from src.config import SPLITS_DIR
+    from src.tuning._execution import ensure_data_from_s3
 
     monkeypatch.setenv("S3_BUCKET", "bucket")
     monkeypatch.delenv("FF_DATA_RELEASE", raising=False)
     download = mock.Mock()
     monkeypatch.setattr(train, "download_data", download)
-    mod = importlib.import_module(module)
-    mod._ensure_data_from_s3()
-    download.assert_called_once_with("bucket", "data", mod.SPLITS_DIR)
+    ensure_data_from_s3()
+    download.assert_called_once_with("bucket", "data", SPLITS_DIR)
 
 
 def test_serving_hydrates_snapshot_before_exposing_data(producer, monkeypatch, tmp_path):

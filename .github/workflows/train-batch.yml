@@ -271,8 +271,9 @@ jobs:
         run: |
           set -euo pipefail
           gpu="ff-training-job${GPU_REVISION:+:$GPU_REVISION}"
+          read -ra positions <<< "$POSITIONS"
           args=(--bucket "$S3_BUCKET" --code-sha "$CODE_SHA"
-                --gpu-definition "$gpu" --positions $POSITIONS --seed "$SEED"
+                --gpu-definition "$gpu" --positions "${positions[@]}" --seed "$SEED"
                 --timeout 3600 --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
                 --output batch_build_plan.json)
           if [ "${SPLIT_ACTIVE,,}" = "true" ]; then
@@ -349,11 +350,8 @@ jobs:
           # full eager). launch.py forwards it to the container only when set.
           FF_CUDA_GRAPH_FULL: ${{ vars.FF_BATCH_CUDA_GRAPH_FULL }}
           BATCH_SPLIT_ACTIVE: ${{ vars.BATCH_SPLIT_ACTIVE }}
-          EVENT_NAME: ${{ github.event_name }}
           SEED: ${{ github.event.inputs.seed || '42' }}
         run: |
-          STARTED_AT=$(date +%s)
-          echo "started_at=$STARTED_AT" >> "$GITHUB_OUTPUT"
           # SEED arrives via env (above) to avoid splicing workflow_dispatch
           # input into the shell at templating time; validate it's an integer.
           case "$SEED" in
@@ -367,16 +365,16 @@ jobs:
           # step retrieves the same row for the git audit trail.
           PR_NUMBER=$(gh api "/repos/${GITHUB_REPOSITORY}/commits/${FF_TRAIN_GIT_SHA}/pulls" \
             --jq '.[0].number // empty' 2>/dev/null || true)
+          read -ra positions <<< "$POSITIONS"
           LAUNCH_ARGS=(
-            --positions $POSITIONS
+            --positions "${positions[@]}"
             --seed "$SEED"
             --skip-upload
             --history-run-id "$FF_BENCHMARK_RUN_ID"
             --collect-history false
           )
           if [ -n "$PR_NUMBER" ]; then LAUNCH_ARGS+=(--pr-number "$PR_NUMBER"); fi
-          split_active=$(echo "${BATCH_SPLIT_ACTIVE:-false}" | tr 'A-Z' 'a-z')
-          if [ "$split_active" = "true" ]; then
+          if [ "${BATCH_SPLIT_ACTIVE,,}" = "true" ]; then
             if [ -z "${FF_JOB_DEFINITION_CPU_REVISION:-}" ]; then
               echo "ERROR: split mode requires the plan's pinned CPU revision." >&2
               exit 1
@@ -427,19 +425,19 @@ jobs:
               # between wait expiry and late Spot completions (3.5 min on
               # 06-08); anything longer is handled by the bigger
               # FF_WAIT_TIMEOUT, and anything longer still is a real failure.
-              for i in $(seq 1 20); do
+              for _ in {1..20}; do
                 states=$(aws batch describe-jobs --jobs "${ids[@]}" \
                   --region "$AWS_REGION" --output json \
                   | jq -r '.jobs[].status' || true)
                 n_seen=$(printf '%s\n' "$states" | grep -c . || true)
                 states_summary=$(printf '%s\n' "$states" | sort | uniq -c | tr -s ' ' | tr '\n' ';')
                 if [ "$n_seen" -eq "${#ids[@]}" ] \
-                   && ! printf '%s\n' "$states" | grep -qv '^SUCCEEDED$'; then
+                   && ! grep -qv '^SUCCEEDED$' <<< "$states"; then
                   recovered=true
                   break
                 fi
                 # A terminal FAILED can't un-fail; stop polling early.
-                if printf '%s\n' "$states" | grep -q '^FAILED$'; then
+                if grep -q '^FAILED$' <<< "$states"; then
                   break
                 fi
                 sleep 30
@@ -514,138 +512,15 @@ jobs:
         run: python -m src.prediction.build_snapshot
 
       - name: Append Batch run to benchmark_history/
-        # Mirrors the JSON to s3://{bucket}/models/benchmark_history/ (see
-        # src/batch/benchmark.py::_maybe_upload_to_s3) so the serving
-        # container's boot-time sync_benchmark_history_from_s3 picks it up on
-        # the next task roll — which the ecs_rollout job (needs: train) now
-        # forces, so the History tab reflects this run's JSON without waiting
-        # for a task to recycle on its own. This step runs in `train` (before
-        # ecs_rollout) so the JSON is in S3 by the time the rollover boots.
         if: steps.train.outcome == 'success' || steps.recover.outputs.recovered == 'true'
         env:
           FF_BUILD_PLAN_ID: ${{ steps.build_plan.outputs.build_plan_id }}
-          GH_TOKEN: ${{ github.token }}
-          FF_MODEL_S3_BUCKET: ${{ env.S3_BUCKET }}
           FF_MODEL_S3_PREFIX: models
-          # The sm_80+ Batch GPU path autodetects graphs ON, so rows are
-          # labeled graphed below (keeps them separate from the pre-cutover eager
-          # baseline — graphed and eager rows aren't bit-comparable). This
-          # optional fleet override (FF_BATCH_CUDA_GRAPH=0) forces eager + the
-          # plain label.
-          FF_CUDA_GRAPH: ${{ vars.FF_BATCH_CUDA_GRAPH }}
-          # FF_BATCH_CUDA_GRAPH_FULL=0 degrades full-step → model-only (keeps the
-          # ~1.84x model-only win) rather than going all-eager; graphs stay ON,
-          # so the CUDA-graph label below is still honest (the case fallback only
-          # strips the suffix when FF_CUDA_GRAPH disables capture entirely). The
-          # runtime hardware label is derived from train.py's stamped
-          # gpu_name + cuda_graph_active fields, so it tracks the live scope.
-          FF_CUDA_GRAPH_FULL: ${{ vars.FF_BATCH_CUDA_GRAPH_FULL }}
+          HEAD_SHA: ${{ steps.build_plan.outputs.git_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           POSITIONS: ${{ needs.detect.outputs.positions }}
-          # Branch + head SHA come from a workflow_run trigger whose payload
-          # is attacker-controllable (e.g. a fork that happens to share a
-          # branch name). CodeQL flags any direct ${{ }} interpolation into a
-          # ``run:`` block as a code-injection vector even when the upstream
-          # path filters look safe; routing through env vars makes the value
-          # a normal shell variable that downstream commands can quote.
-          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
-          HEAD_SHA: ${{ steps.build_plan.outputs.git_sha }}
-        run: |
-          PR_NUMBER=""
-          if [ -n "$HEAD_SHA" ]; then
-            PR_NUMBER=$(gh api "/repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/pulls" \
-              --jq '.[0].number // empty' 2>/dev/null || true)
-          fi
-          git fetch origin "$BRANCH"
-          git pull --rebase origin "$BRANCH"
-          PR_ARGS=()
-          if [ -n "$PR_NUMBER" ]; then
-            PR_ARGS=(--pr-number "$PR_NUMBER")
-            echo "Resolved PR #$PR_NUMBER for $HEAD_SHA"
-          else
-            echo "No PR resolved for $HEAD_SHA (direct push or workflow_dispatch)"
-          fi
-          # Human label for the note: image-build SHA when present, else the
-          # workspace SHA on a manual dispatch. Truncated to 7 chars.
-          NOTE_SHA="${HEAD_SHA:-$GITHUB_SHA}"
-          NOTE_SHA="${NOTE_SHA::7}"
-          # ``--git-hash "$HEAD_SHA"``: pin the recorded SHA to the image
-          # build SHA (``github.event.workflow_run.head_sha``), NOT
-          # ``$GITHUB_SHA``. On a workflow_run trigger ``$GITHUB_SHA`` is the
-          # run-LEVEL head_sha (current main HEAD when this run was queued),
-          # which diverges from the image-build SHA on rapid back-to-back
-          # merges — the same two-head_sha trap the dedup_check fix
-          # documents. ``$HEAD_SHA`` is the stable image-build SHA that
-          # FF_TRAIN_GIT_SHA stamps into each position's metrics, so the
-          # recorded ``git_hash`` matches benchmark.py's per-position
-          # coherency check (find_git_sha_divergence) instead of
-          # false-flagging divergence. Empty under workflow_dispatch (no
-          # upstream image build); benchmark.py then falls back to the
-          # workspace HEAD via get_git_hash(), which is correct for a
-          # manual run. See TODO.md "Benchmark git_hash recorded the wrong
-          # SHA on rapid back-to-back merges" archive entry.
-          # Hardware label for the History tab is DERIVED AT RUNTIME by
-          # src/batch/benchmark.py from the gpu_name + cuda_graph_active fields
-          # src/batch/train.py stamps into each position's benchmark_metrics.json,
-          # so it tracks the live CE with no edit here (g6.xlarge / L4 sm_89 or
-          # g5.xlarge / A10G sm_86 + ", CUDA-graph" today; auto-updates if the
-          # CE ever changes again) —
-          # the silent-drift the old hardcoded string risked is gone. The value
-          # below is only a FALLBACK, used when a run carries no GPU metadata
-          # (pre-stamping artifacts / all-CPU run); it mirrors the current
-          # g6+g5 diversified graphed pool, and the force-off case keeps
-          # the fallback honest when FF_CUDA_GRAPH disables capture.
-          INSTANCE_TYPE="g6.xlarge/g5.xlarge (Spot, CUDA-graph)"
-          case "$(echo "${FF_CUDA_GRAPH:-}" | tr 'A-Z' 'a-z')" in
-            0|false|no|off) INSTANCE_TYPE="g6.xlarge/g5.xlarge (Spot)" ;;
-          esac
-          python -m src.batch.benchmark \
-            --download-only \
-            --run-id "$FF_BENCHMARK_RUN_ID" \
-            --backend batch \
-            --instance-type "$INSTANCE_TYPE" \
-            --positions $POSITIONS \
-            --note "Batch Spot auto-run (${NOTE_SHA})" \
-            --git-hash "$HEAD_SHA" \
-            "${PR_ARGS[@]}"
-          # Keep the tracked convenience table out of the history-only commit.
-          git restore --worktree benchmark_results.json
-
-      - name: Commit and push benchmark_history/
-        if: steps.train.outcome == 'success' || steps.recover.outputs.recovered == 'true'
-        env:
-          # Same env-indirection rationale as the previous step.
-          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
-          HEAD_SHA: ${{ steps.build_plan.outputs.git_sha }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add benchmark_history/
-          if git diff --cached --quiet -- benchmark_history/; then
-            echo "No history changes — skipping commit."
-            exit 0
-          fi
-          staged=$(git diff --cached --name-only)
-          unexpected=$(echo "$staged" | grep -v '^benchmark_history/' || true)
-          if [ -n "$unexpected" ]; then
-            echo "ERROR: unexpected staged paths (expected benchmark_history/ only):"
-            echo "$unexpected"
-            exit 1
-          fi
-          # Label the commit with the image/head SHA the benchmark JSON pins
-          # (HEAD_SHA), not the run-level GITHUB_SHA which diverges on rapid
-          # merges — keeps `git log --grep <sha>` correlation intact.
-          MSG_SHA="${HEAD_SHA:-$GITHUB_SHA}"
-          git commit -m "chore(ci): append Batch benchmark run ${MSG_SHA::7}"
-          for attempt in 1 2 3; do
-            if git push origin HEAD:"refs/heads/$BRANCH"; then
-              echo "Push succeeded on attempt $attempt"
-              exit 0
-            fi
-            echo "Push attempt $attempt failed — rebasing and retrying"
-            git pull --rebase origin "$BRANCH"
-          done
-          echo "Push failed after 3 attempts"
-          exit 1
+          FF_MODEL_S3_BUCKET: ${{ env.S3_BUCKET }}
+        run: bash scripts/record-benchmark.sh batch
 
       - name: Write train-success marker for dedup
         # Atomic dedup marker for the next workflow_run.completed delivery

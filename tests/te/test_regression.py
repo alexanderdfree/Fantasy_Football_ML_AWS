@@ -48,13 +48,16 @@ HEAD_LOSSES = {
     name: ("huber" if lt in ("hurdle_negbin", "hurdle_poisson") else lt)
     for name, lt in POSITION_CONFIG.head_losses.items()
 }
-from src.te.data import filter_to_position
+from src.shared.position_pipeline import build_position_callables
 from src.te.features import (
     add_specific_features,
     fill_nans,
     get_feature_columns,
 )
-from src.te.targets import compute_targets
+
+_callbacks = build_position_callables("TE")
+filter_to_position = _callbacks["filter_fn"]
+compute_targets = _callbacks["compute_targets_fn"]
 
 pytestmark = [
     pytest.mark.regression,

@@ -9,18 +9,19 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
 from src.artifacts.model_sync import (
     HISTORY_KEEP_N,
+    POSITIONS,
     history_prefix,
     load_manifest_snapshot,
     write_manifest,
 )
-from src.artifacts.receipts import POSITIONS
+from src.artifacts.publication import references
+from src.artifacts.storage import MISSING_KEYS, content_id, list_keys
 from src.orchestration.datasets import DatasetError, read_json
 
 
@@ -32,44 +33,32 @@ def _snapshot(s3, bucket, prefix, position, *, allow_locked=False):
 
 
 def _candidates(s3, bucket, prefix, position, manifest, keep_n, cutoff):
-    protected = {
-        entry["key"]
-        for label in ("stable", "previous_stable", "current", "previous")
-        if (entry := manifest.get(label)) and entry.get("key")
-    }
-    protected.update((manifest.get("history") or [])[:keep_n])
+    protected = references(manifest, keep_n=keep_n)
     protected.update(_snapshot_model_roots(s3, bucket, prefix, position))
     # Existing receipts can predate the object-metadata protection. Preserve
     # their references too; plan/receipt expiration is a separate operator policy.
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket, Prefix="build-plans/"):
-        for obj in page.get("Contents", []):
-            if obj["Key"].endswith(f"/artifacts/{position}.json"):
-                receipt = read_json(s3, bucket, obj["Key"])
-                if receipt.get("key"):
-                    protected.add(receipt["key"])
-    for page in paginator.paginate(Bucket=bucket, Prefix=f"{prefix}/releases/v3/run-outputs/"):
-        for obj in page.get("Contents", []):
-            if obj["Key"].endswith(".json"):
-                receipt = read_json(s3, bucket, obj["Key"])
-                if receipt.get("position") == position and receipt.get("key"):
-                    protected.add(receipt["key"])
+    for key in list_keys(s3, bucket, "build-plans/"):
+        if key.endswith(f"/artifacts/{position}.json"):
+            receipt = read_json(s3, bucket, key)
+            if receipt.get("key"):
+                protected.add(receipt["key"])
+    for key in list_keys(s3, bucket, f"{prefix}/releases/v3/run-outputs/"):
+        if key.endswith(".json"):
+            receipt = read_json(s3, bucket, key)
+            if receipt.get("position") == position and receipt.get("key"):
+                protected.add(receipt["key"])
     candidates = []
-    for page in paginator.paginate(Bucket=bucket, Prefix=history_prefix(prefix, position)):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if key in protected:
-                continue
-            head = s3.head_object(Bucket=bucket, Key=key)
-            # A delayed receipt writer may still be running after several later
-            # promotions. Ownership stamped atomically with upload protects it.
-            if head.get("Metadata", {}).get("build-plan-id") or head.get("Metadata", {}).get(
-                "publication-intent"
-            ):
-                continue
-            modified = head.get("LastModified")
-            if modified is None or modified > cutoff:
-                continue
+    for key in list_keys(s3, bucket, history_prefix(prefix, position)):
+        if key in protected:
+            continue
+        head = s3.head_object(Bucket=bucket, Key=key)
+        # A delayed receipt writer may still be running after several later
+        # promotions. Ownership stamped atomically with upload protects it.
+        metadata = head.get("Metadata", {})
+        if metadata.get("build-plan-id") or metadata.get("publication-intent"):
+            continue
+        modified = head.get("LastModified")
+        if modified is not None and modified <= cutoff:
             candidates.append(key)
     return sorted(candidates)
 
@@ -85,16 +74,11 @@ def _snapshot_model_roots(s3, bucket, prefix, position):
     from botocore.exceptions import ClientError
 
     base = f"{prefix}/predictions_cache/generations/"
-    keys = set()
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket, Prefix=base):
-        keys.update(
-            obj["Key"] for obj in page.get("Contents", []) if obj["Key"].endswith("/manifest.json")
-        )
+    keys = {key for key in list_keys(s3, bucket, base) if key.endswith("/manifest.json")}
     try:
         pointer = read_json(s3, bucket, f"{prefix}/predictions_cache/current.json")
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") not in {"NoSuchKey", "404", "NotFound"}:
+        if error.response.get("Error", {}).get("Code") not in MISSING_KEYS:
             raise
     else:
         expected = f"{base}{pointer.get('generation')}/manifest.json"
@@ -104,9 +88,7 @@ def _snapshot_model_roots(s3, bucket, prefix, position):
     protected = set()
     for key in keys:
         snapshot = read_json(s3, bucket, key)
-        digest = hashlib.sha256(
-            json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        ).hexdigest()
+        digest = content_id(snapshot)
         if key != f"{base}{digest}/manifest.json" or not isinstance(snapshot.get("models"), dict):
             raise DatasetError("Cannot establish retained serving snapshot references")
         model_key = snapshot["models"].get(position)

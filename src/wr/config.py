@@ -209,16 +209,13 @@ POSITION_CONFIG = PositionConfig(
     # 2012+ dataset: widened from [96] to [128] to exploit the largest
     # training set. Most data → most capacity with the least overfit risk.
     nn_backbone_layers=[128],
-    nn_head_hidden=32,
     # Larger head for the hurdle-NegBin reception head (two value outputs).
     # receiving_tds uses Poisson NLL (head_losses) plus a BCE gate via
     # gated_targets — both heads use the standard hidden size.
     nn_head_hidden_overrides={"receptions": 64},
     nn_dropout=0.20,
     nn_non_negative_targets=set(_TARGETS),
-    nn_lr=1e-3,
     nn_weight_decay=1e-4,
-    nn_epochs=250,
     # 512 (vs 128/256 elsewhere) is intentional: WR has the largest training
     # set of any position, so the bigger batch gives smoother gradients and
     # faster epochs without hurting generalization — tuned, not a typo. (The
@@ -254,22 +251,11 @@ POSITION_CONFIG = PositionConfig(
     cosine_t0=40,
     cosine_t_mult=2,
     cosine_eta_min=1e-5,
-    train_attention_nn=True,
-    # Learned embedding for empty-history (season-opener) rows — reduces the
-    # attention NN's opener over-prediction (player branch only; see
-    # src/shared/neural_net.py and src/analysis/rb_lgbm_disagreement_findings.md).
     attn_no_history_embedding=True,
-    attn_d_model=32,
-    attn_n_heads=2,
-    attn_encoder_hidden_dim=0,
-    attn_max_seq_len=17,
-    attn_positional_encoding=True,
-    attn_dropout=0.0,
     # Explicit attention-NN optim knobs (decoupled from the MLP nn_* path,
     # which uses batch=512 / wd=1e-4 here). The 2026-06 batch/LR ablation
     # selected b2_lrlin: double the attention batch and LR.
     attn_lr=2e-3,
-    attn_weight_decay=5e-5,
     attn_batch_size=512,
     attn_patience=20,
     attn_cosine_eta_min=2e-5,
@@ -321,8 +307,6 @@ POSITION_CONFIG = PositionConfig(
     ],
     attn_static_features=derive_attn_static_features(_INCLUDE_FEATURES, ATTN_STATIC_CATEGORIES),
     attn_gated=True,
-    attn_gate_hidden=16,
-    attn_gate_weight=1.0,
     # condq (#121) ENABLED as a forward-looking bet, not a measured win: the
     # 2026-06-20 RMSE screen REGRESSED WR (MAE +0.027, RMSE +0.030, ~23/24) —
     # but that is a DATA GAP, not a broken mechanism. WR boom/bust is driven by
@@ -333,21 +317,13 @@ POSITION_CONFIG = PositionConfig(
     # benchmark_history is the real test — revert if WR regresses materially on
     # the production path. See ADR-0004.
     attn_condition_queries_on_static=True,
-    # opp-defense attention branch disabled 2026-06-15: a 24-seed stacked Batch
-    # A/B (src.tuning.ab_opp_def) showed it does not improve the attention NN
-    # (hurts QB/RB/TE, WR within noise) — see ADR-0004 changelog. Empty ⇒ no opp
-    # tensors ⇒ single-branch NN (pre-#123); static opp_def_*_L5 still feeds
-    # Ridge/LGBM via INCLUDE_FEATURES["defense"].
-    opp_attn_history_stats=[],
     # === LightGBM (Optuna retune, 50 trials, CV MAE 4.6876) ===
     # Switched "huber" → "regression" (L2/MSE) to chase the elite tail; was
     # "fair" → "huber" via PR 3 LGBM unification. Holdout: Total MAE
     # 4.203 → 4.221 (+0.018, well inside ±0.05 tolerance), top-12 hit
     # rate +0.004, Spearman +0.004.
-    train_lightgbm=True,
     lgbm_n_estimators=1600,
     lgbm_learning_rate=0.08782007,
-    lgbm_num_leaves=31,
     lgbm_max_depth=9,
     lgbm_subsample=0.7318847,
     lgbm_colsample_bytree=0.48205232,
@@ -356,6 +332,4 @@ POSITION_CONFIG = PositionConfig(
     lgbm_min_child_samples=63,
     lgbm_min_split_gain=0.2346478,
     lgbm_objective="regression",
-    accepts_dataframes=True,
-    cpu_only=False,
 )

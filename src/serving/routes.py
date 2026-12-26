@@ -8,7 +8,7 @@ from contextlib import suppress
 
 import numpy as np
 import pandas as pd
-from flask import Blueprint, current_app, jsonify, render_template, request, send_file
+from flask import Blueprint, abort, current_app, jsonify, render_template, request, send_file
 
 from src.artifacts import snapshot_runtime, upcoming
 from src.artifacts.position_metadata import POSITION_INFO
@@ -22,7 +22,6 @@ from src.contracts.serialization import (
     _actual_col,
     _pred_col,
     _records_to_player_rows,
-    _round_or_none,
     _safe_num,
     _safe_str,
     _validate_scoring,
@@ -31,7 +30,7 @@ from src.contracts.target_units import TARGET_UNITS
 from src.serving import benchmark_history, timeline
 from src.serving.state import core
 from src.serving.wiki import WIKI_DOCS, _render_wiki_doc
-from src.shared.registry import ALL_POSITIONS, _position_config
+from src.shared.registry import ALL_POSITIONS, position_config
 
 app = Blueprint("main", __name__)
 
@@ -81,19 +80,8 @@ def favicon():
     return resp
 
 
-def _results_for_position(position, scoring):
-    """Results rows for ``position`` ("ALL" → all positions).
-
-    A single position triggers its lazy per-position load and slices the shared
-    ``_cache["results"]``; "ALL" returns the full multi-position frame. Used by
-    /api/predictions.
-    """
-    if position != "ALL":
-        core._ensure_position_loaded(position)
-        df = current_cache()["results"]
-        return df[df["position"] == position]
-    results, _ = core._get_data(scoring)
-    return results
+def _scoring():
+    return _validate_scoring(request.args.get("scoring"))
 
 
 @app.route("/api/predictions")
@@ -101,13 +89,18 @@ def api_predictions():
     position = request.args.get("position", "ALL")
     week = request.args.get("week", "ALL")
     search = request.args.get("search", "").strip().lower()
-    sort_by = request.args.get("sort", "fantasy_points")
+    sort_by = request.args.get("sort", "actual")
     order = request.args.get("order", "desc")
-    scoring = _validate_scoring(request.args.get("scoring", "ppr"))
+    scoring = _scoring()
     if position != "ALL" and position not in POSITION_INFO:
         return jsonify({"error": f"Unknown position: {position}"}), 400
 
-    df = _results_for_position(position, scoring)
+    if position == "ALL":
+        df, _ = core._get_data(scoring)
+    else:
+        core._ensure_position_loaded(position)
+        results = current_cache()["results"]
+        df = results[results["position"] == position]
     if week != "ALL":
         try:
             df = df[df["week"] == int(week)]
@@ -176,7 +169,7 @@ def api_upcoming_week():
 
 @app.route("/api/metrics")
 def api_metrics():
-    scoring = _validate_scoring(request.args.get("scoring", "ppr"))
+    scoring = _scoring()
     _, metrics = core._get_data(scoring)
     return jsonify(metrics)
 
@@ -197,41 +190,40 @@ def api_teams():
     return jsonify({"teams": [str(t) for t in teams]})
 
 
+def _player_results(player_id, week=None):
+    """Identify the position first, then read its rows after lazy inference."""
+
+    def matching_rows():
+        results = current_cache()["results"]
+        selected = results["player_id"] == player_id
+        if week is not None:
+            selected &= results["week"] == week
+        rows = results[selected]
+        if rows.empty:
+            abort(404, description="Player not found" if week is None else "Player/week not found")
+        return rows
+
+    core._ensure_base_data()
+    position = _safe_str(matching_rows().iloc[0]["position"])
+    if position not in POSITION_INFO:
+        abort(400, description=f"Unknown position: {position}")
+    core._ensure_position_loaded(position)
+    return matching_rows()
+
+
 @app.route("/api/player/<player_id>")
 def api_player(player_id):
-    scoring = _validate_scoring(request.args.get("scoring", "ppr"))
-    core._ensure_base_data()
-    results = current_cache()["results"]
-    match = results[results["player_id"] == player_id]
-    if match.empty:
-        return jsonify({"error": "Player not found"}), 404
-    core._ensure_position_loaded(match.iloc[0]["position"])
-    results = current_cache()["results"]
-    df = results[results["player_id"] == player_id].sort_values("week")
-
-    info = df.iloc[0]
-    actual_col = _actual_col(scoring)
-    pred_cols = {prefix: _pred_col(prefix, scoring) for prefix in _ROW_PRED_PREFIXES}
-    weekly_cols = [c for c in ("week", actual_col, *pred_cols.values()) if c in df.columns]
-    weekly = [
-        {
-            "week": int(r["week"]),
-            "actual": _round_or_none(r.get(actual_col)),
-            **{f"{prefix}_pred": _safe_num(r.get(column)) for prefix, column in pred_cols.items()},
-        }
-        for r in df[weekly_cols].to_dict(orient="records")
-    ]
-
+    scoring = _scoring()
+    df = _player_results(player_id).sort_values("week")
+    rows = _records_to_player_rows(df, scoring=scoring)
+    fields = ("week", "actual", *(f"{prefix}_pred" for prefix in _ROW_PRED_PREFIXES))
+    actuals = df[_actual_col(scoring)]
     return jsonify(
         {
-            "player_id": player_id,
-            "name": _safe_str(info["player_display_name"]),
-            "position": _safe_str(info["position"]),
-            "team": _safe_str(info["recent_team"]),
-            "headshot": _safe_str(info.get("headshot_url", "")),
-            "weekly": weekly,
-            "season_avg": _safe_num(round(df[actual_col].mean(), 2)),
-            "season_total": _safe_num(round(df[actual_col].sum(), 2)),
+            **{k: rows[0][k] for k in ("player_id", "name", "position", "team", "headshot")},
+            "weekly": [{k: row[k] for k in fields} for row in rows],
+            "season_avg": _safe_num(round(actuals.mean(), 2)),
+            "season_total": _safe_num(round(actuals.sum(), 2)),
             "scoring": scoring,
         }
     )
@@ -239,17 +231,7 @@ def api_player(player_id):
 
 @app.route("/api/predictions/breakdown")
 def api_predictions_breakdown():
-    """Per-stat breakdown for one player-week: each model's predicted raw stats
-    plus the actual, for the expandable row in the predictions tab.
-
-    Raw stats (yards / TDs / receptions / PA / YA / ...) are
-    scoring-format-invariant, so this endpoint takes no ``scoring`` param and the
-    sub-table is identical across PPR / half / standard. Columns are persisted by
-    ``_apply_position_models`` (``pred_{model}_{t}`` / ``actual_{t}``); a model
-    with no value for any target (a position whose model failed to load) is
-    reported in ``unavailable_models``. A stale on-disk snapshot predating these columns
-    degrades to ``{"components": [], "unavailable": true}`` rather than erroring.
-    """
+    """One player-week of raw stats, independent of fantasy scoring format."""
     player_id = request.args.get("player_id", "")
     week_arg = request.args.get("week", "")
     if not player_id:
@@ -259,24 +241,9 @@ def api_predictions_breakdown():
     except (ValueError, TypeError):
         return jsonify({"error": f"Invalid week: {week_arg}"}), 400
 
-    core._ensure_base_data()
-    df = current_cache()["results"]
-    match = df[(df["player_id"] == player_id) & (df["week"] == week)]
-    if match.empty:
-        return jsonify({"error": "Player/week not found"}), 404
-    position = _safe_str(match.iloc[0]["position"])
-    if position not in POSITION_INFO:
-        return jsonify({"error": f"Unknown position: {position}"}), 400
-
-    # Ensure the position's models have run so the per-target columns are
-    # populated (mirrors api_player). No-op on a disk-hydrated container.
-    core._ensure_position_loaded(position)
-    df = current_cache()["results"]
-    match = df[(df["player_id"] == player_id) & (df["week"] == week)]
-    if match.empty:
-        return jsonify({"error": "Player/week not found"}), 404
-    r = match.iloc[0]
-    cols = df.columns
+    r = _player_results(player_id, week).iloc[0]
+    position = _safe_str(r["position"])
+    cols = r.index
     target_infos = POSITION_INFO[position]["targets"]
 
     # Stale-snapshot guard: if not one per-target column exists, the cache
@@ -323,7 +290,7 @@ def api_predictions_breakdown():
 
 @app.route("/api/weekly_accuracy")
 def api_weekly_accuracy():
-    scoring = _validate_scoring(request.args.get("scoring", "ppr"))
+    scoring = _scoring()
     results, _ = core._get_data(scoring)
     actual = results[_actual_col(scoring)].values
     # Group only the error columns. A missing prediction is excluded from
@@ -350,7 +317,7 @@ def api_weekly_accuracy():
 @app.route("/api/timeline")
 def api_timeline():
     """Matched weekly per-model records plus the committed release changelog."""
-    scoring = _validate_scoring(request.args.get("scoring", "ppr"))
+    scoring = _scoring()
     group = request.args.get("group", "offense")
     if group not in timeline.TIMELINE_GROUPS:
         return jsonify({"error": f"Invalid comparison group: {group}"}), 400
@@ -367,7 +334,7 @@ def api_timeline():
 
 @app.route("/api/position_details")
 def api_position_details():
-    scoring = _validate_scoring(request.args.get("scoring", "ppr"))
+    scoring = _scoring()
     core._get_data(scoring)  # ensure cache is populated
     details = current_cache().get("position_details", {})
     result = {}
@@ -390,18 +357,7 @@ def api_position_details():
 def _categorize_features(features):
     """Bucket feature names into human-readable categories by prefix."""
     weather_set = set(WEATHER_FEATURES_ALL) | {"game_wind", "game_temp"}
-    categories = {
-        "rolling": [],
-        "prior_season": [],
-        "ewma": [],
-        "trend": [],
-        "share": [],
-        "matchup": [],
-        "defense": [],
-        "weather_vegas": [],
-        "contextual": [],
-        "other": [],
-    }
+    categories = {}
     contextual_set = {
         "is_home",
         "week",
@@ -416,35 +372,31 @@ def _categorize_features(features):
     }
     for f in features:
         if f in weather_set:
-            categories["weather_vegas"].append(f)
+            group = "weather_vegas"
         elif f.startswith("rolling_"):
-            categories["rolling"].append(f)
+            group = "rolling"
         elif f.startswith("prior_season_"):
-            categories["prior_season"].append(f)
+            group = "prior_season"
         elif f.startswith("ewma_"):
-            categories["ewma"].append(f)
+            group = "ewma"
         elif f.startswith("trend_") or f.endswith("_trend"):
-            categories["trend"].append(f)
+            group = "trend"
         elif "share" in f or "hhi" in f:
-            categories["share"].append(f)
-        elif f.startswith("opp_def_") or (f.startswith("opp_") and "def" in f):
-            categories["defense"].append(f)
+            group = "share"
+        elif f.startswith("opp_") and "def" in f:
+            group = "defense"
         elif f.startswith("opp_") or f.endswith("_rank_vs_pos"):
-            categories["matchup"].append(f)
+            group = "matchup"
         elif f in contextual_set:
-            categories["contextual"].append(f)
+            group = "contextual"
         else:
-            categories["other"].append(f)
-    return {k: v for k, v in categories.items() if v}
+            group = "other"
+        categories.setdefault(group, []).append(f)
+    return categories
 
 
-def _position_arch_payload(pc, include_features, attn_history=None):
-    """Build the per-position JSON payload for /api/model_architecture.
-
-    ``pc`` is the position's :class:`~src.shared.position_config.PositionConfig`;
-    ``include_features`` may be a categorized dict (QB/RB/WR/TE) or a flat list
-    (K/DST contextual); either shape is normalized to categorized groups.
-    """
+def _position_arch_payload(pc):
+    """Configured recipe for a position with no recorded bundle metadata."""
     scheduler = pc.scheduler_type or "unknown"
     if scheduler == "cosine_warm_restarts":
         scheduler_str = (
@@ -458,7 +410,7 @@ def _position_arch_payload(pc, include_features, attn_history=None):
         # The attention NN can train at a distinct max_lr (e.g. K) via the
         # ``attn_`` scheduler prefix; the base string above only shows the dense
         # NN's, so surface the attention override when it differs (#845).
-        attn_max_lr = getattr(pc, "attn_onecycle_max_lr", None)
+        attn_max_lr = pc.attn_onecycle_max_lr
         if pc.train_attention_nn and attn_max_lr is not None and attn_max_lr != pc.onecycle_max_lr:
             scheduler_str += f" · attention NN: OneCycleLR(max_lr={attn_max_lr})"
     elif scheduler == "plateau":
@@ -466,22 +418,20 @@ def _position_arch_payload(pc, include_features, attn_history=None):
     else:
         scheduler_str = str(scheduler)
 
-    specific = pc.specific_features
-
-    # Normalize feature groupings
-    if isinstance(include_features, dict):
-        grouped = {k: list(v) for k, v in include_features.items() if v}
-        # Ensure position-specific features surface even if not keyed in dict
-        if "specific" not in grouped and specific:
-            grouped["specific"] = list(specific)
-        flat_features = [f for group in grouped.values() for f in group]
-    else:
-        flat = list(include_features or [])
-        grouped = {"specific": list(specific or [])}
-        grouped.update(_categorize_features(flat))
-        flat_features = list(specific or []) + flat
-
-    payload = {
+    # K and DST have flat contextual inputs. The skill positions already
+    # categorize inputs and can have a narrower "specific" list than the loader.
+    grouped = {k: v for k, v in pc.include_features.items() if v}
+    if not grouped:
+        grouped = _categorize_features(pc.contextual_features)
+    if pc.specific_features:
+        grouped.setdefault("specific", pc.specific_features)
+    count = sum(map(len, grouped.values()))
+    if pc.attn_history_stats:
+        grouped["attention_history"] = pc.attn_history_stats
+    return {
+        "metadata_source": "config_fallback",
+        "metadata_note": "Configured recipe; served bundle metadata is unavailable.",
+        "models": {},
         "targets": list(pc.targets),
         "backbone_layers": list(pc.nn_backbone_layers),
         "head_hidden": pc.nn_head_hidden,
@@ -495,12 +445,9 @@ def _position_arch_payload(pc, include_features, attn_history=None):
         "scheduler": scheduler_str,
         "attention_enabled": bool(pc.train_attention_nn),
         "lightgbm_enabled": bool(pc.train_lightgbm),
-        "feature_count": len(flat_features),
+        "feature_count": count,
         "features": grouped,
     }
-    if attn_history:
-        payload["features"]["attention_history"] = list(attn_history)
-    return payload
 
 
 @app.route("/api/model_architecture")
@@ -511,27 +458,18 @@ def api_model_architecture():
     torch_versions = set()
     positions = {}
     for pos in ALL_POSITIONS:
-        pc = _position_config(pos)
-        features = pc.contextual_features if pos in ("K", "DST") else pc.include_features
-        positions[pos] = _position_arch_payload(pc, features, pc.attn_history_stats)
-        payload = positions[pos]
+        ids = model_ids.get(pos, {})
         families = {
             family: metadata
             for family, metadata in model_metadata.get(pos, {}).items()
             if metadata.get("status") == "available"
-            and metadata.get("bundle_id") == model_ids.get(pos, {}).get(family)
+            and metadata.get("bundle_id") == ids.get(family)
         }
-        payload["metadata_source"] = "bundle" if families else "config_fallback"
-        payload["models"] = families
         if not families:
-            payload["metadata_note"] = "Configured recipe; served bundle metadata is unavailable."
+            positions[pos] = _position_arch_payload(position_config(pos))
             continue
         primary = next(
             family for family in ("nn", "attn_nn", "ridge", "lgbm") if family in families
-        )
-        payload["metadata_family"] = primary
-        payload["metadata_note"] = (
-            f"Recorded {primary} bundle; family-specific inputs are listed below."
         )
         descriptor = families[primary]
         inputs = descriptor.get("inputs") or {}
@@ -540,7 +478,11 @@ def api_model_architecture():
         options = descriptor.get("training_options") or {}
         prefix = "attn_" if primary == "attn_nn" else "nn_"
         features = list(inputs.get("features", []))
-        payload.update(
+        payload = positions[pos] = dict(
+            metadata_source="bundle",
+            metadata_family=primary,
+            metadata_note=f"Recorded {primary} bundle; family-specific inputs are listed below.",
+            models=families,
             targets=list(inputs.get("targets", [])),
             backbone_layers=list(kwargs.get("backbone_layers", [])),
             head_hidden=kwargs.get("head_hidden"),
@@ -549,8 +491,8 @@ def api_model_architecture():
             scheduler=(options.get("scheduler_type") or "Not recorded")
             if primary in {"nn", "attn_nn"}
             else "Not applicable",
-            attention_enabled="attn_nn" in model_ids.get(pos, {}),
-            lightgbm_enabled="lgbm" in model_ids.get(pos, {}),
+            attention_enabled="attn_nn" in ids,
+            lightgbm_enabled="lgbm" in ids,
             feature_count=len(features),
             features=_categorize_features(features),
         )

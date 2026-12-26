@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.contracts.api import EXPERT_SOURCES
 from src.contracts.serialization import _pred_col
 from src.prediction import upcoming as uw
 
@@ -70,7 +71,7 @@ class TestApplyUpcomingExperts:
     def test_missing_feeds_leave_stable_nan_columns(self):
         results = _upcoming_results()
         uw._apply_upcoming_experts(results, None, None, None)
-        for source in uw._UPCOMING_EXPERTS:
+        for source in EXPERT_SOURCES:
             for fmt in uw._VALID_SCORING:
                 assert results[_pred_col(source, fmt)].isna().all()
 

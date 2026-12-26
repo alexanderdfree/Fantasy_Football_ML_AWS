@@ -99,7 +99,7 @@ def test_make_cfg_preserves_attention_scheduler_override_as_baseline():
 
 
 def test_build_jobs_adds_one_seed_ridge_preflight(monkeypatch):
-    monkeypatch.setattr(abl, "get_config", lambda position: _base_cfg())
+    monkeypatch.setattr("src.tuning.ablation_runner.get_config", lambda position: _base_cfg())
 
     preflight, experiment = abl._build_jobs(
         positions=["QB"],
@@ -204,23 +204,3 @@ def test_ridge_sentinel_by_position_compares_preflight_rows():
     assert sentinels["QB"]["ok"] is True
     assert sentinels["WR"]["ok"] is False
     assert sentinels["WR"]["max_spread"] == pytest.approx(0.1)
-
-
-def test_cli_dry_run_all_six_positions_does_not_train(monkeypatch, capsys):
-    monkeypatch.setattr(abl, "get_config", lambda position: _base_cfg())
-
-    def fail_run_grid(*args, **kwargs):
-        raise AssertionError("dry-run should not execute jobs")
-
-    monkeypatch.setattr(abl, "run_grid", fail_run_grid)
-
-    abl.main(["--dry-run", "--positions", "QB", "RB", "WR", "TE", "K", "DST"])
-    out = capsys.readouterr().out
-
-    # 6 positions × variants × seeds — derive from the module constants so a
-    # change to DEFAULT_SEEDS (e.g. 8 → 3 per AGENTS.md) doesn't re-break this.
-    expected_jobs = 6 * len(abl.DEFAULT_VARIANTS) * len(abl.DEFAULT_SEEDS)
-    assert f"Planned ablation jobs: {expected_jobs}" in out
-    assert "Experiment workers:" in out
-    for position in ("QB", "RB", "WR", "TE", "K", "DST"):
-        assert position in out

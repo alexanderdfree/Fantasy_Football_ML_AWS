@@ -152,7 +152,7 @@ def submit_tune_job(
     The container's entrypoint is ``python src/batch/train.py``, which
     dispatches on ``--mode=tune`` into ``src/tuning/tune_nn``. We also
     propagate ``S3_BUCKET`` and ``S3_DATA_PREFIX`` so tune_nn's
-    ``_ensure_data_from_s3`` can populate ``data/splits/`` and ``data/raw/``
+    ``ensure_data_from_s3`` can populate ``data/splits/`` and ``data/raw/``
     on first invocation (Spot resilience: study DB resumes via S3 if the
     job is retried after a Host EC2 interruption).
 

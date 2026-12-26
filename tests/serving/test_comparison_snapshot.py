@@ -53,7 +53,6 @@ def test_published_comparison_never_reads_raw_references_or_recomputes(monkeypat
     monkeypatch.setattr(pd, "read_parquet", _forbidden)
     monkeypatch.setattr(comparison, "load_reference", _forbidden)
     monkeypatch.setattr(comparison, "comparison_tables", _forbidden)
-    monkeypatch.setattr(comparison, "_load_comparison_experts", _forbidden)
     response = app.test_client().get("/api/comparison")
     assert response.status_code == 200
     assert response.get_json() == block
@@ -221,7 +220,7 @@ def test_builder_persists_comparison_after_reference_and_before_publication(
         return {"generation": "fixture-generation"}
 
     monkeypatch.setattr(serving_snapshot, "publish", publish)
-    assert build_serving_cache.main() == 0
+    assert build_serving_cache.main([]) == 0
     assert events == ["reference", "persist", "publish"]
     coverage = persisted["coverage"]["weekly_reference_top24"]["WR"]
     assert coverage["status"] == ("available" if reference_available else "unavailable")
@@ -307,14 +306,14 @@ def test_final_cache_commit_is_required_before_remote_publication(tmp_path, monk
     monkeypatch.setattr(core, "_ensure_metrics", construct_initial_generation)
     if failure is not None:
         with pytest.raises(RuntimeError, match="Required serving cache persistence failed"):
-            build_serving_cache.main()
+            build_serving_cache.main([])
         assert len(committed) == 1
         assert (
             json.loads((committed[0] / "metrics.json").read_text())["comparison_snapshot"] is None
         )
         assert s3.objects["models/predictions_cache/current.json"] == previous_pointer
     else:
-        assert build_serving_cache.main() == 0
+        assert build_serving_cache.main([]) == 0
         assert len(committed) == 2
         pointer = json.loads(s3.objects["models/predictions_cache/current.json"])
         base = pointer["manifest"].rsplit("/", 1)[0]

@@ -1,7 +1,5 @@
 """Reporting unknown actuals must survive the unchanged training fills."""
 
-import importlib
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,6 +13,7 @@ from src.shared.comparison_truth import (
     comparison_source_availability,
 )
 from src.shared.feature_build import build_position_features
+from src.shared.position_pipeline import build_position_callables
 
 pytestmark = pytest.mark.unit
 
@@ -56,7 +55,7 @@ def raw_frame(position):
     ],
 )
 def test_target_fills_preserve_fitting_values_but_not_comparison_truth(position, missing):
-    builder = importlib.import_module(f"src.{position.lower()}.targets").compute_targets
+    builder = build_position_callables(position)["compute_targets_fn"]
     raw = raw_frame(position)
     baseline = builder(raw)
     raw.loc[3, missing] = np.nan
@@ -95,7 +94,7 @@ def test_absent_or_nonfinite_raw_component_is_unavailable(position):
 
 
 def test_preprocessing_mask_survives_raw_nan_fills_and_row_reordering():
-    from src.wr.targets import compute_targets
+    compute_targets = build_position_callables("WR")["compute_targets_fn"]
 
     raw = raw_frame("WR")
     raw.loc[3, "receiving_fumbles_lost"] = np.nan
@@ -111,7 +110,7 @@ def test_preprocessing_mask_survives_raw_nan_fills_and_row_reordering():
 
 
 def test_feature_preparation_restores_metadata_after_concat_and_reordering(monkeypatch):
-    from src.wr.targets import compute_targets
+    compute_targets = build_position_callables("WR")["compute_targets_fn"]
 
     monkeypatch.setattr("src.shared.feature_build.merge_schedule_features", lambda *a, **k: None)
     monkeypatch.setattr(

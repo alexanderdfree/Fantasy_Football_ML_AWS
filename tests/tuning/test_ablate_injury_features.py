@@ -9,10 +9,6 @@ the module fires no pipeline.
 
 New-shape specifics tested here (vs. the old sequential script):
 - VARIANTS dict contains exactly "with" and "without" keys.
-- ``_build_jobs`` produces one AblationJob per (position × seed × variant) and
-  sets run_fn to the module's executor — without running any pipeline.
-- ``_dropped_summary`` warning path: a cfg with no injury features produces
-  empty lists in both paths.
 """
 
 from __future__ import annotations
@@ -39,19 +35,6 @@ def _fake_cfg_no_injury() -> dict:
         "get_feature_columns_fn": lambda: ["a", "b"],
         "attn_static_features": ["c", "d"],
     }
-
-
-# ---------------------------------------------------------------------------
-# Module-level smoke
-# ---------------------------------------------------------------------------
-
-
-def test_module_imports_without_running_pipeline():
-    # Old entry-points gone; new harness symbols present.
-    assert hasattr(aif, "_drop_injury_features")
-    assert hasattr(aif, "_execute_injury_job")
-    assert hasattr(aif, "_build_jobs")
-    assert hasattr(aif, "main")
 
 
 # ---------------------------------------------------------------------------
@@ -139,75 +122,3 @@ def test_variants_dict_has_with_and_without():
     assert aif.VARIANT_WITH in aif.VARIANTS
     assert aif.VARIANT_WITHOUT in aif.VARIANTS
     assert set(aif.VARIANTS) == {aif.VARIANT_WITH, aif.VARIANT_WITHOUT}
-
-
-def test_default_variants_tuple_matches_variant_keys():
-    assert set(aif.DEFAULT_VARIANTS) == set(aif.VARIANTS)
-
-
-# ---------------------------------------------------------------------------
-# _build_jobs — structure only, no pipeline execution
-# ---------------------------------------------------------------------------
-
-
-def test_build_jobs_produces_correct_count(monkeypatch):
-    """_build_jobs(positions=['QB'], seeds=[42,43], variants=['with','without'])
-    should yield 1 position × 2 seeds × 2 variants = 4 jobs."""
-
-    # Patch get_config so no real import happens.
-    fake_base = _fake_cfg()
-    monkeypatch.setattr(aif, "get_config", lambda pos: fake_base)
-
-    jobs = aif._build_jobs(
-        positions=["QB"],
-        seeds=[42, 43],
-        variants=[aif.VARIANT_WITH, aif.VARIANT_WITHOUT],
-    )
-    assert len(jobs) == 4  # 1 pos × 2 seeds × 2 variants
-
-
-def test_build_jobs_run_fn_is_execute_injury_job(monkeypatch):
-    """Every job's run_fn must point at _execute_injury_job (not an old helper)."""
-    fake_base = _fake_cfg()
-    monkeypatch.setattr(aif, "get_config", lambda pos: fake_base)
-
-    jobs = aif._build_jobs(
-        positions=["RB"],
-        seeds=[42],
-        variants=[aif.VARIANT_WITH, aif.VARIANT_WITHOUT],
-    )
-    for job in jobs:
-        assert job.run_fn is aif._execute_injury_job
-
-
-def test_build_jobs_covers_both_variants(monkeypatch):
-    """Both 'with' and 'without' variants appear in the job list."""
-    fake_base = _fake_cfg()
-    monkeypatch.setattr(aif, "get_config", lambda pos: fake_base)
-
-    jobs = aif._build_jobs(
-        positions=["WR"],
-        seeds=[42],
-        variants=[aif.VARIANT_WITH, aif.VARIANT_WITHOUT],
-    )
-    variant_set = {job.variant for job in jobs}
-    assert variant_set == {aif.VARIANT_WITH, aif.VARIANT_WITHOUT}
-
-
-def test_build_jobs_base_cfg_is_untouched_original(monkeypatch):
-    """job.base_cfg must be the raw production config — not the mutated drop_cfg —
-    so that _execute_injury_job can apply the drop itself per-variant."""
-    fake_base = _fake_cfg()
-    monkeypatch.setattr(aif, "get_config", lambda pos: fake_base)
-
-    jobs = aif._build_jobs(
-        positions=["TE"],
-        seeds=[42],
-        variants=[aif.VARIANT_WITH, aif.VARIANT_WITHOUT],
-    )
-    for job in jobs:
-        # The base_cfg's get_feature_columns_fn must still return the injury features —
-        # confirming it was not mutated by the drop computation inside _build_jobs.
-        cols = job.base_cfg["get_feature_columns_fn"]()
-        assert "game_status" in cols
-        assert "days_rest" in cols

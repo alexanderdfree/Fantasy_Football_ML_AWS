@@ -121,7 +121,7 @@ targets if a new head must predict negative values.
 Use the [build_multihead_net factories](../src/shared/neural_net.py). Direct
 constructors must forward `non_negative_targets=cfg.get("nn_non_negative_targets")`.
 Check [cross-validation](../todo/fixed-archive/fixed-run-cv-pipeline-missing-non-negative-targets-on-multiheadnet-85bc90bf.md)
-and [inference kwargs](../tests/shared/test_registry_coverage.py) for parity.
+and [inference kwargs](../tests/shared/test_registry.py) for parity.
 
 ## Training and inference parity
 

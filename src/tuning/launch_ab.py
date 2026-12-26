@@ -224,60 +224,76 @@ def submit_ab_job(
     e.g. the ``FF_SUBSCREEN_FAMILY`` a parametrized spec reads at import. They
     are appended last so they never silently clobber a managed var above.
     """
+    options = {ENV_SPEC: spec_dotted, ENV_RUN_ID: run_id, ENV_S3_PREFIX: s3_prefix}
+    if seeds:
+        options[ENV_SEEDS] = ",".join(map(str, seeds))
+    if only:
+        options[ENV_ONLY] = ",".join(only)
+    if feature_cache:
+        options["FF_FEATURE_CACHE_DISABLE"] = "0"
+    if stacked:
+        options[ENV_STACKED] = "1"
+        options[ENV_STACKED_EPOCHS] = str(int(stacked_epochs))
+    return submit_experiment(
+        position,
+        "ab",
+        options,
+        job_definition,
+        image_sha,
+        cuda_graph,
+        attempt_timeout,
+        batch_client,
+        data_prefix=data_prefix,
+        extra_env=extra_env,
+    )
+
+
+def submit_experiment(
+    position,
+    kind,
+    options,
+    job_definition,
+    image_sha,
+    cuda_graph,
+    attempt_timeout,
+    batch_client,
+    *,
+    data_prefix="data",
+    extra_env=None,
+):
+    """Submit a single pinned position job for either experiment launcher."""
     import boto3
 
     bucket = launch_bucket()
     batch = batch_client or boto3.client("batch", region_name=AWS_REGION)
-    environment = [
-        {"name": "S3_BUCKET", "value": bucket},
-        {"name": "S3_DATA_PREFIX", "value": data_prefix},
-        {"name": "FF_DEVICE", "value": "cuda"},
-        {"name": ENV_SPEC, "value": spec_dotted},
-        {"name": ENV_RUN_ID, "value": run_id},
-        {"name": ENV_S3_PREFIX, "value": s3_prefix},
-        # Stamped into each cell's provenance so the report records which
-        # image actually ran (mirrors launch.py's FF_TRAIN_GIT_SHA).
-        {"name": "FF_TRAIN_GIT_SHA", "value": image_sha},
-        # Cells log per-epoch NN lines; 20x decimation keeps CloudWatch sane
-        # across a multi-cell job (same rationale as launch_tune).
-        {"name": "LOG_EVERY", "value": "20"},
-    ]
-    environment.extend(data_release_environment())
-    if seeds:
-        environment.append({"name": ENV_SEEDS, "value": ",".join(str(s) for s in seeds)})
-    if only:
-        environment.append({"name": ENV_ONLY, "value": ",".join(only)})
+    env = {
+        "S3_BUCKET": bucket,
+        "S3_DATA_PREFIX": data_prefix,
+        "FF_DEVICE": "cuda",
+        "FF_TRAIN_GIT_SHA": image_sha,
+        "LOG_EVERY": "20",
+        **options,
+    }
+    env.update({item["name"]: item["value"] for item in data_release_environment()})
     if cuda_graph != "auto":
-        # auto = forward nothing: cuda_graph_enabled() autodetects ON for the
-        # sm_80+ fleet, i.e. the production graphed metric path. "false"
-        # forwards the force-off override for a bit-comparable eager A/B.
-        environment.append({"name": "FF_CUDA_GRAPH", "value": "1" if cuda_graph == "true" else "0"})
-    if feature_cache:
-        environment.append({"name": "FF_FEATURE_CACHE_DISABLE", "value": "0"})
-    if stacked:
-        environment.append({"name": ENV_STACKED, "value": "1"})
-        environment.append({"name": ENV_STACKED_EPOCHS, "value": str(int(stacked_epochs))})
-    if extra_env:
-        managed = {e["name"] for e in environment}
-        for key, value in extra_env.items():
-            if key in managed:
-                raise ValueError(f"--env {key} collides with a managed A/B env var; remove it")
-            environment.append({"name": key, "value": value})
-
+        env["FF_CUDA_GRAPH"] = "1" if cuda_graph == "true" else "0"
+    for key, value in (extra_env or {}).items():
+        if key in env:
+            raise ValueError(f"--env {key} collides with a managed A/B env var; remove it")
+        env[key] = value
     response = batch.submit_job(
-        jobName=f"ff-ab-{position.lower()}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
+        jobName=f"ff-{kind}-{position.lower()}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
         jobQueue=JOB_QUEUE,
         jobDefinition=job_definition,
         retryStrategy=RETRY_STRATEGY,
         timeout={"attemptDurationSeconds": int(attempt_timeout)},
         containerOverrides={
-            # train.py's --mode=tune path; tune_nn.main dispatches on the env.
             "command": ["--position", position, "--mode", "tune"],
-            "environment": environment,
+            "environment": [{"name": key, "value": value} for key, value in env.items()],
         },
     )
     job_id = response["jobId"]
-    print(f"[{position}] Submitted A/B job {job_id} (definition: {job_definition})")
+    print(f"[{position}] Submitted {kind} job {job_id} (definition: {job_definition})")
     return position, job_id
 
 
@@ -308,6 +324,17 @@ def load_run_manifest(s3, *, bucket: str, s3_prefix: str, run_id: str) -> dict |
 def collect_results(
     spec, *, bucket: str, s3_prefix: str, run_id: str, s3_client, max_workers: int = 10
 ) -> list[dict]:
+    return fetch_cells(
+        build_cells(spec),
+        bucket=bucket,
+        s3_prefix=s3_prefix,
+        run_id=run_id,
+        s3_client=s3_client,
+        max_workers=max_workers,
+    )
+
+
+def fetch_cells(cells, *, bucket, s3_prefix, run_id, s3_client, max_workers=10):
     """Download every expected cell JSON; a missing one becomes a not-ok row so
     ``aggregate`` surfaces it instead of silently shrinking the grid.
 
@@ -324,7 +351,14 @@ def collect_results(
         key = cell_result_key(s3_prefix, run_id, cell.key)
         try:
             obj = s3_client.get_object(Bucket=bucket, Key=key)
-            return json.loads(obj["Body"].read())
+            row = json.loads(obj["Body"].read())
+            if (row["position"], row["variant"], row["seed"]) != (
+                cell.position,
+                cell.variant,
+                cell.seed,
+            ):
+                raise ValueError("Experiment result does not match the requested cell")
+            return row
         except Exception as e:  # noqa: BLE001 — record the gap, keep collecting
             return {
                 "position": cell.position,
@@ -337,7 +371,6 @@ def collect_results(
                 "error": f"no result at s3://{bucket}/{key} ({type(e).__name__})",
             }
 
-    cells = build_cells(spec)
     if not cells:
         return []
     workers = max(1, min(max_workers, len(cells)))

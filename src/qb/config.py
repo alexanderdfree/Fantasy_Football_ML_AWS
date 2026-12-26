@@ -225,16 +225,13 @@ POSITION_CONFIG = PositionConfig(
     },
     # === Neural Net (2012+ dataset: wider backbone, relaxed regularization) ===
     nn_backbone_layers=[128],
-    nn_head_hidden=32,
     nn_dropout=0.20,
     # All 6 QB heads are non-negative raw stats (yards, TD counts, INTs, fumbles).
     nn_non_negative_targets=set(_TARGETS),
     nn_lr=5e-4,
     nn_weight_decay=3e-4,
     nn_epochs=300,
-    nn_batch_size=128,
     nn_patience=25,
-    nn_head_hidden_overrides={},
     # === Per-head loss families ===
     # TDs + INTs + fumbles use Poisson NLL — QB TD distributions are not
     # zero-inflated (median ~2 TDs/start), so a plain Poisson rate model
@@ -274,19 +271,9 @@ POSITION_CONFIG = PositionConfig(
     cosine_t_mult=2,
     cosine_eta_min=1e-5,
     # === Attention NN (game history variant) ===
-    train_attention_nn=True,
-    # Learned embedding for empty-history (season-opener) rows — reduces the
-    # attention NN's opener over-prediction (player branch only; see
-    # src/shared/neural_net.py and src/analysis/rb_lgbm_disagreement_findings.md).
     attn_no_history_embedding=True,
-    attn_d_model=32,
-    attn_n_heads=2,
-    attn_encoder_hidden_dim=0,
-    attn_max_seq_len=17,
-    attn_positional_encoding=True,
     attn_dropout=0.05,
     attn_lr=2e-3,
-    attn_weight_decay=5e-5,
     attn_batch_size=512,
     attn_patience=20,
     attn_cosine_eta_min=2e-5,
@@ -337,14 +324,6 @@ POSITION_CONFIG = PositionConfig(
     # (median TD count per start is ~2); a plain regression head beats
     # the two-stage gate.
     attn_gated=False,
-    attn_gate_hidden=16,
-    attn_gate_weight=1.0,
-    # opp-defense attention branch disabled 2026-06-15: a 24-seed stacked Batch
-    # A/B (src.tuning.ab_opp_def) showed it does not improve the attention NN
-    # (hurts QB/RB/TE, WR within noise) — see ADR-0004 changelog. Empty ⇒ no opp
-    # tensors ⇒ single-branch NN (pre-#123); static opp_def_*_L5 still feeds
-    # Ridge/LGBM via INCLUDE_FEATURES["defense"].
-    opp_attn_history_stats=[],
     # === LightGBM (Optuna-tuned, 50 trials, CV MAE 5.7415) ===
     # PR #870 switched all six positions (QB included) to MSE (`regression`,
     # see lgbm_objective below). Historical note: QB previously kept LightGBM
@@ -353,10 +332,8 @@ POSITION_CONFIG = PositionConfig(
     # alpha=0.9 quantile puts ~90% of QB passing_yards residuals in the
     # quadratic zone, while Fair's smooth log-curvature downweighted the heavy
     # tail. The #870 unification to MSE supersedes that Fair-vs-Huber tuning.
-    train_lightgbm=True,
     lgbm_n_estimators=1500,
     lgbm_learning_rate=0.0612763,
-    lgbm_num_leaves=31,
     lgbm_subsample=0.867443,
     lgbm_colsample_bytree=0.907776,
     lgbm_reg_lambda=6.75023,
@@ -366,6 +343,4 @@ POSITION_CONFIG = PositionConfig(
     # Switched fair -> regression (L2/MSE): chase the elite upper tail instead of
     # the robust/outlier-tolerant fair loss that under-projected top scorers.
     lgbm_objective="regression",
-    accepts_dataframes=True,
-    cpu_only=False,
 )

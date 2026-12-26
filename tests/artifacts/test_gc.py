@@ -9,6 +9,7 @@ from botocore.exceptions import ClientError
 from src.artifacts import gc, model_sync
 from src.orchestration.datasets import DatasetError
 from src.scripts import promote
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 
@@ -20,8 +21,9 @@ def key(label):
     return model_sync.history_prefix("models", "QB") + f"{label}/model.tar.gz"
 
 
-class Store:
+class Store(MemoryS3):
     def __init__(self):
+        super().__init__()
         self.objects = {
             key(name): b"artifact" for name in ("stable", "orphan", "planned", "recent", "receipt")
         }
@@ -32,47 +34,16 @@ class Store:
             {"key": key("receipt")}
         ).encode()
         self.metadata = {key("planned"): {"build-plan-id": "retained-plan"}}
-        self.before_delete = lambda: None
-        self.deletes = []
 
-    def etag(self, name):
-        return hashlib.sha256(self.objects[name]).hexdigest()
-
-    def get_object(self, Bucket, Key):
-        if Key not in self.objects:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key]), "ETag": self.etag(Key)}
-
-    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **_):
-        if IfMatch != self.etag(Key):
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.objects[Key] = Body
-
-    def get_paginator(self, _):
-        store = self
-
-        class Paginator:
-            def paginate(self, Bucket, Prefix):
-                yield {
-                    "Contents": [
-                        {"Key": name} for name in list(store.objects) if name.startswith(Prefix)
-                    ]
-                }
-
-        return Paginator()
+    def put_object(self, **kwargs):
+        assert kwargs.get("IfMatch"), "Collection must use conditional writes"
+        return super().put_object(**kwargs)
 
     def head_object(self, Bucket, Key):
         return {
             "Metadata": self.metadata.get(Key, {}),
             "LastModified": NOW if Key == key("recent") else NOW - timedelta(days=2),
         }
-
-    def delete_objects(self, Bucket, Delete):
-        self.before_delete()
-        for item in Delete["Objects"]:
-            self.deletes.append(item["Key"])
-            self.objects.pop(item["Key"])
-        return {}
 
 
 def test_dry_run_has_no_mutations_and_protects_plans_receipts_and_grace():
@@ -142,7 +113,7 @@ def test_history_trim_conflict_prevents_deletion_and_keeps_changed_lock():
     store.objects[MANIFEST] = json.dumps(manifest).encode()
     with pytest.raises(DatasetError, match="lock changed"):
         gc.collect(store, "bucket", "models", "QB", keep_n=1, execute=True, now=NOW)
-    assert not store.deletes
+    assert not store.deleted
     current = json.loads(store.objects[MANIFEST])
     assert current["gc_lock"]
     assert current["history"] == manifest["history"]
@@ -209,7 +180,7 @@ def test_pre_lock_publisher_fails_cas_even_after_unlock():
     )
     with pytest.raises(ClientError, match="PreconditionFailed"):
         model_sync.write_manifest(store, "bucket", "models", "QB", candidate, expected_etag=etag)
-    assert store.deletes == [key("orphan")]
+    assert store.deleted == [key("orphan")]
 
 
 def test_new_publishers_and_manual_promotion_refuse_held_lock():
@@ -271,7 +242,7 @@ def test_concurrent_publisher_prevents_lock_acquisition_and_deletion():
     store = RacingStore()
     with pytest.raises(ClientError, match="PreconditionFailed"):
         gc.collect(store, "bucket", "models", "QB", execute=True, now=NOW)
-    assert store.deletes == []
+    assert store.deleted == []
     assert json.loads(store.objects[MANIFEST])["revision"] == "concurrent-publication"
 
 

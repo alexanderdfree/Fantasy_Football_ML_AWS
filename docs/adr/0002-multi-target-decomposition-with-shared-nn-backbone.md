@@ -93,12 +93,17 @@ ordinary projections retain the points-allowed tier.
 
 **References.** See [target units](../../src/contracts/target_units.py),
 [network constructors](../../src/shared/neural_net.py),
-[`MultiTargetLoss`](../../src/shared/training.py) and each position's
-`src/{pos}/targets.py` and `src/{pos}/config.py`. The shared implementation
+[`MultiTargetLoss`](../../src/shared/training.py), [offensive target construction](../../src/shared/position_data.py),
+the K and DST target modules and each position’s `config.py`. The shared implementation
 was consolidated in `99d7086`. The backbone normalization ablation (`e7be5987e097:src/tuning/ablate_backbone_norm.py`)
 wrote results to `benchmark_history/ablations/*_backbone_norm.json`.
 
 ## Changelog
+
+- 2026-12-26 · [Training](../../src/shared/pipeline.py) now passes a prepared dataset
+  to each family. CV retains its fold metrics and selected alphas and uses the
+  same final fit, scoring and publication as a direct run. Offense uses one
+  raw-target builder. K and DST keep their dedicated input sources.
 
 - 2026-12-26 · Share the position callable loader, tiny configuration and model checks across the six positions. Remove unweighted raw-stat totals.
 

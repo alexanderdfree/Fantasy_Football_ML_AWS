@@ -8,36 +8,12 @@ and advance only alongside its verified prediction snapshot and readiness rollou
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 from pathlib import Path
 
 from src.artifacts import deployment, serving_snapshot
+from src.artifacts.storage import AwsS3
 from src.data.release import resolve_release
-from src.scripts.wait_data_release import AwsS3
-
-_CONTAINER = "fantasy-predictor"
-_DROP_TASK_FIELDS = {
-    "taskDefinitionArn",
-    "revision",
-    "status",
-    "requiresAttributes",
-    "compatibilities",
-    "registeredAt",
-    "registeredBy",
-    "deregisteredAt",
-}
-
-
-class AwsEcs(deployment.AWSCLI):
-    """Reuse the ECS/ALB transaction transport for data-only release advances."""
-
-
-def _service_task(ecs, cluster, service):
-    result = ecs.call("ecs", "describe-services", cluster=cluster, services=[service])
-    if result.get("failures") or len(result.get("services", [])) != 1:
-        raise RuntimeError(f"Cannot resolve running ECS service {cluster}/{service}")
-    return result["services"][0]["taskDefinition"]
 
 
 def advance_release(
@@ -55,21 +31,24 @@ def advance_release(
 ):
     selected, manifest = resolve_release(s3, bucket, release_id=release_id)
     recipe = manifest["data_producer_sha256"]
-    latest = json.loads(
-        s3.get_object(Bucket=bucket, Key=f"data/by-producer/{recipe}/manifest.json")["Body"].read()
-    )
-    if latest.get("release_id") != selected:
+
+    def still_current():
+        key = f"data/by-producer/{recipe}/manifest.json"
+        pointer = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+        return pointer.get("release_id") == selected
+
+    if not still_current():
         return {
             "advanced": False,
             "reason": "a newer release of this producer is already published",
         }
-    original_task = _service_task(ecs, cluster, service)
+    original_task = deployment.describe_service(ecs, cluster, service)["taskDefinition"]
     if expected_task_definition is not None and original_task != expected_task_definition:
         raise RuntimeError("Running ECS task changed during maintenance preparation")
     task = ecs.call("ecs", "describe-task-definition", taskDefinition=original_task)[
         "taskDefinition"
     ]
-    container = next(c for c in task["containerDefinitions"] if c["name"] == _CONTAINER)
+    container = deployment.application_container(task)
     env = {item["name"]: item["value"] for item in container.get("environment", [])}
     old_release = env.get("FF_DATA_RELEASE")
     old_recipe = env.get("FF_DATA_PRODUCER_SHA256")
@@ -112,16 +91,10 @@ def advance_release(
         and env["FF_SERVING_SNAPSHOT_GENERATION"] == snapshot_pointer["generation"]
     ):
         return {"advanced": False, "reason": "running task already pins this release"}
-    latest = json.loads(
-        s3.get_object(Bucket=bucket, Key=f"data/by-producer/{recipe}/manifest.json")["Body"].read()
-    )
-    if latest.get("release_id") != selected:
+    if not still_current():
         return {"advanced": False, "reason": "a newer release arrived during snapshot verification"}
-    definition = {
-        key: copy.deepcopy(value) for key, value in task.items() if key not in _DROP_TASK_FIELDS
-    }
     definition = deployment.bind_data_release(
-        definition, selected, recipe, snapshot_generation=snapshot_pointer["generation"]
+        task, selected, recipe, snapshot_generation=snapshot_pointer["generation"]
     )
     new_task = deployment.deploy(
         ecs,
@@ -149,7 +122,7 @@ def main():
         json.dumps(
             advance_release(
                 AwsS3(),
-                AwsEcs(),
+                deployment.AWSCLI(),
                 bucket=args.bucket,
                 cluster=args.cluster,
                 service=args.service,

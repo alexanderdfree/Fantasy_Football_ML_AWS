@@ -77,22 +77,15 @@ from __future__ import annotations
 
 import argparse
 import copy
-import importlib
 import os
 import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.shared.benchmark_utils import (  # noqa: E402
-    append_to_history,
-    get_git_hash,
-    utc_now_iso,
-)
+from src.tuning.history import append_ablation_run
 
 ABLATION_NAME = "scheduler_type"
-HISTORY_DIR = "benchmark_history"
-DEFAULT_POSITIONS = ["qb", "rb", "wr", "te", "k", "dst"]
 SCHEDULERS = ("onecycle", "cosine_warm_restarts", "plateau")
 SHORT = {"onecycle": "1cycle", "cosine_warm_restarts": "cosine", "plateau": "plateau"}
 
@@ -155,11 +148,6 @@ def _make_cfg(base_cfg: dict, sched_type: str) -> dict:
     cfg["scheduler_type"] = sched_type
     cfg.update(params)
     return cfg
-
-
-def _load_position(pos: str):
-    mod = importlib.import_module(f"src.{pos.lower()}.run_pipeline")
-    return mod.run, mod.CONFIG
 
 
 def _extract(
@@ -405,7 +393,9 @@ def run_position(
     """
     scheds = list(scheds) if scheds else list(SCHEDULERS)
     if run_fn is None or base_cfg is None:
-        run_fn, base_cfg = _load_position(position)
+        from src.shared.registry import get_config, get_runner
+
+        run_fn, base_cfg = get_runner(position.upper()), get_config(position.upper())
     targets = base_cfg["targets"]
     prod_type = base_cfg.get("scheduler_type")
     rows = [
@@ -483,15 +473,7 @@ def _print_position_done(sm: dict, idx: int, total: int) -> None:
 
 
 def _write_history(summaries: list[dict], rows: list[dict], positions, seeds) -> str:
-    now = utc_now_iso()
-    git_hash = get_git_hash()
-    run_id = f"{now}_{git_hash}_{ABLATION_NAME}"
     entry = {
-        "run_id": run_id,
-        "timestamp": now,
-        "git_hash": git_hash,
-        "kind": "ablation",
-        "name": ABLATION_NAME,
         "positions": [p.upper() for p in positions],
         "seeds": seeds,
         "schedulers": list(SCHEDULERS),
@@ -503,18 +485,28 @@ def _write_history(summaries: list[dict], rows: list[dict], positions, seeds) ->
             "plateau factor=0.5/patience=8). Ridge is the data-identity sentinel."
         ),
     }
-    append_to_history(os.path.join(HISTORY_DIR, "ablations"), entry)
-    return run_id
+    return append_ablation_run(ABLATION_NAME, entry)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
+    # The scheduler report imports this module in a boto3-only CI job.
+    from src.shared.registry import ALL_POSITIONS
+    from src.tuning.ablation_runner import parse_seed_list
+
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument(
-        "--positions", nargs="+", default=DEFAULT_POSITIONS, help="positions (default: all six)"
+        "--positions",
+        nargs="+",
+        default=ALL_POSITIONS,
+        type=str.upper,
+        choices=ALL_POSITIONS,
+        help="positions (default: all six)",
     )
-    p.add_argument("--seeds", default="42", help="comma-separated seeds (default: 42)")
+    p.add_argument(
+        "--seeds", type=parse_seed_list, default="42", help="comma-separated seeds (default: 42)"
+    )
     p.add_argument(
         "--only",
         nargs="+",
@@ -528,8 +520,10 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def main(argv=None) -> None:
+    from src.shared.registry import get_config
+
     args = parse_args(argv)
-    seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
+    seeds = args.seeds
     scheds = [s for s in SCHEDULERS if s in args.only]
     positions = [p.lower() for p in args.positions]
 
@@ -537,7 +531,7 @@ def main(argv=None) -> None:
         print(f"scheduler-type A/B  positions={[p.upper() for p in positions]}  seeds={seeds}")
         print(f"schedulers={scheds}")
         for pos in positions:
-            _, cfg = _load_position(pos)
+            cfg = get_config(pos.upper())
             prod = cfg.get("scheduler_type")
             print(
                 f"\n  {pos.upper()}  (nn_lr={cfg.get('nn_lr')}, nn_epochs={cfg.get('nn_epochs')}, "

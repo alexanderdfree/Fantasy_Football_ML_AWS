@@ -1,6 +1,14 @@
 # ADR Changelog
 
-- 2026-12-26 · Share report requests in React and single-response loading in Swift. · (PR pending) · → ADR-0023
+- 2026-12-26 · Share the final holdout fit and the offense target builder. · (PR #1682) · → ADR-0002
+- 2026-12-26 · Give training and checkpoint reconstruction one argument mapping. · (PR #1682) · → ADR-0004
+- 2026-12-26 · Build each upcoming forecast once per offline invocation. · (PR #1682) · → ADR-0018
+- 2026-12-26 · Share experiment submission, checkpointing and result collection. · (PR #1682) · → ADR-0020
+- 2026-12-26 · Retire static comparison totals and standalone NFL.com grading. · (PR #1682) · → ADR-0024
+- 2026-12-26 · Share archive joins and read producer membership from the pinned revision. · (PR #1682) · → ADR-0026
+- 2026-12-26 · Unify serving generation publication and position dispatch. · (PR #1682) · → ADR-0027
+
+- 2026-12-26 · Share report requests in React and single-response loading in Swift. · (PR #1679) · → ADR-0023
 
 - 2026-12-25 · Isolate the file-based dashboard preview and portable HTML export from Flask · (PR #1677) · → ADR-0023
 

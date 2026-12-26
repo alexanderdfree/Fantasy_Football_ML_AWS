@@ -15,20 +15,10 @@ from botocore.exceptions import ClientError
 
 from src.artifacts import model_sync
 from src.scripts import seed_s3_models as seed
-from tests.artifacts.test_publication import Store
+from tests.artifacts.storage import MemoryS3
 
 pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[2]
-
-
-class FakeS3(Store):
-    def __init__(self):
-        super().__init__()
-        self.reads = []
-
-    def get_object(self, *, Bucket, Key):
-        self.reads.append(Key)
-        return super().get_object(Bucket, Key)
 
 
 def put_models(s3, position="QB", *, prefix="models", legacy_manifest=False):
@@ -57,7 +47,7 @@ def check_extracted_models(position, directory):
 
 
 def test_verify_uses_real_consumer_and_ignores_legacy_mirror(monkeypatch):
-    s3 = FakeS3()
+    s3 = MemoryS3()
     expected = put_models(s3)
     s3.objects["models/QB/model.tar.gz"] = b"obsolete and corrupt"
     monkeypatch.setattr(seed, "_check_models", check_extracted_models)
@@ -70,14 +60,14 @@ def test_verify_uses_real_consumer_and_ignores_legacy_mirror(monkeypatch):
 
 
 def test_legacy_mirror_alone_is_not_boot_ready():
-    s3 = FakeS3()
+    s3 = MemoryS3()
     s3.objects["models/QB/model.tar.gz"] = b"legacy tarball"
     with pytest.raises(RuntimeError, match="no manifest"):
         seed.verify_models(s3, "bucket", "models", ("QB",))
 
 
 def test_manifest_pointing_to_missing_tarball_is_not_boot_ready():
-    s3 = FakeS3()
+    s3 = MemoryS3()
     key = put_models(s3)
     del s3.objects[key]
     with pytest.raises(RuntimeError, match="all manifest entries failed"):
@@ -85,7 +75,7 @@ def test_manifest_pointing_to_missing_tarball_is_not_boot_ready():
 
 
 def test_model_smoke_failure_prevents_readiness():
-    s3 = FakeS3()
+    s3 = MemoryS3()
     # The archive extracts successfully, but has metrics and no model files.
     # The real CPU load/predict smoke test must reject it as boot-ready.
     put_models(s3)
@@ -108,7 +98,7 @@ def test_invalid_metrics_prevent_model_load(monkeypatch, tmp_path, metrics):
 def test_seed_preserves_existing_manifest_without_local_models(
     monkeypatch, tmp_path, legacy_manifest
 ):
-    s3 = FakeS3()
+    s3 = MemoryS3()
     put_models(s3, legacy_manifest=legacy_manifest)
     before = dict(s3.objects)
     monkeypatch.setattr(seed, "_check_models", check_extracted_models)
@@ -140,7 +130,7 @@ def test_all_candidates_validate_before_first_s3_write(monkeypatch, tmp_path):
         seed, "_upload_initial_artifact", lambda *_: pytest.fail("partial publication")
     )
     with pytest.raises(RuntimeError, match="invalid DST model"):
-        seed.seed_models(FakeS3(), "bucket", "models", tmp_path, "sha")
+        seed.seed_models(MemoryS3(), "bucket", "models", tmp_path, "sha")
     assert validated == list(model_sync.POSITIONS)
 
 
@@ -158,7 +148,7 @@ def seed_world(monkeypatch):
     from src.artifacts import source
     from src.shared import smoke_test
 
-    s3 = FakeS3()
+    s3 = MemoryS3()
     sha = "a" * 40
     monkeypatch.setattr(source, "image_source_sha", lambda **_: sha)
     monkeypatch.setattr(smoke_test, "run_smoke_test", lambda *_: None)
@@ -260,7 +250,7 @@ def test_initialize_seed_rechecks_every_protocol_after_validation(
 def test_verify_only_cli_never_registers_or_uploads(monkeypatch):
     import boto3
 
-    s3 = FakeS3()
+    s3 = MemoryS3()
     for position in model_sync.POSITIONS:
         put_models(s3, position)
     monkeypatch.setattr(boto3, "client", lambda *_, **__: s3)

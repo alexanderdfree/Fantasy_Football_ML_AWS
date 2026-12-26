@@ -19,24 +19,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.scripts.hooks import jq_available
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.unit
 
 
-def _jq_available() -> bool:
-    for candidate in (
-        "jq",
-        "/usr/bin/jq",
-        "/usr/local/bin/jq",
-        "/opt/homebrew/bin/jq",
-        "/home/linuxbrew/.linuxbrew/bin/jq",
-    ):
-        if shutil.which(candidate):
-            return True
-    return False
-
-
-requires_jq = pytest.mark.skipif(not _jq_available(), reason="jq not installed")
+requires_jq = pytest.mark.skipif(not jq_available(), reason="jq not installed")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -60,7 +49,8 @@ def gate_repo(tmp_path: Path) -> Path:
     for rel in (".claude/hooks/pre-pr.sh", ".claude/hooks/lib.sh"):
         shutil.copy(PROJECT_ROOT / rel, r / rel)
     (r / "scripts").mkdir()
-    shutil.copy(PROJECT_ROOT / "scripts/agent-hooks-lib.sh", r / "scripts/agent-hooks-lib.sh")
+    for name in ("agent-hooks-lib.sh", "docs-only.sh"):
+        shutil.copy(PROJECT_ROOT / "scripts" / name, r / "scripts" / name)
 
     # Real gate modules (bash↔Python protocol under test, not a fake).
     (r / "src/scripts").mkdir(parents=True)

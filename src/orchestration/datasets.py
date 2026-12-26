@@ -8,7 +8,6 @@ every object is checked against its recorded SHA256 before training begins.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -19,6 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
+from src.artifacts.storage import content_id, file_digest, put_json
 from src.data.release import DATA_PRODUCER_PATHS as SOURCE_PATHS
 from src.data.release import SPLIT_NAMES as SPLITS
 
@@ -32,23 +32,10 @@ class DatasetError(RuntimeError):
     """A requested dataset is unavailable, unidentified or inconsistent."""
 
 
-def canonical_bytes(value: dict) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-
-
-def content_id(value: dict) -> str:
-    return hashlib.sha256(canonical_bytes(value)).hexdigest()
-
-
 def require_id(value: str, label: str) -> str:
     if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
         raise DatasetError(f"Invalid {label}: expected a full SHA256 identifier")
     return value
-
-
-def file_digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def source_identity(repo: Path, revision: str = "HEAD") -> str:
@@ -68,16 +55,6 @@ def assert_source_checkout(repo: Path, revision: str) -> None:
         raise DatasetError("Dataset source checkout differs from the declared producing revision")
 
 
-def _missing(error: Exception) -> bool:
-    from botocore.exceptions import ClientError
-
-    return isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") in {
-        "NoSuchKey",
-        "404",
-        "NotFound",
-    }
-
-
 def read_json(s3, bucket: str, key: str) -> dict:
     document = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
     if not isinstance(document, dict):
@@ -90,13 +67,7 @@ def put_immutable_json(s3, bucket: str, key: str, document: dict) -> None:
     from botocore.exceptions import ClientError
 
     try:
-        s3.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=canonical_bytes(document),
-            ContentType="application/json",
-            IfNoneMatch="*",
-        )
+        put_json(s3, bucket, key, document, IfNoneMatch="*")
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") not in {"PreconditionFailed", "412"}:
             raise
@@ -202,18 +173,9 @@ def select_dataset(
     from src.data.release import producer_fingerprint
     from src.scripts.wait_data_release import producer_hashes_at_revision, wait_for_release
 
-    class Reader:
-        def get_object(self, **kwargs):
-            try:
-                return s3.get_object(**kwargs)
-            except Exception as error:
-                if _missing(error):
-                    raise FileNotFoundError(kwargs["Key"]) from error
-                raise
-
     hashes = producer_hashes_at_revision(revision, repo_root=repo)
     selected = wait_for_release(
-        Reader(),
+        s3,
         bucket,
         revision=revision,
         expected_hashes=hashes,
@@ -296,20 +258,13 @@ def bind_data_release(release_id: str) -> str:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "publish", "select"])
-    parser.add_argument("--bucket")
+    parser.add_argument("action", choices=["publish", "select"])
+    parser.add_argument("--bucket", required=True)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--revision", default="HEAD")
     parser.add_argument("--timeout", type=float, default=1200)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
-    if args.action == "prepare":
-        from src.data.release import prewarm_training_dependencies
-
-        prewarm_training_dependencies()
-        return
-    if not args.bucket:
-        parser.error("--bucket is required for publish/select")
     import boto3
 
     s3 = boto3.client("s3")

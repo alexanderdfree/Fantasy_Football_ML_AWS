@@ -3,7 +3,7 @@
 # Idempotent — reruns skip anything that already exists.
 #
 # Prereqs:
-#   - AWS CLI v2 with credentials for the target account.
+#   - AWS CLI v2 with credentials for the target account and Python 3.
 #   - "All G and VT Spot Instance Requests" vCPU quota >= 64 (sixteen 4-vCPU
 #     GPU Spot hosts: two concurrent six-position fan-outs plus tune-fleet
 #     headroom). Script refuses to proceed otherwise.
@@ -73,12 +73,11 @@ source "$SCRIPT_DIR/../artifact-bucket.sh"
 # A typo must not replace the existing job policy with an unusable resource.
 aws s3api head-bucket --bucket "$S3_BUCKET" --region "$REGION"
 
-log() { echo "[batch-setup] $*"; }
+# Verify the renderer is available before creating any resources.
+renderer="$SCRIPT_DIR/../../src/batch/job_definition.py"
+python3 "$renderer" --help >/dev/null
 
-join_words() {
-  local IFS=" "
-  echo "$*"
-}
+log() { echo "[batch-setup] $*"; }
 
 json_array() {
   local item json=""
@@ -88,7 +87,7 @@ json_array() {
   printf '[%s]' "${json%,}"
 }
 
-DESIRED_INSTANCE_TYPES="$(join_words "${ALL_GPU_INSTANCE_TYPES[@]}")"
+DESIRED_INSTANCE_TYPES="${ALL_GPU_INSTANCE_TYPES[*]}"
 
 # --- 1. Account ID, VPC, subnets ----------------------------------------
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -102,8 +101,8 @@ resolve_default_subnets_for_instance_type() {
   local instance_type="$1"
   local offering_azs offering_azs_csv subnet_ids subnet_count
 
-  # Default subnet per AZ, but ONLY in AZs that actually offer this GPU type.
-  # Older AZs can lack newer GPU types; including such a subnet makes the Spot
+  # Default subnet per AZ, but ONLY in AZs that actually offer this instance type.
+  # Older AZs can lack newer types; including such a subnet makes the Spot
   # fleet throw "InvalidFleetConfiguration - instance type not supported in your
   # requested Availability Zone" on every launch attempt.
   offering_azs=$(aws ec2 describe-instance-type-offerings \
@@ -135,25 +134,9 @@ resolve_default_subnets_for_instance_type() {
 
 log "Account $ACCOUNT_ID, VPC $VPC_ID, GPU Spot pool: ${ALL_GPU_INSTANCE_TYPES[*]} (single diversified CE)"
 
-CPU_OFFERING_AZS=$(aws ec2 describe-instance-type-offerings \
-  --location-type availability-zone \
-  --filters "Name=instance-type,Values=$CPU_PRIMARY_INSTANCE_TYPE" \
-  --query 'InstanceTypeOfferings[].Location' --output text --region "$REGION")
-if [ -z "$CPU_OFFERING_AZS" ]; then
-  log "ERROR: $CPU_PRIMARY_INSTANCE_TYPE is not offered in any AZ of $REGION."
-  exit 1
-fi
-CPU_OFFERING_AZS_CSV=$(echo $CPU_OFFERING_AZS | tr ' ' ',')
-CPU_SUBNET_IDS=$(aws ec2 describe-subnets \
-  --filters "Name=vpc-id,Values=$VPC_ID" "Name=default-for-az,Values=true" \
-            "Name=availability-zone,Values=$CPU_OFFERING_AZS_CSV" \
-  --query 'Subnets[].SubnetId' --output text --region "$REGION")
-CPU_SUBNET_COUNT=$(echo "$CPU_SUBNET_IDS" | wc -w | tr -d ' ')
-if [ "$CPU_SUBNET_COUNT" -lt 2 ]; then
-  log "ERROR: need >=2 default subnets in $CPU_PRIMARY_INSTANCE_TYPE-offering AZs for CPU Spot diversification; found $CPU_SUBNET_COUNT (offering AZs: $CPU_OFFERING_AZS)."
-  exit 1
-fi
-log "$CPU_SUBNET_COUNT CPU subnets in $CPU_PRIMARY_INSTANCE_TYPE-offering AZs ($CPU_OFFERING_AZS)"
+resolve_default_subnets_for_instance_type "$CPU_PRIMARY_INSTANCE_TYPE"
+CPU_SUBNETS_JSON=$RESOLVED_SUBNETS_JSON
+log "$RESOLVED_SUBNET_COUNT CPU subnets in $CPU_PRIMARY_INSTANCE_TYPE-offering AZs ($RESOLVED_OFFERING_AZS_DISPLAY)"
 
 # --- 2. Spot quota check ------------------------------------------------
 log "Checking Spot G+VT vCPU quota (need >= $MAX_VCPUS)..."
@@ -290,7 +273,8 @@ aws logs put-retention-policy \
 wait_for_compute_environment_valid() {
   local ce_name="$1"
   local attempts="${2:-60}"
-  for i in $(seq 1 "$attempts"); do
+  local i STATUS REASON
+  for ((i=0; i<attempts; i++)); do
     STATUS=$(aws batch describe-compute-environments \
       --compute-environments "$ce_name" \
       --region "$REGION" \
@@ -360,6 +344,19 @@ ensure_warm_ami_launch_template() {
     --region "$REGION" \
     --query 'LaunchTemplateVersion.VersionNumber' \
     --output text)"
+}
+
+reconcile_compute_environment() {
+  local name="$1" resources="$2"
+  aws batch update-compute-environment --compute-environment "$name" \
+    --state DISABLED --region "$REGION" >/dev/null
+  wait_for_compute_environment_valid "$name" 30
+  aws batch update-compute-environment --compute-environment "$name" \
+    --compute-resources "$resources" --region "$REGION" >/dev/null
+  wait_for_compute_environment_valid "$name" 30
+  aws batch update-compute-environment --compute-environment "$name" \
+    --state ENABLED --region "$REGION" >/dev/null
+  wait_for_compute_environment_valid "$name" 30
 }
 
 ensure_compute_environment() {
@@ -460,24 +457,8 @@ ensure_compute_environment() {
     fi
     if [ "$CURRENT_INSTANCE_TYPES_SORTED" != "$desired_types_sorted" ] || [ "$CURRENT_SUBNETS_SORTED" != "$subnets_sorted" ] || [ "$CURRENT_MAX" != "$MAX_VCPUS" ] || [ "$lt_needs_update" = "1" ]; then
       log "Reconciling $ce_name: instanceTypes ${CURRENT_INSTANCE_TYPES:-None} -> [$instance_types_str]; maxVcpus ${CURRENT_MAX:-None} -> $MAX_VCPUS; subnets refreshed for $primary_type offerings${lt_desired:+; launchTemplate -> $lt_desired}"
-      log "  step 1/3: DISABLE"
-      aws batch update-compute-environment \
-        --compute-environment "$ce_name" \
-        --state DISABLED \
-        --region "$REGION" >/dev/null
-      wait_for_compute_environment_valid "$ce_name" 30
-      log "  step 2/3: UPDATE instanceTypes/subnets/maxvCpus"
-      aws batch update-compute-environment \
-        --compute-environment "$ce_name" \
-        --compute-resources "{\"allocationStrategy\": \"SPOT_PRICE_CAPACITY_OPTIMIZED\", \"maxvCpus\": $MAX_VCPUS, \"instanceTypes\": $instance_types_json, \"subnets\": [$subnets_json]$lt_fragment}" \
-        --region "$REGION" >/dev/null
-      wait_for_compute_environment_valid "$ce_name" 30
-      log "  step 3/3: ENABLE"
-      aws batch update-compute-environment \
-        --compute-environment "$ce_name" \
-        --state ENABLED \
-        --region "$REGION" >/dev/null
-      wait_for_compute_environment_valid "$ce_name" 30
+      reconcile_compute_environment "$ce_name" \
+        "{\"allocationStrategy\": \"SPOT_PRICE_CAPACITY_OPTIMIZED\", \"maxvCpus\": $MAX_VCPUS, \"instanceTypes\": $instance_types_json, \"subnets\": [$subnets_json]$lt_fragment}"
       log "$ce_name reconciled — instanceTypes=[$instance_types_str], maxVcpus=$MAX_VCPUS. Next Spot host picks it up."
     else
       log "$ce_name already matches desired instance types/subnets/maxVcpus ([$instance_types_str], $MAX_VCPUS)."
@@ -490,7 +471,6 @@ ensure_compute_environment() {
 ensure_compute_environment "$COMPUTE_ENV" "${ALL_GPU_INSTANCE_TYPES[*]}"
 
 # --- 11. CPU Compute Environment ----------------------------------------
-CPU_SUBNETS_JSON=$(printf '"%s",' $CPU_SUBNET_IDS | sed 's/,$//')
 CPU_CE_STATUS=$(aws batch describe-compute-environments \
   --compute-environments "$CPU_COMPUTE_ENV" \
   --region "$REGION" \
@@ -513,28 +493,7 @@ if [ "$CPU_CE_STATUS" = "None" ] || [ -z "$CPU_CE_STATUS" ] || [ "$CPU_CE_STATUS
       \"instanceRole\": \"arn:aws:iam::$ACCOUNT_ID:instance-profile/$INSTANCE_PROFILE\"
     }" \
     --region "$REGION"
-  log "Waiting for CPU CE to reach VALID..."
-  for i in $(seq 1 60); do
-    STATUS=$(aws batch describe-compute-environments \
-      --compute-environments "$CPU_COMPUTE_ENV" \
-      --region "$REGION" \
-      --query 'computeEnvironments[0].status' \
-      --output text)
-    if [ "$STATUS" = "VALID" ]; then
-      log "CPU CE is VALID"
-      break
-    fi
-    if [ "$STATUS" = "INVALID" ]; then
-      REASON=$(aws batch describe-compute-environments \
-        --compute-environments "$CPU_COMPUTE_ENV" \
-        --region "$REGION" \
-        --query 'computeEnvironments[0].statusReason' \
-        --output text)
-      log "ERROR: CPU CE is INVALID — $REASON"
-      exit 1
-    fi
-    sleep 5
-  done
+  wait_for_compute_environment_valid "$CPU_COMPUTE_ENV"
 else
   log "CPU Compute Environment $CPU_COMPUTE_ENV already exists (status: $CPU_CE_STATUS)"
   CURRENT_CPU_MAX=$(aws batch describe-compute-environments \
@@ -550,237 +509,70 @@ else
   DESIRED_CPU_TYPES="$CPU_PRIMARY_INSTANCE_TYPE,$CPU_FALLBACK_INSTANCE_TYPE"
   if [ "$CURRENT_CPU_MAX" != "$CPU_MAX_VCPUS" ] || [ "$CURRENT_CPU_TYPES" != "$DESIRED_CPU_TYPES" ]; then
     log "Reconciling CPU CE resources: maxVcpus $CURRENT_CPU_MAX -> $CPU_MAX_VCPUS, instanceTypes [$CURRENT_CPU_TYPES] -> [$DESIRED_CPU_TYPES]..."
-    log "  step 1/3: DISABLE"
-    aws batch update-compute-environment \
-      --compute-environment "$CPU_COMPUTE_ENV" \
-      --state DISABLED \
-      --region "$REGION" >/dev/null
-    for i in $(seq 1 30); do
-      STATUS=$(aws batch describe-compute-environments \
-        --compute-environments "$CPU_COMPUTE_ENV" \
-        --region "$REGION" \
-        --query 'computeEnvironments[0].status' \
-        --output text)
-      [ "$STATUS" = "VALID" ] && break
-      sleep 5
-    done
-    log "  step 2/3: UPDATE compute resources"
-    aws batch update-compute-environment \
-      --compute-environment "$CPU_COMPUTE_ENV" \
-      --compute-resources "{\"maxvCpus\": $CPU_MAX_VCPUS, \"instanceTypes\": $CPU_INSTANCE_TYPES_JSON}" \
-      --region "$REGION" >/dev/null
-    for i in $(seq 1 30); do
-      STATUS=$(aws batch describe-compute-environments \
-        --compute-environments "$CPU_COMPUTE_ENV" \
-        --region "$REGION" \
-        --query 'computeEnvironments[0].status' \
-        --output text)
-      [ "$STATUS" = "VALID" ] && break
-      sleep 5
-    done
-    log "  step 3/3: ENABLE"
-    aws batch update-compute-environment \
-      --compute-environment "$CPU_COMPUTE_ENV" \
-      --state ENABLED \
-      --region "$REGION" >/dev/null
-    for i in $(seq 1 30); do
-      STATUS=$(aws batch describe-compute-environments \
-        --compute-environments "$CPU_COMPUTE_ENV" \
-        --region "$REGION" \
-        --query 'computeEnvironments[0].status' \
-        --output text)
-      [ "$STATUS" = "VALID" ] && break
-      sleep 5
-    done
+    reconcile_compute_environment "$CPU_COMPUTE_ENV" \
+      "{\"maxvCpus\": $CPU_MAX_VCPUS, \"instanceTypes\": $CPU_INSTANCE_TYPES_JSON}"
     log "CPU CE reconciled."
   else
     log "CPU CE already matches desired resources."
   fi
 fi
 
-# --- 12. Job Queue ------------------------------------------------------
-CE_ORDER_ARGS=(
-  "order=1,computeEnvironment=$COMPUTE_ENV"
-)
-JQ_STATUS=$(aws batch describe-job-queues \
-  --job-queues "$JOB_QUEUE" \
-  --region "$REGION" \
-  --query 'jobQueues[0].status' \
-  --output text 2>/dev/null || echo "None")
-if [ "$JQ_STATUS" = "None" ] || [ -z "$JQ_STATUS" ] || [ "$JQ_STATUS" = "null" ]; then
-  log "Creating Job Queue $JOB_QUEUE..."
-  aws batch create-job-queue \
-    --job-queue-name "$JOB_QUEUE" \
-    --state ENABLED \
-    --priority 1 \
-    --compute-environment-order "${CE_ORDER_ARGS[@]}" \
-    --region "$REGION"
-  log "Waiting for JQ to reach VALID..."
-  for i in $(seq 1 30); do
-    STATUS=$(aws batch describe-job-queues \
-      --job-queues "$JOB_QUEUE" \
-      --region "$REGION" \
-      --query 'jobQueues[0].status' \
-      --output text)
-    if [ "$STATUS" = "VALID" ]; then
-      log "JQ is VALID"
-      break
-    fi
+# --- 12. Job queues ----------------------------------------------------
+queue_status() {
+  aws batch describe-job-queues --job-queues "$1" --region "$REGION" \
+    --query 'jobQueues[0].status' --output text
+}
+
+ensure_job_queue() {
+  local queue="$1" order="order=1,computeEnvironment=$2" status
+  status=$(queue_status "$queue")
+  if [ "$status" = None ] || [ -z "$status" ] || [ "$status" = null ]; then
+    log "Creating job queue $queue"
+    aws batch create-job-queue --job-queue-name "$queue" --state ENABLED \
+      --priority 1 --compute-environment-order "$order" --region "$REGION"
+  elif [ "$queue" = "$JOB_QUEUE" ]; then
+    # Reconcile the old multi-pool GPU route. Existing CPU routing is unchanged.
+    log "Reconciling $queue with $2"
+    aws batch update-job-queue --job-queue "$queue" --state ENABLED \
+      --compute-environment-order "$order" --region "$REGION" >/dev/null
+  else
+    log "Job queue $queue already exists (status $status)"
+    return 0
+  fi
+  for _ in {1..30}; do
+    status=$(queue_status "$queue")
+    if [ "$status" = VALID ]; then return 0; fi
+    if [ "$status" = INVALID ]; then break; fi
     sleep 5
   done
-else
-  log "Job Queue $JOB_QUEUE already exists (status: $JQ_STATUS)"
-  log "Reconciling Job Queue compute environment: single CE $COMPUTE_ENV (g6+g5 diversified Spot pool)"
-  aws batch update-job-queue \
-    --job-queue "$JOB_QUEUE" \
-    --state ENABLED \
-    --compute-environment-order "${CE_ORDER_ARGS[@]}" \
-    --region "$REGION" >/dev/null
-  log "Waiting for JQ to reach VALID..."
-  for i in $(seq 1 30); do
-    STATUS=$(aws batch describe-job-queues \
-      --job-queues "$JOB_QUEUE" \
-      --region "$REGION" \
-      --query 'jobQueues[0].status' \
-      --output text)
-    if [ "$STATUS" = "VALID" ]; then
-      log "JQ is VALID"
-      break
-    fi
-    sleep 5
-  done
-fi
+  log "ERROR: $queue did not reach VALID (status $status)"
+  return 1
+}
 
-CPU_JQ_STATUS=$(aws batch describe-job-queues \
-  --job-queues "$CPU_JOB_QUEUE" \
-  --region "$REGION" \
-  --query 'jobQueues[0].status' \
-  --output text 2>/dev/null || echo "None")
-if [ "$CPU_JQ_STATUS" = "None" ] || [ -z "$CPU_JQ_STATUS" ] || [ "$CPU_JQ_STATUS" = "null" ]; then
-  log "Creating CPU Job Queue $CPU_JOB_QUEUE..."
-  aws batch create-job-queue \
-    --job-queue-name "$CPU_JOB_QUEUE" \
-    --state ENABLED \
-    --priority 1 \
-    --compute-environment-order "order=1,computeEnvironment=$CPU_COMPUTE_ENV" \
-    --region "$REGION"
-  log "Waiting for CPU JQ to reach VALID..."
-  for i in $(seq 1 30); do
-    STATUS=$(aws batch describe-job-queues \
-      --job-queues "$CPU_JOB_QUEUE" \
-      --region "$REGION" \
-      --query 'jobQueues[0].status' \
-      --output text)
-    if [ "$STATUS" = "VALID" ]; then
-      log "CPU JQ is VALID"
-      break
-    fi
-    sleep 5
-  done
-else
-  log "CPU Job Queue $CPU_JOB_QUEUE already exists (status: $CPU_JQ_STATUS)"
-fi
+ensure_job_queue "$JOB_QUEUE" "$COMPUTE_ENV"
+ensure_job_queue "$CPU_JOB_QUEUE" "$CPU_COMPUTE_ENV"
 
-# --- 13. Job Definition (register rev 1 against :latest) ----------------
-# Solves the chicken-and-egg with batch-image.yml: its re-registration step
-# reads the previous revision; without a seed revision, jq breaks. Once
-# rev 1 exists, every push registers a fresh revision and launch.py picks
-# the highest by family name.
-JD_NAME=$(aws batch describe-job-definitions \
-  --job-definition-name "$JOB_DEF" \
-  --status ACTIVE \
-  --max-results 1 \
-  --region "$REGION" \
-  --query 'jobDefinitions[0].jobDefinitionName' \
-  --output text 2>/dev/null || echo "None")
-if [ "$JD_NAME" = "None" ] || [ -z "$JD_NAME" ] || [ "$JD_NAME" = "null" ]; then
-  log "Registering Job Definition $JOB_DEF rev 1..."
-  aws batch register-job-definition \
-    --job-definition-name "$JOB_DEF" \
-    --type container \
-    --platform-capabilities EC2 \
-    --container-properties "{
-      \"image\": \"$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/$ECR_REPO:latest\",
-      \"vcpus\": 4,
-      \"memory\": 15000,
-      \"jobRoleArn\": \"arn:aws:iam::$ACCOUNT_ID:role/$JOB_ROLE\",
-      \"executionRoleArn\": \"arn:aws:iam::$ACCOUNT_ID:role/$TASK_EXEC_ROLE\",
-      \"resourceRequirements\": [{\"type\": \"GPU\", \"value\": \"1\"}],
-      \"logConfiguration\": {
-        \"logDriver\": \"awslogs\",
-        \"options\": {
-          \"awslogs-group\": \"$LOG_GROUP\",
-          \"awslogs-region\": \"$REGION\",
-          \"awslogs-stream-prefix\": \"ff-training\"
-        }
-      }
-    }" \
-    --timeout '{"attemptDurationSeconds": 1800}' \
-    --retry-strategy '{
-      "attempts": 3,
-      "evaluateOnExit": [
-        {"onStatusReason": "Host EC2*", "action": "RETRY"},
-        {"onReason": "CannotPullContainerError*", "action": "RETRY"},
-        {"onReason": "*", "action": "EXIT"}
-      ]
-    }' \
-    --region "$REGION"
-else
-  log "Job Definition $JOB_DEF already exists; CI will re-register on next push."
-fi
-
-CPU_JD_NAME=$(aws batch describe-job-definitions \
-  --job-definition-name "$CPU_JOB_DEF" \
-  --status ACTIVE \
-  --max-results 1 \
-  --region "$REGION" \
-  --query 'jobDefinitions[0].jobDefinitionName' \
-  --output text 2>/dev/null || echo "None")
-if [ "$CPU_JD_NAME" = "None" ] || [ -z "$CPU_JD_NAME" ] || [ "$CPU_JD_NAME" = "null" ]; then
-  log "Registering CPU Job Definition $CPU_JOB_DEF rev 1..."
-  aws batch register-job-definition \
-    --job-definition-name "$CPU_JOB_DEF" \
-    --type container \
-    --platform-capabilities EC2 \
-    --container-properties "{
-      \"image\": \"$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/$ECR_REPO:latest\",
-      \"vcpus\": 4,
-      \"memory\": 7500,
-      \"jobRoleArn\": \"arn:aws:iam::$ACCOUNT_ID:role/$JOB_ROLE\",
-      \"executionRoleArn\": \"arn:aws:iam::$ACCOUNT_ID:role/$TASK_EXEC_ROLE\",
-      \"environment\": [
-        {\"name\": \"REQUIRE_GPU\", \"value\": \"0\"},
-        {\"name\": \"FF_DEVICE\", \"value\": \"cpu\"},
-        {\"name\": \"FF_CPU_BRANCH_CORES\", \"value\": \"4\"},
-        {\"name\": \"LGBM_N_JOBS\", \"value\": \"1\"},
-        {\"name\": \"LOKY_MAX_CPU_COUNT\", \"value\": \"4\"},
-        {\"name\": \"OPENBLAS_NUM_THREADS\", \"value\": \"1\"},
-        {\"name\": \"OMP_NUM_THREADS\", \"value\": \"1\"},
-        {\"name\": \"MKL_NUM_THREADS\", \"value\": \"1\"},
-        {\"name\": \"NUMEXPR_NUM_THREADS\", \"value\": \"1\"}
-      ],
-      \"logConfiguration\": {
-        \"logDriver\": \"awslogs\",
-        \"options\": {
-          \"awslogs-group\": \"$LOG_GROUP\",
-          \"awslogs-region\": \"$REGION\",
-          \"awslogs-stream-prefix\": \"ff-training\"
-        }
-      }
-    }" \
-    --timeout '{"attemptDurationSeconds": 1800}' \
-    --retry-strategy '{
-      "attempts": 3,
-      "evaluateOnExit": [
-        {"onStatusReason": "Host EC2*", "action": "RETRY"},
-        {"onReason": "CannotPullContainerError*", "action": "RETRY"},
-        {"onReason": "*", "action": "EXIT"}
-      ]
-    }' \
-    --region "$REGION"
-else
-  log "CPU Job Definition $CPU_JOB_DEF already exists; CI will re-register on next push."
-fi
+# --- 13. Seed missing job definitions. Image CI owns later revisions. ---
+for family in gpu cpu; do
+  if [ "$family" = gpu ]; then
+    name=$JOB_DEF
+  else
+    name=$CPU_JOB_DEF
+  fi
+  active=$(aws batch describe-job-definitions --job-definition-name "$name" \
+    --status ACTIVE --max-results 1 --region "$REGION" \
+    --query 'jobDefinitions[0].jobDefinitionName' --output text)
+  if [ "$active" = "$name" ]; then
+    log "Job Definition $name already exists. CI will re-register on next push."
+    continue
+  fi
+  log "Registering Job Definition $name rev 1..."
+  definition=$(python3 "$renderer" "$family" \
+    "$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com/$ECR_REPO:latest" --seed "$name" \
+    "arn:aws:iam::$ACCOUNT_ID:role/$JOB_ROLE" "arn:aws:iam::$ACCOUNT_ID:role/$TASK_EXEC_ROLE" \
+    "$LOG_GROUP" "$REGION")
+  aws batch register-job-definition --cli-input-json "$definition" --region "$REGION"
+done
 
 cat <<EOF
 

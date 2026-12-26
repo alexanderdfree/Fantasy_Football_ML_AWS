@@ -150,9 +150,9 @@ def _fake_cfg() -> dict:
 
 def test_mutators_place_columns_static_only():
     for cols, mut in [
-        (Q._EVENT, Q._make_whitelister(Q._EVENT)),
-        (Q._QUALITY, Q._make_whitelister(Q._QUALITY)),
-        (Q._ALL_COLS, Q._make_whitelister(Q._ALL_COLS)),
+        (Q._EVENT, Q.add_static_features(Q._EVENT)),
+        (Q._QUALITY, Q.add_static_features(Q._QUALITY)),
+        (Q._ALL_COLS, Q.add_static_features(Q._ALL_COLS)),
     ]:
         cfg = mut(_fake_cfg())
         assert set(cols) <= set(cfg["get_feature_columns_fn"]())
@@ -161,7 +161,7 @@ def test_mutators_place_columns_static_only():
 
 
 def test_mutator_does_not_need_attn_keys():
-    out = Q._make_whitelister(Q._EVENT)({"get_feature_columns_fn": lambda: ["x"]})
+    out = Q.add_static_features(Q._EVENT)({"get_feature_columns_fn": lambda: ["x"]})
     assert set(Q._EVENT) <= set(out["get_feature_columns_fn"]())
 
 

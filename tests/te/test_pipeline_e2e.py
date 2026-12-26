@@ -32,17 +32,11 @@ import pytest
 
 from src.shared.aggregate_targets import aggregate_fn_for
 from src.shared.pipeline import run_pipeline
+from src.shared.position_pipeline import build_position_callables
 from src.te.config import CONFIG_TINY, POSITION_CONFIG
 from tests._skip_helpers import require_splits
 
 TARGETS = POSITION_CONFIG.targets
-from src.te.data import filter_to_position
-from src.te.features import (
-    add_specific_features,
-    fill_nans,
-    get_feature_columns,
-)
-from src.te.targets import compute_targets
 
 SPLITS_DIR = Path(__file__).resolve().parents[2] / "data" / "splits"
 
@@ -70,11 +64,7 @@ def _build_tiny_cfg() -> dict:
         "huber_deltas": {
             target: CONFIG_TINY["huber_deltas"].get(target, 1.0) for target in TARGETS
         },
-        "filter_fn": filter_to_position,
-        "compute_targets_fn": compute_targets,
-        "add_features_fn": add_specific_features,
-        "fill_nans_fn": fill_nans,
-        "get_feature_columns_fn": get_feature_columns,
+        **build_position_callables("TE"),
         "aggregate_fn": aggregate_fn_for("TE"),
     }
 

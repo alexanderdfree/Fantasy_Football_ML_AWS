@@ -10,14 +10,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.request import urlopen
 
+from src.artifacts import deployment
+from src.artifacts.storage import content_id, put_json
 from src.maintenance.coordination import lease
 from src.maintenance.storage import (
     assert_models_current,
-    digest,
     get_json,
     model_pins,
     now_iso,
-    put_json,
     run_key,
     timestamp,
 )
@@ -49,17 +49,11 @@ class BotoEcs:
 
 
 def service_state(ecs, cluster, service):
-    response = ecs.describe_services(cluster=cluster, services=[service])
-    if response.get("failures") or len(response.get("services", [])) != 1:
-        raise RuntimeError("Serving service is unavailable")
-    live = response["services"][0]
+    live = deployment.describe_service(BotoEcs(ecs), cluster, service)
     definition = ecs.describe_task_definition(taskDefinition=live["taskDefinition"])[
         "taskDefinition"
     ]
-    container = next(
-        c for c in definition["containerDefinitions"] if c["name"] == "fantasy-predictor"
-    )
-    return live, container
+    return live, deployment.application_container(definition)
 
 
 def begin(s3, ecs, settings, event, metadata):
@@ -79,7 +73,7 @@ def begin(s3, ecs, settings, event, metadata):
         return {"run_id": run_id, "request_key": key}
     # Scheduler retries of one occurrence resolve the same request and outputs.
     identity = arguments.get("scheduled_at") or event["execution_id"]
-    run_id = digest([kind, identity, metadata["source_sha"], settings["mode"]])
+    run_id = content_id([kind, identity, metadata["source_sha"], settings["mode"]])
     key = run_key(run_id, "request.json")
     existing, _ = get_json(s3, settings["bucket"], key, optional=True)
     if existing:
@@ -367,9 +361,9 @@ def activate_data(s3, ecs, settings, result):
 
     with tempfile.TemporaryDirectory(prefix="maintenance-activation-") as directory:
         root = Path(directory)
-        for name, payload in content.items():
-            (root / name).write_bytes(payload)
-        pointer = serving_snapshot.publish(s3, bucket, root, build, before_publish=record_snapshot)
+        pointer = serving_snapshot.publish_staged(
+            s3, bucket, content, build, before_publish=record_snapshot
+        )
         settings.get("assert_lease", lambda: None)()
         promote_release(s3, bucket, selected, manifest)
         outcome = advance_release(
@@ -398,7 +392,6 @@ def activate_data(s3, ecs, settings, result):
 
 def restore_activation(s3, ecs, settings, result):
     """Restore this run's canonical pointers and rollout, preserving later owners."""
-    from src.artifacts import deployment
 
     bucket = settings["bucket"]
     backup_key = run_key(result["run_id"], "activation-backup.json")

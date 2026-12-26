@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import importlib
 import json
 import subprocess
 import sys
@@ -52,8 +51,8 @@ from src.features.engineer import flatten_include_features
 from src.shared.position_config import PositionConfig
 from src.shared.registry import (
     ALL_POSITIONS,
-    _flat_attn_kwargs_static,
-    _nested_attn_kwargs_static,
+    inference_nn_kwargs,
+    position_config,
 )
 
 # Repo-root-relative default location of the committed snapshot. Under
@@ -71,13 +70,13 @@ _SNAPSHOT_REL = "tests/shared/feature_manifest.snapshot.json"
 # threaded into serving" trap (#121 / the 2026-06-15 staleness NaN): a new
 # ``attn_*`` field lands in neither set, the test fails, and the author must
 # decide MANIFEST (capture it here + thread arch knobs through
-# registry._flat/_nested_attn_kwargs_static) vs IGNORED (pure hyperparameter).
+# position_config.attention_kwargs) vs IGNORED (pure hyperparameter).
 # ---------------------------------------------------------------------------
 
 # Fields that define the feature / target / model-shape contract. A change to
 # any of these is a "feature change" the manifest records and the snapshot diff
 # surfaces. Arch-shaping knobs here MUST also be forwarded to serving by
-# registry._flat_attn_kwargs_static / _nested_attn_kwargs_static.
+# position_config.attention_kwargs.
 MANIFEST_FIELDS: frozenset[str] = frozenset(
     {
         # identity + feature whitelist
@@ -224,11 +223,6 @@ def positionconfig_fields() -> set[str]:
     return {f.name for f in dataclasses.fields(PositionConfig)}
 
 
-def _position_config(pos: str) -> PositionConfig:
-    """Authoritative ``POSITION_CONFIG`` for a position (no data/torch import)."""
-    return importlib.import_module(f"src.{pos.lower()}.config").POSITION_CONFIG
-
-
 def _feature_columns(pc: PositionConfig) -> list[str]:
     """The flat, ordered feature whitelist the model actually sees.
 
@@ -242,20 +236,9 @@ def _feature_columns(pc: PositionConfig) -> list[str]:
     return list(pc.all_features)
 
 
-def _served_attn_kwargs_keys(pos: str, pc: PositionConfig) -> list[str]:
-    """Sorted keys of the attention served-kwargs dict app.py reconstructs.
-
-    Captured so any change to the serving contract surface (a knob added/removed
-    from registry._flat/_nested_attn_kwargs_static) shows up in the snapshot
-    diff alongside the config change that caused it.
-    """
-    kwargs = _nested_attn_kwargs_static(pc) if pos == "K" else _flat_attn_kwargs_static(pc)
-    return sorted(kwargs)
-
-
 def build_position_manifest(pos: str) -> dict[str, Any]:
     """Derive the canonical feature manifest for one position."""
-    pc = _position_config(pos)
+    pc = position_config(pos)
     features = _feature_columns(pc)
     return {
         "name": pc.name,
@@ -287,7 +270,7 @@ def build_position_manifest(pos: str) -> dict[str, Any]:
             "gate_hidden": pc.attn_gate_hidden,
             "no_history_embedding": pc.attn_no_history_embedding,
             "condition_queries_on_static": pc.attn_condition_queries_on_static,
-            "served_kwargs_keys": _served_attn_kwargs_keys(pos, pc),
+            "served_kwargs_keys": sorted(inference_nn_kwargs(pc)[1]),
         },
         "nn": {
             "backbone_layers": list(pc.nn_backbone_layers),
@@ -378,7 +361,7 @@ Downstream consumers to verify for the change(s) above:
                              produce it; data/splits (refresh-splits verify gate) + test fixtures.
   • feed into attention   -> add to attn.static_features (non-temporal) OR attn.history_stats; the
                              temporal-leak rule is enforced by tests/test_attn_static_columns.py.
-  • new attn_*/nn_* knob   -> thread through registry._flat/_nested_attn_kwargs_static (else serving
+  • new attn_*/nn_* knob   -> thread through position_config.attention_kwargs (else serving
                              rebuilds a mismatched state_dict and NaNs after the next model swap).
   • target add/remove     -> head_losses + (huber heads) huber_deltas/loss_weights +
                              nn_non_negative_targets; aggregate_targets + serving comparison tab.

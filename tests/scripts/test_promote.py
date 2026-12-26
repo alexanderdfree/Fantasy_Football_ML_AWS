@@ -559,34 +559,13 @@ class TestMainCLI:
         assert "not in manifest.history" in err
 
 
-# --------------------------------------------------------------------------
-# audit_features.py smoke (L-SS3): live in this file because the parallel
-# code-review-cleanup bundle is restricted to existing test files. A
-# follow-up could split this into ``tests/scripts/test_audit_features.py``.
-# --------------------------------------------------------------------------
+@pytest.mark.parametrize("position", ["K", "DST"])
+def test_native_position_audit_lists_whitelist(position, capsys):
+    from src.scripts import audit_features
 
-
-class TestAuditFeaturesKDstCoverage:
-    """L-SS3 smoke: ``src.scripts.audit_features`` now reports a K/DST
-    whitelist section (previously QB/RB/WR/TE only). Verifies the helper
-    function is wired up + the whitelist isn't empty for either position.
-    """
-
-    def test_k_whitelist_emitted(self, capsys):
-        from src.scripts import audit_features
-
-        cols = audit_features._audit_whitelist_only("K", audit_features.get_k_feature_columns)
-        out = capsys.readouterr().out
-        assert "K (whitelist-only)" in out
-        assert len(cols) > 0, "K feature whitelist must not be empty"
-        # The summary line lists the count.
-        assert f"whitelisted features: {len(cols)}" in out
-
-    def test_dst_whitelist_emitted(self, capsys):
-        from src.scripts import audit_features
-
-        cols = audit_features._audit_whitelist_only("DST", audit_features.get_dst_feature_columns)
-        out = capsys.readouterr().out
-        assert "DST (whitelist-only)" in out
-        assert len(cols) > 0, "DST feature whitelist must not be empty"
-        assert f"whitelisted features: {len(cols)}" in out
+    funcs = audit_features.build_position_callables(position)
+    cols = audit_features._audit_whitelist_only(position, funcs["get_feature_columns_fn"])
+    out = capsys.readouterr().out
+    assert cols
+    assert f"{position} (whitelist-only)" in out
+    assert f"whitelisted features: {len(cols)}" in out

@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 import pandas as pd
 import pytest
 
+from src.data.expert_sources import ProjectionFetchUnavailable, _build_roster_lookup
 from src.data.identity import (
     normalize_player_name,
     normalize_team_code,
@@ -23,7 +24,7 @@ from src.data.nflcom_loader import (
     _FUM_LOST_RATIO,
     NFLCOM_DEFAULT_WEEKS,
     NFLCOM_POSITIONS,
-    _build_roster_lookup,
+    _read_one_projection,
     load_nflcom_projections,
     load_nflcom_with_gsis_id,
 )
@@ -52,14 +53,11 @@ pytestmark = pytest.mark.unit
         ("  Spaced  ", "spaced"),
         ("", ""),
         (None, ""),
+        (float("nan"), ""),
     ],
 )
 def test_normalize_player_name(raw, expected):
     assert normalize_player_name(raw) == expected
-
-
-def test_normalize_player_name_handles_nan():
-    assert normalize_player_name(float("nan")) == ""
 
 
 @pytest.mark.parametrize(
@@ -331,52 +329,26 @@ def test_load_projections_force_refresh_bypasses_cache(tmp_path):
     assert counter["n"] == len(NFLCOM_POSITIONS)
 
 
-def test_read_one_projection_retries_transient_then_succeeds():
-    """A non-404 HTTPError on first attempt should be retried; second attempt wins."""
-    from src.data.nflcom_loader import _read_one_projection
+@pytest.mark.parametrize(
+    "statuses,expected",
+    [([503, 200], "recovered"), ([404], "absent"), ([503, 503], "unavailable")],
+)
+def test_read_one_projection_retries_only_transient_failures(statuses, expected):
+    attempts = iter(statuses)
 
-    state = {"n": 0}
+    def stub(url):
+        status = next(attempts)
+        if status == 200:
+            return pd.read_csv(FIXTURE_QB)
+        raise HTTPError(url, status, "fetch failed", hdrs=None, fp=None)
 
-    def stub(url: str):
-        state["n"] += 1
-        if state["n"] == 1:
-            raise HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=None)
-        return pd.read_csv(FIXTURE_QB)
-
-    df = _read_one_projection(2024, 1, "QB", reader=stub, backoff_s=0.0)
-    assert df is not None
-    assert state["n"] == 2  # retried once
-    assert len(df) == 5
-
-
-def test_read_one_projection_does_not_retry_404():
-    """404 means 'this week doesn't exist' — must not retry, must return None."""
-    from src.data.nflcom_loader import _read_one_projection
-
-    state = {"n": 0}
-
-    def stub(url: str):
-        state["n"] += 1
-        raise HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
-
-    df = _read_one_projection(2024, 1, "QB", reader=stub, backoff_s=0.0)
-    assert df is None
-    assert state["n"] == 1  # NOT retried
-
-
-def test_read_one_projection_gives_up_after_max_retries():
-    """Exhausted transient errors are distinct from an expected absent week."""
-    from src.data.nflcom_loader import _ProjectionFetchUnavailable, _read_one_projection
-
-    state = {"n": 0}
-
-    def stub(url: str):
-        state["n"] += 1
-        raise HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=None)
-
-    with pytest.raises(_ProjectionFetchUnavailable):
-        _read_one_projection(2024, 1, "QB", reader=stub, max_retries=1, backoff_s=0.0)
-    assert state["n"] == 2  # initial + 1 retry
+    if expected == "unavailable":
+        with pytest.raises(ProjectionFetchUnavailable):
+            _read_one_projection(2024, 1, "QB", reader=stub, backoff_s=0)
+    else:
+        frame = _read_one_projection(2024, 1, "QB", reader=stub, backoff_s=0)
+        assert frame is None if expected == "absent" else len(frame) == 5
+    assert list(attempts) == []
 
 
 def test_load_projections_empty_seasons_raises():
@@ -392,312 +364,82 @@ def test_default_weeks_cover_full_regular_season():
 # ---------- Roster lookup + gsis_id join tests ----------------------------------
 
 
-def _make_rosters(rows: list[dict]) -> pd.DataFrame:
-    """Helper: build a synthetic rosters-shaped frame.
-
-    nflverse's import_seasonal_rosters columns we rely on: player_id (gsis_id),
-    player_name, team, position, season.
-    """
-    return pd.DataFrame(rows)
-
-
-def test_build_roster_lookup_normalizes_and_dedups():
-    rosters = _make_rosters(
+@pytest.fixture
+def qb_rosters():
+    return pd.DataFrame(
         [
-            {
-                "player_id": "00-0034796",
-                "player_name": "Patrick Mahomes II",  # suffix gets stripped
-                "team": "KC",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-0034796",  # same player, dup row
-                "player_name": "Patrick Mahomes II",
-                "team": "KC",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-0036345",
-                "player_name": "Ja'Marr Chase",
-                "team": "CIN",
-                "position": "WR",
-                "season": 2024,
-            },
-        ]
-    )
-    lookup = _build_roster_lookup(rosters)
-    # Dedup'd: one Mahomes row.
-    assert len(lookup) == 2
-    mahomes = lookup[lookup["norm_name"] == "patrick mahomes"].iloc[0]
-    assert mahomes["player_id"] == "00-0034796"
-    chase = lookup[lookup["norm_name"] == "jamarr chase"].iloc[0]
-    assert chase["player_id"] == "00-0036345"
+            ("00-AALLEN", "Josh Allen", "BUF"),
+            ("00-MAHOMES", "Patrick Mahomes II", "KC"),
+            ("00-LAMAR", "Lamar Jackson", "BAL"),
+            ("00-AJM", "AJ McCarron", "CIN"),
+            ("00-WINSTON", "Jameis Winston", "CLE"),
+        ],
+        columns=["player_id", "player_name", "team"],
+    ).assign(position="QB", season=2024)
 
 
-def test_build_roster_lookup_accepts_team_abbr_column():
-    """nflverse seasonal_rosters uses team_abbr; we tolerate that too."""
-    rosters = pd.DataFrame(
-        [
-            {
-                "player_id": "00-001",
-                "player_name": "Test Guy",
-                "team_abbr": "BUF",
-                "position": "QB",
-                "season": 2024,
-            },
-        ]
-    )
-    lookup = _build_roster_lookup(rosters)
-    assert lookup.iloc[0]["team"] == "BUF"
+def test_build_roster_lookup_normalizes_team_and_deduplicates(qb_rosters):
+    rosters = pd.concat([qb_rosters, qb_rosters.iloc[:1]]).rename(columns={"team": "team_abbr"})
+    lookup = _build_roster_lookup(rosters).set_index("norm_name")
+    assert len(lookup) == 5
+    assert lookup.loc["patrick mahomes", "player_id"] == "00-MAHOMES"
+    assert lookup.loc["josh allen", "team"] == "BUF"
 
 
-def test_build_roster_lookup_drops_blank_names_and_ids():
-    rosters = pd.DataFrame(
-        [
-            {
-                "player_id": "",
-                "player_name": "Nobody",
-                "team": "X",
-                "position": "QB",
-                "season": 2024,
-            },
-            {"player_id": "id1", "player_name": "", "team": "X", "position": "QB", "season": 2024},
-            {
-                "player_id": "id2",
-                "player_name": "Real Player",
-                "team": "X",
-                "position": "QB",
-                "season": 2024,
-            },
-        ]
-    )
-    lookup = _build_roster_lookup(rosters)
-    assert len(lookup) == 1
-    assert lookup.iloc[0]["player_id"] == "id2"
+@pytest.mark.parametrize("missing", ["", None, "nan", "  null ", "<NA>"])
+def test_build_roster_lookup_drops_blank_names_and_ids(qb_rosters, missing):
+    qb_rosters.loc[0, "player_name"] = ""
+    qb_rosters.loc[1, "player_id"] = missing
+    lookup = _build_roster_lookup(qb_rosters)
+    assert set(lookup["player_id"]) == {"00-LAMAR", "00-AJM", "00-WINSTON"}
 
 
-def test_load_with_gsis_id_team_match(tmp_path):
-    rosters = _make_rosters(
-        [
-            {
-                "player_id": "00-AALLEN",
-                "player_name": "Josh Allen",
-                "team": "BUF",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-MAHOMES",
-                "player_name": "Patrick Mahomes II",
-                "team": "KC",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-LAMAR",
-                "player_name": "Lamar Jackson",
-                "team": "BAL",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-AJM",
-                "player_name": "AJ McCarron",  # rosters lacks the dots
-                "team": "CIN",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-WINSTON",
-                "player_name": "Jameis Winston",
-                "team": "CLE",
-                "position": "QB",
-                "season": 2024,
-            },
-        ]
-    )
-    df = load_nflcom_with_gsis_id(
-        seasons=[2024],
+@pytest.mark.parametrize(
+    "teams,expected",
+    [
+        (["BUF"], "00-AALLEN"),
+        (["KC"], "00-AALLEN"),  # trade
+        (["JAX", "TEN"], None),  # ambiguous name
+        (["BUF", "TEN"], "00-AALLEN"),  # exact team wins even for ambiguous names
+    ],
+)
+def test_projection_roster_join(tmp_path, qb_rosters, teams, expected):
+    qb_rosters.loc[0, "team"] = teams[0]
+    if len(teams) > 1:
+        other = qb_rosters.iloc[:1].assign(player_id="00-OTHER", team=teams[1])
+        qb_rosters = pd.concat([qb_rosters, other])
+    frame = load_nflcom_with_gsis_id(
+        [2024],
         cache_dir=str(tmp_path),
-        rosters=rosters,
+        weeks=[1],
+        rosters=qb_rosters,
         reader=_fixture_reader_qb_only,
+        min_match_rate=0.8,
     )
-    # All five fixture rows match.
-    assert df["player_id"].notna().sum() == 5
-    # Spot-check normalized join.
-    mahomes = df[df["player_name"] == "Patrick Mahomes II"].iloc[0]
-    assert mahomes["player_id"] == "00-MAHOMES"
-    aj = df[df["player_name"] == "A.J. McCarron"].iloc[0]
-    assert aj["player_id"] == "00-AJM"
+    ids = frame.set_index("player_name")["player_id"]
+    assert len(ids) == 5
+    assert ids["Patrick Mahomes II"] == "00-MAHOMES"
+    assert ids["A.J. McCarron"] == "00-AJM"
+    if expected is None:
+        assert pd.isna(ids["Josh Allen"])
+    else:
+        assert ids["Josh Allen"] == expected
+    assert ids.notna().sum() == (4 if expected is None else 5)
 
 
-def test_load_with_gsis_id_position_fallback(tmp_path):
-    """Player on a different team than NFL.com lists (mid-season trade) — should
-    still match via (norm_name, season, position) fallback."""
-    rosters = _make_rosters(
-        [
-            # Allen is on KC in our rosters but BUF in NFL.com — primary join misses.
-            {
-                "player_id": "00-AALLEN",
-                "player_name": "Josh Allen",
-                "team": "KC",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-MAHOMES",
-                "player_name": "Patrick Mahomes II",
-                "team": "KC",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-LAMAR",
-                "player_name": "Lamar Jackson",
-                "team": "BAL",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-AJM",
-                "player_name": "AJ McCarron",
-                "team": "CIN",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-WINSTON",
-                "player_name": "Jameis Winston",
-                "team": "CLE",
-                "position": "QB",
-                "season": 2024,
-            },
-        ]
-    )
-    df = load_nflcom_with_gsis_id(
-        seasons=[2024],
-        cache_dir=str(tmp_path),
-        rosters=rosters,
-        reader=_fixture_reader_qb_only,
-    )
-    allen = df[df["player_name"] == "Josh Allen"].iloc[0]
-    # Matched by (norm_name, season, position) fallback.
-    assert allen["player_id"] == "00-AALLEN"
-    # All five still match.
-    assert df["player_id"].notna().sum() == 5
-
-
-def test_load_with_gsis_id_position_fallback_skips_collisions(tmp_path):
-    """Two distinct gsis_ids share the same (norm_name, season, position).
-    The fallback must NOT silently pick one — both rows stay unmatched.
-    """
-    # NFL.com fixture has 'Josh Allen' on BUF; rosters give us TWO Josh Allens
-    # (different gsis_ids), neither on BUF. Primary join misses; unique-only
-    # fallback should refuse to pick.
-    rosters = _make_rosters(
-        [
-            {
-                "player_id": "00-AALLEN-1",
-                "player_name": "Josh Allen",
-                "team": "JAX",  # different team
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-AALLEN-2",
-                "player_name": "Josh Allen",  # same normalized name
-                "team": "TEN",  # different team
-                "position": "QB",
-                "season": 2024,
-            },
-            # Other fixture players match cleanly via primary or fallback.
-            {
-                "player_id": "00-MAHOMES",
-                "player_name": "Patrick Mahomes II",
-                "team": "KC",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-LAMAR",
-                "player_name": "Lamar Jackson",
-                "team": "BAL",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-AJM",
-                "player_name": "AJ McCarron",
-                "team": "CIN",
-                "position": "QB",
-                "season": 2024,
-            },
-            {
-                "player_id": "00-WINSTON",
-                "player_name": "Jameis Winston",
-                "team": "CLE",
-                "position": "QB",
-                "season": 2024,
-            },
-        ]
-    )
-    df = load_nflcom_with_gsis_id(
-        seasons=[2024],
-        cache_dir=str(tmp_path),
-        rosters=rosters,
-        reader=_fixture_reader_qb_only,
-        # Lower threshold for this test: only 4/5 will match (Allen stays
-        # unmatched), giving us 80%.
-        min_match_rate=0.5,
-    )
-    allen = df[df["player_name"] == "Josh Allen"].iloc[0]
-    # Collision should leave Allen unmatched, not silently pick AALLEN-1 or -2.
-    assert pd.isna(allen["player_id"])
-    # The other 4 still match.
-    assert df["player_id"].notna().sum() == 4
-
-
-def test_load_with_gsis_id_below_threshold_raises(tmp_path):
-    """Only one of five fixture players has a roster entry → match rate = 20%
-    → should raise."""
-    rosters = _make_rosters(
-        [
-            {
-                "player_id": "00-AALLEN",
-                "player_name": "Josh Allen",
-                "team": "BUF",
-                "position": "QB",
-                "season": 2024,
-            },
-        ]
-    )
+def test_load_with_gsis_id_below_threshold_raises(tmp_path, qb_rosters):
     with pytest.raises(RuntimeError, match="match rate"):
         load_nflcom_with_gsis_id(
-            seasons=[2024],
+            [2024],
             cache_dir=str(tmp_path),
-            rosters=rosters,
+            weeks=[1],
+            rosters=qb_rosters.iloc[:1],
             reader=_fixture_reader_qb_only,
         )
 
 
-def test_load_with_gsis_id_writes_cache(tmp_path, monkeypatch):
-    rosters = _make_rosters(
-        [
-            {"player_id": f"00-{i}", "player_name": n, "team": t, "position": "QB", "season": 2024}
-            for i, (n, t) in enumerate(
-                [
-                    ("Josh Allen", "BUF"),
-                    ("Patrick Mahomes II", "KC"),
-                    ("Lamar Jackson", "BAL"),
-                    ("AJ McCarron", "CIN"),
-                    ("Jameis Winston", "CLE"),
-                ]
-            )
-        ]
-    )
-    monkeypatch.setattr("src.data.nflcom_loader.nfl_source.rosters", lambda _: rosters)
+def test_load_with_gsis_id_writes_cache(tmp_path, monkeypatch, qb_rosters):
+    monkeypatch.setattr("src.data.nflcom_loader.nfl_source.rosters", lambda _: qb_rosters)
     load_nflcom_with_gsis_id(
         seasons=[2024],
         cache_dir=str(tmp_path),
@@ -721,40 +463,15 @@ def test_load_with_gsis_id_writes_cache(tmp_path, monkeypatch):
     assert len(df) == 5
 
 
-def test_load_with_gsis_id_cache_key_varies_with_min_match_rate(tmp_path, monkeypatch):
-    """F105: a stricter ``min_match_rate`` must not silently hit an earlier,
-    looser-threshold cache. Distinct thresholds -> distinct cache files."""
-    rosters = _make_rosters(
-        [
-            {"player_id": f"00-{i}", "player_name": n, "team": t, "position": "QB", "season": 2024}
-            for i, (n, t) in enumerate(
-                [
-                    ("Josh Allen", "BUF"),
-                    ("Patrick Mahomes II", "KC"),
-                    ("Lamar Jackson", "BAL"),
-                    ("AJ McCarron", "CIN"),
-                    ("Jameis Winston", "CLE"),
-                ]
-            )
-        ]
-    )
-    # Full-match roster, so both thresholds pass — we are checking the cache
-    # KEY varies, not the RuntimeError path.
-    monkeypatch.setattr("src.data.nflcom_loader.nfl_source.rosters", lambda _: rosters)
-    load_nflcom_with_gsis_id(
-        seasons=[2024],
-        cache_dir=str(tmp_path),
-        rosters=None,
-        reader=_fixture_reader_qb_only,
-        min_match_rate=0.80,
-    )
-    load_nflcom_with_gsis_id(
-        seasons=[2024],
-        cache_dir=str(tmp_path),
-        rosters=None,
-        reader=_fixture_reader_qb_only,
-        min_match_rate=0.99,
-    )
+def test_load_with_gsis_id_cache_key_varies_with_min_match_rate(tmp_path, monkeypatch, qb_rosters):
+    monkeypatch.setattr("src.data.nflcom_loader.nfl_source.rosters", lambda _: qb_rosters)
+    for threshold in (0.80, 0.99):
+        load_nflcom_with_gsis_id(
+            seasons=[2024],
+            cache_dir=str(tmp_path),
+            reader=_fixture_reader_qb_only,
+            min_match_rate=threshold,
+        )
     files = sorted(
         p.name for p in tmp_path.glob(f"nflcom_projections_joined_{_CACHE_VERSION}_*.parquet")
     )

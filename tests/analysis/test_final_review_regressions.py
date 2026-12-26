@@ -70,11 +70,11 @@ def test_duplicate_player_weeks_are_rejected():
     [("ppr", [15, 25, 35]), ("half_ppr", [12.5, 22.5, 32.5]), ("standard", [10, 20, 30])],
 )
 def test_fresh_model_loaders_rescore_raw_heads(monkeypatch, scoring, expected):
-    monkeypatch.setattr(compare, "get_runner", lambda _: lambda: {"test_df": frame()})
-    monkeypatch.setattr("src.wr.run_pipeline.run", lambda: {"test_df": frame()})
-    assert compare._default_model_preds("WR", [2025], scoring).pred_ridge_total.tolist() == expected
+    monkeypatch.setattr(
+        compare, "run_position", lambda pos, fresh: {"test_df": frame()} if fresh else None
+    )
     assert (
-        topn._fresh_model_predictions("WR", [2025], scoring).pred_ridge_total.tolist() == expected
+        compare.fresh_model_predictions("WR", [2025], scoring).pred_ridge_total.tolist() == expected
     )
 
 
@@ -110,7 +110,7 @@ def test_zero_hit_season_selection_is_zero_f1():
 
 
 def test_nfl_transient_partial_result_is_never_reused(tmp_path, monkeypatch):
-    monkeypatch.setattr(nfl.time, "sleep", lambda _: None)
+    monkeypatch.setattr(sleeper.time, "sleep", lambda _: None)
     attempts = []
 
     def partial(url):

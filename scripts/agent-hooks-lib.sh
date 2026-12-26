@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Shared, provider-neutral helpers for the agent hook libs.
-#
-# Each provider extracts its event data before calling the shared helpers.
-# Keep path containment, formatting, PR command detection and merge housekeeping
-# here so the same safety checks apply independently of the invoking agent.
+# Shared worktree setup, PR command matching, and merge housekeeping.
+# The edit handler owns path parsing, containment and formatting.
 
 # Resolve jq: prefer PATH, fall back to common absolute install locations so the
 # hooks work whether or not jq lives at /usr/bin (WSL/dev boxes differ from CI).
@@ -49,52 +46,40 @@ agent_hooks_find_python() {
   return 1
 }
 
-# Resolve aliases and dot segments before comparing a tool path to a worktree.
-agent_hooks_abs_path() {
-  local py="${3:-}"
-  [ -n "$py" ] || py="$(agent_hooks_find_python)" || return 1
-  "$py" -c 'import os, sys
-sys.stdout.reconfigure(newline="\n")
-path = os.path.normcase(os.path.realpath(os.path.join(sys.argv[1], sys.argv[2])))
-print(path.replace(os.sep, "/"))' "$1" "$2"
+# Python is needed to resolve filesystem aliases. Never allow an edit if the
+# guard itself fails. Formatting after a successful edit is best effort.
+agent_hooks_edit() {
+  local py
+  if ! py="$(agent_hooks_find_python)"; then
+    [ "$2" = guard ] || return 0
+    echo "guard-worktree-path: Python 3 is required to validate resolved paths" >&2
+    return 2
+  fi
+  if [ "$2" = guard ]; then
+    "$py" "$(dirname "${BASH_SOURCE[0]}")/agent_edit.py" "$@" || return 2
+  else
+    "$py" "$(dirname "${BASH_SOURCE[0]}")/agent_edit.py" "$@" 2>/dev/null || true
+  fi
+  return 0
 }
 
-# Accept path arguments directly, or read a provider's line-oriented patch list.
-# Resolve from the event directory and stay inside the active checkout.
-agent_hooks_format_python() {
-  local root cwd="$2" py parent checkout ruff="" file abs seen=""
-  py="$(agent_hooks_find_python)" || return 0
-  root="$(agent_hooks_abs_path "$1" . "$py")" || return 0
-
-  # Worktrees often share the main checkout's environment. Match pre-pr.sh
-  # on both Unix and Windows, falling back to PATH if neither has Ruff.
-  parent="$(agent_hooks_main_worktree "$root")"
-  for checkout in "$root" "$parent"; do
-    [ -n "$checkout" ] || continue
-    for file in "$checkout/.venv/bin/ruff" "$checkout/.venv/Scripts/ruff.exe"; do
-      if [ -x "$file" ]; then
-        ruff="$file"
-        break 2
-      fi
-    done
+# Called by SessionStart and the fresh-worktree launcher. Keep local datasets.
+agent_hooks_link_worktree_data() {
+  local wt parent src dst d linked=""
+  wt="$(git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null || true)"
+  [ -n "$wt" ] || return 0
+  parent="$(agent_hooks_main_worktree "$wt")"
+  { [ -n "$parent" ] && [ -d "$parent" ] && [ "$wt" != "$parent" ]; } || return 0
+  for d in raw splits; do
+    src="$parent/data/$d"
+    dst="$wt/data/$d"
+    [ -e "$src" ] || continue        # parent has nothing to link
+    [ -e "$dst" ] && continue        # already present (real dir OR resolving symlink)
+    [ -L "$dst" ] && rm -f "$dst"     # dangling symlink from a prior parent state
+    mkdir -p "$wt/data"
+    ln -s "$src" "$dst" 2>/dev/null && linked="$linked $d" || true
   done
-  [ -n "$ruff" ] || ruff="$(command -v ruff)" || return 0
-
-  shift 2
-  if [ "$#" -eq 0 ]; then
-    while IFS= read -r file; do
-      set -- "$@" "$file"
-    done
-  fi
-  for file in "$@"; do
-    [[ "$file" == *.py ]] || continue
-    abs="$(agent_hooks_abs_path "$cwd" "$file" "$py")" || continue
-    [[ "$abs" == "$root"/* && -f "$abs" ]] || continue
-    [[ "$seen" == *$'\n'"$abs"$'\n'* ]] && continue
-    seen+=$'\n'"$abs"$'\n'
-    # Same-size rewrites can share a timestamp, invalidating cache hits.
-    "$ruff" format --no-cache "$abs" </dev/null >/dev/null 2>&1 || true
-  done
+  [ -n "$linked" ] && echo "worktree data: linked$linked from $parent"
   return 0
 }
 
@@ -245,120 +230,87 @@ agent_hooks_promote_worktree_splits() {
   return 0
 }
 
-# Extract the shell command from a run_shell_command tool call's hook JSON
-# (.tool_input.command). jq when available; python3 fallback so jq-less boxes keep
-# the command-gated hooks armed.
-agent_hooks_tool_command() {
-  local input="$1"
-  local jq_bin="$2"
-  if [ -n "$jq_bin" ]; then
-    printf '%s' "$input" | "$jq_bin" -r '.tool_input.CommandLine // .tool_input.command // empty' 2>/dev/null || true
-  elif command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$input" | python3 -c 'import json, sys
-try:
-    ti = json.load(sys.stdin).get("tool_input") or {}
-except Exception:
-    sys.exit(0)
-print(ti.get("CommandLine") or ti.get("command") or "")' 2>/dev/null || true
+# Codex and Gemini normalize both command fields before handing off to Claude.
+agent_hooks_pre_pr() {
+  local root="$1" input="$2" jq_bin="$3" cmd
+  cmd=$(printf '%s' "$input" | "$jq_bin" -r '.tool_input.CommandLine // .tool_input.command // empty')
+  agent_hooks_command_invokes_gh_pr_subcommand create "$cmd" || return 0
+  if [ ! -x "$root/.claude/hooks/pre-pr.sh" ]; then
+    echo "Missing .claude/hooks/pre-pr.sh. Run ruff, format check, pytest -m unit and benchmark freshness manually." >&2
+    return 2
+  fi
+  CLAUDE_PROJECT_DIR="$root" "$root/.claude/hooks/pre-pr.sh" <<<'{"tool_input":{"command":"gh pr create"}}'
+}
+
+agent_hooks_json_context() {
+  "$3" -n --arg event "$1" --arg ctx "$2" '{
+    hookSpecificOutput: {hookEventName: $event, additionalContext: $ctx}
+  }'
+}
+
+agent_hooks_post_merge() {
+  local root="$1" jq_bin="$2" merged_commit status
+  merged_commit="$(agent_hooks_merged_pr_commit "$root" "$jq_bin")" || return 0
+  status="$(
+    agent_hooks_refresh_parent_main "$root"
+    agent_hooks_promote_worktree_splits "$root" "$merged_commit"
+  )"
+  if [ -n "$status" ]; then
+    agent_hooks_json_context "PostToolUse" "$status" "$jq_bin"
   fi
 }
 
 # --- gh pr subcommand tokenizer (the safety-critical destructive-action gate) ---
 
-agent_hooks_is_env_assignment() {
-  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]]
-}
-
-# Return 0 iff a `gh` argv tail ($@) asks for usage (`--help` / `-h`).
-agent_hooks_args_request_help() {
-  local word
-  for word in "$@"; do
-    case "$word" in
-      --help | -h) return 0 ;;
-    esac
-  done
-  return 1
-}
-
-# Given an expected `gh pr` subcommand ($1) and a command segment's argv words
-# ($2..), return 0 iff the segment invokes `gh pr <subcommand>` (after skipping
-# leading `VAR=val` assignments and an `env [opts]` wrapper).
+# Strip leading assignments and an optional env wrapper before matching argv.
 agent_hooks_pr_subcommand_segment_matches() {
-  if [ "$#" -lt 1 ]; then
-    return 1
-  fi
-  local subcmd="$1"
+  local subcmd="$1" arg
   shift
-
-  if [ "$#" -eq 0 ]; then
-    return 1
-  fi
-
-  local -a words=("$@")
-  local idx=0
-
-  while [ "$idx" -lt "${#words[@]}" ] && agent_hooks_is_env_assignment "${words[$idx]}"; do
-    idx=$((idx + 1))
+  while [[ "${1:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]]; do
+    shift
   done
+  case "${1:-}" in
+    env | */env)
+      shift
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -u | --unset | -C | --chdir | -S | --split-string)
+            [ "$#" -ge 2 ] || return 1
+            shift 2
+            ;;
+          -* | *=*) shift ;;
+          *) break ;;
+        esac
+      done
+      ;;
+  esac
 
-  if [ "$idx" -lt "${#words[@]}" ]; then
-    case "${words[$idx]}" in
-      env | */env)
-        idx=$((idx + 1))
-        while [ "$idx" -lt "${#words[@]}" ]; do
-          case "${words[$idx]}" in
-            -u | --unset | -C | --chdir | -S | --split-string)
-              idx=$((idx + 2))
-              ;;
-            -*)
-              idx=$((idx + 1))
-              ;;
-            *=*)
-              idx=$((idx + 1))
-              ;;
-            *)
-              break
-              ;;
-          esac
-        done
-        ;;
-    esac
-  fi
-
-  if [ $((idx + 2)) -ge "${#words[@]}" ]; then
-    return 1
-  fi
-
-  case "${words[$idx]}" in
+  [ "$#" -ge 3 ] || return 1
+  case "$1" in
     gh | */gh) ;;
     *) return 1 ;;
   esac
+  [ "$2" = pr ] && [ "$3" = "$subcmd" ] || return 1
 
-  [ "${words[$((idx + 1))]}" = "pr" ] && [ "${words[$((idx + 2))]}" = "$subcmd" ] || return 1
-
-  # `gh pr merge --help` / `-h` prints usage and merges nothing, so the
-  # best-effort post-merge hooks skip it. The check is word-based: a flag value
-  # spelled `--help` (`--subject --help`) is skipped too, which costs only that
-  # upkeep here but would bypass a gate, so `create` stays strict.
-  if [ "$subcmd" = merge ] && agent_hooks_args_request_help "${words[@]:$((idx + 3))}"; then
-    return 1
+  # Skip help for best-effort merge housekeeping only. For create, a flag
+  # value such as `--title --help` must still pass through the gate.
+  if [ "$subcmd" = merge ]; then
+    shift 3
+    for arg in "$@"; do
+      case "$arg" in
+        --help | -h) return 1 ;;
+      esac
+    done
   fi
   return 0
 }
 
-# Back-compat wrapper: `gh pr create` segment matcher (named in tests/comments).
-agent_hooks_pr_create_segment_matches() {
-  agent_hooks_pr_subcommand_segment_matches create "$@"
-}
-
-# Return 0 iff `cmd` ($2) actually invokes `gh pr <subcommand>` ($1) at the top
-# level. Strips single-/double-quoted strings, backslash escapes, and `#`
-# comments, and splits on `; | & && || newline` so quoted/argument/heredoc
-# occurrences do not match.
+# Match actual shell segments, not quoted arguments or comments. Heredoc bodies
+# are not parsed, so a literal command line in one can still match (#893/#894).
 agent_hooks_command_invokes_gh_pr_subcommand() {
   local subcmd="$1"
   local cmd="$2"
-  local ch next quote="" token=""
+  local ch quote="" token=""
   local escaped=0
   local in_comment=0
   local -a words=()
@@ -368,14 +320,8 @@ agent_hooks_command_invokes_gh_pr_subcommand() {
     ch="${cmd:i:1}"
 
     if [ "$in_comment" -eq 1 ]; then
-      if [ "$ch" = $'\n' ]; then
-        in_comment=0
-        if [ "${#words[@]}" -gt 0 ] && agent_hooks_pr_subcommand_segment_matches "$subcmd" "${words[@]}"; then
-          return 0
-        fi
-        words=()
-      fi
-      continue
+      [ "$ch" = $'\n' ] || continue
+      in_comment=0
     fi
 
     if [ "$escaped" -eq 1 ]; then
@@ -409,51 +355,18 @@ agent_hooks_command_invokes_gh_pr_subcommand() {
           token+="$ch"
         fi
         ;;
-      $'\n')
+      " " | $'\t' | $'\r' | $'\n' | ";" | "|" | "&")
         if [ -n "$token" ]; then
           words+=("$token")
           token=""
         fi
+        case "$ch" in
+          " " | $'\t' | $'\r') continue ;;
+        esac
         if [ "${#words[@]}" -gt 0 ] && agent_hooks_pr_subcommand_segment_matches "$subcmd" "${words[@]}"; then
           return 0
         fi
         words=()
-        ;;
-      " " | $'\t' | $'\r')
-        if [ -n "$token" ]; then
-          words+=("$token")
-          token=""
-        fi
-        ;;
-      ";" | "|")
-        if [ -n "$token" ]; then
-          words+=("$token")
-          token=""
-        fi
-        if [ "${#words[@]}" -gt 0 ] && agent_hooks_pr_subcommand_segment_matches "$subcmd" "${words[@]}"; then
-          return 0
-        fi
-        words=()
-        if [ "$ch" = "|" ]; then
-          next="${cmd:$((i + 1)):1}"
-          if [ "$next" = "|" ]; then
-            i=$((i + 1))
-          fi
-        fi
-        ;;
-      "&")
-        if [ -n "$token" ]; then
-          words+=("$token")
-          token=""
-        fi
-        if [ "${#words[@]}" -gt 0 ] && agent_hooks_pr_subcommand_segment_matches "$subcmd" "${words[@]}"; then
-          return 0
-        fi
-        words=()
-        next="${cmd:$((i + 1)):1}"
-        if [ "$next" = "&" ]; then
-          i=$((i + 1))
-        fi
         ;;
       *)
         token+="$ch"
@@ -466,12 +379,4 @@ agent_hooks_command_invokes_gh_pr_subcommand() {
   fi
 
   [ "${#words[@]}" -gt 0 ] && agent_hooks_pr_subcommand_segment_matches "$subcmd" "${words[@]}"
-}
-
-agent_hooks_command_invokes_gh_pr_create() {
-  agent_hooks_command_invokes_gh_pr_subcommand create "$1"
-}
-
-agent_hooks_command_invokes_gh_pr_merge() {
-  agent_hooks_command_invokes_gh_pr_subcommand merge "$1"
 }
