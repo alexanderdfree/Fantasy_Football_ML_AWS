@@ -28,8 +28,9 @@
 
 New hooks that resolve tools should follow the same worktree search order,
 including both `bin/` and `Scripts/` layouts. A checkout-only search can
-silently skip formatting. See the [Claude](../.claude/hooks/ruff-format.sh)
-and [Codex](../.codex/hooks/ruff-format.sh) formatters (#1232, #1241).
+silently skip formatting (#1232, #1241). Claude, Codex and Gemini delegate
+to [agent_hooks_format_python](../scripts/agent-hooks-lib.sh), which also
+limits edits to Python files in the active checkout.
 
 ## Troubleshooting test runs
 
