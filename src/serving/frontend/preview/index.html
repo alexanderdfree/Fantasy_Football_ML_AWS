@@ -1,10 +1,13 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-offline-preview>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
     <title>Fantasy Football Predictor · Offline preview</title>
+    <script>
+        try { if (localStorage.getItem("ffp-theme") === "oled") document.documentElement.setAttribute("data-theme", "oled"); } catch (e) {}
+    </script>
     <link rel="stylesheet" href="../../static/css/style.css">
     <style>
         .preview-banner {

@@ -25,13 +25,20 @@ export function PageIcon({ view }) {
     );
 }
 
+// Only the offline shell opens the guide at its bare URL. Give projections a
+// distinct bookmark there, and keep the Flask homepage at the site root.
+export function hashForView(view) {
+    if (view === "homepage" && !document.documentElement.hasAttribute("data-offline-preview")) return "";
+    return `#${view}`;
+}
+
 export function PageLink({ view, activateView, ...props }) {
     const onClick = (event) => {
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
         event.preventDefault();
         activateView(view);
     };
-    return <a href={view === "homepage" ? location.pathname + location.search : `#${view}`} onClick={onClick} {...props} />;
+    return <a href={hashForView(view) || location.pathname + location.search} onClick={onClick} {...props} />;
 }
 
 export function Navigation({ groups, view, activateView, menuRef }) {

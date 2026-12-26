@@ -77,8 +77,18 @@ test("the standalone file works away from the checkout without sibling assets or
         await nav.getByRole("link", { name, exact: true }).click();
         await expect(page.locator(ready).first()).toBeVisible();
         if (name === "Upcoming projections") {
+            await expect(nav.getByRole("link", { name })).toHaveAttribute("href", "#homepage");
+            await expect(page).toHaveURL(pathToFileURL(output).href + "#homepage");
+            await page.locator("#theme-toggle").click();
             await page.reload();
             await expect(page.locator(ready).first()).toBeVisible();
+            await expect(page.locator("#theme-toggle")).toHaveAttribute("aria-pressed", "true");
+        }
+        if (name === "Model accuracy") {
+            // R² across all 24 sample player-weeks varies with reception scoring.
+            await expect(page.locator("#ridge-r2")).toHaveText("0.774");
+            await page.getByRole("button", { name: "Standard" }).click();
+            await expect(page.locator("#ridge-r2")).toHaveText("0.766");
         }
         if (name === "Past results") {
             await page.locator("#predictions-body .col-player").first().click();

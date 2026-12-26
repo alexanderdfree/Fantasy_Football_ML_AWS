@@ -2,11 +2,7 @@
 // sibling JSON, so keep the small, synthetic examples here. Never fall through
 // to a real request, even when the requested report isn't in the preview.
 (() => {
-    // Upcoming projections uses the empty hash. Keep it on reload and Back.
-    const navigation = performance.getEntriesByType("navigation")[0];
-    if (!location.hash && (!navigation || navigation.type === "navigate")) {
-        history.replaceState(null, "", "#model-guide");
-    }
+    if (!location.hash) history.replaceState(null, "", "#model-guide");
     const labels = { ridge: "Ridge Regression", nn: "Neural Network", attn_nn: "Attention NN", lgbm: "LightGBM" };
     const models = Object.keys(labels);
     const positions = ["QB", "RB", "WR", "TE", "K", "DST"];
@@ -36,15 +32,24 @@
     const sources = [...models, "espn"];
     const example = past.ppr.filter((row) => row.position === "QB");
     const average = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
-    const mean = average(example.map((row) => row.actual));
-    const variance = average(example.map((row) => (row.actual - mean) ** 2));
     const errors = keyed(sources, (model) => example.map((row) => row[model + "_pred"] - row.actual));
-    const metrics = keyed(sources, (model) => {
-        const misses = errors[model];
+    function measure(rows, model) {
+        const mean = average(rows.map((row) => row.actual));
+        const variance = average(rows.map((row) => (row.actual - mean) ** 2));
+        const misses = rows.map((row) => row[model + "_pred"] - row.actual);
         const mse = average(misses.map((x) => x ** 2));
         return { mae: average(misses.map(Math.abs)), rmse: Math.sqrt(mse), n: misses.length,
             bias: average(misses), r2: 1 - mse / variance };
-    });
+    }
+    function modelMetrics(rows) {
+        return keyed(Object.values(labels), (_, i) => ({
+            overall: measure(rows, models[i]),
+            by_position: positions.map((position) => ({
+                position, ...measure(rows.filter((row) => row.position === position), models[i]),
+            })),
+        }));
+    }
+    const metrics = keyed(sources, (model) => measure(example, model));
     const targets = { QB: "passing_yards", RB: "rushing_yards", WR: "receiving_yards",
         TE: "receiving_yards", K: "extra_points", DST: "sacks" };
     const comparison = keyed(positions, () => metrics);
@@ -86,9 +91,6 @@
             freshness: { age_seconds: 0 }, data_quality: { status: "complete" },
         },
         "/api/predictions/breakdown": { unavailable: true, components: [] },
-        "/api/metrics": keyed(Object.values(labels), (_, i) => ({
-            overall: metrics[models[i]], by_position: positions.map((position) => ({ position, ...metrics[models[i]] })),
-        })),
         "/api/weekly_accuracy": {
             weeks, ...keyed(models.map((m) => m + "_mae"), (_, i) => errors[models[i]].map(Math.abs)),
         },
@@ -117,6 +119,7 @@
         // Parse only. A Windows file URL would prepend the drive to /api/.
         const { pathname, searchParams } = new URL(url, "http://localhost");
         let body = reports[pathname];
+        if (pathname === "/api/metrics") body = modelMetrics(past[searchParams.get("scoring") || "ppr"]);
         if (pathname === "/api/timeline") body = timeline(searchParams.get("group"));
         if (pathname.startsWith("/api/player/")) {
             const rows = past[searchParams.get("scoring") || "ppr"];
