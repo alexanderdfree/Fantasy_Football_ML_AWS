@@ -25,10 +25,10 @@ from src.training.context import current_context
 
 KEYS = ["player_id", "season", "week"]
 FAMILIES = ("ridge", "nn", "attn_nn", "lgbm")
-BASELINE_SHA = "d69de1660c5384c9f54697aeb04db494af4c87a5"
+BASELINE_SHA = "c1612f4e10be4aac4bd4fd746eb6c49995d8ae70"
 CANDIDATE_HEADS = {
-    "1613": "da945c961ac9652ce7c2ef5c4a0ba308640aa92a",
-    "1608": "1cd479d73caf30a3fd4debe365087ded230d0e40",
+    "1613": "8375dfedf616b1fe338f559edbf5c1078f74d72c",
+    "1608": "b5fad3c2d4104072c4dfac9a0b4d0f531a8eb3fd",
 }
 CANDIDATE_PRS = [1608, 1613]
 ARMS = ("baseline", "precision", "mean", "combined")
