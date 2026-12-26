@@ -5,10 +5,16 @@ No general cross-position model is used.
 """
 
 import os
+import sys
 import traceback
+from pathlib import Path
 
 from flask import Flask, current_app, jsonify, request
 from werkzeug.exceptions import HTTPException
+
+# Direct script invocation puts only src/serving on the import path.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 # Boot-time S3 sync lives in gunicorn.conf.py::on_starting (master-level,
 # before --preload import) so this module has no import-time side effects.

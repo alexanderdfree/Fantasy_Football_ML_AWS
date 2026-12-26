@@ -789,9 +789,6 @@ def _record_position_failure(pos, sentinel, message):
     cache = app_pkg.current_cache()
     if "metrics_by_format" in cache or app_pkg.current_state().snapshots.current() is not None:
         snapshot_runtime._invalidate_metrics_cache(reason=f"position-failed:{pos}")
-    # This worker has already handled revocation. A second discard on the next
-    # request would erase the failure and the healthy positions along with it.
-    cache.pop("snapshot_generation", None)
     cache.get("positions_loaded", set()).discard(pos)
     cache.get("positions_mtime", {}).pop(pos, None)
     for key in ("position_details", "model_metadata", "model_bundle_ids"):

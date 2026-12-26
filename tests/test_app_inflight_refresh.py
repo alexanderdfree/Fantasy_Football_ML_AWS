@@ -12,10 +12,12 @@ exercise the cache-invalidation logic without real model artifacts.
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import pytest
 
-from src.artifacts import snapshot_runtime
+from src.artifacts import serving_snapshot, snapshot_runtime
 from src.artifacts.snapshot_state import DEFAULT_STATE, current_cache
 from src.serving.app import create_app
 from src.serving.state import core
@@ -23,9 +25,8 @@ from src.serving.state import core
 
 @pytest.fixture(autouse=True)
 def _reset_cache(monkeypatch):
-    """Each test gets a fresh _cache and a no-op _ensure_base_data."""
-    monkeypatch.setattr(DEFAULT_STATE, "cache", {})
-    monkeypatch.setattr(core, "_ensure_base_data", lambda: None)
+    """Keep the real invalidation check but skip cold-start data loading."""
+    monkeypatch.setattr(DEFAULT_STATE, "cache", {"base_loaded": True})
     # Pre-populate the minimum cache shape _ensure_position_loaded expects.
     current_cache()["splits"] = {
         pos: (None, None, None) for pos in ("QB", "RB", "WR", "TE", "K", "DST")
@@ -368,3 +369,50 @@ def test_hydrated_refresh_failure_revokes_snapshot_until_next_attempt(monkeypatc
     assert "metrics_by_format" not in cache
     assert DEFAULT_STATE.snapshots.current() is None
     assert not counts
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("first_request", ["/api/metrics", "/api/predictions?position=QB"])
+def test_hydrated_failure_preserves_other_models_and_drops_old_comparison(
+    monkeypatch, tmp_path, first_request
+):
+    """Refresh a real disk snapshot, then inspect both API and republished bytes."""
+    positions = core._ALL_POSITIONS
+    mtimes = dict.fromkeys(positions, 1.0)
+    _stub_sentinel(monkeypatch, mtimes)
+    monkeypatch.setattr(snapshot_runtime, "_PREDICTIONS_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(core, "_compute_models_fingerprint", lambda: ("b" * 64, []))
+    monkeypatch.setattr(core, "_load_splits_locked", lambda results: None)
+    cache = current_cache()
+    cache.update(
+        results=pd.DataFrame(
+            {"position": positions, "week": 1, "fantasy_points": 9.0, "ridge_pred_ppr": 10.0}
+        ),
+        prediction_inputs_fingerprint="b" * 64,
+        comparison_snapshot={"old": True},
+        metrics_by_format={"ppr": {}},
+    )
+    previous = core._persist_cache_to_disk(required=True)
+    cache.clear()
+    assert core._try_hydrate_from_disk()
+    client = create_app(serving_state=DEFAULT_STATE).test_client()
+    assert client.get("/api/comparison").json == {"old": True}
+
+    mtimes["QB"] = 2.0
+    assert client.get(first_request).status_code == 200
+    assert client.get("/api/metrics").status_code == 200
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json["status"] == "degraded"
+    assert set(health.json["positions_loaded"]) == set(positions) - {"QB"}
+    assert set(health.json["position_load_errors"]) == {"QB"}
+    assert serving_snapshot.is_invalidated(tmp_path, previous.name)
+    current, files = serving_snapshot.read_generation(tmp_path)
+    assert current != previous
+    assert json.loads(files["metrics.json"])["comparison_snapshot"] is None
+
+    monkeypatch.setattr(
+        "src.prediction.comparison_snapshot.build_comparison_snapshot",
+        lambda rows: {"available": int(rows.ridge_pred_ppr.count())},
+    )
+    assert client.get("/api/comparison").json == {"available": len(positions) - 1}

@@ -407,7 +407,9 @@ def run_cell(
             )
         metrics = metric_fn(result, pos)
         ridge = metrics.get(RIDGE_MODEL, {}).get("mae")
+        fixed = os.environ.get("FF_NN_FIXED_EPOCHS", "").strip()
         return {
+            "fixed_epochs": int(fixed) if fixed.isdigit() and int(fixed) > 0 else None,
             "position": pos,
             "variant": cell.variant,
             "reuse": result.get("reuse", {}),
@@ -565,6 +567,7 @@ def run_group_stacked(
                     "ridge_mae": metrics_k.get(RIDGE_MODEL, {}).get("mae"),
                     "error": None,
                     "stacked": True,
+                    "fixed_epochs": stacked_epochs,
                     "baseline_reuse": result0.get("reuse", {}),
                 }
             )

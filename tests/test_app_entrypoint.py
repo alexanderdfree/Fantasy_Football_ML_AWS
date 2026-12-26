@@ -8,7 +8,10 @@ instances; assert actual route behavior and explicit state ownership.
 from __future__ import annotations
 
 import runpy
+import subprocess
+import sys
 import warnings
+from pathlib import Path
 
 import pytest
 
@@ -70,3 +73,19 @@ def test_main_entrypoint_serves_complete_composed_app(monkeypatch):
         response = client.get("/health")
     assert response.status_code == 200
     assert response.is_json
+
+
+def test_direct_script_can_boot_without_an_installed_project(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "src/serving/app.py"
+    # An isolated interpreter keeps this checkout off sys.path until the script runs.
+    code = """
+import os, runpy, sys
+from flask import Flask
+
+os.environ["FF_ALLOW_RUNTIME_INFERENCE"] = "0"
+apps = []
+Flask.run = lambda app, **kwargs: apps.append(app)
+runpy.run_path(sys.argv[1], run_name="__main__")
+assert apps[0].test_client().get("/health").status_code == 200
+"""
+    subprocess.run([sys.executable, "-I", "-c", code, str(script)], cwd=tmp_path, check=True)

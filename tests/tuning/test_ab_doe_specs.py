@@ -194,10 +194,45 @@ def test_knob_cli_prints_and_persists_effects_only_for_complete_designs(monkeypa
     )
     H.ab_main("src.tuning.ab_knob_doe", ["--no-stacked-seeds", "--sequential", "--seeds", "42"])
     assert "mean_effect" in capsys.readouterr().out
+    assert saved["RB"]["execution_regime"] == "eager"
+    assert "attn_patience" in saved["RB"]["effects"]
     assert saved["RB"]["ridge_sentinel_ok"] is True
     assert saved["RB"]["effects"]["attn_lr"]["mean_effect"] == pytest.approx(1.0)
     assert not H.aggregate(spec, rows[:-1])["diagnostics"]["RB"]["effects"]
+    stacked = [dict(row, stacked=True, fixed_epochs=30) for row in rows]
+    report = H.aggregate(spec, stacked)["diagnostics"]["RB"]
+    assert report["execution_regime"] == "stacked"
+    assert report["fixed_epochs"] == 30
+    assert report["unmeasured"] == ["attn_patience"]
+    assert set(report["effects"]) == set(KNOB_NAMES) - {"attn_patience"}
+    assert not H.aggregate(spec, [rows[0], *stacked[1:]])["diagnostics"]["RB"]["effects"]
     rows[-1]["ridge_mae"] += 1
     assert not H.aggregate(spec, rows)["diagnostics"]["RB"]["effects"]
     example = H.resolve_spec("src.tuning.ab_example")
     assert "diagnostics" not in H.aggregate(example, [])
+
+
+@pytest.mark.parametrize("position,extra", [("TE", "rushing_tds"), ("RB", "passing_tds")])
+def test_knob_mae_uses_available_projected_components_and_live_member_totals(position, extra):
+    import pandas as pd
+
+    from src.shared.comparison_scoring import scoring_components
+    from src.shared.comparison_truth import attach_comparison_actuals
+
+    frame = pd.DataFrame(0.0, index=range(4), columns=scoring_components(position))
+    frame[extra] = [1, 0, 0, 0]
+    frame["fantasy_points"] = [6, 0, 0, 0]
+    frame["receiving_yards"] = [0, 0, float("nan"), 0]
+    frame["pred_ridge_total"] = frame["pred_attn_nn_total"] = [0, 0, 9, 0]
+    result = {"test_df": frame, "attn_nn_metrics": {"total": {"mae": 99.0}}}
+    score = K.metric_fn(result, position)["Attention NN"]
+    assert score["mae"] == 0 and score["n"] == 3
+
+    # A missing observation filled for training must remain unavailable for scoring.
+    frame["receiving_yards"] = 0.0
+    attach_comparison_actuals(frame, position, pd.Series([True, True, False, True]))
+    # Stacked mode replaces the attention total only. Ignore Phase A's stale metrics.
+    frame["pred_attn_nn_total"] = [0, 3, 9, float("nan")]
+    score = K.metric_fn(result, position)["Attention NN"]
+    assert score["mae"] == pytest.approx(1.5) and score["n"] == 2
+    assert frame["fantasy_points"].iloc[0] == 6

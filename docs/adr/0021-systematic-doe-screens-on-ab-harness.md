@@ -40,6 +40,8 @@ either.
   combination of `ATTN_KNOBS`. Use `python -m src.tuning.ab_knob_doe --positions RB`
   and add `--no-stacked-seeds` for eager execution. The summary reports
   high-minus-low effects only for complete runs with matching Ridge controls.
+  It scores the same projected components in actuals and forecasts, records
+  the execution regime and omits patience for fixed-epoch runs.
   The full pipeline retains Phase A predictions for Phase B. The knobs are
   attention-only, so Ridge/LightGBM stay byte-identical across arms ⇒
   `expect_ridge_identical=True`. Only the execution backend changes (eager →

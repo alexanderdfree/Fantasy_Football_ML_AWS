@@ -200,7 +200,6 @@ def _discard_invalidated_generation():
         ):
             return
         _invalidate_metrics_cache(reason="shared-generation-invalidation")
-        owner.cache.pop("snapshot_generation", None)
         owner.cache.pop("prediction_inputs_fingerprint", None)
         for key in ("positions_loaded", "positions_failed"):
             owner.cache[key] = set()
@@ -218,9 +217,13 @@ def _invalidate_metrics_cache(*, reason: str) -> None:
     owner = app_pkg.current_state()
     owner.cache.pop("metrics_by_format", None)
     owner.cache.pop("metrics", None)
+    owner.cache.pop("comparison_snapshot", None)
     generation = owner.cache.get("snapshot_generation")
     if generation is not None:
         serving_snapshot.invalidate_generation(_PREDICTIONS_CACHE_DIR, generation)
+        # We know which positions changed. Only other workers still bound to this
+        # generation must discard all positions on their next request.
+        owner.cache.pop("snapshot_generation")
     owner.snapshots.discard(generation)
     print(f"[predcache] invalidated generation ({reason})")
 
