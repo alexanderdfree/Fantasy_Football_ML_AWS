@@ -258,6 +258,9 @@ class PositionConfig:
     lgbm_num_leaves: int = 31
     lgbm_max_depth: int = -1
     lgbm_subsample: float = 0.8
+    # Historical fractions were tuned with bagging disabled. Opt in per
+    # recipe with a positive resampling interval and a fraction below one.
+    lgbm_subsample_freq: int = 0
     lgbm_colsample_bytree: float = 0.8
     lgbm_reg_lambda: float = 2.0
     lgbm_reg_alpha: float = 0.1

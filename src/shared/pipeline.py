@@ -1369,7 +1369,7 @@ def _train_attention_holdout(
 def _build_lgbm(targets, cfg, seed, n_jobs):
     """Construct a ``LightGBMMultiTarget`` from cfg hyperparameters.
 
-    Single source of the 14-kwarg constructor shared by the holdout
+    Single source of constructor arguments shared by the holdout
     (``_train_lightgbm``) and the per-fold CV path, so the two paths cannot
     drift apart. ``n_jobs`` is threaded by the caller (holdout ``n_jobs`` param
     vs the CV fold's ``lease_cores`` lease).
@@ -1381,6 +1381,7 @@ def _build_lgbm(targets, cfg, seed, n_jobs):
         num_leaves=cfg.get("lgbm_num_leaves", 31),
         max_depth=cfg.get("lgbm_max_depth", -1),
         subsample=cfg.get("lgbm_subsample", 0.8),
+        subsample_freq=cfg.get("lgbm_subsample_freq", 0),
         colsample_bytree=cfg.get("lgbm_colsample_bytree", 0.8),
         reg_lambda=cfg.get("lgbm_reg_lambda", 1.0),
         reg_alpha=cfg.get("lgbm_reg_alpha", 0.0),

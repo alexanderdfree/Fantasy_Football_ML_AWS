@@ -53,7 +53,7 @@ def test_format_config_lines_emits_lowercase_kwarg_form():
     assert "lgbm_n_estimators=1500," in out
     assert "lgbm_num_leaves=31," in out
     assert 'lgbm_objective="huber",' in out
-    # Float formatting uses %g (no trailing zero noise).
+    # Float formatting preserves the original value.
     assert "lgbm_learning_rate=0.05," in out
     # No uppercase constants left over.
     assert "QB_LGBM_" not in out
@@ -79,6 +79,18 @@ def test_trial_to_params_drops_use_max_depth_flag():
     assert "use_max_depth" not in cleaned
 
 
+@pytest.mark.parametrize("fraction,frequency", [(0.9999999, 1), (1.0, 0)])
+def test_trial_exports_effective_sampling_and_selector(fraction, frequency):
+    trial = argparse.Namespace(params={"subsample": fraction})
+    best = tune_lgbm._trial_to_params(trial)
+    assert best["subsample_freq"] == frequency
+    assert best["selection_metric"] == "fantasy_rmse_ppr"
+    lines = tune_lgbm._format_config_lines("RB", best)
+    assert f"lgbm_subsample={fraction}," in lines
+    assert f"lgbm_subsample_freq={frequency}," in lines
+    assert 'lgbm_selection_metric="fantasy_rmse_ppr",' in lines
+
+
 def test_parse_seeds_accepts_commas_and_rejects_bad_values():
     assert tune_lgbm._parse_seeds("42,43,44") == (42, 43, 44)
     assert tune_lgbm._parse_seeds("42 43") == (42, 43)
@@ -91,8 +103,12 @@ def test_parse_seeds_accepts_commas_and_rejects_bad_values():
 def test_seed_versioned_study_names_do_not_match_legacy_names():
     seeds = (42, 43, 44)
     assert tune_lgbm._seed_key(seeds) == "s42-43-44"
-    assert tune_lgbm._study_name("RB", seeds) == "lgbm_ppr_rmse_v1_s42-43-44_rb"
-    assert tune_lgbm._study_db_path("RB", seeds) == "tune_lgbm_ppr_rmse_v1_s42-43-44_rb.db"
+    assert tune_lgbm._study_name("RB", seeds) == "lgbm_ppr_rmse_bagging_v2_s42-43-44_rb"
+    assert tune_lgbm._study_db_path("RB", seeds) == "tune_lgbm_ppr_rmse_bagging_v2_s42-43-44_rb.db"
+    assert tune_lgbm._study_name("RB", seeds) != "lgbm_ppr_rmse_v1_s42-43-44_rb"
+    assert tune_lgbm._study_db_path("RB", seeds) != "tune_lgbm_ppr_rmse_v1_s42-43-44_rb.db"
+    assert tune_lgbm._study_name("RB", seeds) != "lgbm_seedavg_v1_s42-43-44_rb"
+    assert tune_lgbm._study_db_path("RB", seeds) != "tune_lgbm_seedavg_v1_s42-43-44_rb.db"
     assert tune_lgbm._study_name("RB", seeds) != "lgbm_rb"
     assert tune_lgbm._study_db_path("RB", seeds) != "tune_lgbm_rb.db"
 
@@ -190,6 +206,7 @@ def test_objective_scores_every_fold_seed_and_passes_leased_n_jobs(monkeypatch):
         (1, pytest.approx(17.0 / np.sqrt(2))),
     ]
     assert all(c["params"]["selection_metric"] == "fantasy_rmse_ppr" for c in calls)
+    assert all(c["params"]["subsample_freq"] == 1 for c in calls)
 
 
 def test_maybe_local_core_pool_disabled_preserves_thread_guard(monkeypatch):
@@ -220,6 +237,8 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
                     "n_jobs": n_jobs,
                     "tuned": self.tuned,
                     "objective": params.get("objective"),
+                    "frequency": params["subsample_freq"],
+                    "selection": params["selection_metric"],
                 }
             )
 
@@ -273,9 +292,13 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
         "targets": ["points"],
         "lgbm_objective": objective,
         "lgbm_num_leaves": 31,
+        "lgbm_subsample_freq": 0,
+        "lgbm_selection_metric": "per_target",
         "aggregate_fn": lambda preds: preds["points"],
     }
-    result = tune_lgbm._run_comparison("QB", cfg, {"num_leaves": 99}, seeds=(1, 2))
+    trial = argparse.Namespace(params={"num_leaves": 99, "subsample": 0.6})
+    best = tune_lgbm._trial_to_params(trial)
+    result = tune_lgbm._run_comparison("QB", cfg, best, seeds=(1, 2))
 
     assert result["seeds"] == [1, 2]
     assert [row["seed"] for row in result["per_seed"]] == [1, 2]
@@ -291,6 +314,11 @@ def test_multiseed_comparison_returns_per_seed_and_aggregate(monkeypatch, object
     assert result["aggregate"]["old_ranking"]["hit_rate"]["mean"] == pytest.approx(101.5)
     assert all(call["n_jobs"] == 5 for call in calls)
     assert all(call["objective"] == objective for call in calls)
+    assert all(call["frequency"] == int(call["tuned"]) for call in calls)
+    assert all(
+        call["selection"] == ("fantasy_rmse_ppr" if call["tuned"] else "per_target")
+        for call in calls
+    )
 
 
 @pytest.mark.parametrize("logical,expected", [(32, 16), (16, 16), (8, 8), (4, 4), (1, 1)])

@@ -284,10 +284,18 @@ python -m src.tuning.tune_nn RB --n-trials 30 --n-jobs 2
 ```
 
 - [LightGBM](src/tuning/tune_lgbm.py) defaults to seeds 42, 43 and 44.
-  Its PPR RMSE studies separate seed lists, so a single-seed smoke stays
-  separate. The local core pool leases threads to parallel trials. With
+  Its PPR RMSE studies separate seed lists and sampling policies. For example,
+  `tune_lgbm_ppr_rmse_bagging_v2_s42-43-44_rb.db` excludes single-seed smokes
+  and older trials whose row-sampling fraction was inactive.
+  The local core pool leases threads to parallel trials. With
   `--no-core-pool` and `LGBM_N_JOBS` unset, each parallel trial uses one
   LightGBM thread.
+- LightGBM tuning uses `lgbm_subsample_freq=1` for fractions below one and
+  exports the effective frequency and PPR RMSE selector with each winning
+  recipe. All six production recipes retain `lgbm_subsample_freq=0` (use all
+  rows). Changing the fraction alone leaves bagging off. Review the
+  [development results](todo/audit-development-20260923/bagging-results.md)
+  and confirm the proposed recipe before enabling bagging in production.
 - [NN tuning](src/tuning/tune_nn.py) optimizes validation PPR RMSE in separate
   studies for stacked and eager execution. On CUDA, QB/RB/WR/TE runs default to stacked
   seeds. Use `--stacked-seeds 0` for eager trials. Compare like regimes and
