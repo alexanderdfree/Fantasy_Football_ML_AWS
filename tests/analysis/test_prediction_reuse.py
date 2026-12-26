@@ -12,8 +12,8 @@ from src.shared.registry import INFERENCE_REGISTRY
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
-def test_prediction_hit_rescores_raw_values_without_inference(position, tmp_path, monkeypatch):
+@pytest.fixture
+def local_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("FF_RESULT_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("FF_RESULT_CACHE_BUCKET", "")
     monkeypatch.delenv("FF_FRESH", raising=False)
@@ -23,7 +23,6 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, tmp_path
     monkeypatch.setattr(
         "src.analysis.prediction_reuse.data_identity", lambda context: "immutable-data"
     )
-    monkeypatch.setattr("src.prediction.bundle.bundled_families", lambda directory: ("ridge",))
     # The spy mutates its call counter; numerical code identity is covered
     # separately, so this storage/re-scoring fixture has a stable implementation.
     monkeypatch.setattr(
@@ -31,6 +30,13 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, tmp_path
     )
     model_dir = tmp_path / "models"
     model_dir.mkdir()
+    return model_dir
+
+
+@pytest.mark.parametrize("position", ["QB", "RB", "WR", "TE", "K", "DST"])
+def test_prediction_hit_rescores_raw_values_without_inference(position, local_cache, monkeypatch):
+    monkeypatch.setattr("src.prediction.bundle.bundled_families", lambda directory: ("ridge",))
+    model_dir = local_cache
     model_file = model_dir / "weights"
     model_file.write_text("generation-one")
     spec = {**INFERENCE_REGISTRY[position], "model_dir": str(model_dir)}
@@ -64,6 +70,50 @@ def test_prediction_hit_rescores_raw_values_without_inference(position, tmp_path
     predict_reusing(position, frame, frame, frame, spec)
     predict_reusing(position, frame, frame, frame, spec, fresh=True)
     assert calls == [1, 1, 1]
+
+
+@pytest.mark.parametrize("position", ["RB", "K", "DST"])
+def test_legacy_hit_matches_fresh_scoring_with_obsolete_adjustment(
+    position, local_cache, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from src.prediction import frames
+    from src.prediction.bundle import InputSchema
+    from src.prediction.predictor import Predictor
+
+    # A historical spec can still contain this retired field. Fresh inference
+    # ignores it, so a cache hit must never apply it or sum the raw heads.
+    def old_adjustment(frame):
+        return frame["signal"] + 100
+
+    spec = dict(
+        INFERENCE_REGISTRY[position],
+        model_dir=str(local_cache),
+        compute_adjustment_fn=old_adjustment,
+    )
+    raw = {target: np.array([1.0, 2.0]) for target in spec["targets"]}
+    frame = pd.DataFrame({"signal": [1.0, 2.0], "fantasy_points": [2.0, 4.0]})
+    model = Mock()
+    model.predict.return_value = raw
+    schema = InputSchema.from_config(spec, ["signal"])
+    predictor = Predictor(position, "ridge", schema, model, device="cpu")
+    monkeypatch.setattr(frames, "MODEL_SOURCES", ("ridge",))
+    monkeypatch.setattr(Predictor, "from_bundle", Mock(return_value=predictor))
+    monkeypatch.setattr(
+        frames, "prepare_position_frame", lambda *a, **k: (frame, frame, frame.copy(), ["signal"])
+    )
+
+    first = predict_reusing(position, frame, frame, frame, spec)
+    second = predict_reusing(position, frame, frame, frame, spec)
+    model.predict.assert_called_once()
+    assert not first.errors and not first.frame.attrs["reuse"]["cache_hit"]
+    assert second.frame.attrs["reuse"]["cache_hit"]
+    for scoring in frames.SCORING_FORMATS:
+        expected = predictions_to_fantasy_points(position, raw, scoring)
+        np.testing.assert_array_equal(first.totals["ridge"][scoring], expected)
+        np.testing.assert_array_equal(second.totals["ridge"][scoring], expected)
+    assert first.details == second.details
 
 
 def test_partial_predictions_are_never_cached(tmp_path, monkeypatch):

@@ -22,6 +22,13 @@ originating worker and retry when the failed position's sentinel advances. Ident
 downloads need the matching receipt. Unbound downloads use approved generations.
 Retain the old Sleeper input only when the selected Git tree contains it.
 
+**Prediction replay follow-up**  At `eea8ceb5`, an old inference specification
+with a scoring adjustment could still trigger a raw sum and an extra adjustment
+on a cache hit. `src/analysis/prediction_reuse.py` now follows fresh scoring and
+retains the legacy kicker signs. `tests/analysis/test_prediction_reuse.py`
+checks the same raw forecasts on a miss and hit for RB, K and DST across
+all three scoring formats.
+
 **Lesson**  Verify the actual subprocess environment, the transition from a
 healthy snapshot to a failed replacement, and release selection across two
 commits. A test of the current generation alone skips these boundaries.

@@ -66,16 +66,11 @@ def predict_reusing(
             # Totals/metrics belong to this evaluation, never to a cached report.
             legacy = bundled_families(directory) is None
             signs = spec.get("target_signs") if legacy else None
-            adjust = spec.get("compute_adjustment_fn") if legacy else None
-            adjustment = adjust(prediction.frame).to_numpy() if adjust is not None else None
             totals = {}
             for family, raw in prediction.raw.items():
-                if signs is not None or adjustment is not None:
-                    value = sum(
-                        raw[target] * (signs or {}).get(target, 1.0) for target in spec["targets"]
-                    )
-                    if adjustment is not None:
-                        value = value + adjustment
+                # Match fresh inference. Only legacy kicker signs override position scoring.
+                if signs is not None:
+                    value = sum(raw[target] * signs.get(target, 1.0) for target in spec["targets"])
                     totals[family] = {fmt: value for fmt in SCORING_FORMATS}
                 else:
                     totals[family] = {
