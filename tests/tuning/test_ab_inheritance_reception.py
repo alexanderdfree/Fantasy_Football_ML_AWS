@@ -1,9 +1,14 @@
 """No-fit contracts for the eager expectation comparison observer."""
 
+import json
+
 import pandas as pd
 import pytest
+import torch
 
 from src.shared.comparison_scoring import scoring_components
+from src.shared.evaluation_cohorts import REFERENCE_VERSION
+from src.training.context import RunContext, use_context
 from src.tuning import ab_inheritance_reception as spec
 
 pytestmark = pytest.mark.unit
@@ -40,6 +45,46 @@ def test_certified_actuals_reach_metrics_instead_of_zero_filled_targets(monkeypa
     monkeypatch.setattr(spec, "default_metric_fn", capture)
     with pytest.raises(Observed):
         spec.metric_fn({"test_df": _certified_frame(12.5)}, "WR")
+
+
+def test_cached_fit_preserves_cell_identity_and_reloads_saved_models(tmp_path, monkeypatch):
+    # A cache hit skips seed_everything. The process seed could be the previous
+    # cell's, and a cached prediction cannot prove the copied models reload.
+    context = RunContext(tmp_path / "outputs", tmp_path / "data", seed=123)
+    monkeypatch.setattr(torch, "initial_seed", lambda: 42)
+    monkeypatch.setenv("FF_FIX_AB_OUTPUT", str(tmp_path / "evidence"))
+    monkeypatch.setattr(spec, "_ARM", "legacy")
+    frame = _certified_frame(12.5).assign(player_id="wr1", inherited_opportunity=1.0)
+    for family in ("ridge", "nn", "attn_nn", "lgbm"):
+        frame[f"pred_{family}_total"] = 11.0
+    reference = frame.assign(position="WR", reference_rank=1, reference_version=REFERENCE_VERSION)
+    monkeypatch.setattr(spec, "load_reference", lambda **kwargs: reference)
+    monkeypatch.setattr(pd, "read_parquet", lambda path: frame)
+    model_dir = context.output_dir("WR") / "models"
+    model_dir.mkdir(parents=True)
+    markers = {
+        f"heads.{target}._ztnb_mean_version": torch.tensor(0)
+        for target in spec.get_config("WR")["gated_targets"]
+    }
+    torch.save(markers, model_dir / spec.INFERENCE_REGISTRY["WR"]["attn_nn_file"])
+    reload_options = []
+
+    def reconstruct(*args, **kwargs):
+        reload_options.append(kwargs)
+        return frame.copy()
+
+    monkeypatch.setattr(spec, "build_test_df_from_artifacts", reconstruct)
+    reuse = {"cache_hit": True, "reused_from": "original-fit", "fresh_training": False}
+    cohorts = {"elite_top24": {"status": "unavailable", "reason": "prior_season_scores_missing"}}
+    with use_context(context):
+        spec.metric_fn({"test_df": frame, "reuse": reuse, "cohorts": cohorts}, "WR")
+    assert reload_options == [{"model_dir": str(model_dir), "fresh": True}]
+    files = tmp_path / "evidence"
+    assert (files / "WR_legacy_123.parquet").is_file()
+    report = json.loads((files / "WR_legacy_123.json").read_text())
+    assert report["seed"] == 123
+    assert report["reuse"] == reuse
+    assert report["cohorts"] == cohorts
 
 
 def test_cuda_auto_mode_keeps_artifact_observer_eager(monkeypatch, tmp_path):
