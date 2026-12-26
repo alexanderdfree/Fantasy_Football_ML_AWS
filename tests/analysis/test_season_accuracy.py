@@ -160,6 +160,16 @@ def test_rejects_changed_version_in_download_response():
         tracker.load_publications(s3, "b", KEY, [START + DAY])
 
 
+def test_normalizes_offset_aware_generation_to_utc():
+    pub = publication(player("a", 1))
+    pub.data["generated_at"] = "2026-09-12T13:00:00-04:00"
+    data, _ = tracker.build_report(
+        pd.DataFrame([game()]), actuals((1, "a", "NE", 1)), {START: pub}, START + DAY
+    )
+    result = tracker.decode_report(json.dumps(data).encode())
+    assert result["ppr"]["weeks"][0]["games"][0]["generated_at"] == "2026-09-12T17:00:00+00:00"
+
+
 @pytest.mark.parametrize(
     "invalid",
     ["late", "generated", "source", "kickoff", "season", "week", "opponent", "side", "offseason"],

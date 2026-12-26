@@ -62,12 +62,19 @@ def _team_games(completed):
     return pd.concat(sides, ignore_index=True)
 
 
-def _player_results(weekly, snaps, seasonal, weekly_rosters, ids):
+def _player_results(weekly, rejected, snaps, seasonal, weekly_rosters, ids):
     weekly = weekly.loc[valid_player_ids(weekly.player_id)].copy()
     weekly_rosters = weekly_rosters.loc[weekly_rosters.game_type.eq("REG")].copy()
     weekly_rosters["team"] = weekly_rosters.team.replace(_TEAMS)
     rosters = pd.concat([seasonal, weekly_rosters], ignore_index=True)
     bridged = bridge_snap_counts(snaps, ids, rosters, weekly)
+    # A conflicting stat line isn't a missing stat line. Even genuine snaps
+    # cannot turn its unknown outcome into a proven zero.
+    if not rejected.empty:
+        keys = ["season", "week", "player_id"]
+        conflicts = pd.MultiIndex.from_frame(rejected[keys])
+        snap_ids = pd.MultiIndex.from_frame(bridged[["season", "week", "gsis_id"]])
+        bridged = bridged.loc[~snap_ids.isin(conflicts)]
 
     # The participation helper needs a season-level list of possible offensive
     # players. Use it only for eligibility, never to assign a game position.
@@ -127,9 +134,9 @@ def _observed_plays(pbp):
     # Four quarters can still be a truncated feed. Require the provider's
     # final marker for this matchup, after its last observed play. Sudden
     # death can leave time on the clock, so a zero clock is not a substitute.
+    description = pbp.desc.astype("string").str.strip().str.upper().fillna("")
     terminal = pbp.loc[
-        pbp.desc.astype("string").str.strip().str.upper().eq("END GAME")
-        & pbp.play_id.eq(pbp.groupby("game_id").play_id.transform("max"))
+        description.eq("END GAME") & pbp.play_id.eq(pbp.groupby("game_id").play_id.transform("max"))
     ]
     if "overtime" in terminal:
         terminal = terminal.loc[terminal.overtime.isna() | terminal.qtr.eq(4 + terminal.overtime)]
@@ -142,11 +149,28 @@ def _observed_plays(pbp):
         "extra_point_attempt",
         "two_point_attempt",
     ]
-    plays = pbp.loc[
-        pbp.play_type.notna() & pbp.play_type.ne("no_play") & pbp[indicators].notna().any(axis=1)
-    ]
+    # Missing event flags on a football play invalidate the game, even when
+    # another play covers its quarter. Only discard known administrative rows
+    # and explicit no-plays (some nullified kicks retain play_type=kickoff).
+    administrative = pbp.play_type.isna() & (
+        description.isin(["GAME", "END GAME"])
+        | description.str.startswith(
+            (
+                "END QUARTER ",
+                "THE GAME HAS BEEN SUSPENDED.",
+                "THE GAME HAS RESUMED.",
+                "THE STATUS OF THE GAME CLOCK ",
+                "PLAY DID NOT OCCUR ",
+            )
+        )
+    )
+    no_play = pbp.play_type.eq("no_play").fillna(False) | description.str.contains(
+        " - NO PLAY.", regex=False
+    )
+    plays = pbp.loc[~administrative & ~no_play]
     valid = (
-        plays.play_id.notna()
+        plays.play_type.notna()
+        & plays.play_id.notna()
         & plays[indicators].isin([0, 1]).all(axis=1)
         & (
             (plays.posteam.eq(plays.home_team) & plays.defteam.eq(plays.away_team))
@@ -234,19 +258,25 @@ def load_actuals(season: int, schedule: pd.DataFrame) -> pd.DataFrame:
         weekly_rosters = submit(nfl_source.rosters_weekly, [season])
         ids = submit(nfl_source.player_ids)
 
-    def observed(source):
+    def regular(source):
         frame = source.result()
-        return frame.loc[frame.season_type.eq("REG")].merge(
-            completed[_GAME], on=_GAME, validate="many_to_one"
-        )
+        return frame.loc[frame.season.eq(season) & frame.season_type.eq("REG")].copy()
 
-    players = observed(weekly)
-    players["recent_team"] = players.recent_team.replace(_TEAMS)
-    players = players.merge(
-        games[[*_GAME, "team"]].rename(columns={"team": "recent_team"}),
-        on=[*_GAME, "recent_team"],
-        validate="many_to_one",
-    )
+    def verified_matchups(source, team):
+        rows = regular(source)
+        rows[team] = rows[team].replace(_TEAMS)
+        keys = [*_GAME, team]
+        expected = games.rename(columns={"team": team, "opponent_team": "scheduled_opponent"})
+        rows = rows.merge(
+            expected[[*keys, "scheduled_opponent"]], on=keys, how="left", validate="many_to_one"
+        )
+        valid = rows.scheduled_opponent.notna()
+        if "opponent_team" in rows:
+            opponent = rows.opponent_team.replace(_TEAMS)
+            valid &= opponent.isna() | opponent.eq(rows.scheduled_opponent)
+        return rows.loc[valid], rows.loc[~valid]
+
+    players, rejected = verified_matchups(weekly, "recent_team")
     snap_key = [*_GAME, "team", "opponent"]
     appearances = snaps.result().copy()
     for column in ("team", "opponent"):
@@ -257,11 +287,10 @@ def load_actuals(season: int, schedule: pd.DataFrame) -> pd.DataFrame:
         validate="many_to_one",
     )
     results = _player_results(
-        players, appearances, rosters.result(), weekly_rosters.result(), ids.result()
+        players, rejected, appearances, rosters.result(), weekly_rosters.result(), ids.result()
     )
-    stats = observed(teams)
-    stats["team"] = stats.team.replace(_TEAMS)
-    plays = observed(pbp)
+    stats, _ = verified_matchups(teams, "team")
+    plays = regular(pbp)
     for side in ("home_team", "away_team"):
         plays[side] = plays[side].replace(_TEAMS)
     game_key = [*_GAME, "home_team", "away_team"]

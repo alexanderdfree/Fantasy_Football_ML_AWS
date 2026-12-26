@@ -236,7 +236,7 @@ def test_week_specific_roles_apply_to_stat_and_snap_only_rows(schedule, sources)
 
 def test_weekly_position_requires_matching_team_and_normalizes_it(schedule, sources):
     weekly = sources["weekly_data"]
-    weekly.loc[weekly.player_id.eq("b"), "recent_team"] = "LA"
+    weekly.loc[weekly.player_id.eq("b"), ["recent_team", "opponent_team"]] = ["LA", "SEA"]
     roster = sources["rosters_weekly"]
     roster.loc[0] = ["b", "TE", "SEA", 2026, 1, "REG"]
     result = tracker.load_actuals(2026, schedule).set_index("player_id")
@@ -255,6 +255,30 @@ def test_snap_only_zero_requires_completed_matchup(schedule, sources, field, bad
     assert "t" not in set(tracker.load_actuals(2026, schedule).player_id)
 
 
+@pytest.mark.parametrize(("field", "bad_value"), [("opponent_team", "NE"), ("game_id", "wrong")])
+def test_conflicting_weekly_matchup_cannot_be_restored_as_zero(schedule, sources, field, bad_value):
+    weekly = sources["weekly_data"]
+    weekly.loc[weekly.player_id.eq("q"), field] = bad_value
+    weekly.loc[weekly.player_id.eq("b"), "opponent_team"] = "STL"
+    # Even a verified appearance cannot resolve the conflicting quarterback line.
+    sources["rosters"].loc[4] = {"player_id": "q", "season": 2026, "position": "QB"}
+    sources["player_ids"].loc[4] = {"pfr_id": "q", "gsis_id": "q"}
+    snaps = sources["snap_counts"]
+    snaps.loc[3] = snaps.loc[0]
+    snaps.loc[3, "pfr_player_id"] = "q"
+    result = tracker.load_actuals(2026, schedule)
+    assert "q" not in set(result.player_id)
+    assert "b" in set(result.player_id)
+
+
+def test_conflicting_team_opponent_leaves_both_defenses_pending(schedule, sources):
+    teams = sources["team_week_stats_release"]
+    teams["opponent_team"] = ["NE", "SEA"]
+    result = tracker.load_actuals(2026, schedule)
+    assert "DST" not in set(result.position)
+    assert "QB" in set(result.position)
+
+
 def test_missing_event_flags_and_incomplete_pbp_cannot_create_zero_events(schedule, sources):
     pbp = sources["pbp_data"]
     pbp.loc[0, "punt_blocked"] = np.nan
@@ -266,6 +290,44 @@ def test_missing_event_flags_and_incomplete_pbp_cannot_create_zero_events(schedu
     pbp.loc[0, "play_type"] = None
     pbp.loc[0, ["posteam", "defteam", "touchdown", "punt_attempt", "punt_blocked"]] = None
     assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+
+
+@pytest.mark.parametrize("missing", ["play_type", "indicators"])
+def test_incomplete_scoring_play_still_blocks_a_fully_covered_quarter(schedule, sources, missing):
+    pbp = sources["pbp_data"]
+    pbp.loc[5] = pbp.loc[1]
+    pbp.loc[5, ["qtr", "play_id"]] = [1, 15]
+    if missing == "play_type":
+        pbp.loc[0, "play_type"] = None
+    else:
+        pbp.loc[
+            0,
+            [
+                "touchdown",
+                "punt_blocked",
+                "punt_attempt",
+                "kickoff_attempt",
+                "field_goal_attempt",
+                "extra_point_attempt",
+                "two_point_attempt",
+            ],
+        ] = None
+    assert "DST" not in set(tracker.load_actuals(2026, schedule).position)
+
+
+def test_administrative_rows_and_explicit_no_plays_do_not_invalidate_games(schedule, sources):
+    pbp = sources["pbp_data"]
+    pbp.loc[5] = pbp.loc[4]
+    pbp.loc[5, ["qtr", "play_id", "desc"]] = [1, 16, "END QUARTER 1"]
+    pbp.loc[6] = pbp.loc[4]
+    pbp.loc[6, ["play_type", "qtr", "play_id", "desc"]] = [
+        "kickoff",
+        1,
+        15,
+        "TOUCHDOWN NULLIFIED by Penalty - No Play.",
+    ]
+    result = tracker.load_actuals(2026, schedule).set_index("player_id")
+    assert result.at["SEA", "ppr"] == 37
 
 
 def test_no_touchdowns_or_blocks_is_observed_with_play_coverage(schedule, sources):

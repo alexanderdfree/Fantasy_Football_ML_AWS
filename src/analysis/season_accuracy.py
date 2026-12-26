@@ -196,7 +196,7 @@ def build_report(schedule, actuals, publications, as_of):
             continue
         entry.update(
             published_at=publication.published_at.isoformat(),
-            generated_at=publication.data["generated_at"],
+            generated_at=_as_utc(publication.data["generated_at"]).isoformat(),
             revision=publication.data.get("code_revision"),
             sha256=publication.sha256,
             projected=len(rows),

@@ -56,7 +56,7 @@ const GROUPS = [
         },
         {
             id: "timeline", title: "Weekly accuracy", View: TimelineView,
-            description: "Compare models and experts on the same players and stats in the 2025 development backtest. For published 2026 forecasts, see the season tracker.",
+            description: "Compare models and experts on the same players and stats in the selected backtest season. For published 2026 forecasts, see the season tracker.",
             scoring: true, related: "releases",
         },
     ] },
