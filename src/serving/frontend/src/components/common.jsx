@@ -1,7 +1,7 @@
 /* Small shared building blocks. Markup + class names mirror the vanilla app
  * exactly so the (design-system-tokened) style.css styles them unchanged. */
 import { fmt, sizedHeadshot, errDelta, deltaClass, fmtDelta } from "../lib/format.js";
-import { TeamLogo } from "./TeamLabel.jsx";
+import { TeamLogo, MatchupLabel, TeamLabel } from "./TeamLabel.jsx";
 
 /* Single-select pill row (position filters, metric toggles). `options` is
  * [{value, label, disabled?, title?}]; parent owns the active value. */
@@ -31,7 +31,7 @@ export function PosBadge({ position }) {
 
 /* Icon + name cell. DST uses its bundled team logo; other players use their
  * headshot or the empty-circle placeholder when no photo is available. */
-export function PlayerCell({ player }) {
+function PlayerCell({ player }) {
     const headshot = player.position === "DST"
         ? <TeamLogo abbr={player.team} className="player-headshot player-team-logo" />
         : player.headshot
@@ -46,10 +46,24 @@ export function PlayerCell({ player }) {
 }
 
 /* Signed prediction-minus-actual delta, colored by direction (±1 reads neutral). */
-export function DeltaCell({ pred, actual }) {
+function DeltaCell({ pred, actual }) {
     const d = errDelta(pred, actual);
     if (d == null) return "--";
     return <span className={deltaClass(d)}>{fmtDelta(d.toFixed(1))}</span>;
+}
+
+export function predictionCell(column, player) {
+    switch (column.key) {
+        case "player": return <PlayerCell player={player} />;
+        case "position": return <PosBadge position={player.position} />;
+        case "team": return <TeamLabel abbr={player.team} />;
+        case "matchup": return <MatchupLabel opponent={player.opponent} isHome={player.is_home} />;
+        case "week": return player.week;
+        case "actual": return <strong>{fmt(player.actual)}</strong>;
+        default: return column.delta
+            ? <DeltaCell pred={player[column.delta]} actual={player.actual} />
+            : fmt(player[column.key]);
+    }
 }
 
 export function nextSort(sort, key) {

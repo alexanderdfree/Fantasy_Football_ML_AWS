@@ -3,7 +3,7 @@ import SwiftUI
 /// Model Architecture — overview, training loop, and a per-position spec sheet
 /// (config key/values + feature accordions). Ports ARCH_CATEGORY_LABELS.
 struct ArchitectureView: View {
-    @State private var store = EndpointStore<ModelArchitecture>(.modelArchitecture)
+    @State private var store = EndpointStore<ModelArchitecture>()
 
     private static let categories: [(key: String, label: String)] = [
         ("specific", "Position-specific"),
@@ -22,11 +22,11 @@ struct ArchitectureView: View {
 
     var body: some View {
         ScrollView {
-            LoadStateView(state: store.state, retry: { Task { await store.load() } }) { arch in
+            LoadStateView(state: store.state, retry: { Task { await store.load(.modelArchitecture) } }) { arch in
                 VStack(spacing: FFSpacing.lg) {
                     overviewCard(arch.overview)
                     trainingCard(arch.trainingLoop)
-                    ForEach(Position.displayOrder) { pos in
+                    ForEach(Position.allCases) { pos in
                         if let config = arch.positions[pos.rawValue] {
                             positionCard(pos, config)
                         }
@@ -38,7 +38,7 @@ struct ArchitectureView: View {
         .background(FFColor.bgPrimary)
         .navigationTitle("Architecture")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await store.load() }
+        .task { await store.load(.modelArchitecture) }
     }
 
     private func overviewCard(_ o: ModelArchitecture.Overview) -> some View {

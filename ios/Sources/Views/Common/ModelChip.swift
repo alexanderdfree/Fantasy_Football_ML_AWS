@@ -22,7 +22,6 @@ struct ModelChip: View {
 /// Horizontal legend of the four models (+ Actual where relevant).
 struct ModelLegend: View {
     var includeActual: Bool = false
-    var models: [PredictionModel] = PredictionModel.allCases
 
     var body: some View {
         HStack(spacing: FFSpacing.md) {
@@ -32,7 +31,7 @@ struct ModelLegend: View {
                     Text("Actual").font(.caption2).foregroundStyle(FFColor.textSecondary)
                 }
             }
-            ForEach(models) { ModelChip(model: $0) }
+            ForEach(PredictionModel.allCases) { ModelChip(model: $0) }
         }
     }
 }

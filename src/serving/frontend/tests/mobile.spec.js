@@ -458,3 +458,29 @@ test("phone header controls and long-name player detail remain usable", async ({
     await expect(page.locator("#player-modal")).toHaveCount(0);
     await documentFits(page);
 });
+
+test("wiki navigation ignores a stale response and retries a failed page", async ({ page }) => {
+    await localAPI(page, { longWiki: true });
+    const { requests, release } = await holdAPI(page, "/api/wiki/guide-1");
+    await page.goto("/#wiki");
+    const heading = page.locator("#wiki-content h1");
+    const sidebar = page.locator("#wiki-sidebar");
+    await expect(heading).toHaveText("Architecture");
+    await sidebar.getByText("Guide 1", { exact: true }).click();
+    await expect.poll(() => requests.length).toBe(1);
+    await sidebar.getByText("Architecture").click();
+    await expect(heading).toHaveText("Architecture");
+    release();
+    await (await requests[0].response()).finished();
+    await expect(page).toHaveURL("/#wiki:architecture");
+    await expect(heading).toHaveText("Architecture");
+
+    await page.route("**/api/wiki/guide-2", route => route.fulfill({ status: 503 }), { times: 1 });
+    const link = sidebar.getByText("Guide 2", { exact: true });
+    await link.click();
+    await expect(page.locator("#wiki-content")).toContainText("Failed to load");
+    await expect(page).toHaveURL("/#wiki:architecture");
+    await link.click();
+    await expect(heading).toHaveText("Guide 2");
+    await expect(page).toHaveURL("/#wiki:guide-2");
+});

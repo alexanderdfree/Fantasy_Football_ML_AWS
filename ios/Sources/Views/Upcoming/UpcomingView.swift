@@ -3,7 +3,7 @@ import SwiftUI
 /// The hero tab: next unplayed week's projected slate (skill positions only).
 struct UpcomingView: View {
     @Environment(AppState.self) private var app
-    @State private var store = UpcomingStore()
+    @State private var store = EndpointStore<UpcomingWeek>()
     @State private var position: Position? = nil
     @State private var search = ""
 
@@ -13,7 +13,7 @@ struct UpcomingView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    if case let .ready(week) = store.state, let label = week.weekLabel {
+                    if case let .ready(week) = store.upcomingState, let label = week.weekLabel {
                         Text(label).font(.headline).foregroundStyle(FFColor.textPrimary)
                     }
                 }
@@ -24,14 +24,14 @@ struct UpcomingView: View {
             }
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search players")
             .task {
-                if case .loading = store.state { await store.load() }
+                if case .loading = store.state { await store.load(.upcomingWeek, refresh: true) }
             }
-            .refreshable { await store.load() }
+            .refreshable { await store.load(.upcomingWeek, refresh: true) }
     }
 
     @ViewBuilder
     private var content: some View {
-        switch store.state {
+        switch store.upcomingState {
         case .loading:
             SkeletonList()
         case .warming:
@@ -39,21 +39,21 @@ struct UpcomingView: View {
                 icon: "hourglass",
                 title: "Building this week's projections…",
                 message: "Check back in a minute.",
-                retry: { Task { await store.load() } }
+                retry: { Task { await store.load(.upcomingWeek, refresh: true) } }
             )
         case let .offseason(message):
             EmptyStateView(
                 icon: "calendar",
                 title: "No upcoming games",
                 message: message,
-                retry: { Task { await store.load() } }
+                retry: { Task { await store.load(.upcomingWeek, refresh: true) } }
             )
         case let .failed(message):
             EmptyStateView(
                 icon: "wifi.exclamationmark",
                 title: "Couldn't load projections",
                 message: message,
-                retry: { Task { await store.load() } }
+                retry: { Task { await store.load(.upcomingWeek, refresh: true) } }
             )
         case let .ready(week):
             readyList(week)
@@ -76,7 +76,7 @@ struct UpcomingView: View {
             }
             ForEach(rows) { player in
                 NavigationLink(value: PlayerRoute(playerID: player.playerID, name: player.name)) {
-                    UpcomingPlayerCard(player: player, scoring: app.scoring, selectedModel: app.selectedModel)
+                    UpcomingPlayerCard(player: player, selectedModel: app.selectedModel)
                 }
                 .listRowBackground(FFColor.bgSecondary)
             }
@@ -111,5 +111,36 @@ struct UpcomingView: View {
                 case (_, nil): return true
                 }
             }
+    }
+}
+
+enum UpcomingScreenState {
+    case loading
+    case warming
+    case offseason(String)
+    case ready(UpcomingWeek)
+    case failed(String)
+}
+
+extension EndpointStore where Response == UpcomingWeek {
+    var upcomingState: UpcomingScreenState {
+        switch state {
+        case .loading: return .loading
+        case .failed(APIError.http(503)): return .warming
+        case let .failed(error): return .failed(error.localizedDescription)
+        case let .loaded(week):
+            if week.available == false { return .offseason(Self.reasonMessage(week.reason)) }
+            if week.status == "warming" || week.scoring == nil { return .warming }
+            return .ready(week)
+        }
+    }
+
+    private static func reasonMessage(_ reason: String?) -> String {
+        switch reason {
+        case "offseason": return "Live projections resume when the next slate is posted."
+        case "no_slate": return "No games are scheduled for the upcoming week yet."
+        case "no_roster": return "Rosters for the upcoming week aren't available yet."
+        default: return "No upcoming games scheduled right now."
+        }
     }
 }

@@ -3,25 +3,27 @@
  * while clicking the row opens the player trend. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchJSON } from "../api.js";
+import { useJSON } from "../hooks/useJSON.js";
 import { fmt, errDelta } from "../lib/format.js";
-import { PosBadge, PlayerCell, DeltaCell, Pagination, PredictionHeader, nextSort, rowComparator } from "../components/common.jsx";
-import { DEFAULT_FILTERS, PLAYER_COLUMNS, SEASON_FORECASTS, filterPredictions } from "../lib/predictionFilters.js";
+import { predictionCell, Pagination, PredictionHeader, nextSort, rowComparator } from "../components/common.jsx";
+import { DEFAULT_FILTERS, PLAYER_COLUMNS, MODEL_COLUMNS, SEASON_FORECASTS, filterPredictions } from "../lib/predictionFilters.js";
 import { FilterBar } from "../components/FilterBar.jsx";
-import { TeamLabel } from "../components/TeamLabel.jsx";
 
 const PAGE_SIZE = 50;
 const COLUMN_FILTER_STORAGE_KEY = "seasonLeaderColumns";
 
+const ERROR_COLUMNS = MODEL_COLUMNS.map(({ key, label, cls }) => {
+    // The existing column preference uses "attn_err" for the attention model.
+    const id = key === "attn_nn" ? "attn_err" : `${key}_err`;
+    return { key: id, sort: id, delta: `${key}_pred`, label: `${key === "attn_nn" ? "Attn" : label} Err`, cls: `col-delta ${cls}` };
+});
 const TABLE_COLUMNS = [
     { key: "rank", label: "#", cls: "col-rank", always: true },
     ...PLAYER_COLUMNS,
     { key: "week", label: "Wk", cls: "col-week", sort: "week" },
     { key: "actual", label: "Actual", cls: "col-actual", sort: "actual" },
     ...SEASON_FORECASTS,
-    { key: "ridge_err", label: "Ridge Err", cls: "col-delta ridge-col", sort: "ridge_err" },
-    { key: "nn_err", label: "NN Err", cls: "col-delta nn-col", sort: "nn_err" },
-    { key: "attn_err", label: "Attn Err", cls: "col-delta attn-nn-col", sort: "attn_err" },
-    { key: "lgbm_err", label: "LGBM Err", cls: "col-delta lgbm-col", sort: "lgbm_err" },
+    ...ERROR_COLUMNS,
 ];
 const TOGGLEABLE_COLUMNS = TABLE_COLUMNS.filter((c) => !c.always);
 const COLUMN_KEYS = new Set(TABLE_COLUMNS.map((c) => c.key));
@@ -44,61 +46,18 @@ function saveVisibleColumnKeys(keys) {
     } catch (_e) { /* storage may be disabled — non-fatal */ }
 }
 
-function sortValue(p, key) {
-    switch (key) {
-        case "ridge_err": return errDelta(p.ridge_pred, p.actual);
-        case "nn_err": return errDelta(p.nn_pred, p.actual);
-        case "attn_err": return errDelta(p.attn_nn_pred, p.actual);
-        case "lgbm_err": return errDelta(p.lgbm_pred, p.actual);
-        default: return p[key];
-    }
-}
-
-function renderCell(col, p) {
-    switch (col.key) {
-        case "player": return <PlayerCell player={p} />;
-        case "position": return <PosBadge position={p.position} />;
-        case "team": return <TeamLabel abbr={p.team} />;
-        case "week": return p.week;
-        case "actual": return <strong>{fmt(p.actual)}</strong>;
-        case "ridge_err": return <DeltaCell pred={p.ridge_pred} actual={p.actual} />;
-        case "nn_err": return <DeltaCell pred={p.nn_pred} actual={p.actual} />;
-        case "attn_err": return <DeltaCell pred={p.attn_nn_pred} actual={p.actual} />;
-        case "lgbm_err": return <DeltaCell pred={p.lgbm_pred} actual={p.actual} />;
-        default: return fmt(p[col.key]);
-    }
-}
-
-/* Per-stat breakdown drill-down (lazy fetch, cached per player-week). */
-const BREAKDOWN_MODELS = [
-    { key: "actual", label: "Actual", cls: "" },
-    { key: "ridge", label: "Ridge", cls: "ridge-col" },
-    { key: "nn", label: "NN", cls: "nn-col" },
-    { key: "attn_nn", label: "Attn NN", cls: "attn-nn-col" },
-    { key: "lgbm", label: "LGBM", cls: "lgbm-col" },
-];
+const BREAKDOWN_MODELS = [{ key: "actual", label: "Actual", cls: "" }, ...MODEL_COLUMNS];
 
 function BreakdownRow({ playerId, week, colSpan }) {
-    const [state, setState] = useState({ status: "loading", data: null });
-    useEffect(() => {
-        let cancelled = false;
-        setState({ status: "loading", data: null });
-        const params = new URLSearchParams({ player_id: playerId, week });
-        fetchJSON(`/api/predictions/breakdown?${params}`)
-            .then((data) => { if (!cancelled) setState({ status: "ready", data }); })
-            .catch((e) => {
-                console.error("Failed to load breakdown:", e);
-                if (!cancelled) setState({ status: "error", data: null });
-            });
-        return () => { cancelled = true; };
-    }, [playerId, week]);
+    const params = new URLSearchParams({ player_id: playerId, week });
+    const { data, error } = useJSON(`/api/predictions/breakdown?${params}`);
 
     let body;
-    if (state.status === "loading") {
+    if (!data && !error) {
         body = <span className="breakdown-msg">Loading…</span>;
-    } else if (state.status === "error") {
+    } else if (error) {
         body = <span className="breakdown-msg">Failed to load breakdown.</span>;
-    } else if (state.data.unavailable || !state.data.components || !state.data.components.length) {
+    } else if (data.unavailable || !data.components || !data.components.length) {
         body = <span className="breakdown-msg">Per-stat breakdown unavailable for this snapshot.</span>;
     } else {
         body = (
@@ -110,7 +69,7 @@ function BreakdownRow({ playerId, week, colSpan }) {
                     </tr>
                 </thead>
                 <tbody>
-                    {state.data.components.map((c) => (
+                    {data.components.map((c) => (
                         <tr key={c.key}>
                             <td className="bd-stat">{c.label}</td>
                             {BREAKDOWN_MODELS.map((m) => {
@@ -173,9 +132,12 @@ export function SeasonLeadersView({ scoring, search, snapshot, onPlayer }) {
         ? { key: "actual", order: "desc" }
         : sort;
 
-    const sorted = useMemo(() => filterPredictions(allPlayers, filters, search, SEASON_FORECASTS)
-        .sort(rowComparator(effectiveSort, sortValue)),
-        [allPlayers, filters, search, effectiveSort.key, effectiveSort.order]);
+    const sorted = useMemo(() => {
+        const delta = ERROR_COLUMNS.find(c => c.key === effectiveSort.key)?.delta;
+        const sortValue = (p, key) => delta ? errDelta(p[delta], p.actual) : p[key];
+        return filterPredictions(allPlayers, filters, search, SEASON_FORECASTS)
+            .sort(rowComparator(effectiveSort, sortValue));
+    }, [allPlayers, filters, search, effectiveSort.key, effectiveSort.order]);
 
     const totalPages = Math.ceil(sorted.length / PAGE_SIZE);
     const safePage = Math.min(page, totalPages || 1);
@@ -254,7 +216,7 @@ export function SeasonLeadersView({ scoring, search, snapshot, onPlayer }) {
                                         <td key={c.key} className={c.cls}>
                                             {c.key === "rank"
                                                 ? <><span className="row-caret">▸</span>{start + i + 1}</>
-                                                : renderCell(c, p)}
+                                                : predictionCell(c, p)}
                                         </td>
                                     ))}
                                 </tr>,

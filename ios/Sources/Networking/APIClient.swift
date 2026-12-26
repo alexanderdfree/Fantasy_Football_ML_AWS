@@ -19,16 +19,12 @@ actor APIClient: APIProviding {
         self.base = base
     }
 
-    /// GET raw bytes (used for the upcoming-week endpoint, which discriminates
-    /// its payload shape, and for snapshot persistence).
     func rawData(_ endpoint: Endpoint) async throws -> Data {
-        var delayNs: UInt64 = 500_000_000
-        for attempt in 0..<3 {
+        for delayNs: UInt64 in [500_000_000, 1_000_000_000] {
             do {
                 return try await rawDataOnce(endpoint)
-            } catch let error as APIError where error.isRetryable && attempt < 2 {
+            } catch let error as APIError where error.isRetryable {
                 try await Task.sleep(nanoseconds: delayNs)
-                delayNs *= 2
             }
         }
         return try await rawDataOnce(endpoint)
@@ -49,8 +45,6 @@ actor APIClient: APIProviding {
                 throw APIError.decoding("Unsupported API contract version: \(version)")
             }
             return data
-        } catch let error as APIError {
-            throw error
         } catch let error as URLError {
             throw APIError.transport(error.localizedDescription, retryable: Self.isRetryable(error))
         }

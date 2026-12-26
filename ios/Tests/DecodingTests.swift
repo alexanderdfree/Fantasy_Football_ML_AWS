@@ -72,8 +72,8 @@ final class DecodingTests: XCTestCase {
 
     func testMetrics() throws {
         let metrics = try decode(MetricsResponse.self, "metrics")
-        XCTAssertNotNil(metrics.metrics(for: .ridge)?.overall?.mae)
-        XCTAssertEqual(metrics.metrics(for: .attnNN)?.byPosition.isEmpty, false)
+        XCTAssertNotNil(metrics[PredictionModel.ridge.metricsDisplayName]?.overall?.mae)
+        XCTAssertEqual(metrics[PredictionModel.attnNN.metricsDisplayName]?.byPosition.isEmpty, false)
     }
 
     func testWeeklyAccuracy() throws {
@@ -118,7 +118,7 @@ final class DecodingTests: XCTestCase {
         )
         XCTAssertEqual(comparison.subsetTitle("weekly_depth_starters"), "Expected starters · pregame depth chart")
         XCTAssertEqual(comparison.subsetTitle("elite_top24"), "Prior-season elite · top 24")
-        for position in Position.displayOrder {
+        for position in Position.allCases {
             XCTAssertFalse(comparison.scoringComponents?[position.rawValue]?.isEmpty ?? true)
             for subset in comparison.displayedSubsets {
                 let coverage = try XCTUnwrap(comparison.coverage?[subset]?[position.rawValue])
@@ -171,7 +171,7 @@ final class DecodingTests: XCTestCase {
         XCTAssertTrue(wr.familyVerdict(.mae)?.hasSuffix("· models ahead") ?? false)
         // The iOS board ranks by the same chain the served verdict grades.
         for (position, key) in comparison.servedModel ?? [:] {
-            XCTAssertEqual(ServedModelChain.chain(for: position).first?.bareKey, key, position)
+            XCTAssertEqual(ServedModelChain.chain(for: position).first?.rawValue, key, position)
         }
         XCTAssertEqual(ServedModelChain.chain(for: "K").first, .ridge)
         XCTAssertEqual(comparison.subsetTitle("top12"), "Season leaders · top 12")
@@ -231,5 +231,63 @@ final class DecodingTests: XCTestCase {
         // Offseason / not-yet-built returns the warming sentinel.
         let upcoming = try decode(UpcomingWeek.self, "upcoming_week")
         XCTAssertEqual(upcoming.status, "warming")
+    }
+
+    func testRepeatedBenchmarkCommitKeepsDistinctRunIdentity() throws {
+        let rows = """
+        [{"timestamp":"2026-09-10T01:00:00","git_hash":"abc1234","pr_number":1,
+          "training_skipped":false,"positions":[],"ridge":[],"nn":[],"attn_nn":[],"lgbm":[]},
+         {"timestamp":"2026-09-10T02:00:00","git_hash":"abc1234","pr_number":1,
+          "training_skipped":false,"positions":[],"ridge":[],"nn":[],"attn_nn":[],"lgbm":[]}]
+        """
+        let decoded = try JSONDecoder().decode([BenchmarkHistory.Row].self, from: Data(rows.utf8))
+        XCTAssertNotEqual(decoded[0].id, decoded[1].id)
+    }
+
+    func testSameTimestampBenchmarkRunsUseCanonicalIdentityAndIndependentDeltas() throws {
+        let values = [1.5, 2.0, 1.0] // newest first: improvement, regression, baseline
+        let entries: [[String: Any]] = values.enumerated().map { index, value in
+            ["run_id": "2026-09-10T13:43:22_5044ea66_seed\(index)",
+             "timestamp": "2026-09-10T13:43:22", "git_hash": "5044ea66",
+             "training_skipped": false, "positions": ["QB"],
+             "ridge": [["position": "QB", "mae": value]],
+             "nn": [], "attn_nn": [], "lgbm": []]
+        }
+        let data = try JSONSerialization.data(withJSONObject: entries)
+        let rows = try JSONDecoder().decode([BenchmarkHistory.Row].self, from: data)
+        XCTAssertEqual(Set(rows.map(\.id)).count, 3)
+        XCTAssertEqual(rows.map(\.id), entries.map { $0["run_id"] as! String })
+        let deltas = HistoryDeltas(rows: rows, metric: .mae)
+        switch deltas.tint(rowID: rows[0].id, position: "QB", model: .ridge) {
+        case .improve?: break
+        default: XCTFail("The newest run improved independently")
+        }
+        switch deltas.tint(rowID: rows[1].id, position: "QB", model: .ridge) {
+        case .regress?: break
+        default: XCTFail("The middle run regressed independently")
+        }
+        XCTAssertNil(deltas.tint(rowID: rows[2].id, position: "QB", model: .ridge))
+    }
+
+    func testAbsentOrEmptyBenchmarkRunIDPreservesLegacyIdentity() throws {
+        let base: [String: Any] = ["timestamp": "2026-09-10T01:00:00", "git_hash": "abc1234",
+                                  "pr_number": 1, "training_skipped": false,
+                                  "positions": [], "ridge": [], "nn": [], "attn_nn": [], "lgbm": []]
+        for runID in [nil, "", "   "] as [String?] {
+            var entry = base
+            if let runID { entry["run_id"] = runID }
+            let data = try JSONSerialization.data(withJSONObject: entry)
+            let row = try JSONDecoder().decode(BenchmarkHistory.Row.self, from: data)
+            XCTAssertEqual(row.id, "abc1234|2026-09-10T01:00:00|1")
+        }
+    }
+
+    func testVegasSpreadUsesTheAPITeamMarginConvention() {
+        // A +3.5 API margin implies (47.5 + 3.5) / 2 = 25.5 points for
+        // this team versus 22 for its opponent: it is the favorite at -3.5.
+        XCTAssertEqual(Fmt.vegasSpread(3.5).label, "Fav")
+        XCTAssertEqual(Fmt.vegasSpread(3.5).value, "-3.5")
+        XCTAssertEqual(Fmt.vegasSpread(-3.5).label, "Dog")
+        XCTAssertEqual(Fmt.vegasSpread(-3.5).value, "+3.5")
     }
 }

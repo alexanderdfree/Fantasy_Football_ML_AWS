@@ -8,9 +8,10 @@
  * best expert excludes zero under both MAE and RMSE; otherwise it reads "≈ tie",
  * and a snapshot without a served-model block gets no verdict at all. Sources
  * that are graded nowhere (NFL.com offense) are omitted from the tables. */
-import { useEffect, useState } from "react";
-import { fetchJSON } from "../api.js";
+import { useState } from "react";
+import { useJSON } from "../hooks/useJSON.js";
 import { contract } from "../api-contract.js";
+import { SOURCE_LABELS } from "../lib/predictionFilters.js";
 import { PillGroup } from "../components/common.jsx";
 
 const COMPARISON_POSITIONS = contract.positions;
@@ -18,11 +19,8 @@ const COMPARISON_POSITIONS = contract.positions;
 // per-model blocks in the /api/comparison payload (model prefixes) and the expert
 // cell keys. Shared (via COMPARISON_SOURCES) by the accuracy tables and the
 // quartile-bias table.
-const SOURCE_LABELS = { ridge: "Ridge", nn: "Neural Net", attn_nn: "Attention NN", lgbm: "LightGBM", nflcom: "NFL.com", rotowire: "RotoWire", espn: "ESPN" };
-const MODEL_SOURCES = contract.model_sources.map((key) => ({ key, label: SOURCE_LABELS[key] || key }));
-const EXPERT_SOURCES = contract.expert_sources.map((key) => ({ key, label: SOURCE_LABELS[key] || key }));
-const COMPARISON_SOURCES = [...MODEL_SOURCES, ...EXPERT_SOURCES];
-const MODEL_KEYS = new Set(contract.model_sources);
+const COMPARISON_SOURCES = [...contract.model_sources, ...contract.expert_sources]
+    .map(key => ({ key, label: SOURCE_LABELS[key] || key }));
 const EXPERT_KEYS = new Set(contract.expert_sources);
 const COMPARISON_METRIC_HINTS = {
     mae: "Mean absolute error — lower is better; it favors median-like forecasts",
@@ -40,9 +38,15 @@ const METRIC_OPTIONS = [
 const GAP_METRIC = { mae: "mae", rmse: "rmse", r2: "rmse" };
 const QUARTILE_LABELS = { Q1: "Q1 · lowest", Q2: "Q2", Q3: "Q3", Q4: "Q4 · highest" };
 
-// Module-level cache so tab revisits don't refetch (mirrors prod comparisonLoaded;
-// only a successful payload is cached — an error retries on the next visit).
-let cachedComparison = null;
+const comparisonCache = new Map();
+const SUBSETS = [
+    { key: "weekly_depth_starters", id: "depth-starters", title: "Expected starters · pregame depth chart" },
+    { key: "all", id: "all-body", title: "All comparable player-weeks" },
+    { key: "elite_top24", id: "elite-top24", title: "Prior-season elite · top 24" },
+    { key: "weekly_reference_top24", id: "weekly-top24", title: "Expert-reference top 24 · secondary view · no verdict", noVerdict: true },
+    { key: "top30", id: "top30-body", title: "Season leaders · top 30 · no verdict", noVerdict: true },
+    { key: "top12", id: "top12-body", title: "Season leaders · top 12 · no verdict", noVerdict: true },
+];
 
 function comparisonCellValue(cell, metric) {
     if (!cell) return null;
@@ -236,29 +240,10 @@ function QuartileBiasCell({ cell }) {
 }
 
 export function ComparisonView({ activateView }) {
-    const [data, setData] = useState(cachedComparison);
-    const [error, setError] = useState(null);
+    const { data, error } = useJSON("/api/comparison", comparisonCache);
     const [metric, setMetric] = useState("mae");
     const [quartilePos, setQuartilePos] = useState("QB");
 
-    useEffect(() => {
-        if (cachedComparison) return;
-        let cancelled = false;
-        (async () => {
-            try {
-                const payload = await fetchJSON("/api/comparison");
-                if (payload.error) throw new Error(payload.error);
-                cachedComparison = payload;
-                if (!cancelled) setData(payload);
-            } catch (e) {
-                console.error("Failed to load comparison:", e);
-                if (!cancelled) setError(e.message);
-            }
-        })();
-        return () => { cancelled = true; };
-    }, []);
-
-    const subsets = (data && data.subsets) || {};
     const sources = gradedSources(data);
 
     // Quartile bias — default to the first position that has data; disable any without.
@@ -334,79 +319,26 @@ export function ComparisonView({ activateView }) {
                 </span>
             </div>
 
-            <ComparisonSubsetBlock
-                header="Expected starters · pregame depth chart"
-                bodyId="comparison-depth-starters"
-                posMap={data ? (subsets.weekly_depth_starters || {}) : null}
-                coverage={data?.coverage?.weekly_depth_starters}
-                definition={data?.cohort_definitions?.weekly_depth_starters}
-                metric={metric}
-                error={error}
-                sources={sources}
-            />
-
-            <ComparisonSubsetBlock
-                header="All comparable player-weeks"
-                coverage={data?.coverage?.all}
-                bodyId="comparison-all-body"
-                posMap={data ? (subsets.all || {}) : null}
-                metric={metric}
-                error={error}
-                sources={sources}
-            />
-
-            <ComparisonSubsetBlock
-                header="Prior-season elite · top 24"
-                bodyId="comparison-elite-top24"
-                posMap={data ? (subsets.elite_top24 || {}) : null}
-                coverage={data?.coverage?.elite_top24}
-                definition={data?.cohort_definitions?.elite_top24}
-                metric={metric}
-                error={error}
-                sources={sources}
-            />
-
-            <ComparisonSubsetBlock
-                header="Expert-reference top 24 · secondary view · no verdict"
-                bodyId="comparison-weekly-top24"
-                posMap={data ? (subsets.weekly_reference_top24 || {}) : null}
-                coverage={data?.coverage?.weekly_reference_top24}
-                definition={data?.cohort_definitions?.weekly_reference_top24}
-                metric={metric}
-                error={error}
-                sources={sources}
-                noVerdict
-            />
-
-            <ComparisonSubsetBlock
-                header="Season leaders · top 30 · no verdict"
-                coverage={data?.coverage?.top30}
-                definition={data?.cohort_definitions?.top30}
-                bodyId="comparison-top30-body"
-                posMap={data ? (subsets.top30 || {}) : null}
-                metric={metric}
-                error={error}
-                sources={sources}
-                noVerdict
-            />
-            <ComparisonSubsetBlock
-                header="Season leaders · top 12 · no verdict"
-                coverage={data?.coverage?.top12}
-                definition={data?.cohort_definitions?.top12}
-                bodyId="comparison-top12-body"
-                posMap={data ? (subsets.top12 || {}) : null}
-                metric={metric}
-                error={error}
-                sources={sources}
-                noVerdict
-            />
-
+            {SUBSETS.map(({ key, id, title, noVerdict }) => (
+                <ComparisonSubsetBlock
+                    key={key}
+                    header={title}
+                    bodyId={`comparison-${id}`}
+                    posMap={data ? (data.subsets[key] || {}) : null}
+                    coverage={data?.coverage?.[key]}
+                    definition={key === "all" ? null : data?.cohort_definitions?.[key]}
+                    metric={metric}
+                    error={error?.message}
+                    sources={sources}
+                    noVerdict={noVerdict}
+                />
+            ))}
             <ComparisonSubsetBlock
                 header="Weekly top-24 leader capture · higher is better · not ranked"
                 bodyId="comparison-weekly-capture"
                 posMap={data ? (data.weekly_ranking || {}) : null}
                 metric="hit_rate"
-                error={error}
+                error={error?.message}
                 sources={sources}
             />
 

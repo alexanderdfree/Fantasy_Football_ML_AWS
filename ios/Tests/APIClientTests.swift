@@ -34,7 +34,7 @@ final class APIClientTests: XCTestCase {
 
     func testCurrentAndLegacyVersionHeadersDecode() async throws {
         for version in [nil, "1.0", "1.2"] as [String?] {
-            let week = try await client(version: version).get(.upcomingWeek, as: UpcomingWeek.self)
+            let week: UpcomingWeek = try await client(version: version).get(.upcomingWeek)
             XCTAssertEqual(week.status, "warming")
         }
     }

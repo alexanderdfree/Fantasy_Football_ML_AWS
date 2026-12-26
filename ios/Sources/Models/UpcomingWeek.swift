@@ -12,18 +12,15 @@ struct UpcomingWeek: Codable, Sendable {
     let week: Int?
     let weekLabel: String?
     let generatedAt: String?
-    let noActuals: Bool?
-    let positions: [String]?
     let degradedPositions: [String]?
     let scoring: [String: [UpcomingPlayer]]?
 
     func players(_ format: ScoringFormat) -> [UpcomingPlayer] { scoring?[format.rawValue] ?? [] }
 
     enum CodingKeys: String, CodingKey {
-        case available, reason, status, season, week, positions, scoring
+        case available, reason, status, season, week, scoring
         case weekLabel = "week_label"
         case generatedAt = "generated_at"
-        case noActuals = "no_actuals"
         case degradedPositions = "degraded_positions"
     }
 }
@@ -38,15 +35,12 @@ struct UpcomingPlayer: Codable, Identifiable, Sendable {
     let spreadLine: Double?
     let totalLine: Double?
     let impliedTeamTotal: Double?
-    let actual: Double? // always null (no games played)
     let ridgePred: Double?
     let nnPred: Double?
     let attnNNPred: Double?
     let lgbmPred: Double?
-    let headshot: String
 
     var id: String { playerID }
-    var positionEnum: Position? { Position(rawValue: position) }
 
     func prediction(for model: PredictionModel) -> Double? {
         switch model {
@@ -73,7 +67,7 @@ struct UpcomingPlayer: Codable, Identifiable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, position, team, opponent, actual, headshot
+        case name, position, team, opponent
         case playerID = "player_id"
         case isHome = "is_home"
         case spreadLine = "spread_line"

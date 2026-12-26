@@ -4,13 +4,12 @@ import SwiftUI
 /// the four projections (no actual / error — games haven't been played).
 struct UpcomingPlayerCard: View {
     let player: UpcomingPlayer
-    let scoring: ScoringFormat
     let selectedModel: PredictionModel?
 
     var body: some View {
         VStack(alignment: .leading, spacing: FFSpacing.md) {
             HStack(spacing: FFSpacing.sm) {
-                Headshot(url: player.headshot, name: player.name, position: player.position, size: 40)
+                Headshot(name: player.name, position: player.position, size: 40)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(player.name).font(.headline).foregroundStyle(FFColor.textPrimary).lineLimit(1)
                     HStack(spacing: 6) {

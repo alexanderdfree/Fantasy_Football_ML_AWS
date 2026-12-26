@@ -5,11 +5,12 @@ import SwiftUI
 struct PlayerDetailView: View {
     let route: PlayerRoute
     @Environment(AppState.self) private var app
-    @State private var store = PlayerDetailStore()
+    @State private var detail = EndpointStore<PlayerDetail>()
+    @State private var breakdown = EndpointStore<Breakdown>()
 
     var body: some View {
         ScrollView {
-            LoadStateView(state: store.detail, retry: { Task { await reload() } }) { detail in
+            LoadStateView(state: detail.state, retry: { Task { await reload() } }) { detail in
                 VStack(spacing: FFSpacing.lg) {
                     header(detail)
                     HStack(spacing: FFSpacing.md) {
@@ -32,13 +33,12 @@ struct PlayerDetailView: View {
         .navigationTitle(route.name ?? "Player")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .topBarTrailing) { ScoringMenu() } }
-        .task { await reload() }
-        .onChange(of: app.scoring) { Task { await reload() } }
+        .task(id: app.scoring) { await reload() }
     }
 
     private func header(_ detail: PlayerDetail) -> some View {
         HStack(spacing: FFSpacing.md) {
-            Headshot(url: detail.headshot, name: detail.name, position: detail.position, size: 64)
+            Headshot(name: detail.name, position: detail.position, size: 64)
             VStack(alignment: .leading, spacing: 4) {
                 Text(detail.name).font(.title2.weight(.bold)).foregroundStyle(FFColor.textPrimary)
                 HStack(spacing: 6) {
@@ -52,17 +52,17 @@ struct PlayerDetailView: View {
 
     @ViewBuilder
     private var breakdownCard: some View {
-        if let week = route.week, let state = store.breakdown {
+        if let week = route.week {
             Card {
                 VStack(alignment: .leading, spacing: FFSpacing.md) {
                     SectionLabel(text: "Week \(week) Breakdown")
-                    switch state {
-                    case .idle, .loading:
+                    switch breakdown.state {
+                    case .loading:
                         ProgressView().tint(FFColor.accent).frame(maxWidth: .infinity)
                     case let .loaded(breakdown):
                         BreakdownTable(breakdown: breakdown, selectedModel: app.selectedModel)
-                    case let .failed(message):
-                        Text(message).font(.caption).foregroundStyle(FFColor.textSecondary)
+                    case let .failed(error):
+                        Text(error.localizedDescription).font(.caption).foregroundStyle(FFColor.textSecondary)
                     }
                 }
             }
@@ -70,6 +70,9 @@ struct PlayerDetailView: View {
     }
 
     private func reload() async {
-        await store.load(playerID: route.playerID, week: route.week, scoring: app.scoring)
+        await detail.load(.player(id: route.playerID, scoring: app.scoring), refresh: true)
+        if let week = route.week {
+            await breakdown.load(.breakdown(playerID: route.playerID, week: week))
+        }
     }
 }

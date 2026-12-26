@@ -6,13 +6,10 @@ struct PlayerDetail: Codable, Sendable {
     let name: String
     let position: String
     let team: String
-    let headshot: String
     let weekly: [WeeklyPoint]
     let seasonAvg: Double?
     let seasonTotal: Double?
     let scoring: String
-
-    var positionEnum: Position? { Position(rawValue: position) }
 
     struct WeeklyPoint: Codable, Sendable, Identifiable {
         let week: Int
@@ -44,7 +41,7 @@ struct PlayerDetail: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case playerID = "player_id"
-        case name, position, team, headshot, weekly
+        case name, position, team, weekly
         case seasonAvg = "season_avg"
         case seasonTotal = "season_total"
         case scoring

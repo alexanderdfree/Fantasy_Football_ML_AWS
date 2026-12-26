@@ -378,3 +378,29 @@ test("architecture displays the served bundle recipe and labels fallback positio
     await expect(accordion).toContainText("fixture_input");
     await expect(accordion).toContainText("Recorded nn bundle");
 });
+
+test("history deltas skip missing runs and details follow the selected metric", async ({ page }) => {
+    await localAPI(page);
+    const rows = [3, null, 1].map((mae, index) => ({
+        run_id: String(index),
+        ridge: [{ position: "QB", mae, rmse: index === 0 ? 4 : null,
+            per_target: { passing_yards: 10 }, per_target_rmse: { passing_yards: 15 } }],
+    }));
+    await page.route("**/api/benchmark_history", route => route.fulfill({
+        json: { rows, target_units: { passing_yards: "yds" } },
+    }));
+    await page.goto("/#history");
+    const latest = page.locator("#history-body > tr").first();
+    await expect(latest.locator(".history-pill-regress")).toHaveAttribute("title", "+2.00 vs prev run");
+    await expect(page.locator("#history-body .history-pill-record")).toContainText("1.00");
+    await page.locator("#history-detailed-toggle").check();
+    await latest.click();
+    await expect(page.locator(".history-detail-row")).toContainText("10.00 yds");
+    await page.getByRole("button", { name: "RMSE" }).click();
+    await expect(page.locator(".history-detail-row")).toHaveCount(0);
+    await expect(latest.locator(".history-pill-record")).toContainText("4.00");
+    await latest.click();
+    await expect(page.locator(".history-detail-row")).toContainText("15.00 yds");
+    await page.locator("#history-group-by-model-toggle").check();
+    await expect(latest).toContainText("QB 4.00");
+});

@@ -40,7 +40,7 @@ struct HistoryPill: View {
     var body: some View {
         HStack(spacing: 4) {
             Text(label).font(.caption2).foregroundStyle(FFColor.textMuted)
-            Text(value.map { Fmt.num($0, 2) } ?? "--")
+            Text(Fmt.num(value, 2))
                 .font(.caption2).monospacedDigit()
                 .foregroundStyle(color)
                 .fontWeight(isBest ? .bold : .regular)
@@ -69,13 +69,13 @@ struct HistoryPill: View {
 
 struct HistoryView: View {
     @Environment(AppState.self) private var app
-    @State private var store = EndpointStore<BenchmarkHistory>(.benchmarkHistory)
+    @State private var store = EndpointStore<BenchmarkHistory>()
     @State private var groupByModel = false
     @State private var detailed = false
     @State private var metric: MetricKind = .mae
 
     var body: some View {
-        LoadStateView(state: store.state, retry: { Task { await store.load() } }) { history in
+        LoadStateView(state: store.state, retry: { Task { await store.load(.benchmarkHistory) } }) { history in
             let visible = history.rows.filter { !$0.trainingSkipped }
             let deltas = HistoryDeltas(rows: history.rows, metric: metric)
             List {
@@ -86,7 +86,7 @@ struct HistoryView: View {
                 }
                 ForEach(visible) { row in
                     HistoryRunCard(
-                        row: row, repoSlug: history.repoSlug, groupByModel: groupByModel,
+                        row: row, groupByModel: groupByModel,
                         metric: metric, detailed: detailed, deltas: deltas, history: history, scoring: app.scoring
                     )
                     .listRowBackground(Color.clear)
@@ -98,8 +98,8 @@ struct HistoryView: View {
         }
         .navigationTitle("History")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await store.load() }
-        .refreshable { await store.load(refresh: true) }
+        .task { await store.load(.benchmarkHistory) }
+        .refreshable { await store.load(.benchmarkHistory, refresh: true) }
     }
 
     private var controls: some View {
@@ -126,7 +126,6 @@ private struct ModelPill: Identifiable {
 
 struct HistoryRunCard: View {
     let row: BenchmarkHistory.Row
-    let repoSlug: String
     let groupByModel: Bool
     let metric: MetricKind
     let detailed: Bool
@@ -159,8 +158,8 @@ struct HistoryRunCard: View {
 
     private var header: some View {
         HStack {
-            if let pr = row.prNumber, !repoSlug.isEmpty,
-               let url = URL(string: "https://github.com/\(repoSlug)/pull/\(pr)") {
+            if let pr = row.prNumber, !history.repoSlug.isEmpty,
+               let url = URL(string: "https://github.com/\(history.repoSlug)/pull/\(pr)") {
                 Link("#\(pr)", destination: url).font(.caption.weight(.semibold)).tint(FFColor.accent)
             } else if let pr = row.prNumber {
                 Text("#\(pr)").font(.caption.weight(.semibold)).foregroundStyle(FFColor.textSecondary)
@@ -175,7 +174,7 @@ struct HistoryRunCard: View {
 
     private var groupedByPosition: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Position.displayOrder) { pos in
+            ForEach(Position.allCases) { pos in
                 let entries = PredictionModel.allCases.compactMap { model in
                     row.pills(for: model).first { $0.position == pos.rawValue }.map { ModelPill(model: model, pill: $0) }
                 }
@@ -225,7 +224,7 @@ struct HistoryRunCard: View {
 
     private var detailBlocks: some View {
         VStack(alignment: .leading, spacing: FFSpacing.md) {
-            ForEach(Position.displayOrder) { pos in
+            ForEach(Position.allCases) { pos in
                 if let targets = targetKeys(for: pos) {
                     VStack(alignment: .leading, spacing: 4) {
                         PositionBadge(position: pos.rawValue)

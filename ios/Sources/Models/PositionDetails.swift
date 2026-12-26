@@ -8,8 +8,6 @@ struct PositionDetail: Codable, Sendable {
     let targets: [Target]
     let specificFeatures: [String]
     let architecture: ArchSummary
-    let adjustments: String?
-    let formula: String?
     let targetMetrics: [String: TargetMetricRow]?
     let nFeatures: Int?
     let nSamplesTest: Int?
@@ -17,7 +15,6 @@ struct PositionDetail: Codable, Sendable {
     struct Target: Codable, Sendable, Identifiable {
         let key: String
         let label: String
-        let formula: String
         var id: String { key }
     }
 
@@ -59,7 +56,7 @@ struct PositionDetail: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case label, targets, architecture, adjustments, formula
+        case label, targets, architecture
         case specificFeatures = "specific_features"
         case targetMetrics = "target_metrics"
         case nFeatures = "n_features"

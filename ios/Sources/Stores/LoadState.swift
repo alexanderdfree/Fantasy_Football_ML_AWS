@@ -1,53 +1,43 @@
 import Foundation
 import Observation
 
-/// Generic async screen state. `failed` carries a display message (errors are
-/// reduced to strings at the store boundary so views stay simple).
 enum LoadState<Value> {
-    case idle
     case loading
     case loaded(Value)
-    case failed(String)
+    case failed(Error)
 
     var value: Value? {
         if case let .loaded(v) = self { return v }
         return nil
     }
-
-    var errorMessage: String? {
-        if case let .failed(m) = self { return m }
-        return nil
-    }
 }
 
-/// One scoring-independent response per screen. Retain successes on re-entry,
-/// retry failures, and let an explicit refresh supersede any pending request.
+/// Cache only the last successful request, including query parameters. A
+/// refresh or new selection supersedes older work, even if it cannot cancel it.
 @MainActor
 @Observable
 final class EndpointStore<Response: Decodable> {
-    private let endpoint: Endpoint
     private let api: any APIProviding
-    private var loadGeneration = 0
+    private var endpoint: Endpoint?
+    private var generation = 0
+    private(set) var state: LoadState<Response> = .loading
 
-    private(set) var state: LoadState<Response> = .idle
+    init(api: any APIProviding = APIClient.shared) { self.api = api }
 
-    init(_ endpoint: Endpoint, api: any APIProviding = APIClient.shared) {
-        self.endpoint = endpoint
-        self.api = api
-    }
-
-    func load(refresh: Bool = false) async {
-        guard !Task.isCancelled, refresh || state.value == nil else { return }
-        loadGeneration += 1
-        let generation = loadGeneration
+    func load(_ request: Endpoint, refresh: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        if !refresh, endpoint == request, state.value != nil { return }
+        generation += 1
+        let current = generation
+        endpoint = request
         state = .loading
+        let result: LoadState<Response>
         do {
-            let value = try await api.get(endpoint, as: Response.self)
-            guard generation == loadGeneration, !Task.isCancelled else { return }
-            state = .loaded(value)
+            result = .loaded(try await api.get(request))
         } catch {
-            guard generation == loadGeneration, !Task.isCancelled else { return }
-            state = .failed((error as? APIError)?.errorDescription ?? error.localizedDescription)
+            result = .failed(error)
         }
+        guard current == generation, !Task.isCancelled else { return }
+        state = result
     }
 }

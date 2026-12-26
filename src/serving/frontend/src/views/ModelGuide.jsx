@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { contract } from "../api-contract.js";
 import { PosBadge } from "../components/common.jsx";
+import { SHORT_LABELS } from "../lib/predictionFilters.js";
 import { pointEquivMultiplier } from "../lib/format.js";
 import { PageLink } from "../Navigation.jsx";
 
 // Match the short column labels and the model colors used throughout the tables.
 const MODELS = {
     ridge: {
-        label: "Ridge", name: "Ridge regression",
+        name: "Ridge regression",
         explanation: "Gives each input, like recent yardage or workload, a weight and adds up the contributions. It penalizes large weights to avoid fitting patterns that may disappear in new games.",
         diagram: (
             <>
@@ -21,7 +22,7 @@ const MODELS = {
         ),
     },
     nn: {
-        label: "NN", name: "Neural network",
+        name: "Neural network",
         explanation: "Learns how factors work together. For example, a receiver’s role can matter more against some opponents. Shared layers feed separate estimates for catches, yards and touchdowns.",
         diagram: (
             <>
@@ -33,7 +34,7 @@ const MODELS = {
         ),
     },
     attn_nn: {
-        label: "Attn NN", name: "Attention neural network",
+        name: "Attention neural network",
         explanation: "Looks at past games individually and learns which ones matter for each stat. A game that helps predict catches might carry less weight when predicting touchdowns.",
         diagram: (
             <>
@@ -47,7 +48,7 @@ const MODELS = {
         ),
     },
     lgbm: {
-        label: "LGBM", name: "LightGBM",
+        name: "LightGBM",
         explanation: "Builds a series of decision trees for each stat. A tree might split players by workload, then by matchup. Each new tree learns from the errors the earlier trees made.",
         diagram: (
             <>
@@ -98,7 +99,7 @@ export function ModelGuideView({ activateView }) {
                                 strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 {model.diagram}
                             </svg>
-                            <span>{model.label}</span>
+                            <span>{SHORT_LABELS[id]}</span>
                             <h3>{model.name}</h3>
                             <p>{model.explanation}</p>
                         </article>
@@ -116,7 +117,7 @@ export function ModelGuideView({ activateView }) {
                         {contract.positions.map((pos) => (
                             <div key={pos}>
                                 <dt><PosBadge position={pos} /></dt>
-                                <dd>{contract.served_model_chain[pos].map((key) => MODELS[key].label).join(" → ")}</dd>
+                                <dd>{contract.served_model_chain[pos].map((key) => SHORT_LABELS[key]).join(" → ")}</dd>
                             </div>
                         ))}
                     </dl>

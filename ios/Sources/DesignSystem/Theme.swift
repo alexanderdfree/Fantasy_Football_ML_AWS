@@ -21,7 +21,6 @@ enum FFColor {
     static let bgPrimary = Color(hex: 0x0F1117)
     static let bgSecondary = Color(hex: 0x1A1D27)
     static let bgCard = Color(hex: 0x21242F)
-    static let bgHover = Color(hex: 0x282C3A)
     static let border = Color(hex: 0x2E3347)
     // Text
     static let textPrimary = Color(hex: 0xE8EAED)
