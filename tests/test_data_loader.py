@@ -1,18 +1,17 @@
 """Coverage tests for ``src/data/loader.py``.
 
-Mocks every ``nfl_data_py`` helper + HTTP parquet read so the whole loader
+Mocks every ``nfl_source`` helper + HTTP parquet read so the whole loader
 chain runs in-process without network traffic. Covers both the cache-hit
 shortcuts (pre-written parquet) and the fresh-fetch branches.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
 
+from src.data import loader
 from src.data.loader import (
     _is_espn_offense,
     _normalize_espn_depth,
@@ -22,120 +21,40 @@ from src.data.loader import (
     load_team_week_stats,
 )
 
-# --------------------------------------------------------------------------
-# load_team_week_stats
-# --------------------------------------------------------------------------
+pytestmark = pytest.mark.unit
 
 
-@pytest.mark.unit
-def test_load_team_week_stats_cache_hit(tmp_path):
-    """Pre-written parquet at the expected path → no network call, just a read."""
-    seasons = [2022, 2023]
-    cache_path = tmp_path / f"team_stats_{seasons[0]}_{seasons[-1]}.parquet"
-    fake = pd.DataFrame(
-        {"team": ["KC"], "season": [2022], "week": [1], "_team_stats_schema_v2": [True]}
-    )
-    fake.to_parquet(cache_path)
+@pytest.mark.parametrize("missing", [set(), {2022}, {2021, 2022, 2023}])
+def test_team_stats_cache_only_complete_season_sets(tmp_path, monkeypatch, capsys, missing):
+    """Partial seasons are usable for one call but cannot poison the full cache."""
+    seasons = [2021, 2022, 2023]
+    monkeypatch.setattr(loader, "SEASONS", seasons)
 
-    out = load_team_week_stats(seasons, cache_dir=str(tmp_path))
-    assert len(out) == 1
-    assert out.iloc[0]["team"] == "KC"
-
-
-@pytest.mark.unit
-def test_load_team_week_stats_default_seasons_fallback(tmp_path, monkeypatch):
-    """``seasons=None`` uses ``SEASONS`` from config. We monkeypatch the
-    ``nfl_source.team_week_stats_release`` wrapper so the per-season fetches
-    return a stub."""
-    import src.data.loader as loader
-
-    def _fake_fetch(season):
-        # Every season fetch returns a single-row stub.
-        return pd.DataFrame({"team": ["X"], "season": [season], "week": [1]})
-
-    monkeypatch.setattr(loader.nfl_source, "team_week_stats_release", _fake_fetch)
-    monkeypatch.setattr(loader, "SEASONS", [2020, 2021])
-
-    out = load_team_week_stats(cache_dir=str(tmp_path))
-    # Two URL fetches (one per season) → concat with 2 rows.
-    assert len(out) == 2
-
-
-@pytest.mark.unit
-def test_load_team_week_stats_partial_fetch_returns_but_does_not_cache(
-    tmp_path, monkeypatch, capsys
-):
-    """Partial fetch: 2 of 3 seasons succeed, 1 raises — the merged frame is
-    returned for THIS call but is NOT cached. Caching a partial frame would let
-    a cache-hit serve the incomplete data forever and downstream fillna(0) would
-    silently zero the missing season's team stats; not caching lets the next call
-    retry once the missing release lands. (#807)"""
-    import src.data.loader as loader
-
-    def _fake_fetch(season):
-        if season == 2022:
+    def fetch(season):
+        if season in missing:
             raise RuntimeError("404 missing")
         return pd.DataFrame({"team": ["KC"], "season": [season], "week": [1]})
 
-    monkeypatch.setattr(loader.nfl_source, "team_week_stats_release", _fake_fetch)
-
-    out = loader.load_team_week_stats([2021, 2022, 2023], cache_dir=str(tmp_path))
-    assert len(out) == 2  # 2021 + 2023 survived, returned for this call
-    assert set(out["season"].tolist()) == {2021, 2023}
-    # Partial coverage → NOT cached (so the next call retries the missing season).
-    assert not (tmp_path / "team_stats_2021_2023.parquet").exists()
-    out_err = capsys.readouterr().out
-    assert "team_stats fetch failed for 2022" in out_err
-    assert "partial coverage" in out_err
-
-
-@pytest.mark.unit
-def test_load_team_week_stats_full_fetch_caches(tmp_path, monkeypatch):
-    """All seasons succeed → the merged frame IS cached. The #807 no-cache guard
-    only suppresses caching on PARTIAL coverage, so full coverage still persists
-    the authoritative frame for fast subsequent calls."""
-    import src.data.loader as loader
-
-    def _fake_fetch(season):
-        return pd.DataFrame({"team": ["KC"], "season": [season], "week": [1]})
-
-    monkeypatch.setattr(loader.nfl_source, "team_week_stats_release", _fake_fetch)
-
-    out = loader.load_team_week_stats([2021, 2022], cache_dir=str(tmp_path))
-    assert len(out) == 2
-    # Full coverage (no skipped seasons) → cache written.
-    assert (tmp_path / "team_stats_2021_2022.parquet").exists()
-
-
-@pytest.mark.unit
-def test_load_team_week_stats_all_fail_returns_empty_and_does_not_cache(
-    tmp_path, monkeypatch, capsys
-):
-    """Every season 404s → return empty DF, but do NOT poison the cache."""
-    import src.data.loader as loader
-
-    def _always_404(path, *args, **kwargs):
-        raise RuntimeError("404 everywhere")
-
-    monkeypatch.setattr(loader.pd, "read_parquet", _always_404)
-
-    out = loader.load_team_week_stats([2020], cache_dir=str(tmp_path))
-    assert out.empty
-    # No cache file written.
-    assert not (tmp_path / "team_stats_2020_2020.parquet").exists()
-    # The failing season was logged so an operator can see why the result is empty.
-    assert "team_stats fetch failed for 2020" in capsys.readouterr().out
-
-
-# --------------------------------------------------------------------------
-# load_raw_data — full chain with every nfl_data_py helper mocked
-# --------------------------------------------------------------------------
+    monkeypatch.setattr(loader.nfl_source, "team_week_stats_release", fetch)
+    out = load_team_week_stats(cache_dir=str(tmp_path))
+    assert len(out) == len(seasons) - len(missing)
+    assert set(out.get("season", [])) == set(seasons) - missing
+    assert (tmp_path / "team_stats_2021_2023.parquet").exists() == (not missing)
+    warnings = capsys.readouterr().out
+    for year in missing:
+        assert f"team_stats fetch failed for {year}" in warnings
+    if missing and not out.empty:
+        assert "partial coverage" in warnings
+    if not missing:
+        monkeypatch.setattr(
+            loader.nfl_source, "team_week_stats_release", lambda _: pytest.fail("cache miss")
+        )
+        pd.testing.assert_frame_equal(load_team_week_stats(seasons, cache_dir=str(tmp_path)), out)
 
 
 def _mock_all_nfl_helpers(monkeypatch):
     """Stub every nfl.* helper load_raw_data calls. Returns the expected
     DataFrame shapes."""
-    import src.data.loader as loader
 
     # weekly_data: old-style columns
     def _fake_weekly(seasons):
@@ -149,6 +68,9 @@ def _mock_all_nfl_helpers(monkeypatch):
                         "week": 1,
                         "position": "QB",
                         "recent_team": "KC",
+                        "interceptions": 0,
+                        "sacks": 0,
+                        "sack_yards": 0,
                     }
                 )
         return pd.DataFrame(rows)
@@ -228,6 +150,8 @@ def _mock_all_nfl_helpers(monkeypatch):
                 "rusher_player_id": pd.Series([], dtype="object"),
                 "receiver_player_id": pd.Series([], dtype="object"),
                 "pass_attempt": pd.Series([], dtype="int64"),
+                "two_point_attempt": pd.Series([], dtype="int64"),
+                "play_type": pd.Series([], dtype="object"),
                 "yardline_100": pd.Series([], dtype="float64"),
             }
         )
@@ -240,43 +164,15 @@ def _mock_all_nfl_helpers(monkeypatch):
     monkeypatch.setattr(loader.nfl_source, "player_ids", _fake_ids)
     monkeypatch.setattr(loader.nfl_source, "injuries", _fake_injuries)
     monkeypatch.setattr(loader.nfl_source, "depth_charts", _fake_depth_charts)
-    # reconstruct_redzone_from_pbp lives in src.data.redzone_pbp and pulls
-    # nfl_data_py via its own module-level binding, so stub it there too.
-    import src.data.redzone_pbp as redzone_pbp
-
-    monkeypatch.setattr(redzone_pbp.nfl_source, "pbp_data", _fake_pbp)
-
-    # External sources (src.data.external_sources) are imported into the loader
-    # namespace and fetch via their own module's nfl_data_py / pd.read_parquet
-    # bindings, so stub them at the loader level (empty merge-ready frames →
-    # the merge blocks skip + the loader backfills the columns).
-    monkeypatch.setattr(
-        loader,
-        "load_ff_opportunity",
-        lambda seasons, cache_dir=None: pd.DataFrame(
-            columns=["player_id", "season", "week", *loader.FF_OPP_FEATURE_COLUMNS]
-        ),
-    )
-    monkeypatch.setattr(
-        loader,
-        "load_qbr_weekly",
-        lambda seasons, cache_dir=None: pd.DataFrame(
-            columns=["player_id", "season", "week", *loader.QBR_FEATURE_COLUMNS]
-        ),
-    )
-    monkeypatch.setattr(
-        loader,
-        "load_contracts",
-        lambda seasons, cache_dir=None: pd.DataFrame(
-            columns=["player_id", "season", *loader.CONTRACT_FEATURE_COLUMNS]
-        ),
-    )
+    monkeypatch.setattr(loader.nfl_source, "pbp_data", _fake_pbp)
+    # Simulate missing optional sources. The merged frame still needs the
+    # signal columns and the right default for each one.
+    for name in ("load_ff_opportunity", "load_qbr_weekly", "load_contracts"):
+        monkeypatch.setattr(loader, name, lambda seasons, cache_dir=None: pd.DataFrame())
 
 
-@pytest.mark.unit
 def test_load_raw_data_fresh_fetch_old_seasons_only(tmp_path, monkeypatch):
     """A clean build captures provider responses inside the loader's worker threads."""
-    import src.data.loader as loader
     from src.data.providers.snapshot import capture_provider_sources, snapshot_source
 
     _mock_all_nfl_helpers(monkeypatch)
@@ -295,25 +191,30 @@ def test_load_raw_data_fresh_fetch_old_seasons_only(tmp_path, monkeypatch):
     assert "practice_status" in df.columns
     assert "game_status" in df.columns
     assert "depth_chart_rank" in df.columns
+    assert df[list(loader.QBR_FEATURE_COLUMNS)].isna().all().all()
+    for columns in (
+        loader.FF_OPP_FEATURE_COLUMNS,
+        loader.CONTRACT_FEATURE_COLUMNS,
+        loader.RZ_PBP_FEATURE_COLUMNS,
+    ):
+        assert df[list(columns)].eq(0.0).all().all()
     # Every parquet cache exists. Schedules are persisted to disk for
     # downstream consumers (src/k/data.py::load_data,
     # src/shared/weather_features.py::_load_schedules) — not attached via
     # df.attrs, which doesn't survive to_parquet.
     for name in ("weekly", "rosters", "rosters_weekly", "schedules", "snap_counts", "injuries"):
         assert (tmp_path / f"{name}_2022_2023.parquet").exists()
-    # Depth cache carries the _v2 version sentinel so a pre-#595 stale cache is
+    # Depth cache carries the _v3 version sentinel so a pre-#595 stale cache is
     # unreachable and the week-=1 realignment always reruns (#616).
     assert (tmp_path / "depth_charts_v3_2022_2023.parquet").exists()
 
 
-@pytest.mark.unit
 def test_load_raw_data_espn_depth_404_partial_not_cached(tmp_path, monkeypatch, capsys):
     """#1215: a mid-season ESPN depth-chart 404 must not poison the depth cache.
     The cache key encodes only the requested season range, so persisting a
     partial frame would let every subsequent cache-hit serve the incomplete
     coverage forever — each player-week in the missing season riding the -1
     sentinel into training. Mirrors ``load_team_week_stats``' #807 guard."""
-    import src.data.loader as loader
 
     _mock_all_nfl_helpers(monkeypatch)
 
@@ -343,7 +244,6 @@ def test_load_raw_data_espn_depth_404_partial_not_cached(tmp_path, monkeypatch, 
     assert "depth_charts partial coverage (skipped seasons [2025]); not caching" in out
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("depth_order", [["1", "3"], ["3", "1"]])
 def test_load_raw_data_depth_chart_rank_picks_min_deterministically(
     tmp_path, monkeypatch, depth_order
@@ -352,7 +252,6 @@ def test_load_raw_data_depth_chart_rank_picks_min_deterministically(
     different ``depth_team`` values, the merged ``depth_chart_rank`` must be
     the minimum (best rank) regardless of input row order — guards against
     the ``agg('last')`` non-determinism the previous loader had."""
-    import src.data.loader as loader
 
     _mock_all_nfl_helpers(monkeypatch)
 
@@ -383,7 +282,6 @@ def test_load_raw_data_depth_chart_rank_picks_min_deterministically(
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "pos_grp,expected",
     [
@@ -402,7 +300,6 @@ def test_is_espn_offense_selects_offense_negatively(pos_grp, expected):
     assert bool(mask.iloc[0]) is expected
 
 
-@pytest.mark.unit
 def test_normalize_espn_depth_asof_maps_snapshots_to_weeks():
     """The daily ESPN feed (no week column) collapses to one row per
     (player, week) using the latest snapshot at/before that week's kickoff:
@@ -444,7 +341,6 @@ def test_normalize_espn_depth_asof_maps_snapshots_to_weeks():
     assert pd.to_numeric(out["depth_team"]).tolist() == [2, 1]
 
 
-@pytest.mark.unit
 def test_normalize_espn_depth_empty_when_schedule_incomplete():
     """If the schedule lacks columns the as-of join needs, normalization returns
     an empty (but correctly-typed) frame so the loader's -1 sentinel +
@@ -465,12 +361,11 @@ def test_normalize_espn_depth_empty_when_schedule_incomplete():
     assert list(out.columns) == ["gsis_id", "season", "week", "formation", "depth_team"]
 
 
-@pytest.mark.unit
-def test_load_raw_data_espn_depth_lands_real_rank(tmp_path, monkeypatch):
+@pytest.mark.parametrize("seasons", [[2025], [2024, 2025]])
+def test_load_raw_data_espn_depth_lands_real_rank(tmp_path, monkeypatch, seasons):
     """End-to-end: a 2025 season fetches the ESPN depth feed via URL, as-of
     joins it onto the schedule, and lands a REAL depth_chart_rank (not the -1
     sentinel) on the merged frame — the data the -1 consumer impute stood in for."""
-    import src.data.loader as loader
 
     _mock_all_nfl_helpers(monkeypatch)
 
@@ -490,21 +385,11 @@ def test_load_raw_data_espn_depth_lands_real_rank(tmp_path, monkeypatch):
 
     monkeypatch.setattr(loader.nfl_source, "schedules", _full_schedules)
 
-    url_calls: list[str] = []
+    url_calls = []
+    read_parquet = pd.read_parquet
 
     def _fake_url_read_parquet(path, *args, **kwargs):
         s = str(path)
-        if "stats_player_week_2025" in s:
-            url_calls.append(s)
-            return pd.DataFrame(
-                {
-                    "player_id": ["P00"],
-                    "season": [2025],
-                    "week": [1],
-                    "position": ["QB"],
-                    "team": ["KC"],
-                }
-            )
         if "depth_charts_2025" in s:
             url_calls.append(s)
             return pd.DataFrame(
@@ -517,36 +402,44 @@ def test_load_raw_data_espn_depth_lands_real_rank(tmp_path, monkeypatch):
                     "pos_rank": [1],
                 }
             )
-        return pd.read_parquet(path, *args, **kwargs)
+        return read_parquet(path, *args, **kwargs)
 
     monkeypatch.setattr(loader.pd, "read_parquet", _fake_url_read_parquet)
 
-    df = loader.load_raw_data([2025], cache_dir=str(tmp_path))
-
+    df = loader.load_raw_data(seasons, cache_dir=str(tmp_path))
+    assert set(df["season"]) == set(seasons)
+    assert "recent_team" in df
     assert any("depth_charts_2025" in u for u in url_calls), "ESPN depth URL was not read"
     p00 = df[(df["player_id"] == "P00") & (df["season"] == 2025)]
     assert len(p00) == 1
     assert p00.iloc[0]["depth_chart_rank"] == 1.0  # real ESPN rank, not the -1 sentinel
 
 
-@pytest.mark.unit
 def test_load_raw_data_cache_hit_short_circuit(tmp_path, monkeypatch):
-    """Pre-written caches → the loader skips every nfl.* call and reads from disk."""
-    import src.data.loader as loader
+    """Build real caches, then replay without fetching anything but an uncached ID bridge."""
+    from src.data import external_sources as external
 
-    boom_calls: list[str] = []
+    seasons = [2022, 2023]
+    with monkeypatch.context() as cold:
+        _mock_all_nfl_helpers(cold)
+        expected = load_raw_data(seasons, cache_dir=str(tmp_path))
+    (tmp_path / "player_id_bridge_v2.parquet").unlink()
+    # Mutable empty caches trigger recovery. Use observed values for the
+    # optional sources so the replay tests their actual join and fill policy.
+    keys = {"player_id": "P00", "season": 2022}
+    for source, columns, extra in (
+        ("ff_opportunity", loader.FF_OPP_FEATURE_COLUMNS, {"week": 1, "_ff_opportunity_v2": True}),
+        ("qbr_weekly_v2", loader.QBR_FEATURE_COLUMNS, {"week": 1}),
+        (
+            "contracts",
+            loader.CONTRACT_FEATURE_COLUMNS,
+            {external._CONTRACT_TIEBREAK_SENTINEL: True},
+        ),
+    ):
+        pd.DataFrame([{**keys, **extra, **dict.fromkeys(columns, 3.0)}]).to_parquet(
+            tmp_path / f"{source}_2022_2023.parquet"
+        )
 
-    def _make_boom(name):
-        def _boom(*a, **k):
-            # Why: the cache short-circuit is the contract this test pins. We
-            # collect call sites instead of raising so a regression yields a
-            # readable list rather than an opaque first-failure.
-            boom_calls.append(name)
-            raise AssertionError(f"nfl_data_py.{name} was called despite cache hit")
-
-        return _boom
-
-    # Stub everything to scream if called.
     for name in (
         "weekly_data",
         "rosters",
@@ -555,158 +448,37 @@ def test_load_raw_data_cache_hit_short_circuit(tmp_path, monkeypatch):
         "snap_counts",
         "injuries",
         "depth_charts",
+        "pbp_data",
+        "ff_opportunity",
+        "qbr_weekly",
+        "contracts",
     ):
-        monkeypatch.setattr(loader.nfl_source, name, _make_boom(name))
-    # import_pbp_data fires from src.data.redzone_pbp; stub it to scream too
-    # so the cache short-circuit covers the new red-zone fetch path.
-    import src.data.redzone_pbp as redzone_pbp
+        monkeypatch.setattr(
+            loader.nfl_source, name, lambda *args, name=name: pytest.fail(f"cache miss: {name}")
+        )
+    calls = []
 
-    monkeypatch.setattr(redzone_pbp.nfl_source, "pbp_data", _make_boom("import_pbp_data"))
-    # import_ids is called inside the snap-merge try/except; it's ok for it to fire.
-    ids_calls: list[None] = []
-
-    def _ids():
-        ids_calls.append(None)
+    def ids():
+        calls.append("player_ids")
         return pd.DataFrame({"pfr_id": ["pfr1"], "gsis_id": ["P00"]})
 
-    monkeypatch.setattr(loader.nfl_source, "player_ids", _ids)
-
-    seasons = [2022, 2023]
-    # Pre-write every cache.
-    for name, df in [
-        (
-            "weekly",
-            pd.DataFrame(
-                {
-                    "player_id": ["P00"],
-                    "season": [2022],
-                    "week": [1],
-                    "position": ["QB"],
-                    "recent_team": ["KC"],
-                    # Renamed columns the _fetch_weekly schema-gate now requires —
-                    # an incomplete-schema cache is regenerated, not served (#428).
-                    "interceptions": [0],
-                    "sacks": [0],
-                    "sack_yards": [0],
-                }
-            ),
-        ),
-        (
-            "rosters",
-            pd.DataFrame({"player_id": ["P00"], "season": [2022], "position": ["QB"]}),
-        ),
-        (
-            "schedules",
-            pd.DataFrame({"season": [2022], "week": [1], "home_team": ["KC"]}),
-        ),
-        (
-            "snap_counts",
-            pd.DataFrame(
-                {
-                    "pfr_player_id": ["pfr1"],
-                    "season": [2022],
-                    "week": [1],
-                    "offense_pct": [0.9],
-                }
-            ),
-        ),
-        (
-            "injuries",
-            pd.DataFrame(
-                {
-                    "gsis_id": ["P00"],
-                    "season": [2022],
-                    "week": [1],
-                    "practice_status": ["Full Participation in Practice"],
-                    "report_status": ["Questionable"],
-                }
-            ),
-        ),
-        (
-            "depth_charts_v3",  # cache-version sentinel filename (#616)
-            pd.DataFrame(
-                {
-                    "gsis_id": ["P00"],
-                    "season": [2022],
-                    "week": [1],
-                    "formation": ["Offense"],
-                    "depth_team": ["1"],
-                }
-            ),
-        ),
-    ]:
-        if name == "weekly":
-            df["_weekly_modern_schema_v2"] = True
-        if name == "rosters":
-            df.to_parquet(tmp_path / f"rosters_weekly_{seasons[0]}_{seasons[-1]}.parquet")
-        df.to_parquet(tmp_path / f"{name}_{seasons[0]}_{seasons[-1]}.parquet")
-
-    # Pre-write the red-zone PBP cache with the full required schema so the
-    # cache short-circuit fires and import_pbp_data isn't called.
-    pd.DataFrame(
-        {
-            "player_id": ["P00"],
-            "season": [2022],
-            "week": [1],
-            "recent_team": ["KC"],
-            "redzone_carries": [0],
-            "redzone_targets": [0],
-            "inside10_carries": [0],
-            "inside5_carries": [0],
-            "redzone_target_share": [0.0],
-        }
-    ).to_parquet(tmp_path / f"redzone_pbp_v2_{seasons[0]}_{seasons[-1]}.parquet")
-
-    # Pre-write the external-source caches (ff_opportunity / QBR / contracts) so
-    # load_ff_opportunity / load_qbr_weekly / load_contracts short-circuit on the
-    # parquet read and never hit nfl_data_py or the network.
-    from src.data.external_sources import (
-        _CONTRACT_TIEBREAK_SENTINEL,
-        CONTRACT_FEATURE_COLUMNS,
-        FF_OPP_FEATURE_COLUMNS,
-        QBR_FEATURE_COLUMNS,
+    monkeypatch.setattr(loader.nfl_source, "player_ids", ids)
+    out = load_raw_data(seasons, cache_dir=str(tmp_path))
+    assert calls == ["player_ids"]
+    cols = ["player_id", "season", "week", "snap_pct", "depth_chart_rank", "game_status"]
+    pd.testing.assert_frame_equal(out[cols], expected[cols])
+    projected = out.loc[out["player_id"].eq("P00")].set_index("season")
+    assert (
+        projected.loc[2022, ["total_fantasy_points_exp", "qbr_total", "contract_apy_cap_pct"]]
+        .eq(3.0)
+        .all()
     )
-
-    # Mutable empty source caches now require recovery. Use actual zero-valued
-    # observations and complete schemas to exercise the cache-hit contract.
-    keys = {"player_id": "P00", "season": 2022, "week": 1}
-    pd.DataFrame(
-        [{**keys, **dict.fromkeys(FF_OPP_FEATURE_COLUMNS, 0.0), "_ff_opportunity_v2": True}]
-    ).to_parquet(tmp_path / f"ff_opportunity_{seasons[0]}_{seasons[-1]}.parquet")
-    pd.DataFrame([{**keys, **dict.fromkeys(QBR_FEATURE_COLUMNS, 0.0)}]).to_parquet(
-        tmp_path / f"qbr_weekly_v2_{seasons[0]}_{seasons[-1]}.parquet"
-    )
-    pd.DataFrame(
-        [
-            {
-                **keys,
-                **dict.fromkeys(CONTRACT_FEATURE_COLUMNS, 0.0),
-                _CONTRACT_TIEBREAK_SENTINEL: True,
-            }
-        ]
-    ).to_parquet(tmp_path / f"contracts_{seasons[0]}_{seasons[-1]}.parquet")
-
-    out = loader.load_raw_data(seasons, cache_dir=str(tmp_path))
-    # Enrichment columns still land from the merge path.
-    assert "snap_pct" in out.columns
-    assert "depth_chart_rank" in out.columns
-    # External-source columns land (backfilled from the empty merge-ready caches).
-    assert "total_fantasy_points_exp" in out.columns
-    assert "qbr_total" in out.columns
-    assert "contract_apy_cap_pct" in out.columns
-    # The cache short-circuit must skip every nfl.* fetch helper.
-    assert boom_calls == [], f"nfl_data_py was hit despite caches: {boom_calls}"
-    # import_ids fires inside the snap-merge try block — confirm the path took
-    # the merge branch (not the bare-except fallback) on a cache hit.
-    assert len(ids_calls) == 1
-    # Player from cache propagates through the merge.
-    assert "P00" in out["player_id"].tolist()
+    assert pd.isna(projected.loc[2023, "qbr_total"])
+    assert projected.loc[2023, ["total_fantasy_points_exp", "contract_apy_cap_pct"]].eq(0.0).all()
 
 
-@pytest.mark.unit
 def test_load_raw_data_snap_merge_exception_falls_back_to_nan(tmp_path, monkeypatch, capsys):
     """If import_ids raises, snap_pct defaults to NaN (except-branch coverage)."""
-    import src.data.loader as loader
 
     _mock_all_nfl_helpers(monkeypatch)
 
@@ -721,69 +493,12 @@ def test_load_raw_data_snap_merge_exception_falls_back_to_nan(tmp_path, monkeypa
     assert "player crosswalk unavailable" in capsys.readouterr().out
 
 
-@pytest.mark.unit
-def test_load_raw_data_unified_weekly_path_handles_old_and_new_seasons(tmp_path, monkeypatch):
-    """After the nflreadpy migration there is no 2025-only URL branch: every
-    season flows through ``nfl_source.weekly_data`` (one code path). A mixed
-    old+new season request must return rows for both. The legacy-schema rename
-    moved into the shim and is covered by tests/data/test_nfl_source.py."""
-    import src.data.loader as loader
-
-    _mock_all_nfl_helpers(monkeypatch)
-
-    # 2025 depth charts come from the nflverse ESPN `depth_charts` release via a
-    # direct pd.read_parquet(url); intercept it. Weekly is unified through the
-    # nf_source shim (mocked above) so there is no weekly URL. _fake_schedules
-    # lacks gameday/game_type, so _normalize_espn_depth returns empty and 2025
-    # depth falls to the -1 sentinel; this test only asserts the unified weekly path.
-    def _fake_url_read_parquet(path, *args, **kwargs):
-        if isinstance(path, str) and "depth_charts_2025" in path:
-            return pd.DataFrame(
-                {
-                    "dt": ["2025-09-04T10:00:00Z"],
-                    "team": ["KC"],
-                    "gsis_id": ["P00"],
-                    "pos_grp": ["3WR 1TE"],
-                    "pos_slot": [9],
-                    "pos_rank": [1],
-                }
-            )
-        # Otherwise delegate to the real pd.read_parquet (cache reads).
-        return pd.read_parquet(path, *args, **kwargs)
-
-    monkeypatch.setattr(loader.pd, "read_parquet", _fake_url_read_parquet)
-    df = loader.load_raw_data([2024, 2025], cache_dir=str(tmp_path))
-    assert 2024 in df["season"].values
-    assert 2025 in df["season"].values
-    # recent_team is the harmonised name the rest of the pipeline keys on
-    # (produced by the shim; _fake_weekly already emits it).
-    assert "recent_team" in df.columns
-
-
-@pytest.mark.unit
 def test_load_raw_data_no_snap_seasons_returns_empty_snap_df(tmp_path, monkeypatch):
     """When seasons are all < 2012, snap_counts ends up empty — the loader
     must still finish (empty-frame merge branch)."""
-    import src.data.loader as loader
 
     _mock_all_nfl_helpers(monkeypatch)
-    # Force import_snap_counts NOT to be called by picking pre-2012 seasons.
-
-    # Override weekly to produce pre-2012 rows (simulate old nfl data).
-    monkeypatch.setattr(
-        loader.nfl_source,
-        "weekly_data",
-        lambda seasons: pd.DataFrame(
-            {
-                "player_id": ["P00"],
-                "season": [seasons[0]],
-                "week": [1],
-                "position": ["QB"],
-                "recent_team": ["KC"],
-            }
-        ),
-    )
-
+    monkeypatch.setattr(loader.nfl_source, "snap_counts", lambda _: pytest.fail("pre-2012 fetch"))
     df = loader.load_raw_data([2010, 2011], cache_dir=str(tmp_path))
     assert "snap_pct" in df.columns
 
@@ -793,7 +508,6 @@ def test_load_raw_data_no_snap_seasons_returns_empty_snap_df(tmp_path, monkeypat
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 def test_compute_fantasy_points_default_scoring():
     """No scoring dict → uses SCORING (full PPR)."""
     df = pd.DataFrame(
@@ -816,7 +530,6 @@ def test_compute_fantasy_points_default_scoring():
     assert pts.iloc[0] == pytest.approx(18.0)
 
 
-@pytest.mark.unit
 def test_compute_all_scoring_formats_adds_three_columns():
     df = pd.DataFrame(
         {

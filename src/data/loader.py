@@ -110,18 +110,12 @@ def _normalize_espn_depth(espn: pd.DataFrame, schedules: pd.DataFrame, season: i
         [
             pd.DataFrame(
                 {
-                    "team": sched["home_team"].replace(_TEAM_CODE_NORMALIZATION),
+                    "team": sched[side].replace(_TEAM_CODE_NORMALIZATION),
                     "week": sched["week"],
                     "kickoff": kickoff,
                 }
-            ),
-            pd.DataFrame(
-                {
-                    "team": sched["away_team"].replace(_TEAM_CODE_NORMALIZATION),
-                    "week": sched["week"],
-                    "kickoff": kickoff,
-                }
-            ),
+            )
+            for side in ("home_team", "away_team")
         ],
         ignore_index=True,
     ).dropna(subset=["kickoff"])
@@ -405,6 +399,13 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         weekly.drop(columns=["position_weekly"], inplace=True)
 
     # --- Merge snap counts via ID bridge ---
+    def merge_player_weeks(frame, other):
+        return frame.merge(
+            other.rename(columns={"gsis_id": "player_id"}),
+            on=["player_id", "season", "week"],
+            how="left",
+        )
+
     try:
         try:
             ids = load_player_id_bridge(cache_dir)
@@ -433,14 +434,7 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         snap_merged = snap_counts[["gsis_id", "season", "week", "offense_pct"]].dropna(
             subset=["gsis_id"]
         )
-        weekly = weekly.merge(
-            snap_merged,
-            left_on=["player_id", "season", "week"],
-            right_on=["gsis_id", "season", "week"],
-            how="left",
-        )
-        if "gsis_id" in weekly.columns:
-            weekly.drop(columns=["gsis_id"], inplace=True)
+        weekly = merge_player_weeks(weekly, snap_merged)
         weekly.rename(columns={"offense_pct": "snap_pct"}, inplace=True)
     except DataReleaseError:
         raise
@@ -477,13 +471,7 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
             .reset_index()
         )
 
-        weekly = weekly.merge(
-            inj_agg,
-            left_on=["player_id", "season", "week"],
-            right_on=["gsis_id", "season", "week"],
-            how="left",
-        )
-        weekly.drop(columns=["gsis_id"], errors="ignore", inplace=True)
+        weekly = merge_player_weeks(weekly, inj_agg)
     except Exception as e:
         print(f"WARNING: Injury merge failed ({e}), injury status will be neutral")
     if "practice_status" not in weekly.columns:
@@ -506,13 +494,7 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
         .reset_index()
     )
 
-    weekly = weekly.merge(
-        depth_agg,
-        left_on=["player_id", "season", "week"],
-        right_on=["gsis_id", "season", "week"],
-        how="left",
-    )
-    weekly.drop(columns=["gsis_id"], errors="ignore", inplace=True)
+    weekly = merge_player_weeks(weekly, depth_agg)
     # Sentinel: depth-chart-absent rows get -1 (clearly out-of-band — legitimate
     # depth ranks are 1+). Previously these were filled with 3 (third string),
     # which conflated "no data" with "third-string player" and biased every
@@ -523,58 +505,22 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
     # exceedingly rare (and almost certainly noise) so they still get capped.
     weekly["depth_chart_rank"] = weekly["depth_chart_rank"].fillna(-1).clip(lower=-1, upper=10)
 
-    # --- Merge red-zone PBP aggregates ---
-    # Per-game red-zone touch counts feed the attention NN's history sequence
-    # (added to ATTN_HISTORY_STATS per-position). Targets the RB attention-NN
-    # weakness on sparse TD heads (rushing_tds +0.080 MAE vs Ridge) where the
-    # model has no upstream red-zone-usage signal to learn TD propensity from.
-    # Merged for all positions, not just RB — QB/WR/TE can wire these into
-    # their own ATTN_HISTORY_STATS as one-line follow-ups.
-    # Players with no PBP red-zone activity (or seasons before PBP rows
-    # carry the player) get 0, not NaN.
-    if not redzone.empty:
-        weekly = weekly.merge(
-            redzone,
-            on=["player_id", "season", "week", "recent_team"],
-            how="left",
-        )
-    for col in RZ_PBP_FEATURE_COLUMNS:
-        if col not in weekly.columns:
-            weekly[col] = 0.0
-        weekly[col] = weekly[col].fillna(0.0)
-
-    # --- Merge ff_opportunity expected-stat per-game columns ---
-    # Per-game expected stats (modeled from in-game opportunity) feed the
-    # attention NN history sequence for QB/RB/WR/TE, and prior-season means of
-    # them feed the static branch. ff_opp is gsis-keyed (joins directly) and
-    # deduped to one row per player-game, so this left-merge can't fan out.
-    # No modeled opportunity that week → 0 (a meaningful low-usage signal).
-    if not ff_opp.empty:
-        weekly = weekly.merge(ff_opp, on=["player_id", "season", "week"], how="left")
-    for col in FF_OPP_FEATURE_COLUMNS:
-        if col not in weekly.columns:
-            weekly[col] = 0.0
-        weekly[col] = weekly[col].fillna(0.0)
-
-    # --- Merge weekly ESPN QBR (already bridged ESPN id → gsis in load_qbr_weekly) ---
-    # QB-only per-game signal. Left NaN (not zero-filled): non-QB rows never use
-    # it, QB weeks without a QBR are skipped by the prior-season mean and zeroed
-    # only inside the attention history tensor (build_game_history_arrays).
-    if not qbr.empty:
-        weekly = weekly.merge(qbr, on=["player_id", "season", "week"], how="left")
-    for col in QBR_FEATURE_COLUMNS:
-        if col not in weekly.columns:
-            weekly[col] = float("nan")
-
-    # --- Merge active-as-of-season contract attributes ---
-    # Player-season state (one row per player-season → no fan-out). Players with
-    # no contract data (undrafted/minimum/team-unit DST) → 0.
-    if not contracts.empty:
-        weekly = weekly.merge(contracts, on=["player_id", "season"], how="left")
-    for col in CONTRACT_FEATURE_COLUMNS:
-        if col not in weekly.columns:
-            weekly[col] = 0.0
-        weekly[col] = weekly[col].fillna(0.0)
+    # Preserve join order and feature defaults even for absent sources. QBR
+    # stays missing so QB prior-season means ignore weeks without a rating.
+    game = ["player_id", "season", "week"]
+    for source, keys, columns, default in (
+        (redzone, [*game, "recent_team"], RZ_PBP_FEATURE_COLUMNS, 0.0),
+        (ff_opp, game, FF_OPP_FEATURE_COLUMNS, 0.0),
+        (qbr, game, QBR_FEATURE_COLUMNS, None),
+        (contracts, ["player_id", "season"], CONTRACT_FEATURE_COLUMNS, 0.0),
+    ):
+        if not source.empty:
+            weekly = weekly.merge(source, on=keys, how="left")
+        for col in columns:
+            if col not in weekly:
+                weekly[col] = float("nan") if default is None else default
+            elif default is not None:
+                weekly[col] = weekly[col].fillna(default)
 
     return weekly
 
@@ -583,17 +529,6 @@ def compute_fantasy_points(df: pd.DataFrame, scoring: dict | None = None) -> pd.
     """Compute fantasy points from raw stat columns for a given scoring dict."""
     if scoring is None:
         scoring = SCORING
-
-    col_map = {
-        "passing_yards": "passing_yards",
-        "passing_tds": "passing_tds",
-        "interceptions": "interceptions",
-        "rushing_yards": "rushing_yards",
-        "rushing_tds": "rushing_tds",
-        "receptions": "receptions",
-        "receiving_yards": "receiving_yards",
-        "receiving_tds": "receiving_tds",
-    }
 
     fantasy_points = pd.Series(0.0, index=df.index)
     for key, weight in scoring.items():
@@ -604,7 +539,7 @@ def compute_fantasy_points(df: pd.DataFrame, scoring: dict | None = None) -> pd.
                 + df["receiving_fumbles_lost"].fillna(0)
             )
         else:
-            val = df[col_map[key]].fillna(0)
+            val = df[key].fillna(0)
         fantasy_points += val * weight
     return fantasy_points
 

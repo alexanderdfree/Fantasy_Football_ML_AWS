@@ -1,28 +1,8 @@
-"""Boundary adapter: ``nflreadpy`` (Polars) → pandas.
+"""Convert nflreadpy Polars frames to the pipeline's pandas schema.
 
-This is the **only** module in the codebase that imports ``nflreadpy``. Every
-consumer calls these wrappers, which convert Polars → pandas at the boundary, so
-all downstream code stays pandas and tests monkeypatch *this* module rather than
-the library.
-
-Schema reconciliation (verified against nflreadpy 0.1.5, which serves the modern
-nflverse release schemas):
-
-- ``load_player_stats`` returns the modern ``stats_player`` schema; a handful of
-  columns are renamed back to the legacy weekly names the pipeline expects. This is
-  the same rename the loader's old 2025+ branch applied, now unified across all
-  seasons.
-- ``load_rosters`` keys players by ``gsis_id``; the pipeline expects ``player_id``.
-- ``load_pbp`` returns ~370 columns; each consumer selects only what it needs. The
-  Polars ``.select`` before conversion replaces nfl_data_py's removed ``columns=``
-  and ``downcast=`` params and keeps the pandas conversion bounded.
-- ``load_teams`` / ``load_schedules`` / ``load_snap_counts`` / ``load_injuries`` /
-  ``load_depth_charts`` / ``load_ff_playerids`` already expose the columns the
-  pipeline reads, so they pass through unchanged.
-- ``team_week_stats_release`` is the one wrapper that reads an nflverse release
-  parquet *directly* (not via an ``nflreadpy`` loader): DST needs the full
-  team-week defensive/ST schema the player-stats loaders don't expose. It lives
-  here anyway so every nflverse fetch stays centralized + monkeypatchable. (#397)
+Keep loader names and arguments stable: snapshot capture and replay use
+them to identify each request. Team-week stats and QBR read nflverse
+parquet releases directly.
 """
 
 from __future__ import annotations
@@ -32,6 +12,8 @@ import time
 import nflreadpy as _nflreadpy
 import pandas as pd
 import polars as pl
+
+from src.data.providers.snapshot import snapshot_source
 
 # Modern stats_player → legacy weekly column names. Matches the rename the loader's
 # pre-migration 2025+ branch applied before this shim unified the weekly path.
@@ -100,26 +82,8 @@ def _to_pandas(df: pl.DataFrame | pl.LazyFrame) -> pd.DataFrame:
 
 
 def _native_int_seasons(seasons: list[int]) -> list[int]:
-    """Coerce a season list to native Python ints for the nflreadpy boundary.
-
-    nflreadpy 0.1.5's season-taking loaders (``load_rosters`` / ``load_pbp`` /
-    ``load_snap_counts`` / ``load_injuries`` / ``load_rosters_weekly`` /
-    ``load_player_stats`` / ...) validate each season with a strict
-    ``not isinstance(season, int)`` check that REJECTS numpy integers — a
-    DataFrame-derived list (``df["season"].astype(int).unique()`` yields
-    ``numpy.int64``) trips it with a misleading "Season must be between <lo> and
-    <hi>" even for an in-range year. Normalizing the season type here is this
-    boundary adapter's job (mirrors the Polars→pandas reconciliation it already
-    owns) and is numerically inert: ``int(2025)`` and ``int(np.int64(2025))`` are
-    the same value, so the fetched data — and any model trained on it — is
-    byte-identical. The serving expert join hit this exact trap (the NFL.com
-    Season Leaders column served all-null); coercing at the boundary protects
-    every caller, not just that one. See ``todo/fixed-archive.md``.
-    """
+    """nflreadpy rejects NumPy integer seasons derived from pandas series."""
     return [int(s) for s in seasons]
-
-
-from src.data.providers.snapshot import snapshot_source  # noqa: E402
 
 
 @snapshot_source
@@ -130,29 +94,24 @@ def weekly_data(seasons: list[int]) -> pd.DataFrame:
     return df.rename(columns=_WEEKLY_RENAME)
 
 
-@snapshot_source
-def rosters(seasons: list[int]) -> pd.DataFrame:
-    df = _to_pandas(_nflreadpy.load_rosters(_native_int_seasons(seasons)))
+def _roster_frame(raw: pl.DataFrame) -> pd.DataFrame:
+    df = _to_pandas(raw)
     if "player_id" not in df.columns and "gsis_id" in df.columns:
         df["player_id"] = df["gsis_id"]
     return df
+
+
+@snapshot_source
+def rosters(seasons: list[int]) -> pd.DataFrame:
+    return _roster_frame(_nflreadpy.load_rosters(_native_int_seasons(seasons)))
 
 
 @snapshot_source
 def rosters_weekly(seasons: list[int]) -> pd.DataFrame:
-    """Per-(player, season, week) roster snapshots with weekly ``status``.
-
-    Distinct from :func:`rosters` (``load_rosters``), which is one row per
-    player-season: the SEASONAL frame also carries ``week``/``status`` columns,
-    so a column-presence guard cannot tell them apart — only this weekly frame
-    actually has a row (and a status: ACT/RES/INA/...) for every rostered week.
-    The inheritance vacancy out-set (#1106 findings A/INA) must use this one;
-    building it from the seasonal frame silently registers ~no vacancies.
+    """Weekly roster status for vacancy features. Seasonal rosters also carry
+    week/status columns but do not cover every rostered week (#1106).
     """
-    df = _to_pandas(_nflreadpy.load_rosters_weekly(_native_int_seasons(seasons)))
-    if "player_id" not in df.columns and "gsis_id" in df.columns:
-        df["player_id"] = df["gsis_id"]
-    return df
+    return _roster_frame(_nflreadpy.load_rosters_weekly(_native_int_seasons(seasons)))
 
 
 @snapshot_source

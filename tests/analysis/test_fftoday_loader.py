@@ -17,6 +17,7 @@ from src.analysis.fftoday_loader import (
     load_fftoday_projections,
     load_fftoday_with_gsis_id,
 )
+from src.data import expert_sources
 
 pytestmark = pytest.mark.unit
 
@@ -34,7 +35,7 @@ def test_transient_partial_fftoday_cache_recovers(tmp_path, monkeypatch, joined)
             raise HTTPError(url, 503, "temporary outage", {}, None)
         return _fake_reader(url)
 
-    monkeypatch.setattr(mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(expert_sources.time, "sleep", lambda _: None)
     monkeypatch.setattr(mod, "FFTODAY_DEFAULT_WEEKS", (1, 2))
     monkeypatch.setattr(mod.nfl_source, "rosters", lambda _: _rosters())
 
@@ -425,10 +426,10 @@ def test_legacy_or_invalid_denominator_metadata_must_rebuild(joined_provider, me
 
 
 def test_fftoday_registered_as_expert():
-    experts = {e.name: e for e in aec._build_experts(nflcom_loader=None, sleeper_loader=None)}
+    experts = {e.name: e for e in aec._build_experts()}
     assert "fftoday" in experts
     ff = experts["fftoday"]
     assert ff.label == "FFToday"
     assert ff.skipped == frozenset({"K", "DST"})
     # Comparisons use the common projected components, not full display totals.
-    assert ff.project is aec._project_sleeper_comparison
+    assert ff.project is aec.project_expert_comparison

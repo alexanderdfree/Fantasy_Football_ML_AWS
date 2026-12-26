@@ -142,61 +142,44 @@ def _read_external_cache(
     return None
 
 
-def load_ff_opportunity(seasons: list[int], cache_dir: str = CACHE_DIR) -> pd.DataFrame:
-    """Per-(player_id, season, week) ff_opportunity expected-stat columns.
+def _load_external(
+    path: str, columns: list[str], fetch, *, sentinel: str | None = None
+) -> pd.DataFrame:
+    """Apply the historical replay and cache policy to a merge-ready signal.
 
-    Fetched via ``nfl_source.ff_opportunity`` (nflreadpy's ``load_ff_opportunity``)
-    and cached. Returns the merge keys + ``FF_OPP_FEATURE_COLUMNS``. On a fetch
-    failure (network boundary) returns an empty frame so the cold build still
-    succeeds and the loader backfills the columns with 0.
+    Validate every merge key and feature on read. Write semantic version
+    markers only to disk. An outage or empty result cannot seed a new cache.
     """
-    path = f"{cache_dir}/ff_opportunity_{cache_signature(seasons)}.parquet"
-    keep = ["player_id", "season", "week", *FF_OPP_FEATURE_COLUMNS]
-    # Gate on the full merge-ready schema, not just the feature tuple: the loader
-    # left-joins this frame on (player_id, season, week), so a cache missing or
-    # renaming a merge key must bust — a value-blind column gate can't see a value
-    # change, but a changed key SET must invalidate. (#1435)
-    cached = _read_external_cache(path, (*keep, "_ff_opportunity_v2"), keep)
+    required = (*columns, sentinel) if sentinel else tuple(columns)
+    cached = _read_external_cache(path, required, columns)
     if cached is not None:
         return cached
     assert_source_fetch_allowed(path)
     try:
-        df = nfl_source.ff_opportunity(list(seasons))
-        cols = [c for c in keep if c in df.columns]
-        # One row per player-game so the downstream left-merge cannot fan out.
-        out = df[cols].drop_duplicates(subset=["player_id", "season", "week"], keep="first")
-        out = _coerce_merge_keys(out)
-    except Exception as e:
-        print(f"WARNING: ff_opportunity fetch/normalization failed ({e}); skipping")
-        return pd.DataFrame(columns=keep)
-    if not out.empty:
-        to_cache = out.copy()
-        to_cache["_ff_opportunity_v2"] = True
-        atomic_write_parquet(to_cache, path)
-    return out
+        frame = _coerce_merge_keys(fetch())
+    except Exception as exc:
+        print(f"WARNING: {path} fetch/normalization failed ({exc}), skipping")
+        return pd.DataFrame(columns=columns)
+    if not frame.empty:
+        atomic_write_parquet(frame.assign(**{sentinel: True}) if sentinel else frame, path)
+    return frame
 
 
-def _fetch_qbr_weekly_raw(seasons: list[int]) -> pd.DataFrame:
-    """Raw weekly ESPN QBR (still ESPN-id keyed), subset to the bridge columns.
+def load_ff_opportunity(seasons: list[int], cache_dir: str = CACHE_DIR) -> pd.DataFrame:
+    """Expected stats, one row per player-game so the weekly join cannot fan out."""
+    keys = ["player_id", "season", "week"]
+    columns = [*keys, *FF_OPP_FEATURE_COLUMNS]
 
-    Not cached on its own — :func:`load_qbr_weekly` caches the bridged,
-    merge-ready result. Subset keeps the frame small and free of the
-    mixed-type columns that don't round-trip through parquet.
-    """
-    qbr = nfl_source.qbr_weekly(list(seasons))
-    keep = [
-        c
-        for c in (
-            "season",
-            "season_type",
-            "game_week",
-            "week_num",
-            "player_id",
-            *QBR_FEATURE_COLUMNS,
-        )
-        if c in qbr.columns
-    ]
-    return qbr[keep]
+    def fetch():
+        raw = nfl_source.ff_opportunity(list(seasons))
+        return raw[[c for c in columns if c in raw]].drop_duplicates(keys)
+
+    return _load_external(
+        f"{cache_dir}/ff_opportunity_{cache_signature(seasons)}.parquet",
+        columns,
+        fetch,
+        sentinel="_ff_opportunity_v2",
+    )
 
 
 def bridge_qbr_to_gsis(qbr: pd.DataFrame, ids: pd.DataFrame) -> pd.DataFrame:
@@ -209,7 +192,9 @@ def bridge_qbr_to_gsis(qbr: pd.DataFrame, ids: pd.DataFrame) -> pd.DataFrame:
     keep_cols = ["player_id", "season", "week", *QBR_FEATURE_COLUMNS]
     if qbr.empty or ids.empty or "espn_id" not in ids.columns:
         return pd.DataFrame(columns=keep_cols)
-    q = qbr.copy()
+    # Restrict the provider payload to the bridge schema before joining.
+    inputs = ("season", "season_type", "game_week", "week_num", "player_id", *QBR_FEATURE_COLUMNS)
+    q = qbr[[c for c in inputs if c in qbr]].copy()
     # QBR carries playoff rows too; keep regular season only.
     if "season_type" in q.columns:
         q = q[q["season_type"].astype(str).str.contains("Regular", case=False, na=False)]
@@ -242,37 +227,20 @@ def bridge_qbr_to_gsis(qbr: pd.DataFrame, ids: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_qbr_weekly(seasons: list[int], cache_dir: str = CACHE_DIR) -> pd.DataFrame:
-    """Merge-ready weekly QBR keyed to gsis ``player_id`` + ``(season, week)``.
-
-    Fetches the raw ESPN-id QBR + the id crosswalk and bridges to gsis, then
-    caches the bridged result. Returns ``[player_id, season, week]`` +
-    ``QBR_FEATURE_COLUMNS`` (empty if the source is unavailable).
-    """
+    """Cache weekly ESPN QBR after bridging player IDs to GSIS."""
     from src.data.identity import load_player_id_bridge
 
+    def fetch():
+        return bridge_qbr_to_gsis(
+            nfl_source.qbr_weekly(list(seasons)), load_player_id_bridge(cache_dir)
+        )
+
     # v2 invalidates the old source's schema-valid but 2023-capped cache.
-    path = f"{cache_dir}/qbr_weekly_v2_{cache_signature(seasons)}.parquet"
-    keep = ["player_id", "season", "week", *QBR_FEATURE_COLUMNS]
-    # Gate on the full merge-ready schema (keys + features), not just the feature
-    # tuple, so a cache missing/renaming a (player_id, season, week) merge key
-    # busts rather than KeyError-ing the loader join. (#1435)
-    cached = _read_external_cache(path, tuple(keep), keep)
-    if cached is not None:
-        return cached
-    assert_source_fetch_allowed(path)
-    try:
-        raw = _fetch_qbr_weekly_raw(seasons)
-        ids = load_player_id_bridge(cache_dir)
-        out = _coerce_merge_keys(bridge_qbr_to_gsis(raw, ids))
-    except Exception as e:
-        # Supplementary QB-only signal: a fetch failure degrades to "no QBR"
-        # (loader leaves the columns NaN) rather than crashing the shared
-        # load_raw_data pull for all six positions.
-        print(f"WARNING: QBR fetch/normalization failed ({e}); skipping")
-        return pd.DataFrame(columns=keep)
-    if not out.empty:
-        atomic_write_parquet(out, path)
-    return out
+    return _load_external(
+        f"{cache_dir}/qbr_weekly_v2_{cache_signature(seasons)}.parquet",
+        ["player_id", "season", "week", *QBR_FEATURE_COLUMNS],
+        fetch,
+    )
 
 
 def derive_active_contracts(contracts: pd.DataFrame, seasons: list[int]) -> pd.DataFrame:
@@ -373,31 +341,9 @@ def derive_active_contracts(contracts: pd.DataFrame, seasons: list[int]) -> pd.D
 
 def load_contracts(seasons: list[int], cache_dir: str = CACHE_DIR) -> pd.DataFrame:
     """Active-as-of-season contract attributes per (player_id, season), cached."""
-    path = f"{cache_dir}/contracts_{cache_signature(seasons)}.parquet"
-    keep = ["player_id", "season", *CONTRACT_FEATURE_COLUMNS]
-    # Gate on the full merge-ready schema — the loader joins on (player_id,
-    # season), so a cache missing/renaming a key must bust (#1435) — PLUS the
-    # tie-break sentinel (#1397): a cache written before the deterministic
-    # same-year tie-break lacks the sentinel and is regenerated, so the corrected
-    # winner reaches the baked splits instead of the value-blind gate perpetuating
-    # the old row-order-dependent pick.
-    required = (*keep, _CONTRACT_TIEBREAK_SENTINEL)
-    cached = _read_external_cache(path, required, keep)
-    if cached is not None:
-        return cached
-    assert_source_fetch_allowed(path)
-    try:
-        raw = nfl_source.contracts()
-        out = _coerce_merge_keys(derive_active_contracts(raw, list(seasons)))
-    except Exception as e:
-        # Supplementary signal: degrade to "no contract" (loader fills 0)
-        # rather than crashing the shared load_raw_data pull.
-        print(f"WARNING: contracts fetch/normalization failed ({e}); skipping")
-        return pd.DataFrame(columns=keep)
-    # Stamp the sentinel only into the cached copy so old caches bust; the frame
-    # returned to the loader stays sentinel-free (stable schema).
-    to_cache = out.copy()
-    to_cache[_CONTRACT_TIEBREAK_SENTINEL] = True
-    if not out.empty:
-        atomic_write_parquet(to_cache, path)
-    return out
+    return _load_external(
+        f"{cache_dir}/contracts_{cache_signature(seasons)}.parquet",
+        ["player_id", "season", *CONTRACT_FEATURE_COLUMNS],
+        lambda: derive_active_contracts(nfl_source.contracts(), list(seasons)),
+        sentinel=_CONTRACT_TIEBREAK_SENTINEL,
+    )

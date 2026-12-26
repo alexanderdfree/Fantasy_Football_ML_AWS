@@ -118,6 +118,7 @@ def cached_inputs(tmp_path, monkeypatch):
 
     for name in (
         "ff_opportunity",
+        "qbr_weekly",
         "weekly_data",
         "rosters",
         "rosters_weekly",
@@ -131,7 +132,6 @@ def cached_inputs(tmp_path, monkeypatch):
         "pbp_data",
     ):
         monkeypatch.setattr(nfl_source, name, unavailable)
-    monkeypatch.setattr(external, "_fetch_qbr_weekly_raw", unavailable)
     return raw, splits, calls
 
 

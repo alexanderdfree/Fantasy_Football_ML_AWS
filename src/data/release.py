@@ -51,7 +51,6 @@ DATA_PRODUCER_PATHS = (
     "src/training/context.py",
     "requirements.txt",
     "src/scripts/build_evaluation_reference.py",
-    "src/analysis/analysis_expert_comparison.py",
     ".github/workflows/refresh-splits.yml",
 )
 
@@ -228,7 +227,7 @@ def _producer_hashes(root: Path) -> dict:
         root / "requirements.txt",
         root / "src/scripts/build_evaluation_reference.py",
     }
-    for folder in ("src/data", "src/features", "src/shared", "src/analysis"):
+    for folder in ("src/data", "src/features", "src/shared"):
         paths.update((root / folder).glob("*.py"))
     for position in ("qb", "rb", "wr", "te", "k", "dst"):
         paths.update((root / "src" / position).glob("*.py"))

@@ -6,8 +6,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.analysis.analysis_expert_comparison import _project_sleeper_to_ppr
-from src.analysis.analysis_nflcom_baseline import _project_nflcom_to_ppr
 from src.data import nflcom_loader
 from src.data.espn_projections import project_espn_to_fantasy
 from src.data.expert_sources import (
@@ -31,8 +29,6 @@ pytestmark = pytest.mark.unit
         (project_nflcom_to_fantasy, "nflcom_pred_total"),
         (_project_rotowire_to_fantasy, "rotowire_pred_total"),
         (project_espn_to_fantasy, "espn_pred_total"),
-        (_project_nflcom_to_ppr, "nflcom_pred_total"),
-        (_project_sleeper_to_ppr, "expert_pred_total"),  # RotoWire and FFToday
     ],
 )
 def test_all_offensive_components_survive_every_projector(
@@ -96,9 +92,6 @@ def test_deebo_week3_ingestion_and_scoring_preserve_2451_rushing_points():
     assert frame.iloc[0].rushing_tds == 0.18
     assert frame.iloc[0].fumbles_lost == 0.04
     assert project_nflcom_to_fantasy(frame, "WR").iloc[0].nflcom_pred_total == pytest.approx(15.625)
-    assert _project_nflcom_to_ppr(frame, "WR", "ppr").iloc[0].nflcom_pred_total == pytest.approx(
-        15.625
-    )
 
 
 def test_nflcom_truncated_raw_and_joined_caches_are_not_reused(tmp_path, monkeypatch):
@@ -177,7 +170,7 @@ def test_reference_ranks_shared_components_while_display_preserves_full_forecast
         ]
     ).assign(receiving_tds=0, receptions=0, fumbles_lost=0, nflcom_projected_pts=0)
     reference = build_reference(
-        [2025], nflcom_loader=lambda seasons: frame, rotowire_loader=lambda seasons: frame
+        [2025], rotowire_loader=lambda seasons: frame, espn_loader=lambda seasons: pd.DataFrame()
     )
     assert project_nflcom_to_fantasy(frame, "WR").iloc[0].nflcom_pred_total == 11
     assert reference.iloc[0].player_id == "receive"

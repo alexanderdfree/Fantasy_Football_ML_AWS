@@ -25,10 +25,7 @@ invalidate old caches without surgery.
 
 from __future__ import annotations
 
-import os
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.error import HTTPError, URLError
+from itertools import product
 
 import numpy as np
 import pandas as pd
@@ -36,7 +33,13 @@ import pandas as pd
 from src.config import CACHE_DIR
 from src.data import nfl_source
 from src.data.cache_io import atomic_write_parquet, cache_signature
-from src.data.identity import normalize_player_name, normalize_team_code
+from src.data.expert_sources import (
+    join_projection_rosters,
+    load_projection_pages,
+    read_projection_cache,
+    read_projection_url,
+)
+from src.data.identity import normalize_team_code, valid_player_ids
 
 NFLCOM_BASE = "https://raw.githubusercontent.com/hvpkod/NFL-Data/main/NFL-data-Players"
 NFLCOM_POSITIONS: tuple[str, ...] = ("QB", "RB", "WR", "TE", "K")
@@ -47,11 +50,6 @@ NFLCOM_DEFAULT_WEEKS = tuple(range(1, 19))  # NFL regular season is 18 weeks sin
 _CACHE_VERSION = "v2"
 _FETCH_COMPLETE_ATTR = "nflcom_fetch_complete_v1"
 
-# Network defensiveness: 404 is expected (late-season weeks) and not retried.
-# Other transient failures (5xx, ECONNRESET, DNS blips) are retried once after
-# a short backoff before giving up. CLAUDE.md: "network/data-source boundaries
-# are real and should be defensive."
-_RETRY_BACKOFF_S = 0.5
 _MAX_FETCH_WORKERS = 8  # Concurrent (year, week, position) HTTP fetches.
 
 # NFL.com 'Fum' column is total fumbles; our internal `fumbles_lost` target is
@@ -77,44 +75,12 @@ _OFFENSE_COLUMN_MAP = {
     "Fum": "fumbles_lost",  # × _FUM_LOST_RATIO at ingestion
 }
 NFLCOM_COLUMN_MAP: dict[str, dict[str, str]] = {
-    pos: dict(_OFFENSE_COLUMN_MAP) for pos in ("QB", "RB", "WR", "TE")
-} | {
-    "K": {},
-}
-
-# Uniform raw-stat shape, with absent source columns filled with zero.
-_ALL_TARGET_COLUMNS = {
-    "passing_yards",
-    "passing_tds",
-    "interceptions",
-    "rushing_yards",
-    "rushing_tds",
-    "receiving_yards",
-    "receiving_tds",
-    "receptions",
-    "fumbles_lost",
+    pos: _OFFENSE_COLUMN_MAP if pos != "K" else {} for pos in NFLCOM_POSITIONS
 }
 
 
 def _projection_url(year: int, week: int, position: str) -> str:
     return f"{NFLCOM_BASE}/{year}/{week}/projected/{position}_projected.csv"
-
-
-def _is_404(err: Exception) -> bool:
-    """True iff the exception is an HTTPError with status 404."""
-    return isinstance(err, HTTPError) and getattr(err, "code", None) == 404
-
-
-class _ProjectionFetchUnavailable(RuntimeError):
-    """A transient fetch failed, so the returned coverage cannot be cached."""
-
-
-def _read_complete_cache(path):
-    if os.path.exists(path):
-        cached = pd.read_parquet(path)
-        if cached.attrs.get(_FETCH_COMPLETE_ATTR) is True:
-            return cached
-    return None
 
 
 def _read_one_projection(
@@ -123,61 +89,22 @@ def _read_one_projection(
     position: str,
     *,
     reader=pd.read_csv,
-    max_retries: int = 1,
-    backoff_s: float = _RETRY_BACKOFF_S,
+    backoff_s: float = 0.5,
 ) -> pd.DataFrame | None:
-    """Fetch one (year, week, position) CSV from upstream.
-
-    Returns ``None`` on 404 / empty file; transient failures raise. Logs a
-    warning so operators see late-season weeks dropping out rather than silently
-    shrinking the frame.
-
-    Retries non-404 transient errors (URLError, 5xx, etc.) once after
-    ``backoff_s`` seconds. 404s are not retried (they are the expected signal
-    for a week that doesn't exist yet).
-
-    ``reader`` injectable for tests — pass a stub to avoid network.
-    """
-    url = _projection_url(year, week, position)
-    last_err: Exception | None = None
-    for attempt in range(max_retries + 1):
-        try:
-            df = reader(url)
-        except (HTTPError, URLError, TimeoutError, FileNotFoundError) as e:
-            last_err = e
-            if _is_404(e) or isinstance(e, FileNotFoundError):
-                # 404 is expected — no retry, just log and skip.
-                print(f"  WARN nflcom: skip {position} {year} W{week} (404 / not found)")
-                return None
-            if attempt < max_retries:
-                # Transient — back off and retry once.
-                print(
-                    f"  WARN nflcom: transient {type(e).__name__} on {position} "
-                    f"{year} W{week}; retrying in {backoff_s}s"
-                )
-                time.sleep(backoff_s)
-                continue
-            print(
-                f"  WARN nflcom: skip {position} {year} W{week} "
-                f"({type(e).__name__} after {max_retries} retry)"
-            )
-            raise _ProjectionFetchUnavailable(f"{position} {year} W{week}: {e}") from e
-        except pd.errors.EmptyDataError:
-            print(f"  WARN nflcom: skip {position} {year} W{week} (empty CSV)")
-            return None
-        else:
-            if df.empty:
-                return None
-            df = df.copy()
-            df["season"] = year
-            df["week"] = week
-            df["position"] = position
-            return df
-    # Unreachable — both branches above exit explicitly. Defensive return for
-    # the type-checker.
-    if last_err is not None:
+    """Read a weekly projection CSV, preserving raw columns for the upstream schema check."""
+    try:
+        frame = read_projection_url(
+            reader,
+            _projection_url(year, week, position),
+            f"NFL.com {position} {year} W{week}",
+            backoff_s=backoff_s,
+        )
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        print(f"  WARN NFL.com: skip {position} {year} W{week} (missing or empty CSV)")
         return None
-    return None
+    if frame is None or frame.empty:
+        return None
+    return frame.assign(season=year, week=week, position=position)
 
 
 def _numeric_col(df: pd.DataFrame, col: str) -> pd.Series:
@@ -199,7 +126,7 @@ def _normalize_one_position(df: pd.DataFrame, position: str) -> pd.DataFrame:
 
     Output schema (all positions): season, week, position, nflcom_player_id,
     player_name, team, opponent, nflcom_projected_pts, nflcom_projected_rank,
-    plus scoring columns from ``_ALL_TARGET_COLUMNS`` (0 for absent source stats).
+    plus scoring columns from ``_OFFENSE_COLUMN_MAP`` (0 for absent source stats).
     """
     out = pd.DataFrame(
         {
@@ -225,7 +152,7 @@ def _normalize_one_position(df: pd.DataFrame, position: str) -> pd.DataFrame:
             vals = vals * _FUM_LOST_RATIO
         out[target_col] = vals.astype(float)
     # K has no normalized offense stats, but keeps the same frame schema.
-    for col in _ALL_TARGET_COLUMNS:
+    for col in _OFFENSE_COLUMN_MAP.values():
         if col not in out.columns:
             out[col] = 0.0
     return out
@@ -254,7 +181,6 @@ def load_nflcom_projections(
     if not seasons:
         raise ValueError("seasons must be a non-empty list of ints")
     weeks_to_try = tuple(weeks) if weeks is not None else NFLCOM_DEFAULT_WEEKS
-    os.makedirs(cache_dir, exist_ok=True)
     # Include a weeks signature in the cache key. Without it, a first call with
     # the default 1-18 range and a later call with a narrower (or different)
     # week range collide on the same file, so the later call silently returns
@@ -270,112 +196,22 @@ def load_nflcom_projections(
         f"{cache_dir}/nflcom_projections_{_CACHE_VERSION}_{seasons_sig}_{weeks_sig}.parquet"
     )
     if not force_refresh:
-        cached = _read_complete_cache(cache_path)
+        cached = read_projection_cache(cache_path, _FETCH_COMPLETE_ATTR)
         if cached is not None:
             return cached
 
-    # Parallelize the (year, week, position) fetch fan-out. Each task is one
-    # HTTP GET, so I/O-bound — threads beat sequential by ~5-10x for typical
-    # year-ranges. Workers cap is small enough to not anger raw.githubusercontent.com.
-    tasks = [
-        (year, week, position)
-        for year in seasons
-        for week in weeks_to_try
-        for position in NFLCOM_POSITIONS
-    ]
-    parts: list[pd.DataFrame] = []
-    fetch_complete = True
-    with ThreadPoolExecutor(max_workers=_MAX_FETCH_WORKERS) as executor:
-        futures = {
-            executor.submit(_read_one_projection, year, week, position, reader=reader): (
-                year,
-                week,
-                position,
-            )
-            for year, week, position in tasks
-        }
-        for future in as_completed(futures):
-            year, week, position = futures[future]
-            try:
-                raw = future.result()
-            except _ProjectionFetchUnavailable:
-                fetch_complete = False
-                continue
-            if raw is None:
-                continue
-            parts.append(_normalize_one_position(raw, position))
+    def read_page(year, week, position):
+        raw = _read_one_projection(year, week, position, reader=reader)
+        return None if raw is None else _normalize_one_position(raw, position)
 
-    if not parts:
-        # Don't poison the cache with an empty frame — bare retry next call.
-        raise RuntimeError(
-            f"No NFL.com projection rows fetched for seasons={seasons}; "
-            "check upstream URL or network access."
-        )
-    df = pd.concat(parts, ignore_index=True)
-    # Sort for deterministic cache contents (parallel fetch returns rows in
-    # nondeterministic order); makes diffs across re-fetches stable.
-    df = df.sort_values(["season", "week", "position", "player_name"]).reset_index(drop=True)
-    df.attrs[_FETCH_COMPLETE_ATTR] = fetch_complete
-    if fetch_complete:
-        atomic_write_parquet(df, cache_path)
-    return df
-
-
-def _build_roster_lookup(rosters: pd.DataFrame) -> pd.DataFrame:
-    """Reduce a rosters frame to ``(norm_name, season, team, position) -> player_id``.
-
-    nflverse's ``import_seasonal_rosters`` schema may vary; we tolerate
-    ``team_abbr`` / ``team`` / ``recent_team`` and prefer the first that exists.
-    """
-    if "player_id" not in rosters.columns:
-        raise ValueError("rosters frame must have player_id (gsis_id)")
-    # Find the right name column.
-    name_col = next(
-        (c for c in ("player_name", "full_name", "player_display_name") if c in rosters.columns),
-        None,
+    return load_projection_pages(
+        "NFL.com",
+        product(seasons, weeks_to_try, NFLCOM_POSITIONS),
+        read_page,
+        cache_path,
+        _FETCH_COMPLETE_ATTR,
+        workers=_MAX_FETCH_WORKERS,
     )
-    if name_col is None:
-        raise ValueError(
-            "rosters frame must have one of: player_name, full_name, player_display_name"
-        )
-    team_col = next(
-        (c for c in ("team_abbr", "team", "recent_team") if c in rosters.columns),
-        None,
-    )
-    if team_col is None:
-        raise ValueError("rosters frame must have one of: team_abbr, team, recent_team")
-    pos_col = "position" if "position" in rosters.columns else None
-    if pos_col is None:
-        raise ValueError("rosters frame must have a 'position' column")
-
-    lookup = pd.DataFrame(
-        {
-            "norm_name": rosters[name_col].map(normalize_player_name),
-            "season": rosters["season"].astype(int),
-            "team": rosters[team_col].map(normalize_team_code),
-            "position": rosters[pos_col].astype(str),
-            "player_id": rosters["player_id"].astype(str),
-        }
-    )
-    # Drop rows with no name or no id — they can't contribute to a join.
-    lookup = lookup[(lookup["norm_name"] != "") & (lookup["player_id"] != "")]
-    # Dedup on the full key (a few players appear twice in a season's roster
-    # snapshot — different team rows after a trade); keep the first.
-    lookup = lookup.drop_duplicates(subset=["norm_name", "season", "team", "position"])
-    return lookup.reset_index(drop=True)
-
-
-def _format_unmatched_diagnostic(unmatched: pd.DataFrame, top_n: int = 5) -> str:
-    if unmatched.empty:
-        return ""
-    counts = (
-        unmatched.groupby(["player_name", "position", "team"], dropna=False)
-        .size()
-        .sort_values(ascending=False)
-        .head(top_n)
-    )
-    lines = [f"  - {name} ({pos}, {team}) × {n}" for (name, pos, team), n in counts.items()]
-    return "\n".join(lines)
 
 
 def load_nflcom_with_gsis_id(
@@ -406,14 +242,7 @@ def load_nflcom_with_gsis_id(
     """
     if not seasons:
         raise ValueError("seasons must be a non-empty list of ints")
-    os.makedirs(cache_dir, exist_ok=True)
-    # Encode ``min_match_rate`` in the cache key. A cache hit returns the joined
-    # frame without recomputing the match rate, so the RuntimeError guard below
-    # only fires on a cold cache. Without the threshold in the key, a first
-    # caller at min_match_rate=0.80 caches an 0.85-rate result and a later
-    # caller passing min_match_rate=0.99 silently receives it as if its
-    # (stricter) threshold had passed. Quantize to whole percent so equivalent
-    # floats (0.90 vs 0.9000001) share one cache file.
+    # Thresholds sharing a rounded filename must still pass the exact check below.
     rate_sig = f"mr{int(round(min_match_rate * 100))}"
     # Signature the seasons dimension (contiguous -> byte-identical {min}_{max},
     # sparse -> disambiguated hash) so a sparse season list can't collide on the
@@ -435,11 +264,9 @@ def load_nflcom_with_gsis_id(
     # the key is complete and the cache hit is correct. (#439)
     default_rosters = rosters is None
     if not force_refresh and default_rosters:
-        cached = _read_complete_cache(cache_path)
+        cached = read_projection_cache(cache_path, _FETCH_COMPLETE_ATTR)
         if cached is not None and "player_id" in cached and len(cached):
-            valid = cached["player_id"].notna() & ~cached["player_id"].astype(str).str.lower().isin(
-                ["nan", "none", "<na>", ""]
-            )
+            valid = valid_player_ids(cached["player_id"])
             if valid.mean() >= min_match_rate:
                 return cached
 
@@ -450,79 +277,9 @@ def load_nflcom_with_gsis_id(
 
     if rosters is None:
         rosters = nfl_source.rosters(list(seasons))
-    lookup = _build_roster_lookup(rosters)
-
-    proj = proj.copy()
-    proj["norm_name"] = proj["player_name"].map(normalize_player_name)
-
-    # Primary join: name + season + team + position.
-    primary = proj.merge(
-        lookup[["norm_name", "season", "team", "position", "player_id"]],
-        on=["norm_name", "season", "team", "position"],
-        how="left",
+    primary = join_projection_rosters(
+        proj, rosters, source="NFL.com", min_match_rate=min_match_rate
     )
-
-    # Fallback: for rows still unmatched, try (norm_name, season, position) —
-    # but ONLY when that key maps to a single distinct player_id. When two
-    # players share the same normalized name + position in a season (it
-    # happens — multiple "Mike Williams" types), neither row should silently
-    # adopt one of them; leave them unmatched and let the diagnostics surface.
-    unmatched_mask = primary["player_id"].isna()
-    if unmatched_mask.any():
-        unique_keys = (
-            lookup.groupby(["norm_name", "season", "position"])["player_id"]
-            .nunique(dropna=True)
-            .reset_index(name="_n_distinct")
-        )
-        unique_keys = unique_keys[unique_keys["_n_distinct"] == 1][
-            ["norm_name", "season", "position"]
-        ]
-        fallback_lookup = (
-            lookup.drop(columns=["team"])
-            .merge(unique_keys, on=["norm_name", "season", "position"], how="inner")
-            .drop_duplicates(subset=["norm_name", "season", "position"])
-        )
-        # Preserve row identity through the merge: pandas.merge does NOT
-        # guarantee row-order, so we carry the original index through and
-        # assign back by index rather than by position.
-        unmatched_rows = primary.loc[unmatched_mask].drop(columns=["player_id"])
-        fallback = (
-            unmatched_rows.reset_index()
-            .merge(
-                fallback_lookup[["norm_name", "season", "position", "player_id"]],
-                on=["norm_name", "season", "position"],
-                how="left",
-            )
-            .set_index("index")
-        )
-        primary.loc[fallback.index, "player_id"] = fallback["player_id"]
-
-    # Diagnostics
-    n_total = len(primary)
-    n_matched = int(primary["player_id"].notna().sum())
-    match_rate = n_matched / n_total if n_total else 0.0
-
-    print(f"\nNFL.com gsis_id join: {n_matched}/{n_total} = {match_rate:.1%} matched")
-    by_year_pos = (
-        primary.assign(_matched=primary["player_id"].notna())
-        .groupby(["season", "position"])["_matched"]
-        .agg(["sum", "count"])
-    )
-    for (year, pos), row in by_year_pos.iterrows():
-        print(f"  {year} {pos}: {int(row['sum'])}/{int(row['count'])}")
-
-    unmatched = primary.loc[primary["player_id"].isna(), ["player_name", "position", "team"]]
-    if not unmatched.empty:
-        print("Top-5 unmatched names:")
-        print(_format_unmatched_diagnostic(unmatched))
-
-    if match_rate < min_match_rate:
-        raise RuntimeError(
-            f"NFL.com gsis_id match rate {match_rate:.1%} < min_match_rate "
-            f"{min_match_rate:.1%}. Top-5 unmatched:\n" + _format_unmatched_diagnostic(unmatched)
-        )
-
-    primary = primary.drop(columns=["norm_name"])
     primary.attrs[_FETCH_COMPLETE_ATTR] = fetch_complete
     if fetch_complete and default_rosters:
         atomic_write_parquet(primary, cache_path)

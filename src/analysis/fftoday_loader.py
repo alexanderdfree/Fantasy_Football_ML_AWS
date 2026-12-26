@@ -30,20 +30,22 @@ out of scope here, matching the report's "5/6 positions, no DST" finding.
 from __future__ import annotations
 
 import html as _html
-import os
 import re
-import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.error import HTTPError, URLError
+from itertools import product
 
 import pandas as pd
 
 from src.config import CACHE_DIR
 from src.data import nfl_source
 from src.data.cache_io import atomic_write_parquet
-from src.data.identity import normalize_player_name, normalize_team_code, valid_player_ids
-from src.data.nflcom_loader import _build_roster_lookup, _format_unmatched_diagnostic
+from src.data.expert_sources import (
+    join_projection_rosters,
+    load_projection_pages,
+    read_projection_cache,
+    read_projection_url,
+)
+from src.data.identity import normalize_team_code, valid_player_ids
 
 FFTODAY_BASE = "https://www.fftoday.com/rankings/playerwkproj.php"
 
@@ -72,7 +74,6 @@ def _seasons_sig(seasons: list[int]) -> str:
 
 _MIN_SEASON = 2010  # FFToday weekly-projection archive floor.
 
-_RETRY_BACKOFF_S = 0.5
 _MAX_FETCH_WORKERS = 6  # Be polite to fftoday.com.
 _UA = "Mozilla/5.0 (compatible; ff-ml-research/1.0; benchmark-only)"
 
@@ -80,35 +81,19 @@ _UA = "Mozilla/5.0 (compatible; ff-ml-research/1.0; benchmark-only)"
 # projection row. Row cells are [Chg, Player, Team, Opp, <stat cols...>, FPts].
 # QB:  Chg Player Team Opp | Comp Att pYd pTD INT | rAtt rYd rTD | FPts
 # RB/WR/TE: Chg Player Team Opp | rAtt rYd rTD | Rec recYd recTD | FPts
-_FFTODAY_STAT_INDEX: dict[str, dict[str, int]] = {
-    "QB": {
-        "passing_yards": 6,
-        "passing_tds": 7,
-        "interceptions": 8,
-        "rushing_yards": 10,
-        "rushing_tds": 11,
-    },
-    "RB": {
-        "rushing_yards": 5,
-        "rushing_tds": 6,
-        "receptions": 7,
-        "receiving_yards": 8,
-        "receiving_tds": 9,
-    },
-    "WR": {
-        "rushing_yards": 5,
-        "rushing_tds": 6,
-        "receptions": 7,
-        "receiving_yards": 8,
-        "receiving_tds": 9,
-    },
-    "TE": {
-        "rushing_yards": 5,
-        "rushing_tds": 6,
-        "receptions": 7,
-        "receiving_yards": 8,
-        "receiving_tds": 9,
-    },
+_QB_STATS = {
+    "passing_yards": 6,
+    "passing_tds": 7,
+    "interceptions": 8,
+    "rushing_yards": 10,
+    "rushing_tds": 11,
+}
+_SKILL_STATS = {
+    "rushing_yards": 5,
+    "rushing_tds": 6,
+    "receptions": 7,
+    "receiving_yards": 8,
+    "receiving_tds": 9,
 }
 
 # All internal target columns (0-filled where a position doesn't carry the stat)
@@ -165,7 +150,7 @@ def _parse_projection_html(page: str, position: str) -> pd.DataFrame:
     A row is a ``<tr>`` whose Player cell links to ``/stats/players/<id>/<name>``.
     Header/section rows have no such link and are skipped. FPts is the last cell.
     """
-    stat_index = _FFTODAY_STAT_INDEX[position]
+    stat_index = _QB_STATS if position == "QB" else _SKILL_STATS
     records: list[dict] = []
     for row in _TR_ROW.findall(page):
         anchor = _PLAYER_ANCHOR.search(row)
@@ -180,8 +165,8 @@ def _parse_projection_html(page: str, position: str) -> pd.DataFrame:
         rec: dict = {
             "player_name": name,
             "fftoday_player_id": anchor.group(1),
-            "team": cells[2] if len(cells) > 2 else "",
-            "opponent": cells[3] if len(cells) > 3 else "",
+            "team": cells[2],
+            "opponent": cells[3],
             "fftoday_projected_pts": _num(cells, len(cells) - 1),
         }
         for target in _ALL_TARGET_COLUMNS:
@@ -190,10 +175,6 @@ def _parse_projection_html(page: str, position: str) -> pd.DataFrame:
             rec[target] = _num(cells, idx)
         records.append(rec)
     return pd.DataFrame.from_records(records)
-
-
-class _FFTodayFetchIncompleteError(RuntimeError):
-    """A transient source failure exhausted retries; coverage is unknown."""
 
 
 def _joined_cache_is_valid(cached: pd.DataFrame, min_match_rate: float, *, total_rows) -> bool:
@@ -211,51 +192,6 @@ def _joined_cache_is_valid(cached: pd.DataFrame, min_match_rate: float, *, total
     if (cached["player_id"].notna() & ~valid).any():
         return False
     return bool(valid.sum() / total_rows >= min_match_rate)
-
-
-def _read_one_projection(
-    year: int,
-    week: int,
-    position: str,
-    *,
-    reader=_default_html_reader,
-    max_retries: int = 1,
-    backoff_s: float = _RETRY_BACKOFF_S,
-) -> pd.DataFrame | None:
-    """Fetch + parse one (year, week, position) page. ``None`` on 404/empty/error.
-
-    Mirrors the defensive behaviour of ``nflcom_loader._read_one_projection``:
-    404 is expected for weeks that don't exist and is not retried; other transient
-    errors retry once. ``reader`` is injectable so tests avoid the network.
-    """
-    url = _projection_url(year, week, position)
-    for attempt in range(max_retries + 1):
-        try:
-            page = reader(url)
-        except (HTTPError, URLError, FileNotFoundError) as e:
-            code = getattr(e, "code", None)
-            if code == 404 or isinstance(e, FileNotFoundError):
-                print(f"  WARN fftoday: skip {position} {year} W{week} (404 / not found)")
-                return None
-            if attempt < max_retries:
-                print(
-                    f"  WARN fftoday: transient {type(e).__name__} on {position} "
-                    f"{year} W{week}; retrying in {backoff_s}s"
-                )
-                time.sleep(backoff_s)
-                continue
-            raise _FFTodayFetchIncompleteError(
-                f"FFToday {position} {year} W{week}: {type(e).__name__} after retry"
-            ) from e
-        else:
-            df = _parse_projection_html(page, position)
-            if df.empty:
-                return None
-            df["season"] = int(year)
-            df["week"] = int(week)
-            df["position"] = position
-            return df
-    return None
 
 
 def load_fftoday_projections(
@@ -281,51 +217,37 @@ def load_fftoday_projections(
     )
     if not weeks_to_try:
         raise ValueError("weeks must be non-empty")
-    os.makedirs(cache_dir, exist_ok=True)
     weeks_sig = "w" + "-".join(map(str, weeks_to_try))
     cache_path = (
         f"{cache_dir}/fftoday_projections_{_CACHE_VERSION}"
         f"_{_seasons_sig(seasons)}_{weeks_sig}.parquet"
     )
-    if os.path.exists(cache_path) and not force_refresh:
-        cached = pd.read_parquet(cache_path)
-        if cached.attrs.get(_FETCH_COMPLETE_ATTR) is True:
+    if not force_refresh:
+        cached = read_projection_cache(cache_path, _FETCH_COMPLETE_ATTR)
+        if cached is not None:
             return cached
 
-    tasks = [
-        (year, week, position)
-        for year in seasons
-        for week in weeks_to_try
-        for position in FFTODAY_POSITIONS
-    ]
-    parts: list[pd.DataFrame] = []
-    fetch_complete = True
-    with ThreadPoolExecutor(max_workers=_MAX_FETCH_WORKERS) as executor:
-        futures = {
-            executor.submit(_read_one_projection, y, w, p, reader=reader): (y, w, p)
-            for (y, w, p) in tasks
-        }
-        for future in as_completed(futures):
-            try:
-                raw = future.result()
-            except _FFTodayFetchIncompleteError as exc:
-                fetch_complete = False
-                print(f"  WARN fftoday: {exc}; partial result will not be cached")
-                continue
-            if raw is not None:
-                parts.append(raw)
-
-    if not parts:
-        raise RuntimeError(
-            f"No FFToday projection rows fetched for seasons={seasons}; "
-            "check upstream URL or network access."
+    def read_page(year, week, position):
+        try:
+            page = read_projection_url(
+                reader, _projection_url(year, week, position), f"FFToday {position} {year} W{week}"
+            )
+        except FileNotFoundError:
+            return None
+        if page is None:
+            return None
+        return _parse_projection_html(page, position).assign(
+            season=year, week=week, position=position
         )
-    df = pd.concat(parts, ignore_index=True)
-    df = df.sort_values(["season", "week", "position", "player_name"]).reset_index(drop=True)
-    df.attrs[_FETCH_COMPLETE_ATTR] = fetch_complete
-    if fetch_complete:
-        atomic_write_parquet(df, cache_path)
-    return df
+
+    return load_projection_pages(
+        "FFToday",
+        product(seasons, weeks_to_try, FFTODAY_POSITIONS),
+        read_page,
+        cache_path,
+        _FETCH_COMPLETE_ATTR,
+        workers=_MAX_FETCH_WORKERS,
+    )
 
 
 def load_fftoday_with_gsis_id(
@@ -348,16 +270,15 @@ def load_fftoday_with_gsis_id(
     if not seasons:
         raise ValueError("seasons must be a non-empty list of ints")
     seasons = sorted({int(season) for season in seasons})
-    os.makedirs(cache_dir, exist_ok=True)
     default_rosters = rosters is None
     rate_sig = f"mr{int(round(min_match_rate * 100))}"
     cache_path = (
         f"{cache_dir}/fftoday_projections_joined_{_CACHE_VERSION}"
         f"_{_seasons_sig(seasons)}_{rate_sig}.parquet"
     )
-    if os.path.exists(cache_path) and not force_refresh and default_rosters:
-        cached = pd.read_parquet(cache_path)
-        if cached.attrs.get(_FETCH_COMPLETE_ATTR) is True and _joined_cache_is_valid(
+    if not force_refresh and default_rosters:
+        cached = read_projection_cache(cache_path, _FETCH_COMPLETE_ATTR)
+        if cached is not None and _joined_cache_is_valid(
             cached, min_match_rate, total_rows=cached.attrs.get(_JOIN_SOURCE_ROWS_ATTR, -1)
         ):
             return cached
@@ -368,64 +289,17 @@ def load_fftoday_with_gsis_id(
     fetch_complete = proj.attrs.get(_FETCH_COMPLETE_ATTR) is True
     if rosters is None:
         rosters = nfl_source.rosters(list(seasons))
-    lookup = _build_roster_lookup(rosters)
-
-    proj = proj.copy()
-    proj["team"] = proj["team"].map(normalize_team_code)
-    proj["opponent"] = proj["opponent"].map(normalize_team_code)
-    proj["norm_name"] = proj["player_name"].map(normalize_player_name)
-
-    primary = proj.merge(
-        lookup[["norm_name", "season", "team", "position", "player_id"]],
-        on=["norm_name", "season", "team", "position"],
-        how="left",
+    normalized = proj.assign(
+        team=proj["team"].map(normalize_team_code),
+        opponent=proj["opponent"].map(normalize_team_code),
     )
-
-    unmatched_mask = primary["player_id"].isna()
-    if unmatched_mask.any():
-        unique_keys = (
-            lookup.groupby(["norm_name", "season", "position"])["player_id"]
-            .nunique(dropna=True)
-            .reset_index(name="_n")
-        )
-        unique_keys = unique_keys[unique_keys["_n"] == 1][["norm_name", "season", "position"]]
-        fallback_lookup = (
-            lookup.drop(columns=["team"])
-            .merge(unique_keys, on=["norm_name", "season", "position"], how="inner")
-            .drop_duplicates(subset=["norm_name", "season", "position"])
-        )
-        unmatched_rows = primary.loc[unmatched_mask].drop(columns=["player_id"])
-        fallback = (
-            unmatched_rows.reset_index()
-            .merge(
-                fallback_lookup[["norm_name", "season", "position", "player_id"]],
-                on=["norm_name", "season", "position"],
-                how="left",
-            )
-            .set_index("index")
-        )
-        primary.loc[fallback.index, "player_id"] = fallback["player_id"]
-
-    n_total = len(primary)
-    n_matched = int(primary["player_id"].notna().sum())
-    match_rate = n_matched / n_total if n_total else 0.0
-    print(f"\nFFToday gsis_id join: {n_matched}/{n_total} = {match_rate:.1%} matched")
-    unmatched = primary.loc[primary["player_id"].isna(), ["player_name", "position", "team"]]
-    if not unmatched.empty:
-        print("Top-5 unmatched names:")
-        print(_format_unmatched_diagnostic(unmatched))
-    if match_rate < min_match_rate:
-        raise RuntimeError(
-            f"FFToday gsis_id match rate {match_rate:.1%} < min_match_rate "
-            f"{min_match_rate:.1%}. Top-5 unmatched:\n" + _format_unmatched_diagnostic(unmatched)
-        )
-
-    primary = primary.drop(columns=["norm_name"])
-    # Drop rows that never matched a gsis_id — the comparison joins on player_id and
-    # an NaN id can't pair to a model prediction anyway (mirrors Sleeper/NFL.com).
+    primary = join_projection_rosters(
+        normalized, rosters, source="FFToday", min_match_rate=min_match_rate
+    )
+    # FFToday returns matched rows only. Retain the original threshold denominator.
     primary = primary[primary["player_id"].notna()].reset_index(drop=True)
     primary.attrs[_FETCH_COMPLETE_ATTR] = fetch_complete
-    primary.attrs[_JOIN_SOURCE_ROWS_ATTR] = n_total
+    primary.attrs[_JOIN_SOURCE_ROWS_ATTR] = len(proj)
     if fetch_complete and default_rosters:
         atomic_write_parquet(primary, cache_path)
     return primary

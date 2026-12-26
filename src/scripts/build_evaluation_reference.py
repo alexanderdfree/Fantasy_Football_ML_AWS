@@ -12,7 +12,9 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from src.config import TEST_SEASONS
+from src.config import POSITIONS, TEST_SEASONS
+from src.data.espn_projections import load_espn_with_gsis_id
+from src.data.expert_sources import load_sleeper_with_gsis_id, project_expert_comparison
 from src.shared.evaluation_cohorts import (
     KEYS,
     REFERENCE_FILENAME,
@@ -20,88 +22,53 @@ from src.shared.evaluation_cohorts import (
     reference_path,
     regular_season_rows,
 )
-from src.shared.expert_eligibility import filter_eligible_forecasts
 
 
-def build_reference(
-    seasons, *, nflcom_loader=None, rotowire_loader=None, espn_loader=None
-) -> pd.DataFrame:
-    """Build shared-component ranks: RotoWire offense and DST, ESPN K.
-
-    NFL.com is not a reference source (recipe ``shared_components_v4``): its
-    archive reproduces RotoWire's projection series at uncontrolled capture times,
-    so averaging it in weighted one provider twice with stale weeks. The
-    ``nflcom_loader`` argument is accepted for call-site compatibility only.
-    """
-    from src.analysis.analysis_expert_comparison import _build_experts
-
-    del nflcom_loader
-    seasons = sorted({int(season) for season in seasons})
-    sources = [
-        source
-        for source in _build_experts(None, rotowire_loader, None, espn_loader)
-        if source.name in {"sleeper", "espn"}
-    ]
-    raw = {}
-    for source in sources:
-        supported = [season for season in seasons if season >= 2018]
-        raw[source.name] = source.load(supported) if supported else None
-        # A partial provider fetch must not thin the slate into a smaller but
-        # "available" reference; the position stays unavailable instead.
-        frame_attrs = getattr(raw[source.name], "attrs", {}) or {}
-        if any(v is False for k, v in frame_attrs.items() if k.endswith("fetch_complete_v1")):
-            raw[source.name] = None
+def build_reference(seasons, *, rotowire_loader=None, espn_loader=None) -> pd.DataFrame:
+    """Rank one shared-component forecast per position. Only K uses ESPN."""
+    seasons = sorted({int(season) for season in seasons if int(season) >= 2018})
+    loaders = {
+        "rotowire": rotowire_loader or load_sleeper_with_gsis_id,
+        "espn": espn_loader or load_espn_with_gsis_id,
+    }
+    raw = {name: load(seasons) for name, load in loaders.items()} if seasons else {}
     parts = []
-    for pos in ("QB", "RB", "WR", "TE", "K", "DST"):
-        names = ("espn",) if pos == "K" else ("sleeper",)
-        required = [
-            source for source in sources if source.name in names and pos not in source.skipped
-        ]
-        if len(required) != len(names) or any(raw[source.name] is None for source in required):
+    for pos in POSITIONS:
+        source = "espn" if pos == "K" else "rotowire"
+        forecasts = raw.get(source)
+        # A partial fetch cannot silently narrow the slate.
+        if forecasts is None or any(
+            value is False
+            for key, value in forecasts.attrs.items()
+            if key.endswith("fetch_complete_v1")
+        ):
             continue
-        projected = []
-        for source in required:
-            frame = regular_season_rows(source.project(raw[source.name], pos, "ppr"))
-            # RotoWire's and ESPN's usable archives begin in 2018. Never silently
-            # substitute another reference recipe when the required source is unavailable.
-            frame = filter_eligible_forecasts(frame, source.name, pos)
-            frame = frame[frame["season"].isin(seasons) & frame["season"].ge(2018)].dropna(
-                subset=["expert_pred_total"]
-            )
-            frame["player_id"] = frame["player_id"].astype(str)
-            if frame.duplicated(KEYS).any():
-                raise ValueError(f"Duplicate {source.name} forecast player-weeks for {pos}")
-            projected.append(frame.rename(columns={"expert_pred_total": source.name}))
-        if not projected:
+        frame = project_expert_comparison(forecasts, pos, "ppr", source=source)
+        if frame.empty:
             continue
-        combined = projected[0]
-        for other in projected[1:]:
-            combined = combined.merge(other, on=KEYS, how="inner", validate="one_to_one")
-        combined["reference_pred"] = combined[list(names)].mean(axis=1)
-        combined = combined.sort_values(
+        frame = regular_season_rows(frame[frame["season"].isin(seasons)]).dropna(
+            subset=["expert_pred_total"]
+        )
+        frame["player_id"] = frame["player_id"].astype(str)
+        if frame.duplicated(KEYS).any():
+            raise ValueError(f"Duplicate {source} forecast player-weeks for {pos}")
+        frame = frame.rename(columns={"expert_pred_total": "reference_pred"}).sort_values(
             ["season", "week", "reference_pred", "player_id"], ascending=[True, True, False, True]
         )
-        combined["reference_rank"] = combined.groupby(["season", "week"]).cumcount() + 1
-        combined["position"] = pos
-        combined["reference_source"] = "+".join("rotowire" if n == "sleeper" else n for n in names)
-        parts.append(
-            combined[[*KEYS, "position", "reference_pred", "reference_rank", "reference_source"]]
-        )
+        frame["reference_rank"] = frame.groupby(["season", "week"]).cumcount() + 1
+        frame["position"] = pos
+        frame["reference_source"] = source
+        parts.append(frame)
+    columns = [*KEYS, "position", "reference_pred", "reference_rank", "reference_source"]
     result = (
-        pd.concat(parts, ignore_index=True)
-        if parts
-        else pd.DataFrame(
-            columns=[*KEYS, "position", "reference_pred", "reference_rank", "reference_source"]
-        )
+        pd.concat(parts, ignore_index=True)[columns] if parts else pd.DataFrame(columns=columns)
     )
     result["reference_version"] = REFERENCE_VERSION
     result["generated_at"] = datetime.now(UTC).isoformat()
     return result
 
 
-def write_reference(
-    seasons, *, upload=False, nflcom_loader=None, rotowire_loader=None, espn_loader=None
-):
+def write_reference(seasons, *, upload=False, rotowire_loader=None, espn_loader=None):
     """Replace requested seasons atomically and preserve other historical slates."""
     from src.data.cache_io import atomic_write_parquet
     from src.data.release import assert_source_fetch_allowed
@@ -109,7 +76,6 @@ def write_reference(
     assert_source_fetch_allowed(reference_path())
     frame = build_reference(
         seasons,
-        nflcom_loader=nflcom_loader,
         rotowire_loader=rotowire_loader,
         espn_loader=espn_loader,
     )

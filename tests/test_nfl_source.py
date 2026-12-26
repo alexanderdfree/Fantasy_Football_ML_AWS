@@ -51,19 +51,32 @@ def test_weekly_data_harmonizes_modern_schema(monkeypatch):
 
 
 @pytest.mark.unit
-def test_rosters_adds_player_id_from_gsis(monkeypatch):
-    """``load_rosters`` keys by ``gsis_id``; the shim adds the ``player_id``
-    alias the loader's roster merge expects."""
-    ros = pl.DataFrame(
-        {"gsis_id": ["00-0000001"], "season": [2023], "position": ["QB"], "team": ["KC"]}
+@pytest.mark.parametrize("name", ["rosters", "rosters_weekly"])
+def test_roster_adapters_preserve_status_and_expose_player_id(monkeypatch, name):
+    """Both adapters normalize NumPy seasons and preserve weekly rows when present."""
+    records = pl.DataFrame(
+        {
+            "gsis_id": ["00-0000001", "00-0000001"],
+            "season": [2023, 2023],
+            "week": [1, 2],
+            "position": ["RB", "RB"],
+            "team": ["KC", "KC"],
+            "status": ["ACT", "INA"],
+        }
     )
-    monkeypatch.setattr(nfl_source._nflreadpy, "load_rosters", lambda seasons: ros)
+    if name == "rosters":
+        records = records.head(1)
 
-    out = nfl_source.rosters([2023])
+    def strict_loader(seasons):
+        assert seasons == [2023, 2024]
+        assert all(type(s) is int for s in seasons)
+        return records
 
-    assert isinstance(out, pd.DataFrame)
-    assert "player_id" in out.columns
-    assert out.iloc[0]["player_id"] == "00-0000001"
+    monkeypatch.setattr(nfl_source._nflreadpy, f"load_{name}", strict_loader)
+    out = getattr(nfl_source, name)([np.int64(2023), np.int64(2024)])
+    expected = records.to_pandas()
+    expected["player_id"] = expected["gsis_id"]
+    pd.testing.assert_frame_equal(out, expected)
 
 
 @pytest.mark.unit
@@ -119,65 +132,6 @@ def test_teams_passthrough_has_logo_columns(monkeypatch):
     assert isinstance(out, pd.DataFrame)
     assert {"team_abbr", "team_logo_espn"} <= set(out.columns)
     assert out.iloc[0]["team_logo_espn"].endswith("kc.png")
-
-
-@pytest.mark.unit
-def test_rosters_weekly_adds_player_id_from_gsis(monkeypatch):
-    """``load_rosters_weekly`` is the per-(player, week) status frame the
-    inheritance out-set consumes (#1106); like ``rosters``, the shim adds the
-    ``player_id`` alias from ``gsis_id``."""
-    ros = pl.DataFrame(
-        {
-            "gsis_id": ["00-0000001", "00-0000001"],
-            "season": [2023, 2023],
-            "week": [1, 2],
-            "position": ["RB", "RB"],
-            "team": ["KC", "KC"],
-            "status": ["ACT", "INA"],
-        }
-    )
-    monkeypatch.setattr(nfl_source._nflreadpy, "load_rosters_weekly", lambda seasons: ros)
-
-    out = nfl_source.rosters_weekly([2023])
-
-    assert isinstance(out, pd.DataFrame)
-    assert "player_id" in out.columns
-    assert len(out) == 2  # one row per week, not per season
-    assert set(out["status"]) == {"ACT", "INA"}
-
-
-@pytest.mark.unit
-def test_native_int_seasons_coerces_numpy_int():
-    """The boundary helper yields native Python ints from numpy-int input."""
-    out = nfl_source._native_int_seasons([np.int64(2023), np.int64(2024)])
-    assert out == [2023, 2024]
-    assert all(type(s) is int for s in out)
-
-
-@pytest.mark.unit
-def test_rosters_coerces_numpy_int_seasons_for_strict_loader(monkeypatch):
-    """nflreadpy's ``load_rosters`` validates seasons with a strict
-    ``not isinstance(season, int)`` guard that REJECTS numpy.int64 (the NFL.com
-    Season Leaders all-null bug — a DataFrame-derived ``season.astype(int).unique()``
-    list is numpy.int64). The shim must coerce to native int before the call so
-    such a list still loads instead of raising "Season must be between …"."""
-    captured: dict[str, list[int]] = {}
-
-    def _strict_load_rosters(seasons):
-        for s in seasons:  # mirror nflreadpy 0.1.5's exact guard
-            if not isinstance(s, int):
-                raise ValueError("Season must be between 1920 and 2026")
-        captured["seasons"] = list(seasons)
-        return pl.DataFrame({"gsis_id": ["00-0000001"], "season": [int(seasons[0])]})
-
-    monkeypatch.setattr(nfl_source._nflreadpy, "load_rosters", _strict_load_rosters)
-
-    # numpy.int64 seasons would raise without the boundary coercion.
-    out = nfl_source.rosters([np.int64(2023), np.int64(2024)])
-
-    assert isinstance(out, pd.DataFrame)
-    assert captured["seasons"] == [2023, 2024]
-    assert all(type(s) is int for s in captured["seasons"])
 
 
 def _hung(seasons):

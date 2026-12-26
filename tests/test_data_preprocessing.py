@@ -224,52 +224,19 @@ def test_preprocess_fills_missing_stat_columns_with_zero():
 
 @pytest.mark.unit
 def test_preprocess_does_not_impute_snap_pct():
-    """``preprocess`` no longer fills ``snap_pct`` (audit-320 F72).
-
-    The legacy in-line fill fitted position-week medians on the full
-    (train+val+test) frame, leaking holdout distribution into train-row
-    imputation, and pre-empted the train-only post-split fill in
-    ``temporal_split``/``expanding_window_folds`` (those only ``fillna``
-    NaNs). Imputation is now performed exclusively POST-SPLIT with
-    train-only medians, so a NaN ``snap_pct`` must survive ``preprocess``
-    unchanged. (The production ``build_features`` lag step then zeroes any
-    remaining NaN via ``groupby(...).shift(1).fillna(0)`` before
-    ``temporal_split`` runs — see ``src/data/preprocessing.py`` Step 4.)
-    """
+    """Both within-group and orphan gaps must survive for split-time fitting."""
     df = pd.DataFrame(
         [
             _base_row(player_id="QB1", week=5, snap_pct=0.80),
             _base_row(player_id="QB2", week=5, snap_pct=0.60),
             _base_row(player_id="QB3", week=5, snap_pct=np.nan, passing_yards=180.0),
+            _base_row(player_id="QB4", week=10, snap_pct=np.nan, passing_yards=100.0),
         ]
     )
     out = preprocess(df)
-    qb3 = out[out["player_id"] == "QB3"].iloc[0]
-    # NaN is left for the split-time train-only imputation; not median-filled here.
-    assert np.isnan(qb3["snap_pct"])
-    # Observed values pass through untouched.
-    assert out[out["player_id"] == "QB1"].iloc[0]["snap_pct"] == pytest.approx(0.80)
-    assert out[out["player_id"] == "QB2"].iloc[0]["snap_pct"] == pytest.approx(0.60)
-
-
-@pytest.mark.unit
-def test_preprocess_leaves_orphan_snap_pct_nan_for_split_time():
-    """A row whose ``snap_pct`` is NaN passes through ``preprocess`` as NaN.
-
-    Post-F72 ``preprocess`` performs no snap_pct fill, so the orphan NaN
-    is left for the train-only post-split imputation (``temporal_split``'s
-    ``impute_snap_pct`` falls back to 0 for empty groups) and the
-    ``build_features`` lag's ``fillna(0)``.
-    """
-    df = pd.DataFrame(
-        [
-            _base_row(
-                player_id="QB_only", position="QB", week=10, snap_pct=np.nan, passing_yards=100.0
-            ),
-        ]
-    )
-    out = preprocess(df)
-    assert np.isnan(out.iloc[0]["snap_pct"])
+    snaps = out.set_index("player_id")["snap_pct"]
+    assert snaps.loc[["QB3", "QB4"]].isna().all()
+    assert snaps.loc[["QB1", "QB2"]].tolist() == pytest.approx([0.80, 0.60])
 
 
 # --------------------------------------------------------------------------
