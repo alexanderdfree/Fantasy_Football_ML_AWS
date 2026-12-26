@@ -8,8 +8,8 @@ a service canary. No production cutover was part of this test.
 
 [Machine-readable measurements](../../benchmark_history/audits/2026-12-26-aws-validation.json)
 include input and image identities, stage timings, CPU, memory and disk
-counters, and per-zone latency. [Six-position local CPU run](../../benchmark_history/2026-12-26T06-01-50_278bd6eb.json)
-records the integrated training source fingerprints. The experiments used
+counters, and per-zone latency. The [CPU run after #1682](../../benchmark_history/2026-12-26T06-01-50_278bd6eb.json)
+records the first integration's training source fingerprints. The experiments used
 us-east-1. Training, packing, canaries and application tasks used Spot.
 Image builds and helper tasks are separate from training timings.
 
@@ -21,11 +21,22 @@ measured images, even where branch history changed. The later tests include
 the shared training, deployment and snapshot changes in #1682 (`ec139c39`).
 The integrated CPU and CUDA images were built from `278bd6eb` in Actions
 run `51906273135`. The source-specific dispatch did not register production
-jobs or move image aliases. Later commits integrate the season tracker in
-#1684, tighten the validation and supersession checks, and add the workflow
-and requirements files needed to verify the producer inside the image.
-Training, input construction, feature and model code are unchanged from
-the integrated GPU comparison.
+jobs or move image aliases.
+
+**After #1681** — The next integration incorporated the season tracker in
+#1684 and the snap-history, cache and serving fixes in #1681. Run
+`51908491903` built both training images for `8e333f04`, including the
+requirements and workflow files needed for the packing preflight. A new
+Fargate Spot capture produced release `96a8ac15…`. All 155 files and 55
+producer hashes verified. The original snap feed now includes 23,832
+supplemental 2012 records. Split sizes were 75,548 train, 7,385 validation
+and 7,417 test rows before position-specific loaders. Of 6,365 matched
+2013 player-position-weeks, 5,056 now include prior-season mean snap
+percentage, up from zero on the older capture. The [six-position CPU
+run](../../benchmark_history/2026-12-26T06-26-13_8e333f04.json) used
+the updated release. Capture and construction
+took 99.8 seconds, including 41.4 seconds to build splits. Earlier timings and
+counts below pertain to their original input cohorts.
 
 The producer replay verified and reused the 153-file release `6d0f7493…`.
 It rebuilt derived data from captured sources on 4 vCPU / 16 GiB Fargate
@@ -64,7 +75,11 @@ scoring, selected checkpoints, ranking and subgroup results. Compare
 makes no accuracy winner claim. Summed times across parallel workers are
 work measurements, not elapsed fleet time.
 
-**Integrated comparison** — On release `51dff820…`, all 18 same-host
+The PR description records the additional same-host L4 comparison on
+the updated release. Use its named revisions to distinguish that comparison
+from the two earlier runs below.
+
+**After #1682** — On release `51dff820…`, all 18 same-host
 L4 pairs (`ec139c39` vs `278bd6eb`) used independent eager fits with
 FP32/TF32 and no result reuse. The baseline was a nonpublishing control
 on the same input bytes. All prepared frames, 480,000 raw predictions and
@@ -215,8 +230,11 @@ unchanged until service-level latency and deployment headroom are checked.
 After integrating #1684, the offline Docker diagnostic exercised all four
 sizes against the same two generations. A further threaded regression
 reproduced a readiness response with different body and header generations.
-Readiness now checks worker health and reports the request's captured
-generation when available.
+On `3d079c84`, a targeted two-zone Spot run verified 660 responses each
+from `/ready` and `/health?readiness=1`. All 1,320 headers matched their
+bodies, including 520 during refresh and 240 during worker replacement.
+The subsequent integration keeps #1681's shared request-capture helper.
+Local regression tests check cold and warm publication races on that code.
 
 ## Resource lifecycle
 

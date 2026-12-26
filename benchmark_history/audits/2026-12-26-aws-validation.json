@@ -3103,5 +3103,517 @@
     "task_seconds": 36.22,
     "total_rows": 7961,
     "validation_script_sha": "bc152c38ecc1fa0f1c67d48e5939db7d8ba09f663a4bb94763944a29298a5c3d"
+  },
+  "readiness": {
+    "utc_date": "2026-12-26",
+    "image": "sha256:4395910525db2801b08690a8cb41a40f6fc88030e662aa536f325827cf32cc48",
+    "source": "3d079c84e3d6913e69d07febb6f976be76df0f3b",
+    "dataset": "6d0f749344273104c92e26c4a6013a494ea18637e1990621d3163ae902b21669",
+    "generations": [
+      "218dd08659ae488efadad55b1500ca86a9f43d11d0e723f1402891f1f8c6ec2b",
+      "8037606ba16be5a1cccef90452a44e761b4e42794a2f2ec2f2cceb1ea0638751"
+    ],
+    "reference_bodies": {
+      "218dd08659ae488efadad55b1500ca86a9f43d11d0e723f1402891f1f8c6ec2b": {
+        "sha256": "3b778ece4bc58d6698d45c3f6af926f4396980273538f837ff99e9e5d8d5fc69",
+        "bytes": 6658103,
+        "players": 7961
+      },
+      "8037606ba16be5a1cccef90452a44e761b4e42794a2f2ec2f2cceb1ea0638751": {
+        "sha256": "dcf0fb6aeaa2a4401c8ed635914226bb3d13c537880580a8a04a604afb589fbd",
+        "bytes": 6658799,
+        "players": 7961
+      }
+    },
+    "timed_requests": 3960,
+    "probe_requests": 48,
+    "failures": 0,
+    "missing_data_headers": {
+      "1-2-a": {},
+      "1-2-b": {}
+    },
+    "notes": [
+      "Each isolated ARM64 Spot task used 1 vCPU, 2 GiB, and two Gunicorn workers. The separate 2-vCPU Spot driver called private IPs at 12 requests/s plus a 24 requests/s burst.",
+      "Every API reply required a generation. Full-list and snapshot bytes were verified against the claimed generation. Readiness required 200 with a ready body for a known generation, and a matching generation header when present. Both old and new generations were allowed only during handoff. HUP, steady state and burst required the current generation.",
+      "No ALB or production service updates. One placement per zone."
+    ],
+    "profiles": [
+      {
+        "zone": "us-east-1a",
+        "worker_replacement": true,
+        "reload_s": 0.83,
+        "peak_mib": 908.1,
+        "worker_coverage": {
+          "before_reload": [
+            63,
+            61
+          ],
+          "after_reload": [
+            30,
+            35
+          ],
+          "gunicorn_first_per_worker_generation_ms": {
+            "n": 6,
+            "minimum": 541.57,
+            "p50": 559.57,
+            "p95": 636.81,
+            "maximum": 636.81
+          },
+          "gunicorn_subsequent_ms": {
+            "n": 183,
+            "minimum": 4.43,
+            "p50": 7.95,
+            "p95": 13.68,
+            "maximum": 21.07
+          }
+        },
+        "phases": {
+          "baseline": {
+            "total": 240,
+            "actual_rps": 12.05,
+            "p95_ms": 52.7,
+            "p99_ms": 70.6,
+            "full_list_p95_ms": 593.4,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "218dd08659ae": 40
+                },
+                "headers": {
+                  "218dd08659ae": 40
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "218dd08659ae": 40
+                },
+                "headers": {
+                  "218dd08659ae": 40
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "transition": {
+            "total": 780,
+            "actual_rps": 12.01,
+            "p95_ms": 52.5,
+            "p99_ms": 52.9,
+            "full_list_p95_ms": 12.6,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "218dd08659ae": 57,
+                  "8037606ba16b": 73
+                },
+                "headers": {
+                  "218dd08659ae": 57,
+                  "8037606ba16b": 73
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "218dd08659ae": 57,
+                  "8037606ba16b": 73
+                },
+                "headers": {
+                  "218dd08659ae": 57,
+                  "8037606ba16b": 73
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "refreshed": {
+            "total": 180,
+            "actual_rps": 12.06,
+            "p95_ms": 52.4,
+            "p99_ms": 52.9,
+            "full_list_p95_ms": 12.6,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "reload": {
+            "total": 360,
+            "actual_rps": 12.03,
+            "p95_ms": 52.8,
+            "p99_ms": 239.2,
+            "full_list_p95_ms": 563.5,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 60
+                },
+                "headers": {
+                  "8037606ba16b": 60
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 60
+                },
+                "headers": {
+                  "8037606ba16b": 60
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "reloaded": {
+            "total": 180,
+            "actual_rps": 12.06,
+            "p95_ms": 52.4,
+            "p99_ms": 53.1,
+            "full_list_p95_ms": 12.5,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "burst": {
+            "total": 240,
+            "actual_rps": 24.09,
+            "p95_ms": 52.4,
+            "p99_ms": 52.9,
+            "full_list_p95_ms": 12.6,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 40
+                },
+                "headers": {
+                  "8037606ba16b": 40
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 40
+                },
+                "headers": {
+                  "8037606ba16b": 40
+                },
+                "mismatches": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "zone": "us-east-1b",
+        "worker_replacement": true,
+        "reload_s": 2.5,
+        "peak_mib": 916.3,
+        "worker_coverage": {
+          "before_reload": [
+            71,
+            53
+          ],
+          "after_reload": [
+            29,
+            36
+          ],
+          "gunicorn_first_per_worker_generation_ms": {
+            "n": 6,
+            "minimum": 808.79,
+            "p50": 949.58,
+            "p95": 2271.73,
+            "maximum": 2271.73
+          },
+          "gunicorn_subsequent_ms": {
+            "n": 183,
+            "minimum": 5.86,
+            "p50": 8.7,
+            "p95": 18.33,
+            "maximum": 30.98
+          }
+        },
+        "phases": {
+          "baseline": {
+            "total": 240,
+            "actual_rps": 12.05,
+            "p95_ms": 56.5,
+            "p99_ms": 95.9,
+            "full_list_p95_ms": 902.0,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "218dd08659ae": 40
+                },
+                "headers": {
+                  "218dd08659ae": 40
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "218dd08659ae": 40
+                },
+                "headers": {
+                  "218dd08659ae": 40
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "transition": {
+            "total": 780,
+            "actual_rps": 12.01,
+            "p95_ms": 56.4,
+            "p99_ms": 59.4,
+            "full_list_p95_ms": 14.4,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "218dd08659ae": 58,
+                  "8037606ba16b": 72
+                },
+                "headers": {
+                  "218dd08659ae": 58,
+                  "8037606ba16b": 72
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "218dd08659ae": 58,
+                  "8037606ba16b": 72
+                },
+                "headers": {
+                  "218dd08659ae": 58,
+                  "8037606ba16b": 72
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "refreshed": {
+            "total": 180,
+            "actual_rps": 12.06,
+            "p95_ms": 56.3,
+            "p99_ms": 57.1,
+            "full_list_p95_ms": 14.3,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "reload": {
+            "total": 360,
+            "actual_rps": 12.03,
+            "p95_ms": 106.3,
+            "p99_ms": 1218.9,
+            "full_list_p95_ms": 1573.9,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 60
+                },
+                "headers": {
+                  "8037606ba16b": 60
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 60
+                },
+                "headers": {
+                  "8037606ba16b": 60
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "reloaded": {
+            "total": 180,
+            "actual_rps": 12.06,
+            "p95_ms": 56.4,
+            "p99_ms": 64.1,
+            "full_list_p95_ms": 14.0,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 30
+                },
+                "headers": {
+                  "8037606ba16b": 30
+                },
+                "mismatches": 0
+              }
+            }
+          },
+          "burst": {
+            "total": 240,
+            "actual_rps": 24.09,
+            "p95_ms": 56.1,
+            "p99_ms": 56.9,
+            "full_list_p95_ms": 17.6,
+            "readiness": {
+              "/ready": {
+                "bodies": {
+                  "8037606ba16b": 40
+                },
+                "headers": {
+                  "8037606ba16b": 40
+                },
+                "mismatches": 0
+              },
+              "/health?readiness=1": {
+                "bodies": {
+                  "8037606ba16b": 40
+                },
+                "headers": {
+                  "8037606ba16b": 40
+                },
+                "mismatches": 0
+              }
+            }
+          }
+        }
+      }
+    ],
+    "/ready": {
+      "requests": 660,
+      "absent_headers": 0,
+      "mismatched_headers": 0
+    },
+    "/health?readiness=1": {
+      "requests": 660,
+      "absent_headers": 0,
+      "mismatched_headers": 0
+    }
+  },
+  "post_1681": {
+    "sha": "8e333f04d93fa955ce917c79fc2f9bc70b6fac61",
+    "release": "96a8ac159bde1990f86b303e645c83a33c7669cf12832500c52330222c79f630",
+    "producer": "1d9255746b535c4c5d9fc5a95c67ec45853fcc834810a6b49a2db63fc54f073e",
+    "sources": 55,
+    "files": 155,
+    "snap_rows_2012": 23832,
+    "images": {
+      "ff-training": {
+        "digest": "sha256:9e85300dd108cd0ea551a389beaebaeefbbe88f50cf81f3939cb8488e93507c9",
+        "compressed_bytes": 3569603851
+      },
+      "ff-training-cpu": {
+        "digest": "sha256:69a1d2b9d97fd3706387bdb0ba336d6174196b85a27df7ce0d92438a409faf7f",
+        "compressed_bytes": 526442896
+      }
+    },
+    "build": "51908491903",
+    "capacity": "FARGATE_SPOT",
+    "stats": {
+      "wall_sec": 99.8,
+      "cpu_sec_self": 109.2,
+      "cpu_sec_children": 0.0,
+      "cpu_sec_total": 109.23,
+      "cpu_util_cores": 1.09,
+      "cpu_peak_self_cores": 3.96,
+      "sample_interval_sec": 0.5,
+      "peak_rss_self_gb": 2.988,
+      "peak_rss_children_gb": 0.0,
+      "cgroup_peak_gb": 3.038,
+      "cgroup_lifetime_peak_gb": 3.049,
+      "filesystem_peak_used_gb": 2.819,
+      "filesystem_min_free_gb": 16.618,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 144379904
+    },
+    "split_construction_s": 41.4,
+    "snap_coverage": {
+      "release": "96a8ac159bde1990f86b303e645c83a33c7669cf12832500c52330222c79f630",
+      "source": "raw/snap_counts_2012_2025.parquet",
+      "digest": {
+        "bytes": 2729358,
+        "sha256": "fa35dc8633f137525d4e1ae032d36d08ac190522ad1657917ff86c54ede506ed"
+      },
+      "rows": 348444,
+      "season": 2012,
+      "records": 23832,
+      "weeks": 21,
+      "offensive_rows": 9667,
+      "defensive_rows": 9916,
+      "regular_season_2012": {
+        "records": 22857,
+        "weeks": 17,
+        "games": 256,
+        "teams": 32,
+        "offensive": 9283
+      },
+      "training_rows_2012": 0,
+      "training_rows_2012_positive_snap_pct_raw": 0,
+      "training_split_2013": {
+        "rows": 6365,
+        "positive_prior_mean_snap": 4540,
+        "non_null_prior_mean_snap": 5056,
+        "context_prior_control_release": "51dff8205b259dee1931c58f0510c8584fd2367d099769f1fac9ca4c0e581ac6",
+        "prior_positive_count": 0,
+        "prior_comparable_rows": 6365,
+        "prior_snap_changed_rows": 5056
+      }
+    }
   }
 }

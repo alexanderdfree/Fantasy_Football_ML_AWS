@@ -1,0 +1,4877 @@
+{
+  "run_id": "2026-12-26T06:26:13_8e333f04",
+  "timestamp": "2026-12-26T06:26:13",
+  "git_hash": "8e333f04",
+  "note": "PR 1680 after 1681. Fresh Fargate Spot capture 96a8ac15, including verified 2012 snap history. CPU, eager, one-shot.",
+  "positions": [
+    "QB",
+    "RB",
+    "WR",
+    "TE",
+    "K",
+    "DST"
+  ],
+  "config": {
+    "global": {
+      "train_seasons": [
+        2013,
+        2014,
+        2015,
+        2016,
+        2017,
+        2018,
+        2019,
+        2020,
+        2021,
+        2022,
+        2023
+      ],
+      "val_seasons": [
+        2024
+      ],
+      "test_seasons": [
+        2025
+      ],
+      "nn_epochs": 200,
+      "nn_batch_size": 256,
+      "nn_patience": 15,
+      "nn_dropout": 0.3,
+      "nn_lr": 0.001
+    },
+    "qb": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "passing_yards": "mse",
+        "rushing_yards": "mse",
+        "passing_tds": "poisson_nll",
+        "rushing_tds": "poisson_nll",
+        "interceptions": "poisson_nll",
+        "fumbles_lost": "poisson_nll"
+      },
+      "loss_weights": {
+        "passing_yards": 0.04,
+        "rushing_yards": 0.0667,
+        "passing_tds": 1.0,
+        "rushing_tds": 1.0,
+        "interceptions": 1.0,
+        "fumbles_lost": 1.0
+      }
+    },
+    "rb": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "rushing_tds": "poisson_nll",
+        "receiving_tds": "poisson_nll",
+        "rushing_yards": "mse",
+        "receiving_yards": "mse",
+        "receptions": "hurdle_negbin",
+        "fumbles_lost": "poisson_nll"
+      },
+      "loss_weights": {
+        "rushing_tds": 1.0,
+        "receiving_tds": 1.0,
+        "rushing_yards": 0.0667,
+        "receiving_yards": 0.0667,
+        "receptions": 1.0,
+        "fumbles_lost": 1.0
+      }
+    },
+    "wr": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "receiving_tds": "poisson_nll",
+        "receiving_yards": "mse",
+        "receptions": "hurdle_negbin",
+        "fumbles_lost": "poisson_nll"
+      },
+      "loss_weights": {
+        "receiving_tds": 1.0,
+        "receiving_yards": 0.0667,
+        "receptions": 1.0,
+        "fumbles_lost": 1.0
+      }
+    },
+    "te": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "receiving_tds": "poisson_nll",
+        "receiving_yards": "mse",
+        "receptions": "hurdle_negbin",
+        "fumbles_lost": "poisson_nll"
+      },
+      "loss_weights": {
+        "receiving_tds": 1.0,
+        "receiving_yards": 0.0667,
+        "receptions": 1.0,
+        "fumbles_lost": 1.0
+      }
+    },
+    "k": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "fg_yard_points": "mse",
+        "pat_points": "mse",
+        "fg_misses": "mse",
+        "xp_misses": "mse"
+      },
+      "loss_weights": {
+        "fg_yard_points": 0.5,
+        "pat_points": 0.5,
+        "fg_misses": 0.5,
+        "xp_misses": 0.5
+      }
+    },
+    "dst": {
+      "lgbm_objective": "regression",
+      "head_losses": {
+        "def_sacks": "mse",
+        "def_ints": "mse",
+        "def_fumble_rec": "mse",
+        "def_fumbles_forced": "mse",
+        "def_safeties": "poisson_nll",
+        "def_tds": "poisson_nll",
+        "def_blocked_kicks": "poisson_nll",
+        "special_teams_tds": "poisson_nll",
+        "points_allowed": "mse",
+        "yards_allowed": "mse"
+      },
+      "loss_weights": {
+        "def_sacks": 1.0,
+        "def_ints": 2.0,
+        "def_fumble_rec": 2.0,
+        "def_fumbles_forced": 2.0,
+        "def_safeties": 5.0,
+        "def_tds": 5.0,
+        "def_blocked_kicks": 5.0,
+        "special_teams_tds": 5.0,
+        "points_allowed": 0.2,
+        "yards_allowed": 0.0333
+      }
+    }
+  },
+  "results": [
+    {
+      "position": "QB",
+      "nn_wins_mae": true,
+      "ridge_mae": 5.728,
+      "ridge_r2": 0.402,
+      "ridge_rmse": 7.226,
+      "ridge_per_target": {
+        "passing_yards": {
+          "mae": 56.886,
+          "r2": 0.526,
+          "rmse": 72.961
+        },
+        "rushing_yards": {
+          "mae": 11.275,
+          "r2": 0.246,
+          "rmse": 15.242
+        },
+        "passing_tds": {
+          "mae": 0.792,
+          "r2": 0.257,
+          "rmse": 1.015
+        },
+        "rushing_tds": {
+          "mae": 0.257,
+          "r2": 0.054,
+          "rmse": 0.428
+        },
+        "interceptions": {
+          "mae": 0.591,
+          "r2": 0.06,
+          "rmse": 0.754
+        },
+        "fumbles_lost": {
+          "mae": 0.281,
+          "r2": 0.011,
+          "rmse": 0.4
+        }
+      },
+      "ridge_top12": 0.528,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 145,
+        "score": 1.2432466745376587,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 7.3032276680341175,
+          "val_fantasy_mae_ppr": 5.719208551926696,
+          "val_fantasy_rmse_half_ppr": 7.3032276680341175,
+          "val_fantasy_mae_half_ppr": 5.719208551926696,
+          "val_fantasy_rmse_standard": 7.3032276680341175,
+          "val_fantasy_mae_standard": 5.719208551926696
+        },
+        "validation_curve": [
+          2.591183662414551,
+          2.5204973220825195,
+          2.4778003692626953,
+          2.426924467086792,
+          2.3656439781188965,
+          2.290961503982544,
+          2.2043516635894775,
+          2.0892536640167236,
+          1.9665945768356323,
+          1.8464796543121338,
+          1.7116105556488037,
+          1.5818926095962524,
+          1.4521840810775757,
+          1.3752833604812622,
+          1.325458288192749,
+          1.2857238054275513,
+          1.2792619466781616,
+          1.2765337228775024,
+          1.2816252708435059,
+          1.2718700170516968,
+          1.2796000242233276,
+          1.2777010202407837,
+          1.2683228254318237,
+          1.2652907371520996,
+          1.2640718221664429,
+          1.2683652639389038,
+          1.2690837383270264,
+          1.2724660634994507,
+          1.27042818069458,
+          1.2637057304382324,
+          1.2681844234466553,
+          1.2685661315917969,
+          1.266807198524475,
+          1.2669463157653809,
+          1.2664393186569214,
+          1.2659028768539429,
+          1.2691401243209839,
+          1.2673304080963135,
+          1.2675673961639404,
+          1.268458366394043,
+          1.2624300718307495,
+          1.2671252489089966,
+          1.2619857788085938,
+          1.273228406906128,
+          1.2667614221572876,
+          1.2647141218185425,
+          1.2596901655197144,
+          1.2759225368499756,
+          1.2695283889770508,
+          1.2531006336212158,
+          1.2599881887435913,
+          1.2646441459655762,
+          1.2581983804702759,
+          1.268917202949524,
+          1.2587703466415405,
+          1.254014492034912,
+          1.2562111616134644,
+          1.2668380737304688,
+          1.2577061653137207,
+          1.260797381401062,
+          1.2595876455307007,
+          1.2584220170974731,
+          1.2644950151443481,
+          1.2638193368911743,
+          1.2621021270751953,
+          1.2655274868011475,
+          1.2618372440338135,
+          1.2534780502319336,
+          1.2555773258209229,
+          1.260846495628357,
+          1.2510086297988892,
+          1.2570059299468994,
+          1.2567280530929565,
+          1.2565510272979736,
+          1.261450171470642,
+          1.2636961936950684,
+          1.2533084154129028,
+          1.2549549341201782,
+          1.2594249248504639,
+          1.2567654848098755,
+          1.2505813837051392,
+          1.2513154745101929,
+          1.2536678314208984,
+          1.2541334629058838,
+          1.2577433586120605,
+          1.2513163089752197,
+          1.2565770149230957,
+          1.2565313577651978,
+          1.2532328367233276,
+          1.2533029317855835,
+          1.256217122077942,
+          1.2529160976409912,
+          1.2537267208099365,
+          1.2554759979248047,
+          1.2556670904159546,
+          1.2578505277633667,
+          1.2538663148880005,
+          1.2504991292953491,
+          1.2524586915969849,
+          1.2523784637451172,
+          1.254416584968567,
+          1.2525582313537598,
+          1.2499315738677979,
+          1.253056526184082,
+          1.2546463012695312,
+          1.251291036605835,
+          1.251328706741333,
+          1.25454580783844,
+          1.2513036727905273,
+          1.2548298835754395,
+          1.2542411088943481,
+          1.253542184829712,
+          1.2546297311782837,
+          1.252197265625,
+          1.252342700958252,
+          1.2517019510269165,
+          1.2526674270629883,
+          1.2529691457748413,
+          1.2530629634857178,
+          1.2544559240341187,
+          1.2558677196502686,
+          1.2629213333129883,
+          1.2533011436462402,
+          1.248533844947815,
+          1.2565300464630127,
+          1.2491837739944458,
+          1.245672345161438,
+          1.2489947080612183,
+          1.2523088455200195,
+          1.2442173957824707,
+          1.2542552947998047,
+          1.2629470825195312,
+          1.249772310256958,
+          1.2442106008529663,
+          1.2450202703475952,
+          1.2501124143600464,
+          1.2513964176177979,
+          1.2543917894363403,
+          1.2466065883636475,
+          1.261338472366333,
+          1.2634429931640625,
+          1.2501477003097534,
+          1.2608140707015991,
+          1.2583644390106201,
+          1.2432466745376587,
+          1.2512534856796265,
+          1.2589590549468994,
+          1.2434535026550293,
+          1.2520601749420166,
+          1.246569037437439,
+          1.2490122318267822,
+          1.2514424324035645,
+          1.2482213973999023,
+          1.2505308389663696,
+          1.2513585090637207,
+          1.2633885145187378,
+          1.2649867534637451,
+          1.2599438428878784,
+          1.2470524311065674,
+          1.2568901777267456,
+          1.260909914970398,
+          1.2553942203521729,
+          1.2578989267349243,
+          1.247792363166809,
+          1.2568657398223877,
+          1.2636557817459106,
+          1.255369782447815,
+          1.2526789903640747,
+          1.2575039863586426,
+          1.2500321865081787
+        ]
+      },
+      "nn_mae": 5.669,
+      "nn_r2": 0.41,
+      "nn_rmse": 7.178,
+      "nn_per_target": {
+        "passing_yards": {
+          "mae": 57.669,
+          "r2": 0.52,
+          "rmse": 73.474
+        },
+        "rushing_yards": {
+          "mae": 11.047,
+          "r2": 0.237,
+          "rmse": 15.33
+        },
+        "passing_tds": {
+          "mae": 0.778,
+          "r2": 0.265,
+          "rmse": 1.009
+        },
+        "rushing_tds": {
+          "mae": 0.246,
+          "r2": 0.048,
+          "rmse": 0.429
+        },
+        "interceptions": {
+          "mae": 0.594,
+          "r2": 0.056,
+          "rmse": 0.756
+        },
+        "fumbles_lost": {
+          "mae": 0.29,
+          "r2": -0.011,
+          "rmse": 0.404
+        }
+      },
+      "nn_top12": 0.537,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 62,
+        "score": 1.2215348482131958,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 7.288762091455621,
+          "val_fantasy_mae_ppr": 5.681362835909199,
+          "val_fantasy_rmse_half_ppr": 7.288762091455621,
+          "val_fantasy_mae_half_ppr": 5.681362835909199,
+          "val_fantasy_rmse_standard": 7.288762091455621,
+          "val_fantasy_mae_standard": 5.681362835909199
+        },
+        "validation_curve": [
+          2.6146247386932373,
+          2.627840518951416,
+          2.553114175796509,
+          2.4513814449310303,
+          2.3620128631591797,
+          2.2318718433380127,
+          2.1231353282928467,
+          1.9980623722076416,
+          1.872504472732544,
+          1.7491315603256226,
+          1.640374779701233,
+          1.5113993883132935,
+          1.4369072914123535,
+          1.3306493759155273,
+          1.2961921691894531,
+          1.2747451066970825,
+          1.2816871404647827,
+          1.2801854610443115,
+          1.2850350141525269,
+          1.272556185722351,
+          1.2687156200408936,
+          1.2628875970840454,
+          1.2619953155517578,
+          1.255255937576294,
+          1.2608596086502075,
+          1.2554937601089478,
+          1.2538162469863892,
+          1.2533082962036133,
+          1.255454182624817,
+          1.2532187700271606,
+          1.2513947486877441,
+          1.249690294265747,
+          1.2509019374847412,
+          1.2495521306991577,
+          1.2511523962020874,
+          1.2528879642486572,
+          1.252661108970642,
+          1.2522326707839966,
+          1.2513941526412964,
+          1.2511255741119385,
+          1.2534902095794678,
+          1.2489603757858276,
+          1.246012806892395,
+          1.2399026155471802,
+          1.2398812770843506,
+          1.2447959184646606,
+          1.2428821325302124,
+          1.2370641231536865,
+          1.2318518161773682,
+          1.241187572479248,
+          1.2285937070846558,
+          1.2251912355422974,
+          1.2385390996932983,
+          1.238137125968933,
+          1.2330735921859741,
+          1.228026032447815,
+          1.2323272228240967,
+          1.2301868200302124,
+          1.2272201776504517,
+          1.2320120334625244,
+          1.2349075078964233,
+          1.2215348482131958,
+          1.2434189319610596,
+          1.2247216701507568,
+          1.227341651916504,
+          1.2265671491622925,
+          1.2317873239517212,
+          1.228637456893921,
+          1.2287424802780151,
+          1.2349693775177002,
+          1.2296439409255981,
+          1.2283005714416504,
+          1.2263716459274292,
+          1.230391025543213,
+          1.2261685132980347,
+          1.2260620594024658,
+          1.228043556213379,
+          1.2345478534698486,
+          1.2335150241851807,
+          1.228066325187683,
+          1.2275656461715698,
+          1.2299290895462036
+        ]
+      },
+      "attn_nn_mae": 5.683,
+      "attn_nn_r2": 0.408,
+      "attn_nn_rmse": 7.191,
+      "attn_nn_per_target": {
+        "passing_yards": {
+          "mae": 56.709,
+          "r2": 0.53,
+          "rmse": 72.712
+        },
+        "rushing_yards": {
+          "mae": 10.934,
+          "r2": 0.246,
+          "rmse": 15.245
+        },
+        "passing_tds": {
+          "mae": 0.788,
+          "r2": 0.258,
+          "rmse": 1.014
+        },
+        "rushing_tds": {
+          "mae": 0.248,
+          "r2": 0.054,
+          "rmse": 0.428
+        },
+        "interceptions": {
+          "mae": 0.591,
+          "r2": 0.072,
+          "rmse": 0.75
+        },
+        "fumbles_lost": {
+          "mae": 0.273,
+          "r2": 0.002,
+          "rmse": 0.402
+        }
+      },
+      "attn_nn_top12": 0.491,
+      "lgbm_mae": 5.691,
+      "lgbm_r2": 0.416,
+      "lgbm_rmse": 7.141,
+      "lgbm_per_target": {
+        "passing_yards": {
+          "mae": 56.533,
+          "r2": 0.537,
+          "rmse": 72.126
+        },
+        "rushing_yards": {
+          "mae": 11.353,
+          "r2": 0.254,
+          "rmse": 15.158
+        },
+        "passing_tds": {
+          "mae": 0.796,
+          "r2": 0.263,
+          "rmse": 1.011
+        },
+        "rushing_tds": {
+          "mae": 0.256,
+          "r2": 0.067,
+          "rmse": 0.425
+        },
+        "interceptions": {
+          "mae": 0.615,
+          "r2": 0.043,
+          "rmse": 0.761
+        },
+        "fumbles_lost": {
+          "mae": 0.285,
+          "r2": -0.011,
+          "rmse": 0.404
+        }
+      },
+      "lgbm_top12": 0.509,
+      "phase_seconds": {
+        "prepare_data": 1.3,
+        "ridge_tune": 2.6,
+        "ridge_fit": 0.1,
+        "lgbm_train": 2.5,
+        "nn_train": 25.1,
+        "attn_nn_train": 10.0,
+        "train_models_total": 35.1,
+        "backtest": 0.2,
+        "save_artifacts": 0.1,
+        "figures": 1.7
+      },
+      "cohorts": {
+        "week1": {
+          "n": 34,
+          "models": {
+            "Ridge": {
+              "n": 34,
+              "mae": 6.8495,
+              "rmse": 8.2441,
+              "bias": -0.7838
+            },
+            "NN": {
+              "n": 34,
+              "mae": 6.7777,
+              "rmse": 8.3808,
+              "bias": -1.3826
+            },
+            "Attention NN": {
+              "n": 34,
+              "mae": 6.7664,
+              "rmse": 8.0285,
+              "bias": -0.1701
+            },
+            "LightGBM": {
+              "n": 34,
+              "mae": 6.6608,
+              "rmse": 8.1108,
+              "bias": -0.5529
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "seasonal_actual_top24": {
+          "n": 372,
+          "models": {
+            "Ridge": {
+              "n": 372,
+              "mae": 6.0674,
+              "rmse": 7.573,
+              "bias": -0.2546
+            },
+            "NN": {
+              "n": 372,
+              "mae": 6.0303,
+              "rmse": 7.5229,
+              "bias": -0.6242
+            },
+            "Attention NN": {
+              "n": 372,
+              "mae": 6.1227,
+              "rmse": 7.5913,
+              "bias": -0.5066
+            },
+            "LightGBM": {
+              "n": 372,
+              "mae": 6.0497,
+              "rmse": 7.5414,
+              "bias": -0.3899
+            }
+          },
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "cohort_hash": "cd2533c98e09d4625423c09cb96cf1b3af979d0be76e8556de6b285dcabdb261",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "returning": {
+          "n": 123,
+          "models": {
+            "Ridge": {
+              "n": 123,
+              "mae": 4.861,
+              "rmse": 6.2179,
+              "bias": 0.3005
+            },
+            "NN": {
+              "n": 123,
+              "mae": 4.4905,
+              "rmse": 5.9012,
+              "bias": 0.1137
+            },
+            "Attention NN": {
+              "n": 123,
+              "mae": 4.4102,
+              "rmse": 5.8752,
+              "bias": -0.0839
+            },
+            "LightGBM": {
+              "n": 123,
+              "mae": 4.8497,
+              "rmse": 6.0805,
+              "bias": 1.0653
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "questionable": {
+          "n": 9,
+          "models": {
+            "Ridge": {
+              "n": 9,
+              "mae": 5.554,
+              "rmse": 8.7672,
+              "bias": -2.5847
+            },
+            "NN": {
+              "n": 9,
+              "mae": 5.8318,
+              "rmse": 8.7676,
+              "bias": -2.8324
+            },
+            "Attention NN": {
+              "n": 9,
+              "mae": 6.4457,
+              "rmse": 8.9748,
+              "bias": -2.2274
+            },
+            "LightGBM": {
+              "n": 9,
+              "mae": 5.6,
+              "rmse": 8.2496,
+              "bias": -2.0877
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "inheritor": {
+          "n": 98,
+          "models": {
+            "Ridge": {
+              "n": 98,
+              "mae": 5.9223,
+              "rmse": 7.506,
+              "bias": -0.8684
+            },
+            "NN": {
+              "n": 98,
+              "mae": 6.4869,
+              "rmse": 7.8845,
+              "bias": -0.2752
+            },
+            "Attention NN": {
+              "n": 98,
+              "mae": 6.4028,
+              "rmse": 7.8391,
+              "bias": -0.4614
+            },
+            "LightGBM": {
+              "n": 98,
+              "mae": 6.0177,
+              "rmse": 7.4393,
+              "bias": -0.1616
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "elite_top24": {
+          "n": 280,
+          "models": {
+            "Ridge": {
+              "n": 280,
+              "mae": 6.1949,
+              "rmse": 7.6675,
+              "bias": 1.2148
+            },
+            "NN": {
+              "n": 280,
+              "mae": 6.1155,
+              "rmse": 7.5784,
+              "bias": 0.6713
+            },
+            "Attention NN": {
+              "n": 280,
+              "mae": 6.0972,
+              "rmse": 7.5629,
+              "bias": 0.9563
+            },
+            "LightGBM": {
+              "n": 280,
+              "mae": 6.0724,
+              "rmse": 7.5894,
+              "bias": 1.0469
+            }
+          },
+          "status": "available",
+          "definition": "prior_season_mean_shared_component_points",
+          "cohort_hash": "a029388da5cc04f923ee63896597d02e3e9770a0ddc7b00931ad5833759513aa",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_reference_top24": {
+          "n": 432,
+          "models": {
+            "Ridge": {
+              "n": 432,
+              "mae": 6.342,
+              "rmse": 7.8713,
+              "bias": -0.0979
+            },
+            "NN": {
+              "n": 432,
+              "mae": 6.336,
+              "rmse": 7.8319,
+              "bias": -0.42
+            },
+            "Attention NN": {
+              "n": 432,
+              "mae": 6.38,
+              "rmse": 7.8802,
+              "bias": -0.2517
+            },
+            "LightGBM": {
+              "n": 432,
+              "mae": 6.2622,
+              "rmse": 7.7963,
+              "bias": -0.1748
+            }
+          },
+          "status": "available",
+          "reference_version": "shared_components_v4",
+          "reference_hash": "f329dc33df91468729865266bb285bdc9f9dc7372edf9a3282ff75df8c62b057",
+          "reference_n": 432,
+          "missing_reference_weeks": 0,
+          "definition": "pregame_archived_expert_reference",
+          "cohort_hash": "ef37c397089e21173963d076b5b9ecc2bb545aef4d647707e99ac7af019c2191",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "definition": "actual_weekly_leaders_ranking",
+          "n": 687,
+          "cohort_hash": "f2564c6a6b902c6f5ba7c8d1c935d9ee7774a835b8b31cab098afaf1cb6e368c",
+          "models": {
+            "Ridge": {
+              "n_weeks": 18,
+              "hit_rate": 0.8194,
+              "points_captured": 397.4078,
+              "lineup_regret": 47.4589
+            },
+            "NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.8009,
+              "points_captured": 395.97,
+              "lineup_regret": 48.8967
+            },
+            "Attention NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.8032,
+              "points_captured": 395.8644,
+              "lineup_regret": 49.0022
+            },
+            "LightGBM": {
+              "n_weeks": 18,
+              "hit_rate": 0.8218,
+              "points_captured": 399.4833,
+              "lineup_regret": 45.3833
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "passing_yards",
+            "rushing_yards",
+            "passing_tds",
+            "rushing_tds",
+            "interceptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 687,
+          "actual_rows_unavailable": 0
+        }
+      },
+      "evaluation_record": {
+        "position": "QB",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "a029388da5cc04f923ee63896597d02e3e9770a0ddc7b00931ad5833759513aa",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 280
+          },
+          "inheritor": {
+            "name": "inheritor",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 98
+          },
+          "questionable": {
+            "name": "questionable",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 9
+          },
+          "returning": {
+            "name": "returning",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 123
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "cd2533c98e09d4625423c09cb96cf1b3af979d0be76e8556de6b285dcabdb261",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 372
+          },
+          "week1": {
+            "name": "week1",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 34
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "f2564c6a6b902c6f5ba7c8d1c935d9ee7774a835b8b31cab098afaf1cb6e368c",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 687
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "available",
+            "cohort_hash": "ef37c397089e21173963d076b5b9ecc2bb545aef4d647707e99ac7af019c2191",
+            "reference_hash": "f329dc33df91468729865266bb285bdc9f9dc7372edf9a3282ff75df8c62b057",
+            "reference_version": "shared_components_v4",
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "passing_yards",
+              "rushing_yards",
+              "passing_tds",
+              "rushing_tds",
+              "interceptions",
+              "fumbles_lost"
+            ],
+            "n": 432
+          }
+        },
+        "evaluation_data_id": "a19c7c71ed09dd8e2d2172bbf8127bdd5dbef39fe2ab33f68aa1ff1c05d0ec85",
+        "training_data_id": "9b8230cec3dcff8c336970b23a4e54fd1a22e6ad9e79785a272657e1a00977e4",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "29042d602bb4bb03a4bd1499928c7a64e86f390669628b142c1ed027b30bc918",
+          "lgbm": "75a1d5473e2dbc23a8f7b4254eaa14b36c6974d9018ae273116ecdea69487990",
+          "nn": "1adaa0a856ad87cd299c99983c82db497c1db45cce1caf66aab5882843ff0ad8",
+          "ridge": "367ac10497d45ead2c4e60870068feeaec75b32c476e10f579c4849f5ee662fb"
+        },
+        "execution_regime": "eager",
+        "run_id": "cb9b556dfa5c4162ade2469d72faef47",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 43.3
+    },
+    {
+      "position": "RB",
+      "nn_wins_mae": true,
+      "ridge_mae": 3.975,
+      "ridge_r2": 0.432,
+      "ridge_rmse": 6.083,
+      "ridge_per_target": {
+        "rushing_tds": {
+          "mae": 0.231,
+          "r2": -0.131,
+          "rmse": 0.55
+        },
+        "receiving_tds": {
+          "mae": 0.06,
+          "r2": -0.055,
+          "rmse": 0.262
+        },
+        "rushing_yards": {
+          "mae": 17.225,
+          "r2": 0.479,
+          "rmse": 26.127
+        },
+        "receiving_yards": {
+          "mae": 9.032,
+          "r2": 0.283,
+          "rmse": 13.64
+        },
+        "receptions": {
+          "mae": 0.965,
+          "r2": 0.391,
+          "rmse": 1.345
+        },
+        "fumbles_lost": {
+          "mae": 0.071,
+          "r2": 0.022,
+          "rmse": 0.184
+        }
+      },
+      "ridge_top12": 0.481,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 59,
+        "score": 0.7694971561431885,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.803365080650723,
+          "val_fantasy_mae_ppr": 4.003019971230461,
+          "val_fantasy_rmse_half_ppr": 5.48347104018522,
+          "val_fantasy_mae_half_ppr": 3.739130199703623,
+          "val_fantasy_rmse_standard": 5.234689794767565,
+          "val_fantasy_mae_standard": 3.5250984348482195
+        },
+        "validation_curve": [
+          0.9027946591377258,
+          0.7996740341186523,
+          0.7978302240371704,
+          0.7891310453414917,
+          0.7872210741043091,
+          0.7862865924835205,
+          0.782355010509491,
+          0.781150758266449,
+          0.775650680065155,
+          0.7808607816696167,
+          0.7862805128097534,
+          0.7765781879425049,
+          0.7707880735397339,
+          0.781309962272644,
+          0.7750948071479797,
+          0.7751588225364685,
+          0.77808678150177,
+          0.7768482565879822,
+          0.7761541604995728,
+          0.7721217274665833,
+          0.7729746103286743,
+          0.7751156687736511,
+          0.7747443914413452,
+          0.7724723815917969,
+          0.773749589920044,
+          0.7810314893722534,
+          0.7843309044837952,
+          0.7721266746520996,
+          0.7777091860771179,
+          0.7801927328109741,
+          0.7764831781387329,
+          0.7775688171386719,
+          0.7776583433151245,
+          0.7814249396324158,
+          0.7766347527503967,
+          0.7771907448768616,
+          0.7775653004646301,
+          0.7733242511749268,
+          0.7756323218345642,
+          0.7760719060897827,
+          0.7834194302558899,
+          0.771956741809845,
+          0.7707512974739075,
+          0.7733437418937683,
+          0.7786527276039124,
+          0.7823128700256348,
+          0.7808341979980469,
+          0.7739386558532715,
+          0.7835026383399963,
+          0.7773242592811584,
+          0.7714060544967651,
+          0.7775266766548157,
+          0.7857005000114441,
+          0.7771314978599548,
+          0.7742059230804443,
+          0.7772032618522644,
+          0.7749812006950378,
+          0.7795583605766296,
+          0.7694971561431885,
+          0.772327184677124,
+          0.7842614650726318,
+          0.7776336669921875,
+          0.7829543948173523,
+          0.7760926485061646,
+          0.7785007357597351,
+          0.7746973037719727,
+          0.7791603803634644,
+          0.7831076979637146,
+          0.7790820598602295,
+          0.7768469452857971,
+          0.7791787385940552,
+          0.7824985384941101,
+          0.7754236459732056,
+          0.7862091064453125,
+          0.776766300201416,
+          0.7865617871284485,
+          0.7851125597953796,
+          0.7816678881645203,
+          0.7850660085678101,
+          0.7815816402435303,
+          0.7757389545440674,
+          0.7817778587341309,
+          0.778948962688446,
+          0.7889766693115234,
+          0.7876810431480408,
+          0.7865751385688782,
+          0.7841580510139465,
+          0.7811198830604553,
+          0.7856165170669556
+        ]
+      },
+      "nn_mae": 3.929,
+      "nn_r2": 0.463,
+      "nn_rmse": 5.914,
+      "nn_per_target": {
+        "rushing_tds": {
+          "mae": 0.29,
+          "r2": 0.133,
+          "rmse": 0.482
+        },
+        "receiving_tds": {
+          "mae": 0.097,
+          "r2": 0.044,
+          "rmse": 0.25
+        },
+        "rushing_yards": {
+          "mae": 17.349,
+          "r2": 0.432,
+          "rmse": 27.283
+        },
+        "receiving_yards": {
+          "mae": 8.909,
+          "r2": 0.267,
+          "rmse": 13.79
+        },
+        "receptions": {
+          "mae": 0.916,
+          "r2": 0.379,
+          "rmse": 1.357
+        },
+        "fumbles_lost": {
+          "mae": 0.035,
+          "r2": -0.035,
+          "rmse": 0.189
+        }
+      },
+      "nn_top12": 0.435,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 13,
+        "score": 0.7567591071128845,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.667823074198367,
+          "val_fantasy_mae_ppr": 3.8310591774750082,
+          "val_fantasy_rmse_half_ppr": 5.332747812615456,
+          "val_fantasy_mae_half_ppr": 3.5774024057349956,
+          "val_fantasy_rmse_standard": 5.076435746198276,
+          "val_fantasy_mae_standard": 3.3888117942322773
+        },
+        "validation_curve": [
+          0.8861805200576782,
+          0.8183072209358215,
+          0.7939972281455994,
+          0.8008742928504944,
+          0.7870290875434875,
+          0.7819651961326599,
+          0.7752172946929932,
+          0.7960243821144104,
+          0.7726114392280579,
+          0.7608692049980164,
+          0.7750345468521118,
+          0.7752949595451355,
+          0.7567591071128845,
+          0.7745336890220642,
+          0.7650637030601501,
+          0.7852926850318909,
+          0.7836532592773438,
+          0.7800467610359192,
+          0.7816547751426697,
+          0.7823299765586853,
+          0.7837786674499512,
+          0.7719922065734863,
+          0.7811998724937439,
+          0.7675632834434509,
+          0.779525101184845,
+          0.7793810963630676,
+          0.7800062298774719,
+          0.7704459428787231,
+          0.7757798433303833,
+          0.77588951587677,
+          0.7685524821281433,
+          0.7775141596794128,
+          0.7753909230232239
+        ]
+      },
+      "attn_nn_mae": 3.808,
+      "attn_nn_r2": 0.479,
+      "attn_nn_rmse": 5.825,
+      "attn_nn_per_target": {
+        "rushing_tds": {
+          "mae": 0.286,
+          "r2": 0.141,
+          "rmse": 0.48
+        },
+        "receiving_tds": {
+          "mae": 0.093,
+          "r2": 0.041,
+          "rmse": 0.25
+        },
+        "rushing_yards": {
+          "mae": 16.452,
+          "r2": 0.489,
+          "rmse": 25.877
+        },
+        "receiving_yards": {
+          "mae": 8.7,
+          "r2": 0.271,
+          "rmse": 13.753
+        },
+        "receptions": {
+          "mae": 0.915,
+          "r2": 0.317,
+          "rmse": 1.424
+        },
+        "fumbles_lost": {
+          "mae": 0.035,
+          "r2": -0.035,
+          "rmse": 0.189
+        }
+      },
+      "attn_nn_top12": 0.463,
+      "lgbm_mae": 3.973,
+      "lgbm_r2": 0.497,
+      "lgbm_rmse": 5.722,
+      "lgbm_per_target": {
+        "rushing_tds": {
+          "mae": 0.297,
+          "r2": 0.153,
+          "rmse": 0.476
+        },
+        "receiving_tds": {
+          "mae": 0.101,
+          "r2": 0.049,
+          "rmse": 0.249
+        },
+        "rushing_yards": {
+          "mae": 17.175,
+          "r2": 0.483,
+          "rmse": 26.018
+        },
+        "receiving_yards": {
+          "mae": 9.14,
+          "r2": 0.275,
+          "rmse": 13.715
+        },
+        "receptions": {
+          "mae": 0.968,
+          "r2": 0.401,
+          "rmse": 1.333
+        },
+        "fumbles_lost": {
+          "mae": 0.073,
+          "r2": 0.026,
+          "rmse": 0.184
+        }
+      },
+      "lgbm_top12": 0.486,
+      "phase_seconds": {
+        "prepare_data": 2.7,
+        "ridge_tune": 9.1,
+        "ridge_fit": 1.4,
+        "lgbm_train": 5.4,
+        "nn_train": 46.9,
+        "attn_nn_train": 28.5,
+        "train_models_total": 75.4,
+        "backtest": 0.3,
+        "save_artifacts": 0.2,
+        "figures": 3.1
+      },
+      "cohorts": {
+        "week1": {
+          "n": 107,
+          "models": {
+            "Ridge": {
+              "n": 107,
+              "mae": 4.3203,
+              "rmse": 5.6819,
+              "bias": -0.8999
+            },
+            "NN": {
+              "n": 107,
+              "mae": 3.2539,
+              "rmse": 4.4351,
+              "bias": 0.0365
+            },
+            "Attention NN": {
+              "n": 107,
+              "mae": 3.351,
+              "rmse": 4.5007,
+              "bias": 0.3389
+            },
+            "LightGBM": {
+              "n": 107,
+              "mae": 3.5598,
+              "rmse": 4.5417,
+              "bias": 0.594
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        },
+        "seasonal_actual_top24": {
+          "n": 399,
+          "models": {
+            "Ridge": {
+              "n": 399,
+              "mae": 7.3003,
+              "rmse": 9.5588,
+              "bias": -2.4486
+            },
+            "NN": {
+              "n": 399,
+              "mae": 6.7905,
+              "rmse": 9.0131,
+              "bias": -2.7713
+            },
+            "Attention NN": {
+              "n": 399,
+              "mae": 6.5511,
+              "rmse": 8.7434,
+              "bias": -2.1928
+            },
+            "LightGBM": {
+              "n": 399,
+              "mae": 6.5533,
+              "rmse": 8.6379,
+              "bias": -1.6228
+            }
+          },
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "cohort_hash": "ca6272cb2ec4260d139225baa8a326e571bc3a48d2ffa05a9413f090da805688",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        },
+        "returning": {
+          "n": 201,
+          "models": {
+            "Ridge": {
+              "n": 201,
+              "mae": 2.7906,
+              "rmse": 4.5,
+              "bias": -0.4869
+            },
+            "NN": {
+              "n": 201,
+              "mae": 2.9139,
+              "rmse": 4.491,
+              "bias": 0.0491
+            },
+            "Attention NN": {
+              "n": 201,
+              "mae": 2.7262,
+              "rmse": 4.3838,
+              "bias": -0.5336
+            },
+            "LightGBM": {
+              "n": 201,
+              "mae": 3.029,
+              "rmse": 4.457,
+              "bias": 0.6489
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        },
+        "questionable": {
+          "n": 65,
+          "models": {
+            "Ridge": {
+              "n": 65,
+              "mae": 3.6684,
+              "rmse": 5.4876,
+              "bias": -1.7437
+            },
+            "NN": {
+              "n": 65,
+              "mae": 3.6125,
+              "rmse": 5.1522,
+              "bias": -0.8425
+            },
+            "Attention NN": {
+              "n": 65,
+              "mae": 3.7327,
+              "rmse": 5.3744,
+              "bias": -1.2291
+            },
+            "LightGBM": {
+              "n": 65,
+              "mae": 3.4807,
+              "rmse": 4.856,
+              "bias": 0.3591
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        },
+        "inheritor": {
+          "n": 102,
+          "models": {
+            "Ridge": {
+              "n": 102,
+              "mae": 5.7922,
+              "rmse": 7.8643,
+              "bias": -1.9892
+            },
+            "NN": {
+              "n": 102,
+              "mae": 5.9937,
+              "rmse": 7.5027,
+              "bias": -0.2421
+            },
+            "Attention NN": {
+              "n": 102,
+              "mae": 6.2015,
+              "rmse": 7.9234,
+              "bias": -0.6969
+            },
+            "LightGBM": {
+              "n": 102,
+              "mae": 6.0267,
+              "rmse": 7.6001,
+              "bias": -0.1488
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        },
+        "elite_top24": {
+          "n": 347,
+          "models": {
+            "Ridge": {
+              "n": 347,
+              "mae": 6.6152,
+              "rmse": 8.7669,
+              "bias": -0.9207
+            },
+            "NN": {
+              "n": 347,
+              "mae": 6.2226,
+              "rmse": 8.4987,
+              "bias": -1.4726
+            },
+            "Attention NN": {
+              "n": 347,
+              "mae": 5.9873,
+              "rmse": 8.1257,
+              "bias": -0.6996
+            },
+            "LightGBM": {
+              "n": 347,
+              "mae": 6.0556,
+              "rmse": 8.1532,
+              "bias": -0.3213
+            }
+          },
+          "status": "available",
+          "definition": "prior_season_mean_shared_component_points",
+          "cohort_hash": "a9fe93b33ba7c35f6479725546468bb7908aac1f9a28532fa4c5523941f0407f",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_reference_top24": {
+          "n": 432,
+          "models": {
+            "Ridge": {
+              "n": 432,
+              "mae": 7.0537,
+              "rmse": 9.2005,
+              "bias": -2.1634
+            },
+            "NN": {
+              "n": 432,
+              "mae": 6.7061,
+              "rmse": 8.8162,
+              "bias": -1.9219
+            },
+            "Attention NN": {
+              "n": 432,
+              "mae": 6.4458,
+              "rmse": 8.4899,
+              "bias": -1.4936
+            },
+            "LightGBM": {
+              "n": 432,
+              "mae": 6.4018,
+              "rmse": 8.3536,
+              "bias": -0.9955
+            }
+          },
+          "status": "available",
+          "reference_version": "shared_components_v4",
+          "reference_hash": "349e9a8791c6e9a7e2ecf56bf0e2e344f221d6266ce22d4b03ac5255d2962c68",
+          "reference_n": 432,
+          "missing_reference_weeks": 0,
+          "definition": "pregame_archived_expert_reference",
+          "cohort_hash": "8cd49c1af0ae822da91a926943c5f9941b11207f6b6f66f82a9cb06b5a93fc73",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "definition": "actual_weekly_leaders_ranking",
+          "n": 1759,
+          "cohort_hash": "32eacc093d682028264ae2f1650ea56f46d7260d406a365328f2a96bcb257113",
+          "models": {
+            "Ridge": {
+              "n_weeks": 18,
+              "hit_rate": 0.6273,
+              "points_captured": 361.4167,
+              "lineup_regret": 82.0778
+            },
+            "NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.6181,
+              "points_captured": 362.9167,
+              "lineup_regret": 80.5778
+            },
+            "Attention NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.6343,
+              "points_captured": 364.4778,
+              "lineup_regret": 79.0167
+            },
+            "LightGBM": {
+              "n_weeks": 18,
+              "hit_rate": 0.6273,
+              "points_captured": 362.3611,
+              "lineup_regret": 81.1333
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "rushing_tds",
+            "receiving_tds",
+            "rushing_yards",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1759,
+          "actual_rows_unavailable": 0
+        }
+      },
+      "evaluation_record": {
+        "position": "RB",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "a9fe93b33ba7c35f6479725546468bb7908aac1f9a28532fa4c5523941f0407f",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 347
+          },
+          "inheritor": {
+            "name": "inheritor",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 102
+          },
+          "questionable": {
+            "name": "questionable",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 65
+          },
+          "returning": {
+            "name": "returning",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 201
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "ca6272cb2ec4260d139225baa8a326e571bc3a48d2ffa05a9413f090da805688",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 399
+          },
+          "week1": {
+            "name": "week1",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 107
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "32eacc093d682028264ae2f1650ea56f46d7260d406a365328f2a96bcb257113",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 1759
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "available",
+            "cohort_hash": "8cd49c1af0ae822da91a926943c5f9941b11207f6b6f66f82a9cb06b5a93fc73",
+            "reference_hash": "349e9a8791c6e9a7e2ecf56bf0e2e344f221d6266ce22d4b03ac5255d2962c68",
+            "reference_version": "shared_components_v4",
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "rushing_tds",
+              "receiving_tds",
+              "rushing_yards",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 432
+          }
+        },
+        "evaluation_data_id": "b0306374ce20c01e924b883afae035f3735ae250675f5609976eccf1cfece9e1",
+        "training_data_id": "aa5efc26fe35d6c6937cf58dac01a4ced696f2787411752f1b7e7cd48f932728",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "2ee7be1962356827c8c6eeada274b50218277006643bb23a4b9bd86325acbe28",
+          "lgbm": "f826d0caf0d8b0e839f071dab1f91443c8f0e634a1e75d2f1cded29ec7a444fa",
+          "nn": "24742167083c533fda802519ed79f47ddf5f36ee4826e197a4dff7081b700148",
+          "ridge": "1a6723aff77a5a3e45e34ae68e5da285053055413ea37a05e3a3f4b11eb5da76"
+        },
+        "execution_regime": "eager",
+        "run_id": "a4606a732e3f4bb48c803594342fcc0a",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 88.1
+    },
+    {
+      "position": "WR",
+      "nn_wins_mae": true,
+      "ridge_mae": 4.137,
+      "ridge_r2": 0.382,
+      "ridge_rmse": 5.625,
+      "ridge_per_target": {
+        "receiving_tds": {
+          "mae": 0.272,
+          "r2": 0.101,
+          "rmse": 0.408
+        },
+        "receiving_yards": {
+          "mae": 19.991,
+          "r2": 0.364,
+          "rmse": 26.931
+        },
+        "receptions": {
+          "mae": 1.329,
+          "r2": 0.452,
+          "rmse": 1.754
+        },
+        "fumbles_lost": {
+          "mae": 0.025,
+          "r2": 0.002,
+          "rmse": 0.1
+        }
+      },
+      "ridge_top12": 0.329,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 18,
+        "score": 0.940914511680603,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.8477434113330595,
+          "val_fantasy_mae_ppr": 4.107740964082601,
+          "val_fantasy_rmse_half_ppr": 5.13286618612007,
+          "val_fantasy_mae_half_ppr": 3.584819106894853,
+          "val_fantasy_rmse_standard": 4.492020989079462,
+          "val_fantasy_mae_standard": 3.1232659649181014
+        },
+        "validation_curve": [
+          1.1261425018310547,
+          0.9517918229103088,
+          0.970565140247345,
+          0.95344078540802,
+          0.9481464624404907,
+          0.9521343111991882,
+          0.9494370222091675,
+          0.9591359496116638,
+          0.9601534605026245,
+          0.9494332075119019,
+          0.960057258605957,
+          0.9561701416969299,
+          0.950649082660675,
+          0.9524531960487366,
+          0.9493236541748047,
+          0.9517409205436707,
+          0.9573856592178345,
+          0.940914511680603,
+          0.9478959441184998,
+          0.9469908475875854,
+          0.948984682559967,
+          0.9488838911056519,
+          0.9511217474937439,
+          0.9490055441856384,
+          0.9479303956031799,
+          0.9464000463485718,
+          0.9458552002906799,
+          0.9537948369979858,
+          0.9516602754592896,
+          0.9476410746574402,
+          0.9548786878585815,
+          0.9532256722450256,
+          0.9491499662399292,
+          0.9534392952919006,
+          0.9488821029663086,
+          0.9469082951545715,
+          0.9510020017623901,
+          0.9484535455703735,
+          0.952176034450531,
+          0.9501791000366211,
+          0.9627887010574341,
+          0.9421799778938293,
+          0.9493419528007507
+        ]
+      },
+      "nn_mae": 3.925,
+      "nn_r2": 0.414,
+      "nn_rmse": 5.479,
+      "nn_per_target": {
+        "receiving_tds": {
+          "mae": 0.272,
+          "r2": 0.107,
+          "rmse": 0.406
+        },
+        "receiving_yards": {
+          "mae": 19.376,
+          "r2": 0.391,
+          "rmse": 26.353
+        },
+        "receptions": {
+          "mae": 1.222,
+          "r2": 0.484,
+          "rmse": 1.701
+        },
+        "fumbles_lost": {
+          "mae": 0.01,
+          "r2": -0.01,
+          "rmse": 0.101
+        }
+      },
+      "nn_top12": 0.356,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 24,
+        "score": 0.9361788630485535,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.911258089567117,
+          "val_fantasy_mae_ppr": 4.050622995317394,
+          "val_fantasy_rmse_half_ppr": 5.178137158109552,
+          "val_fantasy_mae_half_ppr": 3.5232187742161027,
+          "val_fantasy_rmse_standard": 4.5216846621656455,
+          "val_fantasy_mae_standard": 3.056553405426954
+        },
+        "validation_curve": [
+          1.0706206560134888,
+          0.9776945114135742,
+          0.9794315099716187,
+          0.9694653153419495,
+          0.9724213480949402,
+          0.9712522625923157,
+          0.9421427249908447,
+          0.9679675698280334,
+          0.9569587707519531,
+          0.955682635307312,
+          0.9620269536972046,
+          0.940544605255127,
+          0.9650656580924988,
+          0.9370654821395874,
+          0.9460894465446472,
+          0.950951337814331,
+          0.9477826356887817,
+          0.9431333541870117,
+          0.9667787551879883,
+          0.9582585096359253,
+          0.9507963061332703,
+          0.9477624297142029,
+          0.9570231437683105,
+          0.9361788630485535,
+          0.9510604739189148,
+          0.9432612657546997,
+          0.9521905779838562,
+          0.9409305453300476,
+          0.9516387581825256,
+          0.9454174637794495,
+          0.9411500692367554,
+          0.946662962436676,
+          0.9494189620018005,
+          0.9506692886352539,
+          0.9439349174499512,
+          0.9450260996818542,
+          0.9451985359191895,
+          0.951055645942688,
+          0.9505128264427185,
+          0.9471522569656372,
+          0.9642468690872192,
+          0.9540119767189026,
+          0.9391206502914429,
+          0.9517637491226196
+        ]
+      },
+      "attn_nn_mae": 3.921,
+      "attn_nn_r2": 0.4,
+      "attn_nn_rmse": 5.541,
+      "attn_nn_per_target": {
+        "receiving_tds": {
+          "mae": 0.263,
+          "r2": 0.094,
+          "rmse": 0.409
+        },
+        "receiving_yards": {
+          "mae": 19.566,
+          "r2": 0.373,
+          "rmse": 26.735
+        },
+        "receptions": {
+          "mae": 1.237,
+          "r2": 0.453,
+          "rmse": 1.753
+        },
+        "fumbles_lost": {
+          "mae": 0.01,
+          "r2": -0.01,
+          "rmse": 0.101
+        }
+      },
+      "attn_nn_top12": 0.343,
+      "lgbm_mae": 4.015,
+      "lgbm_r2": 0.408,
+      "lgbm_rmse": 5.504,
+      "lgbm_per_target": {
+        "receiving_tds": {
+          "mae": 0.267,
+          "r2": 0.095,
+          "rmse": 0.409
+        },
+        "receiving_yards": {
+          "mae": 19.434,
+          "r2": 0.396,
+          "rmse": 26.241
+        },
+        "receptions": {
+          "mae": 1.279,
+          "r2": 0.486,
+          "rmse": 1.699
+        },
+        "fumbles_lost": {
+          "mae": 0.024,
+          "r2": 0.002,
+          "rmse": 0.1
+        }
+      },
+      "lgbm_top12": 0.356,
+      "phase_seconds": {
+        "prepare_data": 2.2,
+        "ridge_tune": 9.9,
+        "ridge_fit": 0.1,
+        "lgbm_train": 5.9,
+        "nn_train": 28.2,
+        "attn_nn_train": 42.0,
+        "train_models_total": 70.2,
+        "backtest": 0.4,
+        "save_artifacts": 0.1,
+        "figures": 2.7
+      },
+      "cohorts": {
+        "week1": {
+          "n": 166,
+          "models": {
+            "Ridge": {
+              "n": 166,
+              "mae": 4.9311,
+              "rmse": 5.8687,
+              "bias": 1.27
+            },
+            "NN": {
+              "n": 166,
+              "mae": 4.0542,
+              "rmse": 5.2842,
+              "bias": 0.5292
+            },
+            "Attention NN": {
+              "n": 166,
+              "mae": 4.4605,
+              "rmse": 5.5261,
+              "bias": 1.6902
+            },
+            "LightGBM": {
+              "n": 166,
+              "mae": 4.3736,
+              "rmse": 5.5038,
+              "bias": 1.6739
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        },
+        "seasonal_actual_top24": {
+          "n": 386,
+          "models": {
+            "Ridge": {
+              "n": 386,
+              "mae": 6.7264,
+              "rmse": 8.6228,
+              "bias": -0.5617
+            },
+            "NN": {
+              "n": 386,
+              "mae": 6.6162,
+              "rmse": 8.4968,
+              "bias": -0.728
+            },
+            "Attention NN": {
+              "n": 386,
+              "mae": 6.7271,
+              "rmse": 8.6226,
+              "bias": -0.8611
+            },
+            "LightGBM": {
+              "n": 386,
+              "mae": 6.7182,
+              "rmse": 8.5909,
+              "bias": -0.7926
+            }
+          },
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "cohort_hash": "496892e8f06a0d42682f61baf4d899f4b28653efdab98ad00cf24004784ab0a3",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        },
+        "returning": {
+          "n": 333,
+          "models": {
+            "Ridge": {
+              "n": 333,
+              "mae": 3.5655,
+              "rmse": 5.0434,
+              "bias": 0.5443
+            },
+            "NN": {
+              "n": 333,
+              "mae": 3.4631,
+              "rmse": 4.9565,
+              "bias": 0.2574
+            },
+            "Attention NN": {
+              "n": 333,
+              "mae": 3.3634,
+              "rmse": 4.8874,
+              "bias": -0.0151
+            },
+            "LightGBM": {
+              "n": 333,
+              "mae": 3.558,
+              "rmse": 4.9538,
+              "bias": 0.5135
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        },
+        "questionable": {
+          "n": 108,
+          "models": {
+            "Ridge": {
+              "n": 108,
+              "mae": 4.3883,
+              "rmse": 5.9615,
+              "bias": 0.3478
+            },
+            "NN": {
+              "n": 108,
+              "mae": 4.4493,
+              "rmse": 6.0085,
+              "bias": -0.0058
+            },
+            "Attention NN": {
+              "n": 108,
+              "mae": 4.3953,
+              "rmse": 6.0522,
+              "bias": -0.4472
+            },
+            "LightGBM": {
+              "n": 108,
+              "mae": 4.5756,
+              "rmse": 5.9997,
+              "bias": 0.503
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        },
+        "inheritor": {
+          "n": 92,
+          "models": {
+            "Ridge": {
+              "n": 92,
+              "mae": 6.5787,
+              "rmse": 8.2416,
+              "bias": 0.8358
+            },
+            "NN": {
+              "n": 92,
+              "mae": 6.3983,
+              "rmse": 8.0052,
+              "bias": -0.1394
+            },
+            "Attention NN": {
+              "n": 92,
+              "mae": 6.4588,
+              "rmse": 8.3288,
+              "bias": -0.831
+            },
+            "LightGBM": {
+              "n": 92,
+              "mae": 6.4726,
+              "rmse": 8.2889,
+              "bias": -0.7154
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        },
+        "elite_top24": {
+          "n": 325,
+          "models": {
+            "Ridge": {
+              "n": 325,
+              "mae": 6.4311,
+              "rmse": 8.2175,
+              "bias": 0.3908
+            },
+            "NN": {
+              "n": 325,
+              "mae": 6.2991,
+              "rmse": 8.0498,
+              "bias": 0.3189
+            },
+            "Attention NN": {
+              "n": 325,
+              "mae": 6.4308,
+              "rmse": 8.1483,
+              "bias": 0.2786
+            },
+            "LightGBM": {
+              "n": 325,
+              "mae": 6.4191,
+              "rmse": 8.1047,
+              "bias": 0.3785
+            }
+          },
+          "status": "available",
+          "definition": "prior_season_mean_shared_component_points",
+          "cohort_hash": "1c3c4c47c7f02883df69c981b165af2c6d020cbe7ee79dd03ecc291d2394e27b",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_reference_top24": {
+          "n": 432,
+          "models": {
+            "Ridge": {
+              "n": 432,
+              "mae": 6.5301,
+              "rmse": 8.3453,
+              "bias": 0.2595
+            },
+            "NN": {
+              "n": 432,
+              "mae": 6.3953,
+              "rmse": 8.1368,
+              "bias": 0.1754
+            },
+            "Attention NN": {
+              "n": 432,
+              "mae": 6.5104,
+              "rmse": 8.261,
+              "bias": 0.1489
+            },
+            "LightGBM": {
+              "n": 432,
+              "mae": 6.4759,
+              "rmse": 8.2253,
+              "bias": 0.0229
+            }
+          },
+          "status": "available",
+          "reference_version": "shared_components_v4",
+          "reference_hash": "5b4595116b49f37750aa68a9509b2acc297011f4bbcf7ca30279ed1f2fd81e8a",
+          "reference_n": 432,
+          "missing_reference_weeks": 0,
+          "definition": "pregame_archived_expert_reference",
+          "cohort_hash": "508d30b842343d7d1257290d332690321338ecc8551a75c09bd4c9bf322c2d7a",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "definition": "actual_weekly_leaders_ranking",
+          "n": 2768,
+          "cohort_hash": "a538acb1d2a319c522210ebc2ea74732e045292a912530981b034dd8dc7baae5",
+          "models": {
+            "Ridge": {
+              "n_weeks": 18,
+              "hit_rate": 0.4722,
+              "points_captured": 327.9444,
+              "lineup_regret": 138.0333
+            },
+            "NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.4722,
+              "points_captured": 330.9056,
+              "lineup_regret": 135.0722
+            },
+            "Attention NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.4722,
+              "points_captured": 329.6056,
+              "lineup_regret": 136.3722
+            },
+            "LightGBM": {
+              "n_weeks": 18,
+              "hit_rate": 0.463,
+              "points_captured": 324.6056,
+              "lineup_regret": 141.3722
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 2768,
+          "actual_rows_unavailable": 0
+        }
+      },
+      "evaluation_record": {
+        "position": "WR",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "1c3c4c47c7f02883df69c981b165af2c6d020cbe7ee79dd03ecc291d2394e27b",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 325
+          },
+          "inheritor": {
+            "name": "inheritor",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 92
+          },
+          "questionable": {
+            "name": "questionable",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 108
+          },
+          "returning": {
+            "name": "returning",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 333
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "496892e8f06a0d42682f61baf4d899f4b28653efdab98ad00cf24004784ab0a3",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 386
+          },
+          "week1": {
+            "name": "week1",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 166
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "a538acb1d2a319c522210ebc2ea74732e045292a912530981b034dd8dc7baae5",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 2768
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "available",
+            "cohort_hash": "508d30b842343d7d1257290d332690321338ecc8551a75c09bd4c9bf322c2d7a",
+            "reference_hash": "5b4595116b49f37750aa68a9509b2acc297011f4bbcf7ca30279ed1f2fd81e8a",
+            "reference_version": "shared_components_v4",
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 432
+          }
+        },
+        "evaluation_data_id": "2eb2b84e83c085305b7dfd604d9ed8a607d02da44f22793c4a8f3d57e6be7671",
+        "training_data_id": "684d4ae0b309810675cba059e9d84315960f5ba692458bfb86da0120113efabd",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "f9d6726c03d9dc4fa13fb475a69d9b6697c102e3030d88db142e3120c950532e",
+          "lgbm": "7b24470cf5763e8b204e1b7339c4865c43fcc44c664c5db868cded9404aabc59",
+          "nn": "71f8c0182a4530b5908ac272855ee39f50775b59fc015af8da6633eaaa1a2e6b",
+          "ridge": "464e61431743434f9f73053d7e38927d6d22526d9ce17cfc206f5e05703eb6ad"
+        },
+        "execution_regime": "eager",
+        "run_id": "457afceb9ec74e73b27f42773685282b",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 82.6
+    },
+    {
+      "position": "TE",
+      "nn_wins_mae": true,
+      "ridge_mae": 2.867,
+      "ridge_r2": 0.419,
+      "ridge_rmse": 4.455,
+      "ridge_per_target": {
+        "receiving_tds": {
+          "mae": 0.211,
+          "r2": 0.105,
+          "rmse": 0.372
+        },
+        "receiving_yards": {
+          "mae": 11.936,
+          "r2": 0.418,
+          "rmse": 18.444
+        },
+        "receptions": {
+          "mae": 1.023,
+          "r2": 0.487,
+          "rmse": 1.504
+        },
+        "fumbles_lost": {
+          "mae": 0.02,
+          "r2": 0.002,
+          "rmse": 0.098
+        }
+      },
+      "ridge_top12": 0.472,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 12,
+        "score": 0.663435161113739,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 4.234106410101153,
+          "val_fantasy_mae_ppr": 2.712109723305578,
+          "val_fantasy_rmse_half_ppr": 3.562748856470826,
+          "val_fantasy_mae_half_ppr": 2.239160109587257,
+          "val_fantasy_rmse_standard": 2.9730407167536392,
+          "val_fantasy_mae_standard": 1.8024448363376833
+        },
+        "validation_curve": [
+          0.9975170493125916,
+          0.9140112400054932,
+          0.8272340893745422,
+          0.7844338417053223,
+          0.7669551372528076,
+          0.7572547793388367,
+          0.7340099811553955,
+          0.7191455960273743,
+          0.6938453316688538,
+          0.6805962324142456,
+          0.6705958843231201,
+          0.663435161113739,
+          0.6683024168014526,
+          0.674252450466156,
+          0.6722585558891296,
+          0.6773241758346558,
+          0.6755324006080627,
+          0.6759443283081055,
+          0.6724073886871338,
+          0.6802939772605896,
+          0.6740739345550537,
+          0.6755432486534119,
+          0.673393726348877,
+          0.672728419303894,
+          0.6793346405029297,
+          0.680216908454895,
+          0.6780113577842712,
+          0.6725320219993591,
+          0.6730417013168335,
+          0.6761779189109802,
+          0.6748061180114746,
+          0.6722418665885925,
+          0.6766892075538635,
+          0.6845453977584839,
+          0.677380383014679,
+          0.674665629863739,
+          0.6700435280799866
+        ]
+      },
+      "nn_mae": 2.822,
+      "nn_r2": 0.394,
+      "nn_rmse": 4.548,
+      "nn_per_target": {
+        "receiving_tds": {
+          "mae": 0.217,
+          "r2": 0.091,
+          "rmse": 0.375
+        },
+        "receiving_yards": {
+          "mae": 11.493,
+          "r2": 0.387,
+          "rmse": 18.93
+        },
+        "receptions": {
+          "mae": 1.053,
+          "r2": 0.445,
+          "rmse": 1.565
+        },
+        "fumbles_lost": {
+          "mae": 0.015,
+          "r2": -0.026,
+          "rmse": 0.099
+        }
+      },
+      "nn_top12": 0.44,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 33,
+        "score": 0.6801794171333313,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 4.314549650444084,
+          "val_fantasy_mae_ppr": 2.760619366214298,
+          "val_fantasy_rmse_half_ppr": 3.6147926749483426,
+          "val_fantasy_mae_half_ppr": 2.2948678745002176,
+          "val_fantasy_rmse_standard": 3.0060826699185728,
+          "val_fantasy_mae_standard": 1.8860168130255859
+        },
+        "validation_curve": [
+          0.9304066300392151,
+          0.8785713315010071,
+          0.8397455215454102,
+          0.8024293184280396,
+          0.7813852429389954,
+          0.7719783782958984,
+          0.7486703395843506,
+          0.7254729866981506,
+          0.7091745138168335,
+          0.7033810615539551,
+          0.7005060315132141,
+          0.6977658271789551,
+          0.692602813243866,
+          0.6935718059539795,
+          0.6927328705787659,
+          0.6922805905342102,
+          0.6888059377670288,
+          0.6942272186279297,
+          0.6913102269172668,
+          0.6878694295883179,
+          0.6871294975280762,
+          0.686712920665741,
+          0.6914677023887634,
+          0.6880177855491638,
+          0.6953745484352112,
+          0.6846625804901123,
+          0.6908326148986816,
+          0.6826609373092651,
+          0.6811398863792419,
+          0.6841058135032654,
+          0.6819194555282593,
+          0.688295304775238,
+          0.6801794171333313,
+          0.6865457892417908,
+          0.6845523118972778,
+          0.6881666779518127,
+          0.6863436102867126,
+          0.6817613840103149,
+          0.6952378749847412,
+          0.680235743522644,
+          0.6837969422340393,
+          0.6879737973213196,
+          0.6856772303581238,
+          0.6996976137161255,
+          0.6907460689544678,
+          0.6848857402801514,
+          0.696670413017273,
+          0.6844523549079895,
+          0.7037284970283508,
+          0.7001900672912598,
+          0.6899418234825134,
+          0.6959452033042908,
+          0.6898244619369507
+        ]
+      },
+      "attn_nn_mae": 2.828,
+      "attn_nn_r2": 0.392,
+      "attn_nn_rmse": 4.558,
+      "attn_nn_per_target": {
+        "receiving_tds": {
+          "mae": 0.199,
+          "r2": 0.083,
+          "rmse": 0.377
+        },
+        "receiving_yards": {
+          "mae": 11.946,
+          "r2": 0.413,
+          "rmse": 18.519
+        },
+        "receptions": {
+          "mae": 1.062,
+          "r2": 0.408,
+          "rmse": 1.616
+        },
+        "fumbles_lost": {
+          "mae": 0.01,
+          "r2": -0.01,
+          "rmse": 0.098
+        }
+      },
+      "attn_nn_top12": 0.472,
+      "lgbm_mae": 2.943,
+      "lgbm_r2": 0.424,
+      "lgbm_rmse": 4.436,
+      "lgbm_per_target": {
+        "receiving_tds": {
+          "mae": 0.216,
+          "r2": 0.094,
+          "rmse": 0.374
+        },
+        "receiving_yards": {
+          "mae": 12.434,
+          "r2": 0.423,
+          "rmse": 18.363
+        },
+        "receptions": {
+          "mae": 1.054,
+          "r2": 0.487,
+          "rmse": 1.504
+        },
+        "fumbles_lost": {
+          "mae": 0.02,
+          "r2": 0.003,
+          "rmse": 0.098
+        }
+      },
+      "lgbm_top12": 0.454,
+      "phase_seconds": {
+        "prepare_data": 2.1,
+        "ridge_tune": 4.8,
+        "ridge_fit": 0.1,
+        "lgbm_train": 7.8,
+        "nn_train": 23.1,
+        "attn_nn_train": 36.1,
+        "train_models_total": 59.2,
+        "backtest": 0.3,
+        "save_artifacts": 0.1,
+        "figures": 3.0
+      },
+      "cohorts": {
+        "week1": {
+          "n": 95,
+          "models": {
+            "Ridge": {
+              "n": 95,
+              "mae": 2.9367,
+              "rmse": 3.7726,
+              "bias": -0.103
+            },
+            "NN": {
+              "n": 95,
+              "mae": 2.4544,
+              "rmse": 3.7438,
+              "bias": -0.6348
+            },
+            "Attention NN": {
+              "n": 95,
+              "mae": 2.426,
+              "rmse": 3.5704,
+              "bias": -0.1514
+            },
+            "LightGBM": {
+              "n": 95,
+              "mae": 2.5382,
+              "rmse": 3.6695,
+              "bias": -0.0144
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        },
+        "seasonal_actual_top24": {
+          "n": 363,
+          "models": {
+            "Ridge": {
+              "n": 363,
+              "mae": 5.3116,
+              "rmse": 7.1165,
+              "bias": -1.5968
+            },
+            "NN": {
+              "n": 363,
+              "mae": 5.3504,
+              "rmse": 7.3023,
+              "bias": -2.2537
+            },
+            "Attention NN": {
+              "n": 363,
+              "mae": 5.3773,
+              "rmse": 7.2977,
+              "bias": -2.1146
+            },
+            "LightGBM": {
+              "n": 363,
+              "mae": 5.2391,
+              "rmse": 7.0656,
+              "bias": -1.4169
+            }
+          },
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "cohort_hash": "906a8e0ee122ddb118da63b22cd87b346134a58d46ac93fbf5700f711db85a43",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        },
+        "returning": {
+          "n": 194,
+          "models": {
+            "Ridge": {
+              "n": 194,
+              "mae": 2.3135,
+              "rmse": 4.2142,
+              "bias": -0.6989
+            },
+            "NN": {
+              "n": 194,
+              "mae": 2.4357,
+              "rmse": 4.3927,
+              "bias": -0.98
+            },
+            "Attention NN": {
+              "n": 194,
+              "mae": 2.5065,
+              "rmse": 4.461,
+              "bias": -1.0501
+            },
+            "LightGBM": {
+              "n": 194,
+              "mae": 2.5912,
+              "rmse": 4.1762,
+              "bias": -0.1418
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        },
+        "questionable": {
+          "n": 48,
+          "models": {
+            "Ridge": {
+              "n": 48,
+              "mae": 3.8592,
+              "rmse": 6.7634,
+              "bias": -0.7457
+            },
+            "NN": {
+              "n": 48,
+              "mae": 3.7753,
+              "rmse": 6.7313,
+              "bias": -1.3243
+            },
+            "Attention NN": {
+              "n": 48,
+              "mae": 3.8006,
+              "rmse": 6.7609,
+              "bias": -1.3218
+            },
+            "LightGBM": {
+              "n": 48,
+              "mae": 3.8184,
+              "rmse": 6.5496,
+              "bias": -0.2033
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        },
+        "inheritor": {
+          "n": 72,
+          "models": {
+            "Ridge": {
+              "n": 72,
+              "mae": 4.0605,
+              "rmse": 5.6037,
+              "bias": -0.3716
+            },
+            "NN": {
+              "n": 72,
+              "mae": 3.9331,
+              "rmse": 5.7717,
+              "bias": -1.2275
+            },
+            "Attention NN": {
+              "n": 72,
+              "mae": 3.8756,
+              "rmse": 5.6836,
+              "bias": -1.6293
+            },
+            "LightGBM": {
+              "n": 72,
+              "mae": 4.0092,
+              "rmse": 5.6263,
+              "bias": -0.6894
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        },
+        "elite_top24": {
+          "n": 337,
+          "models": {
+            "Ridge": {
+              "n": 337,
+              "mae": 5.0867,
+              "rmse": 6.8159,
+              "bias": -0.3307
+            },
+            "NN": {
+              "n": 337,
+              "mae": 4.995,
+              "rmse": 6.9052,
+              "bias": -0.9451
+            },
+            "Attention NN": {
+              "n": 337,
+              "mae": 4.9033,
+              "rmse": 6.8135,
+              "bias": -1.1709
+            },
+            "LightGBM": {
+              "n": 337,
+              "mae": 5.0317,
+              "rmse": 6.7972,
+              "bias": -0.2224
+            }
+          },
+          "status": "available",
+          "definition": "prior_season_mean_shared_component_points",
+          "cohort_hash": "07b3c4b602221bd712ed061337e603b9bad349e43cb62f60961885a95535862c",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_reference_top24": {
+          "n": 432,
+          "models": {
+            "Ridge": {
+              "n": 432,
+              "mae": 5.0983,
+              "rmse": 6.8013,
+              "bias": -0.9735
+            },
+            "NN": {
+              "n": 432,
+              "mae": 5.0872,
+              "rmse": 6.9272,
+              "bias": -1.5255
+            },
+            "Attention NN": {
+              "n": 432,
+              "mae": 5.0691,
+              "rmse": 6.8648,
+              "bias": -1.5524
+            },
+            "LightGBM": {
+              "n": 432,
+              "mae": 5.0365,
+              "rmse": 6.7436,
+              "bias": -0.7502
+            }
+          },
+          "status": "available",
+          "reference_version": "shared_components_v4",
+          "reference_hash": "605e351841f5d18dfde8de33d6dda4cd4bccbb9d69844b3ca188a997add3e8d8",
+          "reference_n": 432,
+          "missing_reference_weeks": 0,
+          "definition": "pregame_archived_expert_reference",
+          "cohort_hash": "561a76f74c8fb20e3ddc282f0fbc856f259e250a5712f135dba3a613b5fe3e9a",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "definition": "actual_weekly_leaders_ranking",
+          "n": 1660,
+          "cohort_hash": "1fa6000323c8b71e889a182762247630391e43a6fa613c267474b14d01e66db3",
+          "models": {
+            "Ridge": {
+              "n_weeks": 18,
+              "hit_rate": 0.6597,
+              "points_captured": 237.0389,
+              "lineup_regret": 58.5722
+            },
+            "NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.6528,
+              "points_captured": 234.6222,
+              "lineup_regret": 60.9889
+            },
+            "Attention NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.6481,
+              "points_captured": 232.6944,
+              "lineup_regret": 62.9167
+            },
+            "LightGBM": {
+              "n_weeks": 18,
+              "hit_rate": 0.6528,
+              "points_captured": 236.2556,
+              "lineup_regret": 59.3556
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "receiving_tds",
+            "receiving_yards",
+            "receptions",
+            "fumbles_lost"
+          ],
+          "evaluation_rows_total": 1660,
+          "actual_rows_unavailable": 0
+        }
+      },
+      "evaluation_record": {
+        "position": "TE",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "07b3c4b602221bd712ed061337e603b9bad349e43cb62f60961885a95535862c",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 337
+          },
+          "inheritor": {
+            "name": "inheritor",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 72
+          },
+          "questionable": {
+            "name": "questionable",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 48
+          },
+          "returning": {
+            "name": "returning",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 194
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "906a8e0ee122ddb118da63b22cd87b346134a58d46ac93fbf5700f711db85a43",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 363
+          },
+          "week1": {
+            "name": "week1",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 95
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "1fa6000323c8b71e889a182762247630391e43a6fa613c267474b14d01e66db3",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 1660
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "available",
+            "cohort_hash": "561a76f74c8fb20e3ddc282f0fbc856f259e250a5712f135dba3a613b5fe3e9a",
+            "reference_hash": "605e351841f5d18dfde8de33d6dda4cd4bccbb9d69844b3ca188a997add3e8d8",
+            "reference_version": "shared_components_v4",
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "receiving_tds",
+              "receiving_yards",
+              "receptions",
+              "fumbles_lost"
+            ],
+            "n": 432
+          }
+        },
+        "evaluation_data_id": "de6073343a9013ab94878fe2ca6e13a1c53bd3cc88a30ef65b2581624221304a",
+        "training_data_id": "f7d75534a8176c9878f2c763a7294937890c1de6c9183f27ce48fe3252aa754b",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "2eeb79258c7d2091b2902c26a74d44fd8f4b4f95d925debfb4c8f47130ad5cd2",
+          "lgbm": "e9854eac35702f43aee4dab9815c218472a549d335a76dbd7cae78b6c15f6447",
+          "nn": "d89f11c9d4cd1a49c932e094648a297531d3246e93fd5abdf8f42feeac6816a9",
+          "ridge": "20a61875d6e5cdc8dd435d00c0c12d68af076b45aa57004546c200a68a871b01"
+        },
+        "execution_regime": "eager",
+        "run_id": "2f06fd97a5894bc8beb08791c9acb34c",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 71.6
+    },
+    {
+      "position": "K",
+      "nn_wins_mae": false,
+      "ridge_mae": 4.04,
+      "ridge_r2": 0.031,
+      "ridge_rmse": 5.102,
+      "ridge_per_target": {
+        "fg_yard_points": {
+          "mae": 4.011,
+          "r2": 0.011,
+          "rmse": 5.089
+        },
+        "pat_points": {
+          "mae": 1.071,
+          "r2": 0.148,
+          "rmse": 1.328
+        },
+        "fg_misses": {
+          "mae": 0.428,
+          "r2": -0.003,
+          "rmse": 0.515
+        },
+        "xp_misses": {
+          "mae": 0.193,
+          "r2": -0.003,
+          "rmse": 0.322
+        }
+      },
+      "ridge_top12": 0.542,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 33,
+        "score": 1.439138650894165,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.472472667694092,
+          "val_fantasy_mae_ppr": 4.208165645599365,
+          "val_fantasy_rmse_half_ppr": 5.472472667694092,
+          "val_fantasy_mae_half_ppr": 4.208165645599365,
+          "val_fantasy_rmse_standard": 5.472472667694092,
+          "val_fantasy_mae_standard": 4.208165645599365
+        },
+        "validation_curve": [
+          2.314748764038086,
+          2.3161511421203613,
+          2.316089153289795,
+          2.3167309761047363,
+          2.316650867462158,
+          2.315194845199585,
+          2.3138914108276367,
+          2.311480760574341,
+          2.3075523376464844,
+          2.3029634952545166,
+          2.294811725616455,
+          2.284411668777466,
+          2.272193431854248,
+          2.255528211593628,
+          2.235347270965576,
+          2.2131354808807373,
+          2.177760601043701,
+          2.1198620796203613,
+          2.0571184158325195,
+          1.9948886632919312,
+          1.922589898109436,
+          1.8504036664962769,
+          1.7686017751693726,
+          1.6823405027389526,
+          1.6037274599075317,
+          1.529620885848999,
+          1.4719047546386719,
+          1.4498326778411865,
+          1.44916832447052,
+          1.4440696239471436,
+          1.443654179573059,
+          1.4403345584869385,
+          1.439138650894165,
+          1.4429255723953247,
+          1.4416006803512573,
+          1.4435124397277832,
+          1.444801926612854,
+          1.4481850862503052,
+          1.4420466423034668,
+          1.445157766342163,
+          1.444745421409607,
+          1.4455114603042603,
+          1.4439054727554321,
+          1.445202112197876,
+          1.4469681978225708,
+          1.446666955947876,
+          1.4448217153549194,
+          1.444990873336792,
+          1.4458328485488892,
+          1.4446271657943726,
+          1.4458740949630737,
+          1.4432686567306519,
+          1.443658709526062,
+          1.447640061378479,
+          1.445014476776123,
+          1.4455982446670532,
+          1.4453741312026978,
+          1.4468493461608887,
+          1.4477640390396118,
+          1.4543654918670654,
+          1.4472014904022217,
+          1.4420101642608643,
+          1.4440913200378418
+        ]
+      },
+      "nn_mae": 4.124,
+      "nn_r2": -0.05,
+      "nn_rmse": 5.31,
+      "nn_per_target": {
+        "fg_yard_points": {
+          "mae": 4.011,
+          "r2": -0.036,
+          "rmse": 5.21
+        },
+        "pat_points": {
+          "mae": 1.121,
+          "r2": 0.028,
+          "rmse": 1.419
+        },
+        "fg_misses": {
+          "mae": 0.409,
+          "r2": -0.003,
+          "rmse": 0.515
+        },
+        "xp_misses": {
+          "mae": 0.142,
+          "r2": -0.031,
+          "rmse": 0.327
+        }
+      },
+      "nn_top12": 0.546,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 71,
+        "score": 1.4493441581726074,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 5.342936992645264,
+          "val_fantasy_mae_ppr": 4.145740985870361,
+          "val_fantasy_rmse_half_ppr": 5.342936992645264,
+          "val_fantasy_mae_half_ppr": 4.145740985870361,
+          "val_fantasy_rmse_standard": 5.342936992645264,
+          "val_fantasy_mae_standard": 4.145740985870361
+        },
+        "validation_curve": [
+          2.2896552085876465,
+          2.2702412605285645,
+          2.249802589416504,
+          2.2274880409240723,
+          2.2040553092956543,
+          2.178009510040283,
+          2.148005723953247,
+          2.112793207168579,
+          2.073895215988159,
+          2.0349292755126953,
+          1.9955286979675293,
+          1.9529088735580444,
+          1.9056109189987183,
+          1.8556183576583862,
+          1.803339958190918,
+          1.7504938840866089,
+          1.6997779607772827,
+          1.6530841588974,
+          1.6066428422927856,
+          1.5582696199417114,
+          1.5225590467453003,
+          1.499993920326233,
+          1.4946987628936768,
+          1.494351863861084,
+          1.4856624603271484,
+          1.474707007408142,
+          1.4783992767333984,
+          1.4755810499191284,
+          1.4682444334030151,
+          1.4766258001327515,
+          1.4686111211776733,
+          1.4724959135055542,
+          1.46804678440094,
+          1.4621576070785522,
+          1.4700881242752075,
+          1.4597033262252808,
+          1.4721182584762573,
+          1.4648754596710205,
+          1.4622411727905273,
+          1.462930679321289,
+          1.465532898902893,
+          1.4541082382202148,
+          1.465641736984253,
+          1.45514976978302,
+          1.4664726257324219,
+          1.4515575170516968,
+          1.4639438390731812,
+          1.4578124284744263,
+          1.457364559173584,
+          1.4602504968643188,
+          1.4558701515197754,
+          1.455021619796753,
+          1.4606008529663086,
+          1.4624688625335693,
+          1.4655351638793945,
+          1.4544929265975952,
+          1.4607547521591187,
+          1.4625130891799927,
+          1.4615147113800049,
+          1.4522745609283447,
+          1.4556280374526978,
+          1.4500600099563599,
+          1.4610912799835205,
+          1.4650508165359497,
+          1.459808111190796,
+          1.4574686288833618,
+          1.4741312265396118,
+          1.4566903114318848,
+          1.45443594455719,
+          1.4540092945098877,
+          1.4493441581726074,
+          1.4535107612609863,
+          1.4646656513214111,
+          1.454408884048462,
+          1.4591623544692993,
+          1.4717367887496948,
+          1.4563933610916138,
+          1.464674711227417,
+          1.45781672000885,
+          1.468591570854187,
+          1.4694350957870483,
+          1.4595249891281128,
+          1.455524206161499,
+          1.4593634605407715,
+          1.4536670446395874,
+          1.460485577583313,
+          1.461289405822754,
+          1.463963270187378,
+          1.4627647399902344,
+          1.4642423391342163,
+          1.4547661542892456
+        ]
+      },
+      "attn_nn_mae": 4.168,
+      "attn_nn_r2": -0.02,
+      "attn_nn_rmse": 5.234,
+      "attn_nn_per_target": {
+        "fg_yard_points": {
+          "mae": 4.06,
+          "r2": -0.029,
+          "rmse": 5.192
+        },
+        "pat_points": {
+          "mae": 1.088,
+          "r2": 0.122,
+          "rmse": 1.348
+        },
+        "fg_misses": {
+          "mae": 0.414,
+          "r2": 0.005,
+          "rmse": 0.513
+        },
+        "xp_misses": {
+          "mae": 0.187,
+          "r2": -0.021,
+          "rmse": 0.325
+        }
+      },
+      "attn_nn_top12": 0.486,
+      "lgbm_mae": 4.069,
+      "lgbm_r2": 0.024,
+      "lgbm_rmse": 5.119,
+      "lgbm_per_target": {
+        "fg_yard_points": {
+          "mae": 4.007,
+          "r2": 0.011,
+          "rmse": 5.089
+        },
+        "pat_points": {
+          "mae": 1.087,
+          "r2": 0.131,
+          "rmse": 1.341
+        },
+        "fg_misses": {
+          "mae": 0.431,
+          "r2": -0.012,
+          "rmse": 0.517
+        },
+        "xp_misses": {
+          "mae": 0.199,
+          "r2": -0.003,
+          "rmse": 0.322
+        }
+      },
+      "lgbm_top12": 0.514,
+      "phase_seconds": {
+        "prepare_data": 0.2,
+        "ridge_tune": 0.6,
+        "ridge_fit": 0.0,
+        "lgbm_train": 0.8,
+        "nn_train": 6.3,
+        "attn_nn_train": 15.1,
+        "train_models_total": 21.4,
+        "backtest": 0.2,
+        "save_artifacts": 0.1,
+        "figures": 1.4
+      },
+      "cohorts": {
+        "week1": {
+          "n": 29,
+          "models": {
+            "Ridge": {
+              "n": 29,
+              "mae": 3.043,
+              "rmse": 3.9586,
+              "bias": -1.8026
+            },
+            "NN": {
+              "n": 29,
+              "mae": 3.5845,
+              "rmse": 4.5648,
+              "bias": -2.9116
+            },
+            "Attention NN": {
+              "n": 29,
+              "mae": 3.5237,
+              "rmse": 4.5393,
+              "bias": -2.5396
+            },
+            "LightGBM": {
+              "n": 29,
+              "mae": 3.05,
+              "rmse": 4.0178,
+              "bias": -1.7733
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "seasonal_actual_top24": {
+          "n": 361,
+          "models": {
+            "Ridge": {
+              "n": 361,
+              "mae": 3.9225,
+              "rmse": 5.1227,
+              "bias": -1.6307
+            },
+            "NN": {
+              "n": 361,
+              "mae": 4.1833,
+              "rmse": 5.5065,
+              "bias": -2.6412
+            },
+            "Attention NN": {
+              "n": 361,
+              "mae": 4.0492,
+              "rmse": 5.2733,
+              "bias": -1.7376
+            },
+            "LightGBM": {
+              "n": 361,
+              "mae": 3.9441,
+              "rmse": 5.1458,
+              "bias": -1.6219
+            }
+          },
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "cohort_hash": "020d9795b8c4230e6427503afc12a8374b3246bb161093a518095e9be2c96621",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "elite_top24": {
+          "n": 305,
+          "models": {
+            "Ridge": {
+              "n": 305,
+              "mae": 3.9913,
+              "rmse": 5.2177,
+              "bias": -1.3999
+            },
+            "NN": {
+              "n": 305,
+              "mae": 4.211,
+              "rmse": 5.5803,
+              "bias": -2.4611
+            },
+            "Attention NN": {
+              "n": 305,
+              "mae": 4.1365,
+              "rmse": 5.3613,
+              "bias": -1.5571
+            },
+            "LightGBM": {
+              "n": 305,
+              "mae": 4.0203,
+              "rmse": 5.2427,
+              "bias": -1.4307
+            }
+          },
+          "status": "available",
+          "definition": "prior_season_mean_shared_component_points",
+          "cohort_hash": "46d4e05498e7fb5965f4eda1cb373c336f5710b0765dd1602fcd87c169646ab7",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weekly_reference_top24": {
+          "n": 380,
+          "models": {
+            "Ridge": {
+              "n": 380,
+              "mae": 3.8136,
+              "rmse": 5.0008,
+              "bias": -1.4772
+            },
+            "NN": {
+              "n": 380,
+              "mae": 4.0551,
+              "rmse": 5.3756,
+              "bias": -2.5083
+            },
+            "Attention NN": {
+              "n": 380,
+              "mae": 3.9653,
+              "rmse": 5.179,
+              "bias": -1.7255
+            },
+            "LightGBM": {
+              "n": 380,
+              "mae": 3.834,
+              "rmse": 5.0276,
+              "bias": -1.5114
+            }
+          },
+          "status": "available",
+          "reference_version": "shared_components_v4",
+          "reference_hash": "810e08fd943f0c07198978d6d533b11987ddc579089ca213da9638dc084858cf",
+          "reference_n": 432,
+          "missing_reference_weeks": 0,
+          "definition": "pregame_archived_expert_reference",
+          "cohort_hash": "1bc3bf9e490ea8b5670c01e81111fb6fd8b6621ee487927049297cb845c29785",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "definition": "actual_weekly_leaders_ranking",
+          "n": 479,
+          "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+          "models": {
+            "Ridge": {
+              "n_weeks": 15,
+              "hit_rate": 0.9,
+              "points_captured": 233.9733,
+              "lineup_regret": 17.26
+            },
+            "NN": {
+              "n_weeks": 15,
+              "hit_rate": 0.9,
+              "points_captured": 236.8667,
+              "lineup_regret": 14.3667
+            },
+            "Attention NN": {
+              "n_weeks": 15,
+              "hit_rate": 0.8833,
+              "points_captured": 231.0467,
+              "lineup_regret": 20.1867
+            },
+            "LightGBM": {
+              "n_weeks": 15,
+              "hit_rate": 0.8972,
+              "points_captured": 233.9133,
+              "lineup_regret": 17.32
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "fg_yard_points",
+            "pat_points",
+            "fg_misses",
+            "xp_misses"
+          ],
+          "evaluation_rows_total": 543,
+          "actual_rows_unavailable": 64
+        }
+      },
+      "evaluation_record": {
+        "position": "K",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "46d4e05498e7fb5965f4eda1cb373c336f5710b0765dd1602fcd87c169646ab7",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 305
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "020d9795b8c4230e6427503afc12a8374b3246bb161093a518095e9be2c96621",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 361
+          },
+          "week1": {
+            "name": "week1",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 29
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "b2a71f289cdad6598fe57d34962798b53b23335f9f8bc360bd6deae9452eed58",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 479
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "available",
+            "cohort_hash": "1bc3bf9e490ea8b5670c01e81111fb6fd8b6621ee487927049297cb845c29785",
+            "reference_hash": "810e08fd943f0c07198978d6d533b11987ddc579089ca213da9638dc084858cf",
+            "reference_version": "shared_components_v4",
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "fg_yard_points",
+              "pat_points",
+              "fg_misses",
+              "xp_misses"
+            ],
+            "n": 380
+          }
+        },
+        "evaluation_data_id": "7e2a9c10bb33905b13d5be1365c856d581514232628352571d68494edfbb255a",
+        "training_data_id": "34c5b12d15aee8976caa36672c66662f5953c8ade1689e55d7899b0e70618e86",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "980a16db1b15053da7fa12d1a89912a94609dd39d87acba8d3a028c63f47c85e",
+          "lgbm": "c5b75adad786f5d4830a99bb15733b92fbef040ba901b60611dab6380f88aeed",
+          "nn": "0896dc0078e52b7d74be3c716dc73e3b7769425e37d46223d2121e57bcd5a762",
+          "ridge": "8b5d49df0bc90b4886d612b9b0f30361ace93eb215b50bea9faca70752964898"
+        },
+        "execution_regime": "eager",
+        "run_id": "5751be6bd8b74e0886f55a9152b23f78",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 27.7
+    },
+    {
+      "position": "DST",
+      "nn_wins_mae": true,
+      "ridge_mae": 5.458,
+      "ridge_r2": 0.091,
+      "ridge_rmse": 6.994,
+      "ridge_per_target": {
+        "def_sacks": {
+          "mae": 1.385,
+          "r2": 0.058,
+          "rmse": 1.729
+        },
+        "def_ints": {
+          "mae": 0.687,
+          "r2": -0.004,
+          "rmse": 0.838
+        },
+        "def_fumble_rec": {
+          "mae": 0.604,
+          "r2": -0.036,
+          "rmse": 0.694
+        },
+        "def_fumbles_forced": {
+          "mae": 0.692,
+          "r2": -0.038,
+          "rmse": 0.854
+        },
+        "def_safeties": {
+          "mae": 0.053,
+          "r2": -0.016,
+          "rmse": 0.148
+        },
+        "def_tds": {
+          "mae": 0.187,
+          "r2": -0.022,
+          "rmse": 0.304
+        },
+        "def_blocked_kicks": {
+          "mae": 0.148,
+          "r2": -0.002,
+          "rmse": 0.28
+        },
+        "special_teams_tds": {
+          "mae": 0.086,
+          "r2": -0.004,
+          "rmse": 0.226
+        },
+        "points_allowed": {
+          "mae": 7.331,
+          "r2": 0.139,
+          "rmse": 9.216
+        },
+        "yards_allowed": {
+          "mae": 62.753,
+          "r2": 0.108,
+          "rmse": 79.758
+        }
+      },
+      "ridge_top12": 0.486,
+      "nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 110,
+        "score": 0.4184108078479767,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 6.733208790777221,
+          "val_fantasy_mae_ppr": 5.485976007054834,
+          "val_fantasy_rmse_half_ppr": 6.733208790777221,
+          "val_fantasy_mae_half_ppr": 5.485976007054834,
+          "val_fantasy_rmse_standard": 6.733208790777221,
+          "val_fantasy_mae_standard": 5.485976007054834
+        },
+        "validation_curve": [
+          0.8668690323829651,
+          0.850277841091156,
+          0.8412075042724609,
+          0.8313530683517456,
+          0.8272143006324768,
+          0.8209027051925659,
+          0.815413236618042,
+          0.8034312725067139,
+          0.7931620478630066,
+          0.7818828821182251,
+          0.7729301452636719,
+          0.7618973255157471,
+          0.7560004591941833,
+          0.7506499886512756,
+          0.7444119453430176,
+          0.7369493246078491,
+          0.732747495174408,
+          0.7264724373817444,
+          0.721051812171936,
+          0.7189167141914368,
+          0.7136191725730896,
+          0.7099922895431519,
+          0.7069005370140076,
+          0.7050859332084656,
+          0.7044284343719482,
+          0.7022847533226013,
+          0.7011920213699341,
+          0.7020236849784851,
+          0.7011862397193909,
+          0.7010446786880493,
+          0.6963856816291809,
+          0.6781995892524719,
+          0.6621192097663879,
+          0.6518829464912415,
+          0.6340421438217163,
+          0.6168531775474548,
+          0.5927088856697083,
+          0.5724517107009888,
+          0.551738977432251,
+          0.5359231233596802,
+          0.519561231136322,
+          0.4977329671382904,
+          0.4814358651638031,
+          0.4758801758289337,
+          0.4499187767505646,
+          0.45011213421821594,
+          0.44395679235458374,
+          0.4340972900390625,
+          0.4292503893375397,
+          0.43330422043800354,
+          0.4293442964553833,
+          0.43394938111305237,
+          0.43487516045570374,
+          0.42778757214546204,
+          0.4263641834259033,
+          0.430003821849823,
+          0.4292820394039154,
+          0.4319496750831604,
+          0.43277961015701294,
+          0.4275769889354706,
+          0.4288751184940338,
+          0.42671987414360046,
+          0.43628907203674316,
+          0.43754318356513977,
+          0.43550196290016174,
+          0.4317958652973175,
+          0.4294118583202362,
+          0.42681002616882324,
+          0.42616894841194153,
+          0.4270198345184326,
+          0.4274444282054901,
+          0.424142450094223,
+          0.4244536757469177,
+          0.4222468137741089,
+          0.4222632944583893,
+          0.4249311685562134,
+          0.42571720480918884,
+          0.4256935119628906,
+          0.42512109875679016,
+          0.4247192442417145,
+          0.42301490902900696,
+          0.4253249764442444,
+          0.42607825994491577,
+          0.4259750247001648,
+          0.42576226592063904,
+          0.425522118806839,
+          0.425150990486145,
+          0.4263574779033661,
+          0.42573341727256775,
+          0.4258906841278076,
+          0.42143622040748596,
+          0.42187994718551636,
+          0.42549604177474976,
+          0.42586827278137207,
+          0.432399183511734,
+          0.42972666025161743,
+          0.42838796973228455,
+          0.43417349457740784,
+          0.43161463737487793,
+          0.4218577742576599,
+          0.4272531569004059,
+          0.4231764078140259,
+          0.4241954982280731,
+          0.42572304606437683,
+          0.422822505235672,
+          0.4308061897754669,
+          0.4354080259799957,
+          0.425788551568985,
+          0.4295025169849396,
+          0.4184108078479767,
+          0.42188555002212524,
+          0.43012329936027527,
+          0.42196378111839294,
+          0.4198567569255829,
+          0.4230181574821472,
+          0.42857444286346436,
+          0.42798689007759094,
+          0.42187029123306274,
+          0.42755377292633057,
+          0.4254663586616516,
+          0.4220380187034607,
+          0.43158596754074097,
+          0.4299219846725464,
+          0.42634153366088867,
+          0.42084041237831116,
+          0.4226803779602051,
+          0.4269413352012634,
+          0.4239644408226013,
+          0.42473581433296204,
+          0.4253964126110077,
+          0.42255643010139465,
+          0.4200471341609955,
+          0.4206705391407013,
+          0.42446765303611755,
+          0.42727044224739075,
+          0.43117624521255493,
+          0.42713984847068787,
+          0.4246504306793213,
+          0.42387115955352783,
+          0.420561820268631,
+          0.42333218455314636,
+          0.42451849579811096,
+          0.4260130226612091,
+          0.4288536310195923,
+          0.42564868927001953
+        ]
+      },
+      "nn_mae": 5.391,
+      "nn_r2": 0.129,
+      "nn_rmse": 6.849,
+      "nn_per_target": {
+        "def_sacks": {
+          "mae": 1.374,
+          "r2": 0.026,
+          "rmse": 1.758
+        },
+        "def_ints": {
+          "mae": 0.69,
+          "r2": 0.005,
+          "rmse": 0.834
+        },
+        "def_fumble_rec": {
+          "mae": 0.583,
+          "r2": -0.018,
+          "rmse": 0.688
+        },
+        "def_fumbles_forced": {
+          "mae": 0.699,
+          "r2": -0.03,
+          "rmse": 0.85
+        },
+        "def_safeties": {
+          "mae": 0.048,
+          "r2": -0.059,
+          "rmse": 0.151
+        },
+        "def_tds": {
+          "mae": 0.168,
+          "r2": -0.021,
+          "rmse": 0.304
+        },
+        "def_blocked_kicks": {
+          "mae": 0.149,
+          "r2": -0.001,
+          "rmse": 0.28
+        },
+        "special_teams_tds": {
+          "mae": 0.093,
+          "r2": -0.045,
+          "rmse": 0.231
+        },
+        "points_allowed": {
+          "mae": 7.439,
+          "r2": 0.129,
+          "rmse": 9.268
+        },
+        "yards_allowed": {
+          "mae": 63.38,
+          "r2": 0.121,
+          "rmse": 79.171
+        }
+      },
+      "nn_top12": 0.551,
+      "attn_nn_selection": {
+        "metric": "weighted_mae",
+        "scoring_format": null,
+        "epoch": 50,
+        "score": 0.39809906482696533,
+        "fixed_epochs": false,
+        "validation_metrics": {
+          "val_fantasy_rmse_ppr": 6.6471823715708735,
+          "val_fantasy_mae_ppr": 5.3795604399021935,
+          "val_fantasy_rmse_half_ppr": 6.6471823715708735,
+          "val_fantasy_mae_half_ppr": 5.3795604399021935,
+          "val_fantasy_rmse_standard": 6.6471823715708735,
+          "val_fantasy_mae_standard": 5.3795604399021935
+        },
+        "validation_curve": [
+          0.8429095149040222,
+          0.8038859963417053,
+          0.7908787131309509,
+          0.7371536493301392,
+          0.7335265874862671,
+          0.7308341860771179,
+          0.7142750024795532,
+          0.6855465173721313,
+          0.6745395660400391,
+          0.6607947945594788,
+          0.6365053653717041,
+          0.6218972206115723,
+          0.6480043530464172,
+          0.612933874130249,
+          0.5809736847877502,
+          0.5621839165687561,
+          0.5398399233818054,
+          0.5386637449264526,
+          0.5190653800964355,
+          0.5273615717887878,
+          0.5237717032432556,
+          0.5056882500648499,
+          0.4911503493785858,
+          0.4828726053237915,
+          0.47719016671180725,
+          0.4737343192100525,
+          0.479338139295578,
+          0.4763443171977997,
+          0.47390565276145935,
+          0.47138580679893494,
+          0.4584796130657196,
+          0.4331892132759094,
+          0.413187712430954,
+          0.4140640199184418,
+          0.4106585681438446,
+          0.40209823846817017,
+          0.4022004008293152,
+          0.4033674895763397,
+          0.3986436426639557,
+          0.4033559262752533,
+          0.40258365869522095,
+          0.4029920697212219,
+          0.4030788242816925,
+          0.39936119318008423,
+          0.4026530086994171,
+          0.4009687304496765,
+          0.40223294496536255,
+          0.4030550420284271,
+          0.40218493342399597,
+          0.39809906482696533,
+          0.4021367132663727,
+          0.40011775493621826,
+          0.40177610516548157,
+          0.4006267786026001,
+          0.401415079832077,
+          0.4024917781352997,
+          0.3989769518375397,
+          0.39958682656288147,
+          0.3999193608760834,
+          0.4018147587776184,
+          0.398400217294693,
+          0.40197819471359253,
+          0.40027904510498047,
+          0.40000757575035095,
+          0.398600697517395,
+          0.4001225531101227,
+          0.39997515082359314,
+          0.400088906288147,
+          0.39932557940483093,
+          0.4006384015083313
+        ]
+      },
+      "attn_nn_mae": 5.332,
+      "attn_nn_r2": 0.132,
+      "attn_nn_rmse": 6.835,
+      "attn_nn_per_target": {
+        "def_sacks": {
+          "mae": 1.408,
+          "r2": 0.028,
+          "rmse": 1.757
+        },
+        "def_ints": {
+          "mae": 0.686,
+          "r2": -0.019,
+          "rmse": 0.844
+        },
+        "def_fumble_rec": {
+          "mae": 0.604,
+          "r2": -0.028,
+          "rmse": 0.691
+        },
+        "def_fumbles_forced": {
+          "mae": 0.694,
+          "r2": -0.045,
+          "rmse": 0.857
+        },
+        "def_safeties": {
+          "mae": 0.022,
+          "r2": -0.023,
+          "rmse": 0.149
+        },
+        "def_tds": {
+          "mae": 0.182,
+          "r2": -0.015,
+          "rmse": 0.303
+        },
+        "def_blocked_kicks": {
+          "mae": 0.148,
+          "r2": -0.004,
+          "rmse": 0.28
+        },
+        "special_teams_tds": {
+          "mae": 0.05,
+          "r2": -0.048,
+          "rmse": 0.231
+        },
+        "points_allowed": {
+          "mae": 7.272,
+          "r2": 0.18,
+          "rmse": 8.995
+        },
+        "yards_allowed": {
+          "mae": 62.184,
+          "r2": 0.131,
+          "rmse": 78.746
+        }
+      },
+      "attn_nn_top12": 0.532,
+      "lgbm_mae": 5.41,
+      "lgbm_r2": 0.12,
+      "lgbm_rmse": 6.885,
+      "lgbm_per_target": {
+        "def_sacks": {
+          "mae": 1.398,
+          "r2": 0.048,
+          "rmse": 1.738
+        },
+        "def_ints": {
+          "mae": 0.689,
+          "r2": -0.01,
+          "rmse": 0.84
+        },
+        "def_fumble_rec": {
+          "mae": 0.598,
+          "r2": -0.025,
+          "rmse": 0.69
+        },
+        "def_fumbles_forced": {
+          "mae": 0.694,
+          "r2": -0.041,
+          "rmse": 0.855
+        },
+        "def_safeties": {
+          "mae": 0.052,
+          "r2": -0.005,
+          "rmse": 0.147
+        },
+        "def_tds": {
+          "mae": 0.187,
+          "r2": -0.02,
+          "rmse": 0.304
+        },
+        "def_blocked_kicks": {
+          "mae": 0.146,
+          "r2": 0.001,
+          "rmse": 0.279
+        },
+        "special_teams_tds": {
+          "mae": 0.087,
+          "r2": -0.0,
+          "rmse": 0.226
+        },
+        "points_allowed": {
+          "mae": 7.268,
+          "r2": 0.165,
+          "rmse": 9.074
+        },
+        "yards_allowed": {
+          "mae": 61.783,
+          "r2": 0.146,
+          "rmse": 78.066
+        }
+      },
+      "lgbm_top12": 0.556,
+      "phase_seconds": {
+        "prepare_data": 0.5,
+        "ridge_tune": 8.3,
+        "ridge_fit": 0.1,
+        "lgbm_train": 4.5,
+        "nn_train": 42.9,
+        "attn_nn_train": 33.4,
+        "train_models_total": 76.3,
+        "backtest": 0.3,
+        "save_artifacts": 0.1,
+        "figures": 4.5
+      },
+      "cohorts": {
+        "week1": {
+          "n": 32,
+          "models": {
+            "Ridge": {
+              "n": 32,
+              "mae": 3.9122,
+              "rmse": 4.4722,
+              "bias": 1.6695
+            },
+            "NN": {
+              "n": 32,
+              "mae": 3.56,
+              "rmse": 4.1724,
+              "bias": 0.8944
+            },
+            "Attention NN": {
+              "n": 32,
+              "mae": 3.7902,
+              "rmse": 4.4321,
+              "bias": 1.4225
+            },
+            "LightGBM": {
+              "n": 32,
+              "mae": 3.755,
+              "rmse": 4.4045,
+              "bias": 1.3931
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "def_sacks",
+            "def_ints",
+            "def_fumble_rec",
+            "def_fumbles_forced",
+            "def_safeties",
+            "def_tds",
+            "def_blocked_kicks",
+            "special_teams_tds",
+            "yards_allowed"
+          ],
+          "evaluation_rows_total": 544,
+          "actual_rows_unavailable": 0
+        },
+        "seasonal_actual_top24": {
+          "n": 408,
+          "models": {
+            "Ridge": {
+              "n": 408,
+              "mae": 4.2446,
+              "rmse": 5.4408,
+              "bias": -0.102
+            },
+            "NN": {
+              "n": 408,
+              "mae": 4.1368,
+              "rmse": 5.3577,
+              "bias": -0.2567
+            },
+            "Attention NN": {
+              "n": 408,
+              "mae": 4.1173,
+              "rmse": 5.3545,
+              "bias": -0.4399
+            },
+            "LightGBM": {
+              "n": 408,
+              "mae": 4.1867,
+              "rmse": 5.3523,
+              "bias": -0.0074
+            }
+          },
+          "status": "available",
+          "definition": "regular_season_total_actual_fantasy_points",
+          "cohort_hash": "26ac7a2caf07eca255ade80cdc3ce449853e07c2c111169247a27af14469317b",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "def_sacks",
+            "def_ints",
+            "def_fumble_rec",
+            "def_fumbles_forced",
+            "def_safeties",
+            "def_tds",
+            "def_blocked_kicks",
+            "special_teams_tds",
+            "yards_allowed"
+          ],
+          "evaluation_rows_total": 544,
+          "actual_rows_unavailable": 0
+        },
+        "elite_top24": {
+          "n": 408,
+          "models": {
+            "Ridge": {
+              "n": 408,
+              "mae": 4.3502,
+              "rmse": 5.4688,
+              "bias": 0.7883
+            },
+            "NN": {
+              "n": 408,
+              "mae": 4.2617,
+              "rmse": 5.4315,
+              "bias": 0.6305
+            },
+            "Attention NN": {
+              "n": 408,
+              "mae": 4.2306,
+              "rmse": 5.4068,
+              "bias": 0.3897
+            },
+            "LightGBM": {
+              "n": 408,
+              "mae": 4.3147,
+              "rmse": 5.4412,
+              "bias": 0.8465
+            }
+          },
+          "status": "available",
+          "definition": "prior_season_mean_shared_component_points",
+          "cohort_hash": "d9dcd086663ab8b9abd66ff192fbdcd696f8e261cd29d07ec6198b51b305502d",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "def_sacks",
+            "def_ints",
+            "def_fumble_rec",
+            "def_fumbles_forced",
+            "def_safeties",
+            "def_tds",
+            "def_blocked_kicks",
+            "special_teams_tds",
+            "yards_allowed"
+          ],
+          "evaluation_rows_total": 544,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_reference_top24": {
+          "n": 432,
+          "models": {
+            "Ridge": {
+              "n": 432,
+              "mae": 4.3329,
+              "rmse": 5.4465,
+              "bias": 0.4803
+            },
+            "NN": {
+              "n": 432,
+              "mae": 4.2596,
+              "rmse": 5.4148,
+              "bias": 0.4153
+            },
+            "Attention NN": {
+              "n": 432,
+              "mae": 4.2068,
+              "rmse": 5.3578,
+              "bias": 0.245
+            },
+            "LightGBM": {
+              "n": 432,
+              "mae": 4.2603,
+              "rmse": 5.3757,
+              "bias": 0.6178
+            }
+          },
+          "status": "available",
+          "reference_version": "shared_components_v4",
+          "reference_hash": "7ad129dfd53042087b090944fceb57dec317199613b4d976d5f63eaef7090aaf",
+          "reference_n": 432,
+          "missing_reference_weeks": 0,
+          "definition": "pregame_archived_expert_reference",
+          "cohort_hash": "4a7f615e002154dedb113b5114fd4681ffc169ed292ec6febeaf522c8f723c17",
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "def_sacks",
+            "def_ints",
+            "def_fumble_rec",
+            "def_fumbles_forced",
+            "def_safeties",
+            "def_tds",
+            "def_blocked_kicks",
+            "special_teams_tds",
+            "yards_allowed"
+          ],
+          "evaluation_rows_total": 544,
+          "actual_rows_unavailable": 0
+        },
+        "weekly_actual_top24": {
+          "status": "available",
+          "definition": "actual_weekly_leaders_ranking",
+          "n": 544,
+          "cohort_hash": "2dcab3795a5662b9b50826e4b7ed8b447e0c03b55288f515aa48b5aaa40d4d05",
+          "models": {
+            "Ridge": {
+              "n_weeks": 18,
+              "hit_rate": 0.8403,
+              "points_captured": 160.4444,
+              "lineup_regret": 28.8889
+            },
+            "NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.8472,
+              "points_captured": 165.6667,
+              "lineup_regret": 23.6667
+            },
+            "Attention NN": {
+              "n_weeks": 18,
+              "hit_rate": 0.8403,
+              "points_captured": 162.0,
+              "lineup_regret": 27.3333
+            },
+            "LightGBM": {
+              "n_weeks": 18,
+              "hit_rate": 0.8426,
+              "points_captured": 164.9444,
+              "lineup_regret": 24.3889
+            }
+          },
+          "actual_basis": "shared_projected_components_v2",
+          "scoring_components": [
+            "def_sacks",
+            "def_ints",
+            "def_fumble_rec",
+            "def_fumbles_forced",
+            "def_safeties",
+            "def_tds",
+            "def_blocked_kicks",
+            "special_teams_tds",
+            "yards_allowed"
+          ],
+          "evaluation_rows_total": 544,
+          "actual_rows_unavailable": 0
+        }
+      },
+      "evaluation_record": {
+        "position": "DST",
+        "metric_definition": "pipeline_metrics",
+        "scoring": null,
+        "actual_basis": null,
+        "sample_basis": null,
+        "source_ids": [
+          "ridge",
+          "nn",
+          "attn_nn",
+          "lgbm"
+        ],
+        "cohorts": {
+          "elite_top24": {
+            "name": "elite_top24",
+            "definition": "prior_season_mean_shared_component_points",
+            "status": "available",
+            "cohort_hash": "d9dcd086663ab8b9abd66ff192fbdcd696f8e261cd29d07ec6198b51b305502d",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "def_sacks",
+              "def_ints",
+              "def_fumble_rec",
+              "def_fumbles_forced",
+              "def_safeties",
+              "def_tds",
+              "def_blocked_kicks",
+              "special_teams_tds",
+              "yards_allowed"
+            ],
+            "n": 408
+          },
+          "seasonal_actual_top24": {
+            "name": "seasonal_actual_top24",
+            "definition": "regular_season_total_actual_fantasy_points",
+            "status": "available",
+            "cohort_hash": "26ac7a2caf07eca255ade80cdc3ce449853e07c2c111169247a27af14469317b",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "def_sacks",
+              "def_ints",
+              "def_fumble_rec",
+              "def_fumbles_forced",
+              "def_safeties",
+              "def_tds",
+              "def_blocked_kicks",
+              "special_teams_tds",
+              "yards_allowed"
+            ],
+            "n": 408
+          },
+          "week1": {
+            "name": "week1",
+            "definition": null,
+            "status": null,
+            "cohort_hash": null,
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "def_sacks",
+              "def_ints",
+              "def_fumble_rec",
+              "def_fumbles_forced",
+              "def_safeties",
+              "def_tds",
+              "def_blocked_kicks",
+              "special_teams_tds",
+              "yards_allowed"
+            ],
+            "n": 32
+          },
+          "weekly_actual_top24": {
+            "name": "weekly_actual_top24",
+            "definition": "actual_weekly_leaders_ranking",
+            "status": "available",
+            "cohort_hash": "2dcab3795a5662b9b50826e4b7ed8b447e0c03b55288f515aa48b5aaa40d4d05",
+            "reference_hash": null,
+            "reference_version": null,
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "def_sacks",
+              "def_ints",
+              "def_fumble_rec",
+              "def_fumbles_forced",
+              "def_safeties",
+              "def_tds",
+              "def_blocked_kicks",
+              "special_teams_tds",
+              "yards_allowed"
+            ],
+            "n": 544
+          },
+          "weekly_reference_top24": {
+            "name": "weekly_reference_top24",
+            "definition": "pregame_archived_expert_reference",
+            "status": "available",
+            "cohort_hash": "4a7f615e002154dedb113b5114fd4681ffc169ed292ec6febeaf522c8f723c17",
+            "reference_hash": "7ad129dfd53042087b090944fceb57dec317199613b4d976d5f63eaef7090aaf",
+            "reference_version": "shared_components_v4",
+            "actual_basis": "shared_projected_components_v2",
+            "scoring_components": [
+              "def_sacks",
+              "def_ints",
+              "def_fumble_rec",
+              "def_fumbles_forced",
+              "def_safeties",
+              "def_tds",
+              "def_blocked_kicks",
+              "special_teams_tds",
+              "yards_allowed"
+            ],
+            "n": 432
+          }
+        },
+        "evaluation_data_id": "60207023aa8ab1651c954ff4b99acec2efe9c7638d3eb7976d635c2ce1ffa21f",
+        "training_data_id": "84be60457e927fc901938df6ed4ce1c8ac309aa7a8e7ce569bcc69d2dc40eda5",
+        "dataset_id": null,
+        "model_bundle_ids": {
+          "attn_nn": "d2e237d5e42bfb9101d474fc8a097231ee6ce99793942caab3ca3a02202bdee4",
+          "lgbm": "cfd8d0db5b25290b13286b0f66c79adf1f952b548fd511face4e6a68f0666758",
+          "nn": "1f8c70aa5cbdff716ef76f25fdff1a2c032bca4900ae98e0dfc28bf6a1baa6a3",
+          "ridge": "b56ecc8bc3f9d3ad4219cf8222a876f34a8b9d8202ca193aa3ea037fadf98e48"
+        },
+        "execution_regime": "eager",
+        "run_id": "148db630fc9c42d1a638ada86e3fc81e",
+        "build_plan_id": null,
+        "code_id": null,
+        "schema_version": 1
+      },
+      "elapsed_sec": 91.2
+    }
+  ],
+  "total_wall_sec": 115.3,
+  "code_fingerprints": {
+    "QB": "8199b93cd4d9d0917821a4f2110cf9415af2c39197ff35d9ed4a24999cef8728",
+    "RB": "4e82e9bbb72b4e415bc7bdc24f7b2cf27cf519b790343f4d81b7e71a90e09061",
+    "WR": "be4772197e4d1b25b847a54f8d7796ce1fe868c5a4cfd8ca4c3012ba18dfe2fb",
+    "TE": "31197f90f7cf79817d4b7d78ae1a6172a20828a859bb66e71a94ee7c14f197a5",
+    "K": "9d47431f319b929f6dc5c8c61f75c1ddf6f1d604001435e94dc8a20bd613aac5",
+    "DST": "1ac6b187710dc328fb862b2f67ecdb8ae09b64765bc3bed197b408c6041423cd"
+  }
+}
