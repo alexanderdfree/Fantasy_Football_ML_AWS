@@ -1,158 +1,157 @@
 # EC2 24/7 Training Design Doc
 
-_Last verified: 2026-06-22._
+The warm EC2 trainer is the **rollback path**. The repository variable
+`BATCH_ACTIVE` selects [Batch](batch_design.md) when set to `true` and EC2
+otherwise. Verify the variable, host and current image before relying on it.
+“24/7” describes the original design. The host can stop between runs.
 
-> **Status: Active when `BATCH_ACTIVE != 'true'` (rollback path).** The push-to-`main` training default is now Spot fan-out via [docs/batch_design.md](batch_design.md) when `BATCH_ACTIVE=true`. This warm-EC2 path remains the fallback: one flip back (`gh variable set BATCH_ACTIVE --body "false"`) restores it on the next push. See [ADR-0013 (Spot fan-out via AWS Batch)](adr/0013-spot-fan-out-via-aws-batch.md). The warm host stays provisioned indefinitely; idle cost is ~$8/mo of EBS while stopped.
+For setup, verification and shutdown see the [EC2 runbook](../infra/ec2/README.md).
+[ADR-0007](adr/0007-ec2-warm-instance-over-batch-sagemaker.md) and
+[ADR-0009](adr/0009-warm-training-host.md) explain the original decision.
+[ADR-0013](adr/0013-spot-fan-out-via-aws-batch.md) records the switch to Spot
+fan-out on 2026-05-20.
 
 ## Problem
 
-AWS Batch scale-to-zero costs 3-5 minutes of cold-start per run (compute-env provisioning, image pull, container start) for training that only takes ~2 minutes on GPU. That overhead dominates during "constant fine-tuning" where a push should produce a new model in minutes, not minutes-plus-cold-start.
-
-Goals:
-
-1. Eliminate cold start — keep an instance warm with the training image pre-pulled.
-2. Drive training from CI on push to `main` so commit ↔ model is one-to-one.
-3. Keep the existing S3-backed data/artifact flow and the 6-position fanout unchanged.
-4. Cap cost with an idle auto-shutdown (instance stops after 4h quiet, CI wakes it on next push).
+In the original design, starting a fresh Batch host could take 3–5 minutes
+for a GPU training step of about two minutes. A warm host reuses image layers
+and runs scoped updates quickly, at the expense of processing positions
+sequentially. The idle timer limits running time between pushes.
 
 ## Architecture
 
-```
-GITHUB ACTIONS (push to main)                AWS
-─────────────────────────────        ──────────────────────────────
-
-.github/workflows/
-  batch-image.yml ─── builds image ─> ECR: ff-training:<full-source-sha>
-
-  train-ec2.yml (workflow_run after image built)
-    detect job
-    └─ git diff HEAD^ HEAD → scope positions
-         (src/{shared,batch,data,features}/
-          or src/config.py or requirements.txt → all 6;
-          otherwise only the src/{POS}/ dirs that changed)
-
-    train job  (skipped if detect.positions is empty)
-    ├─ aws ec2 start-instances ────> EC2 g6.xlarge
-    │                                  (stopped if idle > 4h,
-    │                                   else already running)
-    │
-    ├─ wait SSM PingStatus=Online
-    ├─ verify /opt/ff/config/bootstrap-complete
-    │
-    ├─ aws ssm send-command ───────> /usr/local/bin/ff-train QB
-    │   single cmd wrapping             │
-    │   for POS in $POSITIONS           ├─ docker pull (credsStore auth)
-    │     (sequential — L4)             ├─ docker run --gpus all
-    │                                   │    python -m src.batch.train
-    │                                   │      --position $POS
-    │                                   │      (reads s3://ff-predictor-training/data/)
-    │                                   │      (writes manifest.json + sharded
-    │                                   │       history/{ts}-{sha7}/model.tar.gz
-    │                                   │       under s3://…/models/$POS/)
-    │                                   └─ date > /opt/ff/logs/last-activity
-    │
-    ├─ manual poll get-command-invocation (30-min deadline)
-    ├─ stream stdout/stderr into Actions log
-    ├─ verify exact source/run artifact receipts (checksum + image identity)
-    └─ python -m src.batch.benchmark --download-only --backend ec2 …
-         ├─ write {run_id}.json under benchmark_history/
-         └─ commit + push (retry-rebase up to 3×)
+```text
+Eligible main push → batch-image.yml → ff-training:<full-source-sha>
+                         ↓ successful workflow_run
+                   train-ec2.yml ← manual dispatch with image_sha
+                         ↓
+             Select positions, resolve image digest,
+             pin compatible data and register source
+                         ↓
+             Start host → SSM online → bootstrap check
+                         ↓
+             Install ff-train → one sequential SSM command
+                         ↓
+             Check each receipt → append benchmark history
+                         ↓
+             Publish serving snapshot → verify ECS rollout
 ```
 
-## Directory structure (new)
+<a id="directory-structure-new"></a>
 
-```
-infra/ec2/
-  README.md                  # operator runbook + teardown
-  launch-instance.sh         # one-shot bootstrap (quota check, IAM, SG, run-instances)
-  user-data.sh               # cloud-init (NVMe mount, credsStore, ff-train helper, breadcrumb)
-  iam-trust-policy.json      # ec2.amazonaws.com assume-role trust
-  iam-instance-policy.json   # least-priv inline policy
-  cloudwatch-agent.json      # ships /var/log/ff-train/*.log to /ff/training
-  auto-shutdown.sh           # stops the instance after idle threshold
-  auto-shutdown.service      # systemd unit wrapping the script
-  auto-shutdown.timer        # fires every 15 min
-```
+## Directory structure
+
+| Component | Responsibility |
+|---|---|
+| [launch-instance.sh](../infra/ec2/launch-instance.sh) | Quota check, host resources, bootstrap assets and launch |
+| [user-data.sh](../infra/ec2/user-data.sh) | First boot, Docker, scratch storage, logs, timer and the `ff-train` template |
+| [ec2_wrapper.py](../src/scripts/ec2_wrapper.py) | Validate and refresh the same wrapper atomically on existing hosts |
+| [train-ec2.yml](../.github/workflows/train-ec2.yml) | Coordinate SSM, verify outputs, publish history and predictions, and roll the service |
+| [auto-shutdown.sh](../infra/ec2/auto-shutdown.sh) | Check activity and the training lock every 15 minutes via the systemd timer |
 
 ## Data Flow
 
-Same as Batch. Training container reads `s3://ff-predictor-training/data/{train,val,test}.parquet`, writes `s3://ff-predictor-training/models/{POS}/manifest.json` plus a versioned `s3://ff-predictor-training/models/{POS}/history/{ts}-{sha7}/model.tar.gz` (the legacy `models/{POS}/model.tar.gz` mirror is no longer written — consumers resolve the current artifact via the manifest). S3 remains source of truth; instance store (`/opt/ff/scratch`) is ephemeral scratch bind-mounted into the container.
+EC2 uses the same [sealed data release](adr/0026-coherent-training-data-releases.md)
+as Batch for a given selection. The workflow selects a release compatible with
+the image's data-producing sources before starting the instance. It passes
+matching `FF_DATA_RELEASE`, `FF_DATASET_ID` and `FF_DATA_FORMAT=data-release-v1`.
+The container verifies and installs raw inputs and splits for that release,
+including the inputs for K and DST. Treat `/opt/ff/scratch` as disposable.
+
+EC2 uses an explicit `FF_LEGACY_RUN_ID` of
+`ec2:<workflow-run-id>:<attempt>` in place of a Batch build plan. The name
+“legacy” refers to the request protocol. The release remains pinned.
+Per-position run receipts under `models/releases/v3/run-outputs/` identify the
+approved objects. The stable model pointer at
+`models/releases/v3/<POS>/manifest.json` and the published serving snapshot at
+`models/predictions_cache/current.json` have separate lifecycles. See
+[training and publication identities](training-build-plans.md).
 
 ## Training Container
 
-Reused from the Batch path. `src/batch/Dockerfile.train` produces the image and its baked full source SHA. EC2 CI selects that full-SHA tag, resolves an immutable ECR digest, and registers its Git ancestry before dispatch. The helper verifies the baked SHA and publication protocol before running the digest-pinned image with `--gpus all`. It passes the exact source/image identities and a stable `FF_LEGACY_RUN_ID` through training, artifact receipt collection, and cache building. The bootstrap may pre-pull `:latest` to warm layers; training never uses that mutable reference.
+[Dockerfile.train](../src/batch/Dockerfile.train) bakes the full Git SHA into
+the shared training image. [Image resolution](../src/scripts/resolve_training_image.py)
+turns the selected full-SHA ECR tag into an immutable digest. `ff-train`
+checks the source and publication protocol, then runs the digest-pinned
+image with `--gpus all`. It forwards the image identity, source SHA, release and
+request ID. The bootstrap may pre-pull `:latest` to warm layers. Training never
+selects that mutable tag.
 
 ## Instance Spec
 
-- **AMI**: Deep Learning AMI GPU PyTorch (Ubuntu 22.04), resolved at launch to the latest. Brings NVIDIA driver, Docker, nvidia-container-toolkit, SSM agent, `amazon-ecr-credential-helper`.
-- **Type**: `g6.xlarge` (4 vCPU, 16 GB, 1× L4 (24 GB), 250 GB NVMe). Swapped from the retired `g4dn.xlarge`/T4 on 2026-06-22 — the rollback host now matches the Batch L4 fleet and the cu130 image.
-- **Root EBS**: 100 GB gp3 encrypted, DeleteOnTermination.
-- **Scratch**: NVMe instance store mounted at `/opt/ff/scratch` (ephemeral; wiped on stop/start, re-mounted by cloud-init).
-- **Security group**: egress all, no ingress — SSM is the only management channel.
-- **IMDSv2** required, `HopLimit=2` so containers can reach IMDS for instance-profile credentials.
-- **Termination protection** on.
+The launch script selects an Ubuntu 22.04 Deep Learning GPU PyTorch AMI and a
+`g6.xlarge` with one L4. The design moved from `g4dn.xlarge`/T4 on 2026-06-22.
+It requests an encrypted 100 GB gp3 root volume with deletion on termination,
+termination protection and IMDSv2 with hop limit 2.
+
+The egress-only security group uses SSM for management. First boot binds a
+scratch directory from `/opt/dlami/nvme` when mounted. Verify the actual mount
+after a stop/start. The timer checks the training lock and the last activity
+timestamp, then schedules a stop after more than four idle hours by default.
 
 ## IAM
 
-Role `ff-training-ec2-role`, instance profile `ff-training-ec2-profile`.
-
-Managed policies: `AmazonSSMManagedInstanceCore`, `CloudWatchAgentServerPolicy`.
-
-Inline `ff-training-workload`:
-- S3 `GetObject/PutObject/DeleteObject/ListBucket` on `ff-predictor-training[/*]`.
-- ECR `GetAuthorizationToken` (`*`) + pull verbs scoped to `repository/ff-training`.
-- CloudWatch Logs on `log-group:/ff/training:*`.
-- Deliberately excluded: `iam:*`, `ec2:*`, `batch:*`, ECR push.
+The `ff-training-ec2-profile` instance profile uses `ff-training-ec2-role`.
+[launch-instance.sh](../infra/ec2/launch-instance.sh) attaches
+`AmazonSSMManagedInstanceCore` and `CloudWatchAgentServerPolicy`. The
+[inline workload policy](../infra/ec2/iam-instance-policy.json) covers S3
+object access and listing for the training bucket, ECR authentication and
+pulls from `ff-training`, and CloudWatch Logs for `/ff/training`. It grants no
+ECR push or Batch administration permissions.
 
 ## CI: .github/workflows/train-ec2.yml
 
-Triggers:
-- `workflow_run` after `batch-image.yml` succeeds on `main` — the image-build path filter (`src/**` excluding `**/tests/**` and `**/*.md`, plus `requirements.txt`) gates whether this fires at all, so non-model commits never train.
-- `workflow_dispatch` with inputs `positions`, `seed` — break-glass for re-runs.
-
-A `detect` job runs first and scopes which positions to train:
-- On `workflow_run`, `git diff --name-only HEAD^ HEAD` on the merged commit. The detect job delegates to [src/scripts/scope_positions.py](../src/scripts/scope_positions.py): changes under `src/shared/`, `src/data/`, `src/features/`, `src/config.py`, `requirements.txt`, or training-owned files under `src/batch/` are treated as global triggers and retrain all six positions. `src/batch/` tune/ablate files and the exact helper basenames `launch.py` / `benchmark.py` are exempt; changes under a single `src/{POS}/` subtree retrain only that position. Edits scoped to non-training subtrees (e.g. `src/serving/`, `src/tuning/`, `src/analysis/`, `src/benchmarking/`, `src/scripts/`, `src/**/tests/`) do not trigger retraining. No model-relevant changes → `train` job skipped.
-- On `workflow_dispatch`, the explicit `positions` input is honored verbatim. Empty input falls back to all six (legacy semantics for "retrain after data refresh").
-
-Depends on `batch-image.yml` via `workflow_run` — training only fires after the new image has been pushed for the same commit.
-
-Steps (train job, after `detect` scopes positions):
-1. Configure AWS credentials (existing secrets).
-2. Checkout repo with admin PAT (so the later benchmark-history push bypasses branch protection) and install `requirements-dev.txt` — torch is needed by `src/batch/benchmark.py`'s import chain.
-3. Resolve instance ID from repo variable `EC2_TRAINER_INSTANCE_ID`.
-4. `aws ec2 start-instances` + `aws ec2 wait instance-running` (no-op if already running).
-5. Poll `aws ssm describe-instance-information` until `PingStatus=Online` (30 × 10s).
-6. Verify `/opt/ff/config/bootstrap-complete` exists via an SSM `test -f` probe.
-7. `aws ssm send-command` with a single command wrapping a sequential `for POS in …; do /usr/local/bin/ff-train $POS $SEED; done` (rollback stays sequential — one command ID keeps polling simple; the g6/L4 has memory headroom but predictability wins).
-8. Manual poll of `get-command-invocation` (30-min deadline — `aws ssm wait command-executed` caps at ~100 s and doesn't honor `AWS_MAX_ATTEMPTS`, so long runs would otherwise be mis-reported as failures).
-9. Stream stdout/stderr into the Actions log via `get-command-invocation --query` (`if: always()`).
-10. `aws s3api head-object` per position → summary table to `$GITHUB_STEP_SUMMARY`; fail if any artifact is missing or was last modified more than 20 min before training started (anchoring on train start, not "now", so a long sequential run doesn't false-trip the first position's artifact).
-11. Write a per-run JSON file under `benchmark_history/` via `python -m src.batch.benchmark --download-only --backend ec2 --instance-type "g6.xlarge (On-Demand)" --positions $POSITIONS --note "EC2 auto-run (${sha::7})"`, then commit + push (retry-rebase up to 3×).
-
-Concurrency: `group: train-ec2, cancel-in-progress: true` — rapid-iteration pushes supersede in-flight runs.
+1. On a successful [training image build](../.github/workflows/batch-image.yml)
+   on `main`, the [shared detector](../.github/workflows/_detect-positions.yml)
+   diffs the image commit against its first parent.
+   [scope_positions.py](../src/scripts/scope_positions.py) owns the mapping.
+   An empty scope skips training. Manual dispatch bypasses the backend selection
+   gate, requires `image_sha` and accepts `positions` and `seed`. Empty
+   positions on dispatch mean all six.
+2. Resolve the digest, check `EC2_TRAINER_INSTANCE_ID`, wait up to one hour
+   for matching data, and register source ancestry. Start the instance, wait
+   for SSM to report `Online` and verify `/opt/ff/config/bootstrap-complete`.
+3. Refresh the wrapper and run all selected positions sequentially in one SSM
+   command. The command and manual status poll each allow 7,800 seconds.
+   The ordinary short waiter is used for the bootstrap probe and wrapper installation. Inspect Actions
+   and `/ff/training` for logs. The workflow uses the `train-ec2` concurrency
+   group with cancellation enabled and attempts to cancel the remote command
+   on failure or cancellation. Check its status before retrying.
+4. Verify the selected digest and download each checksum-verified receipt's
+   artifact. A recent modification time cannot identify this run. Append the
+   EC2 benchmark to `benchmark_history/` and mirror it to S3 before the new
+   service tasks start. The history push retries up to three times.
+5. Build the serving snapshot with the same identities and `FF_BUILD_POSITIONS`
+   for the trained subset. The serialized `ecs_rollout` job advances the
+   verified release, using the maintenance lease when configured. Check that
+   job separately even if the benchmark commit already exists.
 
 ## Cost
 
-~$78/mo active weeks (on-demand while running + EBS + logs), ~$8/mo idle (EBS only). Auto-shutdown after 4h idle is the knob — raise to reduce wake-ups, lower to save more.
-
-Detailed line items:
-- g6.xlarge on-demand us-east-1: $0.8048/hr → ~$587/mo at 24/7, ~$70/mo at 4h/day active 5 days/week.
-- Root EBS 100 GB gp3: ~$8/mo.
-- CloudWatch Logs (7-day retention): ~$0.03/mo.
-- SSM / IAM: ~$0.40/mo.
+The June 2026 design estimated about $78/month for active weeks and $8/month
+for a stopped host. It assumed $0.8048/hour for on-demand compute in
+`us-east-1` (about $587/month continuously or $70/month for four hours on
+five days per week), a 100 GB gp3 volume, and small log and management costs.
+Check the actual host, usage, retained volumes and current rates before budgeting.
 
 ## Setup Steps
 
-See [`infra/ec2/README.md`](../infra/ec2/README.md).
+See the [EC2 operator runbook](../infra/ec2/README.md#first-time-setup).
 
-## Rollback (now the default direction)
+<a id="rollback-now-the-default-direction"></a>
 
-As of 2026-05-20 the symmetry inverted: Spot fan-out via Batch ([docs/batch_design.md](batch_design.md)) is the push-driven default when `BATCH_ACTIVE=true`. The warm-EC2 path is the rollback target.
+## Route automatic training back to EC2
 
-1. `gh variable set BATCH_ACTIVE --body "false"` — next push to `main` fires `train-ec2.yml`, skips `train-batch.yml`.
-2. The warm host is `aws ec2 start-instances`-ed by `train-ec2.yml` if currently stopped; no manual provisioning is needed because the EC2 infrastructure remains intact.
-3. `workflow_dispatch` on either workflow bypasses the gate, so an operator can break-glass test the inactive path without flipping the variable.
+Confirm the host, instance ID, SSM access, source image and compatible release.
+Setting `BATCH_ACTIVE=false` routes the next eligible automatic training run to
+EC2. The setting alone provisions nothing and starts no job. A deliberate
+manual dispatch can exercise either backend independently and can publish
+models, history and serving artifacts.
 
 ## Reactivating Batch image-sync
 
-`batch-image.yml` keeps building/pushing on every push to `main` regardless of which trainer is active — both paths depend on the same image. The "Register new job definition revision" step (gated on `BATCH_ACTIVE=true`) re-points the job definition at the new image, so when the Spot path is active each push gets a fresh JD revision while the EC2 path silently reads from `:latest` via `docker pull` at SSM-command time.
+Both backends share the image build. Only `main` builds with
+`BATCH_ACTIVE=true` register new Batch GPU and CPU job-definition revisions.
+After switching back, verify the selected image's revision mappings before
+submitting jobs. An image built while EC2 was selected can exist without
+matching Batch revisions. See the [Batch runbook](../infra/batch/README.md).

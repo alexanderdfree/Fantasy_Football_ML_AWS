@@ -1,18 +1,74 @@
 # Local environment and validation gates
 
-Read only the sections relevant to the task. [AGENTS.md](../AGENTS.md) supplies the shared entrypoint; current code/config and linked decisions supply operational state. Dated measurements describe their recorded regime, not a promise about today.
+## Environment (macOS / worktree / venv / pytest)
 
-### Environment (macOS / worktree / venv / pytest)
-- Remote Claude sessions use the [SessionStart bootstrap](providers/claude.md#hooks). A plain `uv venv` does not seed pip: automated installs must name the venv interpreter (`uv pip --python <venv>/bin/python`) or deliberately seed pip. Do not rely on activation to make a bare `pip` target the intended environment.
-- **macOS has no `timeout`, and `cmd | tail` makes the exit code tail's (0)** — redirect to a file and verify the artifact, not the reported code.
-- **Avoid accidental environment mutation.** Use the canonical requirements with an explicitly selected interpreter, or `uv run --with` for an isolated tool. If an ad-hoc install changes the environment unexpectedly, verify which environment was targeted before reinstalling; do not treat the old incident as a guarantee that every `uv pip install` wipes a venv.
-- **Don't symlink the `.venv` in a worktree** (site-packages resolves wrong) — use an absolute python path. Data symlinks ARE fine.
-- **A worktree does NOT symlink `.venv`, so a hook/tool resolving a venv only from `$PROJECT_DIR/.venv` silently no-ops in a fresh worktree** — also probe the MAIN worktree's `.venv` (first `git worktree list --porcelain` entry), in both the `bin/` and Windows `Scripts/` layouts. [.claude/hooks/ruff-format.sh](../.claude/hooks/ruff-format.sh) + [.codex/hooks/ruff-format.sh](../.codex/hooks/ruff-format.sh) do this (#1232/#1241); mirror it in any new venv-resolving hook.
-- **Fresh worktree: symlink the parent's `data/{splits,raw}`** when local paths are absent or confirmed empty, instead of a slow first pull. Inspect existing paths first; do not delete populated local data to make room for a symlink. **Claude's `SessionStart` hook now does this automatically** (`claude_link_worktree_data`, [.claude/hooks/lib.sh](../.claude/hooks/lib.sh) → [.claude/hooks/session-start.sh](../.claude/hooks/session-start.sh)); the manual command is the fallback for Codex / non-hook contexts (Codex covers it in [scripts/codex-fresh-worktree.sh](../scripts/codex-fresh-worktree.sh)).
-- **Match the interpreter/tools used by the pre-PR gate.** [The resolver](../.claude/hooks/pre-pr.sh) checks worktree `.venv`, then main-worktree `.venv`, then PATH (Unix and Windows layouts). An activated base environment does not override a discovered venv. Verify the selected environment against [SETUP.md](../SETUP.md#install) before diagnosing dependency differences.
-- **Symlinked parent `data/splits` lag main's feature whitelist** → pipeline fails loud (`KeyError: N whitelisted cols missing`); rebuild splits locally, or verify non-model code with synthetic tests — don't diagnose via column-diff (pipeline-time features are absent by design) (#656).
-- **The pre-PR benchmark gate accepts evidence by content fingerprint** (`code_fingerprints` in `benchmark_history/*.json` vs the branch HEAD — see `src/scripts/bench_fingerprint.py`), so `git stash pop`/`rebase`/`checkout --` mtime churn no longer breaks it. New gotchas: any post-benchmark edit to a gated file needs a re-run (~1–2 min/position warm) — the AST-inert tier only excuses a file whose ENTIRE base..HEAD diff is comments/docstrings/formatting (a comment added on top of a substantive change still shifts the fingerprint), and `git add` new pipeline files BEFORE benchmarking (untracked files are outside the fingerprint, so the evidence won't cover them once committed).
-- **Passing alone and failing in a suite does not prove an xdist race.** Reproduce a suspected polluter file followed by the victim in one process before blaming concurrency or copying real data. The [resolved ordering-pollution incident](../todo/fixed-archive/fixed-xdist-race-unit-flake-from-import-copies-of-load-schedules-bypassed-th-c98863be.md) records the cause and fix. [Root conftest](../conftest.py) isolates loader writes; [test fixtures](../tests/conftest.py) stub missing schedules and flag writes to real `data/raw`. A fixture/cache leak needs a routing fix, not a retry-as-flake.
-- **Stalled pytest with no `=== passed ===` footer** → re-run the suspect file in isolation FAST; don't reverse-engineer the dots.
-- **Handoff/plan docs go at repo root or the tracked `todo/` folder** (linked from TODO.md, `[docs-only]`), NOT `.claude/plans/` (gitignored) or `docs/` (fires deploy + public wiki).
-- **Splitting/renaming a tracked doc can break a test/CI allowlist that names its path as a string literal** — grep the OLD path across `tests/`/`.github/`/`.claude/`, extend the allowlist + repoint refs in the same PR, `git add` the new file before the coupled test (#661).
+1. **Select the interpreter.** Follow [Setup](../SETUP.md#install). The
+   [pre-PR hook](../.claude/hooks/pre-pr.sh) looks in the current checkout's
+   `.venv`, then the main worktree's `.venv`, then `PATH`. An activated base
+   environment may lose to either venv. Use the absolute interpreter path in
+   a worktree. Symlinking `.venv` can break package resolution.
+2. **Target installs explicitly.** Plain `uv venv` does not seed pip. Use
+   `uv pip install --python <venv>/bin/python` with the manifest and index
+   strategy from Setup, or seed pip deliberately. Use the
+   corresponding `Scripts/python.exe` on Windows. For isolated tools, use
+   `uv run --with`. If packages change unexpectedly, identify the affected
+   environment before reinstalling.
+3. **Check data paths before linking.** For a fresh checkout, reuse the main
+   worktree's ignored `data/raw` and `data/splits` only when the local paths
+   are missing or confirmed empty. Preserve populated directories. The
+   [Codex launcher](../scripts/codex-fresh-worktree.sh) and
+   [Claude bootstrap](../.claude/hooks/session-start.sh) handle this on supported
+   startup paths. For manual setup, locate the main checkout in the first
+   entry of `git worktree list --porcelain`.
+4. **Check where writes land.** A symlink shares writes with the parent.
+   Use isolated local paths for a rebuild. Stale linked splits can cause a
+   missing-whitelist `KeyError` (#656). Pipeline-time features are absent
+   from raw splits by design, so compare the prepared frame and effective
+   configuration. Synthetic tests can cover unrelated logic.
+
+New hooks that resolve tools should follow the same worktree search order,
+including both `bin/` and `Scripts/` layouts. A checkout-only search can
+silently skip formatting (#1232, #1241). Claude, Codex and Gemini delegate
+to [agent_hooks_format_python](../scripts/agent-hooks-lib.sh), which also
+limits edits to Python files in the active checkout.
+
+## Troubleshooting test runs
+
+- Start with the [targeted tests](experiments.md#running-code). For a stall
+  with no pytest summary, rerun the suspect file in isolation.
+- For a suite-only failure, reproduce the suspected polluter followed by the
+  failing test in one process with `pytest -n 0 path/to/first.py path/to/second.py`.
+  Check fixtures and caches before attributing the failure to xdist or copying
+  real data. [Root conftest](../conftest.py) isolates loader writes.
+  [Test fixtures](../tests/conftest.py) stub missing schedules and flag writes
+  to real `data/raw`. Fix leaks at the source, as in the
+  [test-order incident](../todo/fixed-archive/fixed-xdist-race-unit-flake-from-import-copies-of-load-schedules-bypassed-th-c98863be.md).
+- Stock macOS lacks GNU `timeout`. Piping output to `tail` can hide a failure
+  without `pipefail`. Redirect logs to a temporary file, preserve the command's
+  exit status and verify the expected output.
+
+## Benchmark evidence
+
+The [gate evaluator](../src/scripts/pre_pr_bench_check.py) compares the
+`code_fingerprints` in `benchmark_history/*.json` with the committed code.
+[Fingerprinting](../src/scripts/bench_fingerprint.py) uses tracked files
+on disk at benchmark time and Git blobs from `HEAD` at review time. A rebase,
+stash or checkout that only changes timestamps leaves this evidence valid.
+
+- Stage new pipeline files **before** benchmarking so they enter the manifest.
+- Rerun affected benchmarks after editing a gated file. The hook's AST check
+  exempts a file only if the entire base-to-head diff is inert. Even adding a
+  comment to a substantive change alters the fingerprint.
+- A passing hook does not replace [production validation](validation.md#production-path).
+
+## Documentation paths
+
+Keep handoffs and plans at the root or in tracked `todo/`, linked from
+[TODO.md](../TODO.md). `.claude/plans/` is ignored. The dashboard publishes
+wiki sources and [deployment filters](../.github/workflows/deploy.yml)
+include `docs/**`, `README.md`, `SETUP.md` and `TODO.md`. Use the
+[docs-only exception](delivery.md#docs-only-exception) only where eligible.
+
+When splitting or renaming a file, search for the old path in tests, workflows
+and provider hooks. Update references and allowlists in the same PR, stage
+new tracked files before tests that enumerate them, and verify old links (#661).

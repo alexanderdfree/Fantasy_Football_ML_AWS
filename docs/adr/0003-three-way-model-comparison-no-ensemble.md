@@ -2,21 +2,39 @@
 
 **Status:** Accepted
 
-**Decision.** Train and report Ridge (L2 linear), multi-head NN, and LightGBM independently per position. Do not ensemble or stack.
+**Decision.** Compare three model families independently for each position.
+Ridge and LightGBM each have one column. The neural family has two, a base
+network and a network with game-history attention. Each produces a separate
+projection.
 
-**Context.** A core goal is comparing multiple model architectures quantitatively. Ensembling would dominate any single model's MAE, but it would also muddle the question the project is trying to answer.
+**Context.** The comparison asks which approach works best for a given
+position and cohort. A single blended score would hide the contributions of
+the individual models.
 
 **Options considered.**
 
 | Option | What it answers | What it costs |
 |---|---|---|
-| Ensemble (weighted average) | "Lowest MAE possible" | Loses the per-architecture comparison |
-| Stacking (meta-model) | Same as ensemble + meta-risk | Extra CV pass, minimal gain at this sample size |
-| Independent comparison (chosen) | "Which architecture wins, and why" | Leaves some accuracy on the table |
+| Ensemble (weighted average) | Can a blend reduce error? | Requires choosing and validating weights |
+| Stacking (meta-model) | Can a second model combine the forecasts? | Requires out-of-fold predictions and another fit |
+| Independent comparison (chosen) | How does each model perform? | Leaves any benefit from combining forecasts untested |
 
-**Chosen: independent comparison.** Ridge is the honest baseline (same feature matrix, same scaling, just L2 regression). The NN is the headline "custom architecture" deliverable. LightGBM is the "what could a boosted tree do with the same inputs" reference point. Reporting all three per-position surfaces real trade-offs: Ridge wins on stability and interpretability; NN pulls ahead on WR/TE where interactions matter; LightGBM is competitive where there's enough data and falls apart on K/DST.
+**Chosen approach.** Ridge provides a linear baseline, with configured
+exceptions such as [RB's gated ordinal TD models](../../src/rb/config.py).
+LightGBM tests boosted trees on tabular inputs. The base NN uses tabular
+features, while the [attention NN](0004-attention-over-game-history.md)
+combines a separate static allowlist with game sequences. Compare them on
+[common player-weeks and scoring components](0024-fair-comparison-and-evaluation-cohorts.md).
+Performance by position depends on the split, metric and cohort.
 
-**Rejected.** Ensembling was considered and rejected because it would obscure exactly the finding the project is trying to produce. (A future production system would of course blend these — that's a follow-up, not this ADR.)
+The [Upcoming projections ranking chain](../../src/contracts/api.py) starts with LightGBM
+for RB/WR, Ridge for K and attention for QB/TE/DST. It supplies the served
+model used for [comparison verdicts](0024-fair-comparison-and-evaluation-cohorts.md#uncertainty-and-winner-rule).
+Report a fallback when the preferred model has no graded forecasts.
+
+**Rejected.** A weighted ensemble or learned stack would answer a different
+question. Selecting one model for a ranking view preserves the independent
+forecasts. Running multiple training seeds in parallel also preserves them.
 
 **References.** [src/shared/models.py](../../src/shared/models.py) (`RidgeMultiTarget`, `LightGBMMultiTarget`), [src/shared/neural_net.py](../../src/shared/neural_net.py), [src/shared/pipeline.py](../../src/shared/pipeline.py). LightGBM added in commit `f343c20`.
 
@@ -28,7 +46,7 @@ It ships **disabled for every position** (`PositionConfig.train_tabpfn=False`), 
 
 **Pinned to the TabPFN-3 line (2026-06-08).** Originally added on the open-weights **v2** line (`tabpfn==2.2.1`); upgraded to **TabPFN-3** — the `tabpfn` 8.x package default (`model_path='auto'`) and the genuine latest in the line (v2 → 2.5 → 2.6 → 3). TabPFN-3 is *faster and stronger* than the intermediate 2.5 (~20× faster forward pass via KV-cached predict + row-chunking; pareto-dominant on the TabArena benchmark — [report](https://priorlabs.ai/technical-reports/tabpfn-3)). Crucially it runs every position **in-regime**: its envelope (≤~1M rows; up to ~2k features at lower row counts) covers the largest split (WR, 25,344 rows × 112 feats), so the v2-era `ignore_pretraining_limits` hack and the PCA-under-cap knob are no longer needed (kept only for unusually wide inputs). The 8.x `TabPFNRegressor` takes the same kwargs the wrapper passes except `n_jobs`, which 8.x renamed to `n_preprocessing_jobs` (CPU-preprocessing parallelism) — the wrapper was updated to the new name; otherwise the model code is unchanged.
 
-**Pilot finding (TabPFN-3, WR, single seed, 2026-06-08).** With `train_tabpfn=True` on WR, TabPFN-3 posted the **best total FP MAE of any model — 3.912** (holdout), *beating* the Attention NN incumbent (3.989), LightGBM (4.105), the base NN (4.065), and Ridge (4.119) — a flip from the v2 pilot, where TabPFN was 2nd (4.004) and lost to the Attention NN. It was best per-target on **receiving TDs (0.241), yards (19.124), and receptions (1.257)** (2nd on fumbles), best on the weekly backtest (3.942 MAE), and 2nd on Top-12 hit rate (0.366 vs LightGBM's 0.370). In-regime it is also fast — **~90 s to fit vs ~355 s in the v2 pilot** (and faster than this run's Attention NN at ~145 s), running the 25,344-row set inside its envelope (no `ignore_pretraining_limits`). Ridge (4.119) and LightGBM (4.105) reproduced their v2-pilot numbers exactly, so data-identity holds — only the model column moved. **Caveats:** single seed (the NN baselines wobble ~0.03 run-to-run, so treat the ~0.08 margin over the Attention NN as suggestive, not multi-seed-confirmed), and TabPFN is *transductive* (a deployed artifact carries the train set and runs a forward pass per inference).
+**Pilot finding (TabPFN-3, WR, single seed, 2026-06-08).** With `train_tabpfn=True` on WR, TabPFN-3 posted the **best total FP MAE of any model — 3.912** (holdout), *beating* the Attention NN incumbent (3.989), LightGBM (4.105), the base NN (4.065), and Ridge (4.119) — a flip from the v2 pilot, where TabPFN was 2nd (4.004) and lost to the Attention NN. It was best per-target on **receiving TDs (0.241), yards (19.124), and receptions (1.257)** (2nd on fumbles), best on the weekly backtest (3.942 MAE), and 2nd on Top-12 hit rate (0.366 vs LightGBM's 0.370). In-regime it is also fast — **~90 s to fit vs ~355 s in the v2 pilot** (and faster than this run's Attention NN at ~145 s), running the 25,344-row set inside its envelope (no `ignore_pretraining_limits`). Ridge (4.119) and LightGBM (4.105) reproduced their v2-pilot numbers exactly. Verifying identical inputs would also require checking the underlying frames, splits and configuration. **Caveats:** single seed (the NN baselines wobble ~0.03 run-to-run, so treat the ~0.08 margin over the Attention NN as suggestive, not multi-seed-confirmed), and TabPFN is *transductive* (a deployed artifact carries the train set and runs a forward pass per inference).
 
 **Why still off.** It now *wins* the pilot, so performance is no longer the reason — the **license** is: TabPFN-3 weights are non-commercial (below), so it **cannot be served** regardless of accuracy. It stays a benchmark-only comparison column. (Were it servable, this result would warrant a multi-seed, all-position evaluation before promoting it.)
 
@@ -41,6 +59,6 @@ It ships **disabled for every position** (`PositionConfig.train_tabpfn=False`), 
 ## Changelog
 
 - 2026-07-06 · The NextWeek board's default "rank" sort now uses **per-position best-ranker head selection**: LightGBM ranks RB/WR (it beats the attention head on lineup regret in 4/4 rolling-origin seasons vs RotoWire — [todo/expert-gap-investigation-2026-06.md](../../todo/expert-gap-investigation-2026-06.md) §3); other positions keep the attention-first chain. This *selects* one independent comparison column per position — no blending — so the decision is unchanged. (PR pending)
-- **2026-06-30** — Doc-nit: the Decision's "LightGBM … falls apart on K/DST" reflects the decision-time read. Current benchmarks show LightGBM is **best/tied-best on DST R²** and 2nd-best on K (every model has ≈0 R² on K); the neural nets are the weak DST/K models. The original framing is retained as decision-time context.
+- **2026-06-30** — Doc-nit: the Decision's "LightGBM … falls apart on K/DST" reflects the decision-time read. Current benchmarks show LightGBM is **best/tied-best on DST R²** and 2nd-best on K (every model has ≈0 R² on K); the neural nets are the weak DST/K models. These rankings describe the benchmarks available on this date.
 - 2026-06-08 · Added `TabPFNMultiTarget` as an opt-in, default-off 5th model variant (dormant infrastructure; not in prod). Decision unchanged — independent comparison, no ensemble. (PR for the TabPFN model variant)
 - 2026-06-08 · v2 → TabPFN-3 upgrade (#1079; best on the WR pilot at 3.912 FP MAE) + per-position tuning levers exposed (`tabpfn_softmax_temperature` / `tabpfn_auto_scale_n_estimators` / `tabpfn_inference_config`, inert defaults). Still default-off, non-commercial / benchmark-only.

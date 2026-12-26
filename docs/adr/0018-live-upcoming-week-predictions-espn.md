@@ -2,17 +2,61 @@
 
 **Status:** Accepted
 
-**Decision.** The serving site gets a forward-looking **homepage** (the new default tab) showing model projections for the **next unplayed NFL week**, auto-refreshed in the background. The week's *live* inputs — schedule, Vegas lines, active rosters, injuries — come from **ESPN's free public API** ([src/serving/espn_live.py](../../src/serving/espn_live.py)); historical context (≤ latest played season, feeding `prior_season_*`) stays on nflverse. Synthetic player-week rows for the upcoming slate are spliced onto full nflverse history and run through the **real offline feature pipeline** (`load_raw_data` → `preprocess` → `engineer.build_features`), then the existing serving inference (`core._apply_position_models`) — so the upcoming week uses the training feature functions and encodings. A **scheduled CI job** ([src/serving/upcoming_week.py](../../src/serving/upcoming_week.py) `main`) builds the artifact and uploads it to S3; the serving container only **downloads + serves** it off disk (`sync_artifact_from_s3`); `GET /api/upcoming_week` serves it. **Scope: QB/RB/WR/TE/K/DST**. K/DST reuse their dedicated data and feature builders, with independent current-season inputs and explicit kick/opponent history injection.
+**Decision.** The dashboard opens on the next unplayed NFL week. A job outside
+the serving container builds projections for QB, RB, WR, TE, K and DST. The
+[HTTP endpoint](../../src/serving/routes.py) reads the published artifact at
+`GET /api/upcoming_week`. The forecast has its own freshness and availability
+rules, independent of the historical dashboard snapshot.
 
-**Context.** The site only showed backward-looking 2025 predictions; the actual fantasy use case is "who do I start next week." nflverse schedules carry only the *closing* line post-hoc and its roster/injury feeds lag, so a live source is required for the volatile inputs — but nflverse remains the only viable source for 10+ years of history. The cardinal risk is feature drift between a bespoke upcoming-week feature build and training; reusing `build_features` verbatim (the [D6](0006-explicit-per-position-feature-allowlist.md) anti-drift rule, mirrored from the [cross-player-feature parity](0016-external-opportunity-quality-value-signals.md) precedent) eliminates it.
+**Why use a separate build?** Historical nflverse data provides training
+context, but schedules with closing lines and lagged roster or injury feeds
+cannot supply every pregame update. Adding a separate odds feed alone would
+still leave rosters and injuries stale. Reusing the training pipeline reduces
+drift and preserves cross-player and season-wide features that require the
+full frame.
 
-**Chosen design.** (1) **ESPN client** isolates undocumented endpoints behind fixture-tested pure parsers; player identity bridges ESPN `athlete.id` → `espn_id` → `gsis_id` via the stable `nfl_source.player_ids()` crosswalk; the spread sign is flipped to nflverse's home-favored-positive convention. (2) **Frame builder** memoizes the historical `build_features` input (stable across polls) and concats synthetic rows (raw stats absent → features come from prior games via shift/rolling, so Week-1 cold-starts exactly as every trained Week-1 row does). (3) **Schedule-cache augmentation** splices the upcoming season's games into the on-disk `schedules_*.parquet` + resets `weather_features._schedule_cache` so `implied_team_total` (the top Week-1 feature) computes — all from `upcoming_week.py`, no `src/shared` edit, so no retrain. (4) **Current-week contextual enrichment**: the synthetic rows lack the externally-merged per-player columns (`depth_chart_rank`, contracts, injury/practice status); left NaN they fill to a constant and the QB attention head can't separate starters from backups and ~doubles every projection (verified 2026 W1: QB mean 30.7→9.6 after carrying `depth_chart_rank`/contracts forward + defaulting health columns). (5) **Out-of-serving build** — the heavy `load_raw_data` + `build_features` + inference runs in a scheduled CI job ([.github/workflows/refresh-upcoming-week.yml](../../.github/workflows/refresh-upcoming-week.yml): cron hourly at minute 17 for fresh lines/injuries + on successful `train-batch` completion for new models + manual dispatch) and uploads the artifact to S3; the serving container `sync_artifact_from_s3` at boot + a lightweight S3-download poller (`FF_UPCOMING_SYNC_INTERVAL_S`, default 60 seconds), serving `503 warming` only when no usable current or recoverable prior artifact exists.
+1. **Resolve the slate.** The [ESPN client](../../src/data/espn_live.py)
+   isolates unofficial endpoints behind tested parsers, bridges player IDs
+   through the ESPN-to-GSIS crosswalk and normalizes spreads to the nflverse
+   home-favored-positive convention. See the source-specific checks below.
+2. **Prepare the forecast.** The [builder](../../src/prediction/upcoming.py)
+   combines historical context with outcome-free player-week rows. Schedule
+   updates and their cache invalidation stay in an isolated
+   [live overlay](0026-coherent-training-data-releases.md). The skill positions
+   reuse `load_raw_data`, `preprocess` and `build_features`. K and DST use
+   [their own builders](../../src/prediction/upcoming_special_teams.py).
+   Pregame context matters. In the original 2026 Week 1 diagnostic, restoring
+   depth, contracts and health defaults moved the mean QB projection from
+   30.7 to 9.6. Today's source requirements are documented below.
+3. **Choose the publisher.** The [refresh workflow](../../.github/workflows/refresh-upcoming-week.yml)
+   schedules the offline builder at minute 17 every hour and at minute 47
+   Thursday through Monday (UTC) for [official inactives](../../src/data/official_inactives.py).
+   Successful Batch training and manual dispatch can also trigger a refresh.
+   With `AWS_MAINTENANCE_ACTIVE=true`,
+   AWS owns the schedule and GitHub forwards eligible non-scheduled events to
+   [the common inference workflow](0028-scheduled-data-maintenance.md).
+4. **Download and serve.** [Gunicorn](../../gunicorn.conf.py) primes the local
+   file and starts the [download poller](../../src/artifacts/upcoming.py).
+   `FF_UPCOMING_SYNC_INTERVAL_S` defaults to 60 seconds. Zero disables polling.
+   A usable previous forecast stays visible if a refresh fails. Without a
+   valid current or recoverable artifact the endpoint returns HTTP 503.
 
-**Rejected.** (a) *nflverse for the live slate* — it lags; the user requirement is a direct live API. (b) *A separate odds-only API + nflverse for the rest* — only solves the single most-volatile input and still rides the nflverse cadence for rosters/injuries. (c) *In-serving background poller* — tried first (simpler, fresher), but **abandoned after two failed deploys**: running `load_raw_data`/`build_features` in the 2-worker serving task OOM-killed a worker and attempted a runtime 2025-PBP download that failed (SSL), so the new tasks never passed ELB `/health` and the circuit breaker rolled back — at both 2 *and* 4 vCPU. The scheduled-CI build (now chosen, (5) above) keeps that heavy/network work out of serving entirely. (d) *Recomputing only the new rows* — `build_features`' cross-player/season groupbys need the full frame; deferred as a perf optimization.
+**Deployment evidence.** Two early in-container builds rolled back after a
+worker ran out of memory and a runtime play-by-play download failed. Increasing
+the task from 2 vCPU / 4 GB to 4 vCPU / 8 GB did not solve the problem. The
+original rollout returned to the smaller task at revision 454. Current
+[deployment](../../.github/workflows/deploy.yml) checks snapshot compatibility,
+readiness and recovery under [ADR-0027](0027-versioned-prediction-and-execution-contracts.md).
+Changes to K/DST loaders still require their normal validation and retrain
+scope checks.
 
-**Consequence.** The original skill-position rollout was serving-only. The K/DST extension adds optional input injection to their data loaders without changing the default training recipe; those loader paths still trigger the standard K/DST validation and retrain scoping. **Build location (learned the hard way):** two in-serving deploys rolled back — first a worker OOM-kill, then a runtime 2025-PBP download failure — **even at 4 vCPU / 8GB** — because a 2-worker serving task simply can't host the full `load_raw_data` + `build_features` + inference (PBP rebuild + GitHub PBP downloads). So the build moved to a scheduled CI job (ample memory + reliable network) that uploads the artifact to S3; serving downloads + serves it and is back to **2 vCPU / 4GB** (`infra/aws/task-definition.json` + live revision 454). `deploy.yml` also drops the 20-min in-workflow stability wait (`wait-for-service-stability: false`); the ECS circuit breaker still guards prod. ESPN endpoints are unofficial — a schema drift fails `espn_live.py`'s parsers loudly (fixture-tested), not the whole site, and the poller's broad try/except keeps serving up. K/DST controls follow the artifact\'s available positions, so old artifacts remain readable during rollout.
-
-**References.** [src/serving/espn_live.py](../../src/serving/espn_live.py), [src/serving/upcoming_week.py](../../src/serving/upcoming_week.py), [src/serving/routes.py](../../src/serving/routes.py) (`/api/upcoming_week`), [gunicorn.conf.py](../../gunicorn.conf.py), [src/serving/templates/index.html](../../src/serving/templates/index.html) + [static/js/app.js](../../src/serving/static/js/app.js) (homepage tab), [.github/workflows/refresh-upcoming-week.yml](../../.github/workflows/refresh-upcoming-week.yml) (the scheduled CI builder), [tests/test_espn_live.py](../../tests/test_espn_live.py), [tests/test_app_upcoming_week.py](../../tests/test_app_upcoming_week.py). Reuses [D4](0004-attention-over-game-history.md)/[D6](0006-explicit-per-position-feature-allowlist.md) (feature pipeline), [ADR-0014](0014-serving-prediction-cache-post-fork-pre-warm.md) (serve-off-disk cache pattern), [ADR-0016](0016-external-opportunity-quality-value-signals.md) (the ESPN→gsis crosswalk).
+See the [dashboard source](../../src/serving/frontend/src/App.jsx),
+[ESPN parser tests](../../tests/test_espn_live.py) and
+[endpoint tests](../../tests/test_app_upcoming_week.py). The original
+[post-fork cache decision](0014-serving-prediction-cache-post-fork-pre-warm.md)
+is historical. [D4](0004-attention-over-game-history.md),
+[D6](0006-explicit-per-position-feature-allowlist.md) and
+[D16](0016-external-opportunity-quality-value-signals.md) cover the shared inputs.
 
 ## K/DST source contract
 
@@ -31,7 +75,7 @@ Publication requires structurally valid scoreboards and one successful ESPN inju
 
 The read-only endpoint attaches a `freshness` object computed from the oldest of artifact generation, input retrieval and the injury source's own timestamp. Downloads never reset that age. Four hours is a warning threshold, not an availability cutoff or scheduler guarantee. Last-good predictions remain inspectable with a stale warning. The browser revalidates on mount, every minute while visible, focus/visibility and manual Refresh; warming/errors retry after thirty seconds, retain last-good rows with warnings, and preserve the original generation time. This remains an off-container build; the endpoint does no feature building or source fetching.
 
-The availability policy favors keeping usable projections visible during delayed or failed refreshes. GitHub runs hourly at minute 17, keeping one active build and the latest pending eligible refresh. Failed/skipped training notifications use isolated concurrency groups so they cannot displace useful pending work. The compatible-data gate remains intact. ESPN requests retain their existing bounded retries; S3 transfers retry transient connection, throttle and server failures at most three times, with 2/4-second backoff and 5/15-second connection/read timeouts. Publication retries the same validated bytes without repeating feature building or inference; exhausted publication still fails CI.
+The availability policy favors keeping usable projections visible during delayed or failed refreshes. When GitHub owns the schedule, it keeps one active build and the latest pending eligible refresh. Failed/skipped training notifications use isolated concurrency groups so they cannot displace useful pending work. The compatible-data gate remains intact. ESPN requests retain their existing bounded retries; S3 transfers retry transient connection, throttle and server failures at most three times, with 2/4-second backoff and 5/15-second connection/read timeouts. Publication retries the same validated bytes without repeating feature building or inference; exhausted publication still fails CI.
 
 Serving uses conditional S3 GETs with the installed artifact's ETag. A 304 leaves the file untouched. A complete JSON/serving-contract validation precedes atomic replacement; an OS file lock prevents overlapping syncs from installing snapshots out of order. The master poller starts before Gunicorn forks, so it explicitly unlocks the file before closing an otherwise inheritable descriptor. Downloads read through EOF within the size limit so the SDK detects a truncated response and applies the transfer retry budget. Invalid downloads and transport failures retain a valid local snapshot, regardless of age. With no valid local snapshot, serving examines at most six recent object-version entries and installs the first valid older version. S3 versioning and narrowly scoped `GetObjectVersion`/`ListBucketVersions` permissions are required for that cold-start recovery. Original generation/input times and season/week remain unchanged, and subsequent polls still target the latest object. This bounded recovery cannot supply data during a complete S3 outage or when all inspected versions are unusable.
 
@@ -69,8 +113,9 @@ kickoff window), the offline builder also checks official NFL.com dated
 `Week {week}` inactives articles (`https://www.nfl.com/inactives/`), excluding
 uniquely matched inactive players from active projections and stamping
 `status='INA'` in `_availability_rosters` for training-parity role-inheritance
-vacancies; the CI workflow adds `:47` ticks on Thu/Fri/Sat/Sun/Mon so 90-minute
-pre-kickoff inactives publish before kickoff.
+vacancies. The extra refreshes give the builder another opportunity to pick
+up inactives announced 90 minutes before kickoff. Check the actual forecast
+timestamp to confirm publication.
 
 An explicit club report of `(-) = Not listed` is distinct from an unavailable
 participation feed. A supported club adapter must verify the requested week and

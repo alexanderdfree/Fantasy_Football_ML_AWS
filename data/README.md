@@ -1,15 +1,33 @@
 # data/
 
-Project data files. NFL stats are sourced at runtime from [nflverse](https://github.com/nflverse) via [src/data/loader.py](../src/data/loader.py) and cached locally under `data/raw/` and `data/splits/` (both gitignored — see [.gitignore](../.gitignore)). First-time data pull: see [SETUP.md](../SETUP.md).
+Start with [data setup](../SETUP.md#first-time-data-pull-and-split). Local
+`raw/` and `splits/` directories are [ignored by Git](../.gitignore). A worktree
+may share them with another checkout. Check where they point before rebuilding.
 
 ## Data access entry points
 
-- [src/data/loader.py](../src/data/loader.py) — nflverse loader + caching (player stats, rosters, schedules, snap counts)
-- [src/data/split.py](../src/data/split.py) — temporal split (train: 2013–2023, val: 2024, test: 2025)
-- [src/data/preprocessing.py](../src/data/preprocessing.py) — null handling, schema normalization
-- [src/shared/weather_features.py](../src/shared/weather_features.py) — Vegas odds + weather joins (game-week granularity, joined to player frames during feature engineering)
+- **Reproduce a run.** [Release hydration](../src/data/release.py) verifies a
+  single release of raw inputs and splits. Keep pinned history read-only. Mixing
+  new splits with an older raw cache can change features even if the columns match.
+- **Build new inputs.** In an isolated checkout with clean, unpinned directories,
+  `python -m src.data.build` runs the [producer](../src/data/build.py). It loads
+  and [preprocesses](../src/data/preprocessing.py) data, builds
+  [features](../src/features/engineer.py), writes the three splits, prepares
+  auxiliary inputs and seals the release locally. Publication is separate.
+- **Check a split.** [Season settings](../src/config.py) reserve 2012 for context.
+  The default [temporal split](../src/data/split.py) uses regular-season rows
+  from 2013–2023 for training, 2024 for validation and 2025 for testing.
+  [ADR-0026](../docs/adr/0026-coherent-training-data-releases.md) describes
+  release identity, completeness and replay.
 
 ## Data sources
 
-- **nflverse** — player stats, rosters, schedules, snap counts. 2012–2025 seasons. MIT-licensed.
-- **Vegas implied team totals + weather snapshots** — see [docs/archive/design_weather_and_odds.md](../docs/archive/design_weather_and_odds.md) for sourcing and join semantics.
+- The [loader](../src/data/loader.py) joins weekly statistics, rosters, schedules,
+  snap counts, injuries and depth charts. The [nflverse adapter](../src/data/nfl_source.py)
+  normalizes source columns.
+- [Schedule features](../src/shared/weather_features.py) join game-level weather
+  and betting lines to team-weeks. The [original design](../docs/archive/design_weather_and_odds.md)
+  records the feature rationale.
+- The [upcoming-week builder](../src/prediction/upcoming.py) uses a
+  [separate mutable cache](../src/data/live_build.py) for current information
+  while preserving the historical release.

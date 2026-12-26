@@ -1,99 +1,113 @@
 # ff-training EC2 trainer
 
-_Last verified: 2026-06-22._
-
-> **Status: rollback path.** Since 2026-05-20 the push-driven default is Batch + Spot fan-out ([infra/batch/](../batch/)). This warm-EC2 trainer stays provisioned indefinitely (~$8/mo of EBS while stopped); one flip — `gh variable set BATCH_ACTIVE --body "false"` — restores it on the next push to `main`.
-
-An on-demand `g6.xlarge` (NVIDIA L4) that runs `src/batch/train.py` on GPU, driven by `.github/workflows/train-ec2.yml`. Stays warm for 4h after each training run, then stops; CI wakes it on the next push (adds ~30-60s cold-start latency to the first push after idle). (Swapped from the retired `g4dn.xlarge`/T4 on 2026-06-22 — the rollback host now matches the Batch L4 fleet.)
+The warm EC2 trainer is the fallback for [Batch](../batch/README.md).
+[train-ec2.yml](../../.github/workflows/train-ec2.yml) wakes an on-demand
+`g6.xlarge` (L4), runs selected positions sequentially and publishes verified
+artifacts. Check the live host, image and repository variables before relying
+on this route. See the [EC2 design](../../docs/ec2_design.md) for the data,
+image and rollout contracts.
 
 ## First-time setup
 
-Prereqs: AWS CLI v2, `gh` CLI, credentials with rights to create IAM + EC2 resources.
+Use AWS CLI v2 and the GitHub CLI with the intended account and region.
+[launch-instance.sh](launch-instance.sh) needs a default VPC, the training
+bucket, access to IAM, EC2, Secrets Manager, S3 and CloudWatch Logs, and
+at least four on-demand G-instance vCPUs. It uploads bootstrap assets and
+updates policies even when it finds an existing host by name. Check that
+the returned instance is the intended trainer before setting its ID.
 
-```
+```bash
 bash infra/ec2/launch-instance.sh
 ```
 
-This script is idempotent — re-running it only creates what's missing. It performs a quota preflight (G-instance vCPU quota ≥ 4) and refuses to proceed if the quota request hasn't been approved.
+Record the selected host in `EC2_TRAINER_INSTANCE_ID`. Keep `BATCH_ACTIVE`
+unchanged for a manual verification. Set it to `false` only when switching
+future automatic training to EC2.
 
-On success it prints the instance ID and the `gh variable set` commands you need:
-
-```
-gh variable set EC2_TRAINER_INSTANCE_ID --body "i-xxxxxxxxxxxxxxxxx"
-gh variable set BATCH_ACTIVE --body "false"   # → use this trainer; leave at "true" to keep Batch active
+```bash
+gh variable set EC2_TRAINER_INSTANCE_ID --body "${INSTANCE_ID:?set the verified trainer ID}"
 ```
 
 ## Verification
 
-1. **SSM reachability** (~2-3 min after launch):
-   ```
-   aws ssm describe-instance-information \
-     --filters "Key=InstanceIds,Values=<id>" --region us-east-1 \
-     --query 'InstanceInformationList[0].PingStatus'
-   ```
-   Expect `Online`.
+Use the same AWS CLI region and `INSTANCE_ID` as setup. Check SSM reachability,
+then inspect the bootstrap marker, GPU, scratch mount and timer in the SSM session.
 
-2. **Bootstrap breadcrumb**:
-   ```
-   aws ssm start-session --target <id>
-   # inside:
-   test -f /opt/ff/config/bootstrap-complete && cat /opt/ff/config/bootstrap-complete
-   nvidia-smi | head -3
-   ```
+```bash
+aws ssm describe-instance-information \
+  --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+  --query 'InstanceInformationList[0].PingStatus'
+```
 
-3. **Source-pinned smoke test**: use an image built with the ordered-publication
-   protocol. From a full repository checkout, register the selected image's
-   full source SHA before dispatch:
-   ```
-   python -m src.scripts.register_training_source --sha <full-image-source-sha> --bucket ff-predictor-training
-   ```
-   Resolve that SHA's ECR tag to its immutable digest. Inside the SSM session:
-   ```
-   export FF_TRAIN_IMAGE='<account>.dkr.ecr.<region>.amazonaws.com/ff-training@sha256:<digest>'
-   export FF_TRAIN_GIT_SHA='<full-image-source-sha>'
-   export FF_LEGACY_RUN_ID='ec2:manual:<unique-request-id>'
-   /usr/local/bin/ff-train K 42
-   aws s3 ls s3://ff-predictor-training/models/releases/v3/K/
-   ```
-   Reuse the request ID only for retries of the same request. The helper verifies
-   the baked source before GPU work and records the selected digest as
-   `FF_TRAIN_IMAGE_ID`. It never trains a mutable `:latest` reference.
+After the status is `Online`, run `aws ssm start-session --target "$INSTANCE_ID"`.
+On the host, check the following.
 
-4. **CI end-to-end**: automatic runs select the completed image build's SHA;
-   manual dispatch requires `image_sha`. CI installs the current wrapper
-   atomically on existing warm hosts, reserves the stable
-   `ec2:<workflow-run-id>:<attempt>` intent, and verifies each run's own artifact
-   receipt before history/cache publication. Logs remain in `/ff/training`.
+```bash
+cat /opt/ff/config/bootstrap-complete
+nvidia-smi
+findmnt -T /opt/ff/scratch
+systemctl is-active ff-auto-shutdown.timer
+```
+
+For a single-position CI run, set `IMAGE_SHA` to the full 40-character Git
+SHA of an existing compatible training image. **Manual dispatch can start the
+host, publish production models and predictions, append benchmark history and
+roll ECS even when Batch is selected.** Check for other running EC2 jobs
+before dispatch. This workflow cancels superseded runs.
+
+```bash
+gh workflow run train-ec2.yml --ref main -f positions=K -f seed=42 \
+  -f image_sha="${IMAGE_SHA:?set the built image source SHA}"
+```
+
+CI resolves the tag to a digest, pins a compatible release, registers the
+source, updates the host wrapper and passes one
+`ec2:<workflow-run-id>:<attempt>` request ID to each position. Look for
+the exact verified receipt, benchmark entry, published serving generation
+and successful `ecs_rollout`. Inspect `/ff/training` for logs. A bare
+`ff-train K 42` lacks these pins. Direct operators must supply the same
+[publication identities](../../docs/training-build-plans.md), including
+`FF_TRAIN_IMAGE` as a digest URI and a unique `FF_LEGACY_RUN_ID` reused
+only for retries of that request.
 
 ## Auto-shutdown
 
-`auto-shutdown.timer` is **enabled at bootstrap** and fires every 15 min. When the instance has been idle ≥ 4h (no `ff-train` activity recorded in `/opt/ff/logs/last-activity`) and no `/var/lock/ff-train.lock` flock is held, the timer issues `shutdown -h +1`. CI re-wakes the instance on the next push via `aws ec2 start-instances` + wait for `instance-running`.
+Bootstrap enables `ff-auto-shutdown.timer`. Every 15 minutes it checks
+`/opt/ff/logs/last-activity` and `/var/lock/ff-train.lock`. More than four
+hours of inactivity with no training lock schedules `shutdown -h +1`.
+CI can wake the instance on the next eligible training run.
 
-Override `IDLE_HOURS` for a longer warm window:
-```
-aws ssm send-command --targets "Key=InstanceIds,Values=<id>" \
-  --document-name AWS-RunShellScript \
-  --parameters 'commands=[
-    "mkdir -p /etc/systemd/system/ff-auto-shutdown.service.d",
-    "printf \"[Service]\\nEnvironment=IDLE_HOURS=8\\n\" > /etc/systemd/system/ff-auto-shutdown.service.d/override.conf",
-    "systemctl daemon-reload"
-  ]' --region us-east-1
+To extend the warm window, configure `IDLE_HOURS` in a systemd override.
+Run these commands as root in the host session.
+
+```bash
+mkdir -p /etc/systemd/system/ff-auto-shutdown.service.d
+printf '[Service]\nEnvironment=IDLE_HOURS=8\n' \
+  > /etc/systemd/system/ff-auto-shutdown.service.d/override.conf
+systemctl daemon-reload
 ```
 
-To disable temporarily (e.g. long-running ad-hoc job):
-```
-aws ssm send-command --targets "Key=InstanceIds,Values=<id>" \
-  --document-name AWS-RunShellScript \
-  --parameters 'commands=["systemctl disable --now ff-auto-shutdown.timer"]' \
-  --region us-east-1
-```
+For a temporary pause, use `systemctl disable --now ff-auto-shutdown.timer`
+and re-enable it afterward with `systemctl enable --now ff-auto-shutdown.timer`.
+Verify the timer is active before leaving the host unattended.
 
 ## Teardown
 
+Termination deletes the root volume. Confirm the active training route has
+moved off this host, no running tasks depend on it, and both the instance
+and security group belong to this trainer. Use the operator shell in the
+intended region. The break-glass key, secret and log group remain.
+
+```bash
+aws ec2 modify-instance-attribute --instance-id "${INSTANCE_ID:?set the verified trainer ID}" --no-disable-api-termination
+aws ec2 terminate-instances --instance-ids "$INSTANCE_ID"
+aws ec2 wait instance-terminated --instance-ids "$INSTANCE_ID"
 ```
-INSTANCE_ID=i-xxxx
-aws ec2 modify-instance-attribute --instance-id $INSTANCE_ID --no-disable-api-termination
-aws ec2 terminate-instances --instance-ids $INSTANCE_ID
+
+After confirming termination and checking that the resources are unshared,
+remove the role, profile and security group.
+
+```bash
 aws iam detach-role-policy --role-name ff-training-ec2-role \
   --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 aws iam detach-role-policy --role-name ff-training-ec2-role \
@@ -102,8 +116,7 @@ aws iam delete-role-policy --role-name ff-training-ec2-role --policy-name ff-tra
 aws iam remove-role-from-instance-profile --instance-profile-name ff-training-ec2-profile --role-name ff-training-ec2-role
 aws iam delete-instance-profile --instance-profile-name ff-training-ec2-profile
 aws iam delete-role --role-name ff-training-ec2-role
-aws ec2 delete-security-group --group-id <sg-id>
-# break-glass key + log group left in place intentionally
+aws ec2 delete-security-group --group-id "${SG_ID:?set the trainer security group ID}"
 ```
 
 ## What lives where
@@ -119,8 +132,15 @@ aws ec2 delete-security-group --group-id <sg-id>
 
 ## Cost guardrails
 
-Add AWS Budgets alerts at $100/mo and $300/mo on the `Project=fantasy-predictor` tag so a forgotten running instance isn't a surprise.
+Monitor the `Project=fantasy-predictor` tag and actual running hours. The
+original budget examples were $100/month and $300/month. A stopped trainer
+still retains the root volume.
 
 ## Why this path remains as a rollback
 
-See [`../../docs/ec2_design.md`](../../docs/ec2_design.md) and D7 / D13 in [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) — tl;dr: this trainer was the active default from 2026-04-19 to 2026-05-19, designed to eliminate 3–5 min of scale-to-zero cold start so a single-position push-to-fresh-model cycle is sub-15-minute. The default flipped to Batch + Spot fan-out (`docs/batch_design.md`, D13) once measurements showed parallelism across six positions dominates per-position cold-start — wall-clock collapsed from ~120 min sequential to ~25–30 min parallel. Both paths remain provisioned; flipping `BATCH_ACTIVE=false` returns to this trainer with one command.
+Between 2026-04-19 and 2026-05-19, this was the primary path for fast updates
+to a single position. Early comparisons put sequential six-position training
+at about 120 minutes versus 25–30 minutes for parallel Spot jobs. See
+[ADR-0013](../../docs/adr/0013-spot-fan-out-via-aws-batch.md) for the later
+measurements. Whether the fallback host is available today requires a live
+check.

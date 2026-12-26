@@ -1,41 +1,50 @@
 # [PRIORITY] Shared parallel A/B / ablation harness (device-autodetect)
 
-**Status: BUILT.** [src/tuning/ab_harness.py](../src/tuning/ab_harness.py) (library + CLI + worker),
-[src/tuning/ab_example.py](../src/tuning/ab_example.py) (copy-me template + smoke target),
-[tests/tuning/test_ab_harness.py](../tests/tuning/test_ab_harness.py). Motivated by the
-2026-06-08 role-inheritance A/B (#1053).
-The design below is preserved for reference; **what actually shipped** is summarized here.
+The [shared harness](../src/tuning/ab_harness.py) grew out of the 2026-06-08
+role-inheritance A/B (#1053). Start with the [worked example](../src/tuning/ab_example.py),
+[harness tests](../tests/tuning/test_ab_harness.py) and
+[validation guidance](../agent-guides/validation.md#ab-harness).
 
 ## What shipped
-- **Spec = a module** exposing `VARIANTS: list[Variant]` (+ optional `POSITIONS` / `SEEDS` /
-  `metric_fn` / `BASELINE`). `Variant(name, cfg_mutator=None, frame_injector=None,
-  expect_ridge_identical=None, label="")`. A spec runs itself via `ab_main(__spec__.name)` in
-  `__main__`; programmatic callers use `run_ab(spec, …)`.
-- **CLI:** `python -m src.tuning.<spec> [--positions …] [--seeds …] [--only V …] [-j N]
-  [--sequential] [--device cpu|cuda|…] [--feature-cache] [--list]`.
-- **Two execution modes, same cell results:** sequential **in-process** (low-core / CI / the
-  unit-test path) and parallel **subprocess-per-cell** (the perf path; chdir isolation is
-  process-global, so a cell must be its own process). The parallel path *composes*
-  `parallel_train.physical_cores` + `core_pool.start_coordinator` — nothing new in `src/shared/`.
-- **Jobs autodetect** (`resolve_jobs`, gate = `FF_DEVICE` + `detect_platform()`): CUDA → `min(cells,6)`
-  (GPU-launch-bound, share the one GPU); CPU+`cpu_count≥12` → one cell per **physical** core (pool
-  fair-shares the joblib/LGBM stages, BLAS pinned to 1); MPS / small boxes → sequential. `FF_AB_JOBS`
-  / `-j` override; workers are `nice`-d (`FF_AB_NICE`, default 10 — the owner games on this box).
-- **Artifact isolation:** every cell `chdir`s into a private tmp dir with `data/` symlinked in, so the
-  hard-coded `{pos}/outputs` writes land there and the served artifacts are never touched. The
-  feature cache is **`FF_FEATURE_CACHE_DISABLE`-d by default** (it keys on data, not code → a sibling
-  variant's features could be silently reused → false `Δ=0`); `--feature-cache` opts back in.
-- **Aggregation:** mean±std per (position, variant, model, metric) + Δ-vs-baseline (order-independent)
-  + the **Ridge-invariance sentinel** keyed on `expect_ridge_identical` (`False` ⇒ a feature MUST move
-  Ridge; `True` ⇒ an NN-only change must NOT; `None` ⇒ report-only). Default `metric_fn` =
-  `cohort_analysis.per_model_metrics` on `result["test_df"]`.
+
+Preview a grid without training from the repository root.
+
+```sh
+python -m src.tuning.ab_example --positions RB --seeds 42 --no-stacked-seeds --list
+```
+
+- **Spec.** A module declares `VARIANTS` and optionally `POSITIONS`, `SEEDS`,
+  `metric_fn`, `BASELINE` and `SUPPORTS_STACKED`. Use `ab_main(__spec__.name)`
+  in a spec's main block or `run_ab(spec, …)` from Python. Supply an importable
+  module for parallel work. `--only` keeps the baseline alongside selected arms.
+- **Jobs.** `resolve_jobs` honors `--sequential`, then `-j`, then `FF_AB_JOBS`.
+  Otherwise CUDA shares up to six concurrent work units, a CPU host with at
+  least 12 detected CPUs uses up to one per physical core, and MPS or smaller
+  CPU hosts run sequentially. Parallel workers use the core pool and
+  `FF_AB_NICE` (default 10). On CUDA a compatible spec can group seeds for
+  stacked attention. [Compare like regimes](../agent-guides/stop-rules.md#gpu-execution).
+- **Isolation.** [Each production cell](../src/tuning/_execution.py) gets a
+  [`RunContext`](../src/training/context.py) with a temporary output root and
+  explicit input root. Only the adapter for legacy callbacks changes the
+  process working directory.
+- **Caching.** The [preparation cache](../src/shared/feature_cache.py) covers
+  code, ordered features and side inputs. A/B runs disable it by default
+  (`FF_FEATURE_CACHE_DISABLE`), with `--feature-cache` to opt back in.
+  [Complete fit reuse](../docs/adr/0030-exact-experiment-result-reuse.md)
+  is independent. Use `--fresh` or `FF_FRESH=1` for fresh training evidence.
+- **Reporting.** The default [per-model metrics](../src/evaluation/metrics.py)
+  use `result["test_df"]`. Compare means, standard deviations and differences
+  from baseline. `expect_ridge_identical` can flag an unexpected Ridge MAE
+  change (`True`) or match (`False`), or report only (`None`). Check actual
+  inputs, activation and config directly before drawing conclusions.
 
 ### Caveat found while building — frame injection is QB/RB/WR/TE-only
-**K and DST `run(seed, config)` build their own splits internally** (PBP-reconstructed kicker /
-defense data) — they take no `train/val/test` args. So `frame_injector` variants only work for the
-four skill positions; `cfg_mutator` variants work for all six. The harness detects the `run`
-signature and raises a clear error if a `frame_injector` variant targets K/DST. (This is the kind of
-subprocess-only break unit tests can't see — caught by the smoke, not CI.)
+
+`cfg_mutator` changes a copy of the position config for any of the six
+positions. `frame_injector` can modify the general train, validation and test
+splits for QB/RB/WR/TE. [K](../src/k/run_pipeline.py) and
+[DST](../src/dst/run_pipeline.py) build their own splits and the harness
+rejects frame injection for them.
 
 ### Verified (smoke, on the 5080)
 - **TE** baseline + `+season_recency` (frame injection) × 2 seeds, `-j4`: 4 cells ran concurrently
@@ -44,11 +53,26 @@ subprocess-only break unit tests can't see — caught by the smoke, not CI.)
 - **K** baseline + `nn_dropout=0` (cfg-only, K's no-frames path) × 1 seed: Ridge `Δ=+0.00000` ⇒ sentinel
   `expect=identical` → "data-identical"; served `k/outputs` byte-identical.
 
+The quoted sentinel labels above record the original output. They do not
+establish data identity or a causal effect.
+
 ### Follow-ups (not in this PR)
-- **Reproduce the role-inheritance A/B** (verification item 1) — the role-inheritance
-  *feature* itself has since shipped (`is_top_available` / `inherited_opportunity`,
-  #1053 RB+WR, productionized via #1061), so the harness can now run it (RB/WR,
-  frame-injection shape).
+
+The [RB](../src/rb/config.py) and [WR](../src/wr/config.py) configs now
+include `is_top_available` and `inherited_opportunity` (#1053, #1061).
+To repeat the original role-inheritance comparison, explicitly remove both
+features from the comparison arm's relevant allowlists and verify the prepared
+columns against the production arm. Appending them again would duplicate
+columns. Retain the [history-token rejection](../agent-guides/stop-rules.md#modeling-and-features).
+
+---
+
+**Original design and verification record, June 2026.** The sections below
+preserve the motivation, measurements and original proposals. The working
+directory and cache assumptions were superseded by
+[ADR-0027](../docs/adr/0027-versioned-prediction-and-execution-contracts.md)
+and [ADR-0030](../docs/adr/0030-exact-experiment-result-reuse.md).
+Use [What shipped](#what-shipped) for current instructions.
 
 ## Why (the anti-pattern this kills)
 That A/B was a hand-rolled `/tmp` script looping `for s in 42 123 7; do … done`:

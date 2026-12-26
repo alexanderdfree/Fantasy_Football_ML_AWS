@@ -1,34 +1,34 @@
 # Test Fixtures
 
-This directory holds captured fixture files used by the loader/schema contract
-tests. Fixtures are committed to Git so tests are deterministic and require no
-network access.
+These committed samples let the [weekly loader](../test_loader_contract.py)
+and [NFL.com parser](../test_nflcom_loader.py) tests run offline. They cover
+specific schema requirements. The upstream feeds can change independently.
 
 ## `weekly_2023_w1.parquet`
 
-**What it represents.** A small slice of the `src.data.loader.load_raw_data`
-output for the 2023 regular season, Week 1. The frame matches the schema of the
-full loader output (all 57 columns, including the joined `position`,
-`snap_pct`, `practice_status`, `game_status`, `depth_chart_rank` from rosters/
-snap counts/injuries/depth charts).
+This sample captures Week 1 of the 2023 regular season. It retains the 57
+columns present at capture, including `position`, `snap_pct`, `practice_status`,
+`game_status` and `depth_chart_rank`. The test's `REQUIRED_COLUMNS` defines the
+minimum contract and permits additional columns.
 
-- **Shape**: 32 rows x 57 columns
-- **Positions**: WR=10, QB=8, RB=8, TE=6 (deterministic sample, `seed=42`)
-- **Size**: ~38 KB (well under the 100 KB cap; Git LFS not required)
-- **Captured on**: 2026-04-16 from the local cache parquet at
-  `data/raw/weekly_2012_2025.parquet` (which itself was sourced from
-  `nflreadpy.load_player_stats([2023], summary_level="week")` (via the `src/data/nfl_source.py` shim) + nflverse roster/snap/injury/depth
-  joins via `src.data.loader.load_raw_data`).
+The 2026-04-16 capture used the historical
+`data/raw/weekly_2012_2025.parquet` cache and the
+[loader's](../../src/data/loader.py) roster, snap, injury and depth joins.
+The 38 KB file contains 32 rows sampled with seed 42 (10 WR, 8 QB, 8 RB and 6 TE).
 
 ## How to regenerate
 
-From the project root, with the cache parquets present in `data/raw/`:
+To refresh the weekly sample deliberately, use a checkout with the
+[configured data inputs](../../SETUP.md#first-time-data-pull-and-split). Run
+the following Python from the repository root. The default season range
+uses the full cache. Requesting `[2023]` alone selects a different cache key.
+An unpinned loader may contact data providers on a cache miss.
 
 ```python
 import pandas as pd
 from src.data.loader import load_raw_data
 
-df = load_raw_data([2023])
+df = load_raw_data()
 
 w1 = df[(df["season"] == 2023) & (df["week"] == 1)].copy()
 w1.attrs = {}  # clear non-serialisable schedules attr set by the loader
@@ -46,20 +46,20 @@ fixture = fixture.sort_values(["position", "player_id"]).reset_index(drop=True)
 fixture.to_parquet("tests/fixtures/weekly_2023_w1.parquet", compression="snappy")
 ```
 
+Review the shape, columns, positions and file size against the capture above.
+Update the capture notes if replacing the fixture. Run
+`python -m pytest -m unit tests/test_loader_contract.py tests/test_nflcom_loader.py`.
+
 ## `nflcom_QB_projected_sample.csv`
 
-**What it represents.** A small NFL.com projected-stats CSV slice (QB rows)
-used by `tests/test_nflcom_loader.py` to exercise the parsing/schema contract of
-`src.data.nflcom_loader`. The fetch is mocked offline, so this fixture stands in
-for the upstream NFL.com response.
+The mock fetch returns these QB projections to the
+[NFL.com parser](../../src/data/nflcom_loader.py). NFL.com offense is excluded
+from [expert grading](../../docs/adr/0024-fair-comparison-and-evaluation-cohorts.md).
 
-- **Shape**: 5 QB rows (plus header)
-- **Size**: ~0.7 KB (well under the 100 KB cap; Git LFS not required)
-- **Columns**: `PlayerName`, `PlayerId`, `Pos`, `Team`, `PlayerOpponent`, the
-  Passing/Rushing/Receiving splits (`PassingYDS`, `PassingTD`, `PassingInt`,
-  `RushingYDS`, `RushingTD`, `ReceivingRec`, `ReceivingYDS`, `ReceivingTD`),
-  `RetTD`, `FumTD`, `2PT`, `Fum`, `PlayerWeekProjectedPts`, `ProjectedRank`,
-  `Rank`, `TotalPoints`, `ProjectionDiff`.
+The [CSV](nflcom_QB_projected_sample.csv) contains five QB rows and a header
+(about 0.7 KB). It covers player identity, passing, rushing and receiving
+splits, return scores, fumbles, two-point conversions, projected and actual
+points, ranks and projection differences.
 
 ## Size cap policy
 

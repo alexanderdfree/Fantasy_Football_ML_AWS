@@ -1,291 +1,213 @@
 # ff-training AWS Batch + Spot
 
-_Last verified: 2026-06-15._
-
-Provisions AWS Batch managed Spot compute environments so all six position
-pipelines train in parallel (one position per Spot instance). The job queue
-prefers `g6.xlarge`/L4 and falls back to `g5.xlarge`/A10G when g6 Spot capacity
-is unavailable. This is the **default push-driven trainer since 2026-05-20** —
-[train-batch.yml](../../.github/workflows/train-batch.yml) runs when the
-`BATCH_ACTIVE` repo variable is `true`; flipping it to `false` falls back to the
-warm-EC2 path ([infra/ec2/](../ec2/)).
-
-See [`docs/batch_design.md`](../../docs/batch_design.md) for the full design
-including the ECR pull-through cache cold-start optimization.
+[train-batch.yml](../../.github/workflows/train-batch.yml) sends each selected
+position to an AWS Batch GPU Spot pool, optionally splitting CPU work onto a
+second queue. See the [Batch design](../../docs/batch_design.md) for the job
+graph and the [publication guide](../../docs/training-build-plans.md) for
+data releases, build plans and output verification.
 
 ## First-time setup
 
-Prereqs: AWS CLI v2, `gh` CLI, credentials with rights to create IAM + Batch
-resources. The `ff-training` ECR repo must exist (created by the first run of
-[batch-image.yml](../../.github/workflows/batch-image.yml)).
+Use AWS CLI v2 and the GitHub CLI with the intended account and region.
+Check `AWS_REGION` against the repository variable and local CLI configuration.
+The script defaults to `us-east-1`. Provisioning can modify existing resources.
 
-```
-bash infra/batch/setup.sh
-```
+1. Confirm the `ff-predictor-training` bucket and `ff-training` ECR repository
+   exist. Create the repository before the first image push. The
+   [image workflow](../../.github/workflows/batch-image.yml) assumes it exists.
+2. Check the default VPC and at least two eligible default subnets per pool.
+   [setup.sh](setup.sh) checks for **64 vCPUs each** in the GPU G/VT Spot
+   and Standard Spot quotas. Confirm available capacity separately.
+3. With the required IAM, EC2, Batch and logging permissions, run
+   `bash infra/batch/setup.sh`. Reruns can update policies, queue routing and
+   compute environments, including temporary disable/enable cycles. Inspect
+   in-flight work before reconciliation.
+4. Verify resources below. The initial job definitions reference `:latest`.
+   To obtain production revisions, run a `main` image build with
+   `BATCH_ACTIVE=true`. It registers both definitions and saves revision
+   mappings by full source SHA. Check the training scope first because a
+   successful image workflow on `main` can trigger automatic training.
+5. Verify a [compatible data release](../../docs/training-build-plans.md)
+   exists for the selected image before dispatching training.
 
-Idempotent — reruns skip anything that already exists. It performs a quota
-preflight ("All G and VT Spot Instance Requests" >= 64 vCPU; raised from 24 on
-2026-06-11) and refuses to proceed if the quota hasn't been approved.
-
-The script creates:
-
-| Resource | Name |
+| Resource | Repository configuration |
 |---|---|
-| IAM role (job/container) | `BatchTrainingRole` |
-| IAM role (EC2 instance) | `ecsInstanceRole` |
-| IAM role (task execution) | `ecsTaskExecutionRole` |
-| Instance profile | `ecsInstanceRole` |
-| Security group | `ff-batch-sg` (egress only) |
-| GPU compute environment | `ff-gpu-spot` (SPOT, max 64 vCPU, diversified `g6.xlarge` + `g5.xlarge`, `SPOT_PRICE_CAPACITY_OPTIMIZED`) |
-| Job queue | `ff-training-queue` |
-| Job definition | `ff-training-job` (rev 1; CI re-registers on every push) |
-| CloudWatch log group | `/aws/batch/job` (7-day retention) |
+| Job role | `BatchTrainingRole` |
+| EC2 role and instance profile | `ecsInstanceRole` |
+| Execution role, shared with serving | `ecsTaskExecutionRole` |
+| Security group | `ff-batch-sg`, egress only |
+| GPU environment | `ff-gpu-spot`, one diversified `g6.xlarge` + `g5.xlarge` pool |
+| GPU queue and definition | `ff-training-queue`, `ff-training-job` |
+| CPU environment | `ff-cpu-spot`, `c8a.xlarge` + `m8a.xlarge` |
+| CPU queue and definition | `ff-cpu-training-queue`, `ff-training-cpu-job` |
+| CloudWatch log group | `/aws/batch/job`, seven-day retention |
 
 ## Cold-start optimization
 
-The cold-start tax (image pull on a fresh Spot instance) is the original
-reason this project moved off Batch. A fresh Spot host pays the full
-container image pull (~120 s) before training starts; baseline 2026-05-20
-cold-start was **~258 s** (~120 s Spot+boot + ~122 s full image pull +
-~10 s container start). What makes the Spot fan-out faster than warm-EC2
-anyway is **parallelism** — that pull is paid once per host with all six
-positions training concurrently, not six times in sequence (see
-[ADR-0013](../../docs/adr/0013-spot-fan-out-via-aws-batch.md)).
-
-The remaining AWS-side optimization is the **ECR pull-through cache** below
-(it cuts GHA build time on cold base layers). SOCI lazy-loading was
-evaluated to cut the runtime pull further but **removed 2026-06-07** — it
-cannot work on ECS-managed Batch; see the historical note below.
+The 2026-05-20 baseline was about 258 seconds on a cold host, including
+roughly 122 seconds of image pull. Check actual pull timestamps separately
+from queue and training times. See the [design measurements](../../docs/batch_design.md)
+and [ADR-0013](../../docs/adr/0013-spot-fan-out-via-aws-batch.md).
 
 ### ECR pull-through cache (one-time, after `setup.sh`)
 
-```
-aws ecr create-pull-through-cache-rule \
-  --ecr-repository-prefix dockerhub \
-  --upstream-registry-url registry-1.docker.io \
-  --region us-east-1
+The optional `dockerhub` rule changes where CI retrieves the NVIDIA base.
+Check for a configured rule in the build region and confirm the log reports
+that the base image was routed through ECR.
+
+```bash
+aws ecr describe-pull-through-cache-rules \
+  --ecr-repository-prefixes dockerhub --region "${AWS_REGION:?set the build region}" \
+  --query 'pullThroughCacheRules[].ecrRepositoryPrefix'
 ```
 
-After this, every CI build pulls the PyTorch base image from your ECR's local
-endpoints instead of Docker Hub. The build step in
-[batch-image.yml](../../.github/workflows/batch-image.yml) auto-detects the
-cache rule and only sets `PULL_THROUGH_PREFIX` when it exists, so it's safe to
-merge this CI change before running `create-pull-through-cache-rule`.
-
-The CI's AWS credentials (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` repo
-secrets) need these ECR permissions on `repository/dockerhub/*` for the first
-build to hydrate the cache from Docker Hub:
-
-```
-ecr:BatchImportUpstreamImage
-ecr:CreateRepository
-ecr:BatchCheckLayerAvailability
-ecr:GetDownloadUrlForLayer
-ecr:BatchGetImage
-```
+Without a detected rule, the workflow pulls the base directly from Docker
+Hub. For a configured cache, check the CI identity's permissions on
+`repository/dockerhub/*`, including `ecr:BatchImportUpstreamImage`,
+`ecr:CreateRepository`, `ecr:BatchCheckLayerAvailability`,
+`ecr:GetDownloadUrlForLayer` and `ecr:BatchGetImage`. Batch hosts pull the
+finished training image from ECR in either case.
 
 ### Warm pre-pulled AMI (opt-in — the active cold-start lever, ADR-0022)
 
-Bakes the training image's layers into a custom AMI (built **from** the latest
-ECS-GPU AMI) so a fresh Spot host skips the ~122 s pull. Not SOCI: no
-snapshotter, no UserData — just baked layers. See
-[batch_design.md §2e](../../docs/batch_design.md) / ADR-0022.
+[ADR-0022](../../docs/adr/0022-warm-prepulled-ami-cold-start.md) describes
+an optional custom GPU machine image with the training layers pre-pulled.
+The [builder](build-warm-ami.sh) resolves the ECS GPU AMI **even during a
+dry run**. The dry run reads the SSM parameter and prints the plan without
+launching a builder.
 
 ```bash
-# 1. Build (rebuild only when torch/CUDA pin or requirements.txt change — a
-#    stale app-code layer only costs the small app-delta pull). Prints the AMI id.
-#    --dry-run prints the AWS plan without touching anything.
-infra/batch/build-warm-ami.sh <acct>.dkr.ecr.us-east-1.amazonaws.com/ff-training:latest
-
-# 2. Activate: attach to the GPU CE (c8a CPU fleet untouched). Default-unset is a
-#    no-op, so a plain setup.sh run never changes this.
-FF_BATCH_AMI_ID=ami-0123... bash infra/batch/setup.sh
-
-# 3. Verify the pull window dropped on the next cold host:
-aws ecs describe-tasks ... --query 'tasks[0].[pullStartedAt,pullStoppedAt]'
-# and the W0 ledger: grep '[timing] phase=batch_lifecycle' in the job logs.
+bash infra/batch/build-warm-ami.sh "${IMAGE_URI:?set a trusted training image URI}" --dry-run
 ```
 
-The builder instance profile (default `ecsInstanceRole`) needs ECR pull **and**
-`AmazonSSMManagedInstanceCore` (the build drives `docker pull` via SSM).
+For an authorized bake, use the same command without `--dry-run`. The
+builder launches a temporary instance, pulls the image through SSM, stops
+the host and creates an AMI. Its profile (default `ecsInstanceRole`) needs
+ECR pull and `AmazonSSMManagedInstanceCore`. Verify the builder terminated
+and record the AMI, source image, snapshots and previous launch template.
+Base-layer changes such as new CUDA or torch pins justify a fresh bake.
+Application changes alone can reuse cached base layers.
 
-**Rollback** — re-running `setup.sh` with `FF_BATCH_AMI_ID` unset does **not**
-detach it (`setup.sh` never auto-removes a launch template). Detach explicitly:
+To attach the selected AMI, run
+`FF_BATCH_AMI_ID="${AMI_ID:?set the verified AMI ID}" bash infra/batch/setup.sh`.
+The `ff-warm-ami-lt` version applies to the GPU environment only.
+Leaving the variable unset preserves the existing attachment. Check the
+next fresh host's `pullStartedAt` and `pullStoppedAt` against the Batch
+lifecycle ledger before reporting an improvement.
 
-```bash
-aws batch update-compute-environment --compute-environment ff-gpu-spot --state DISABLED
-aws batch update-compute-environment --compute-environment ff-gpu-spot \
-  --compute-resources 'launchTemplate={}'
-aws batch update-compute-environment --compute-environment ff-gpu-spot --state ENABLED
-```
+For rollback, restore the recorded template or explicitly detach it if the
+environment originally had none. Confirm the environment is idle, disable
+`ff-gpu-spot`, apply the intended launch-template update and re-enable it,
+waiting for `VALID` between changes. Verify the resulting template and AMI
+on a fresh host. Plain `setup.sh` does not detach a template.
 
 ### SOCI snapshotter — ⚠️ REMOVED 2026-06-07 (did not work on Batch)
 
-> **SOCI lazy-loading was removed.** It cannot work on AWS Batch: Batch runs on
-> ECS-managed EC2 and the `amazon-ecs-agent` does not pull through the soci
-> snapshotter (SOCI on ECS is **Fargate-only** —
-> [containers-roadmap#1832](https://github.com/aws/containers-roadmap/issues/1832);
-> and Fargate has no GPU). Verified: with a fully-correct soci config a prod K
-> job still pulled in ~103 s (overlayfs) — same on g4dn and g6 (the limit is the
-> ECS agent, not the GPU arch). The `ff-batch-lt` launch template, its
-> `userdata.sh`, and the CI "Publish SOCI index" step were all removed; the CE
-> uses the default ECS-optimized AMI and pays the ~120 s pull. Full root-cause:
-> [../../docs/batch_design.md](../../docs/batch_design.md) §2a +
-> [../../todo/fixed-archive.md](../../todo/fixed-archive.md). **Text below is
-> retained for history only.**
-
-A SOCI index is published alongside the image by
-[batch-image.yml](../../.github/workflows/batch-image.yml)'s `Publish SOCI
-index` step (`continue-on-error: false`, version-pinned to `0.13.0`). The
-`ff-gpu-spot` CE uses the `ff-batch-lt` launch template, whose UserData
-(`userdata.sh`) installs `soci-snapshotter-grpc` v0.13.0 on
-the AL2 host, registers it as a containerd proxy plugin, and starts it
-as a systemd unit ordered `Before=ecs.service`. First image pull on a
-fresh Spot host streams lazily via SOCI instead of doing a full ~122 s
-pull.
-
-**Two-gate bootstrap (see `userdata.sh` steps 3 + 4)**:
-
-1. **Socket-wait** (after `systemctl enable --now soci-snapshotter`) —
-   verifies the snapshotter daemon is up before containerd is asked to
-   load it as a proxy plugin.
-2. **Plugin-status-wait** (after `systemctl restart containerd`) —
-   polls `ctr plugin ls` until the soci row reports `STATUS=ok`. Closes
-   a race where `systemctl restart` returns on containerd's `Type=notify`
-   READY signal (daemon socket open) but proxy-plugin discovery is still
-   in progress — without this gate, ECS agent claims a task during the
-   discovery window and the first pull silently falls back to overlayfs
-   (SOCI [#190](https://github.com/awslabs/soci-snapshotter/issues/190)
-   documents the silent-fallback issue).
-
-Both gates exit cloud-init with code 1 on 60s timeout → instance marked
-unhealthy in the CE; Batch's `Host EC2*` retry catches the next host
-rather than letting a single broken host serve overlayfs pulls
-indefinitely.
-
-**SOCI_VERSION discipline**: the version pin MUST stay aligned between
-`userdata.sh` (host snapshotter) and
-[batch-image.yml](../../.github/workflows/batch-image.yml) (index
-publisher). Manifest format evolves between minor releases.
-
-**Live-account migration**: running `bash infra/batch/setup.sh` against
-an existing CE reconciles the launch template via `DISABLE →
-update-compute-environment → ENABLE`, polling VALID between each step.
-The CE's `minvCpus=0` means there are no in-flight instances to disrupt
-— the next training run gets the new launch template.
+The tested ECS-managed EC2 hosts ignored the SOCI snapshotter. The old
+`ff-batch-lt` template, UserData installer and CI index publisher were
+removed. The [incident record](../../todo/fixed-archive/removed-soci-lazy-loading-never-worked-on-aws-batch-ecs-ec2-unsupported-cad86f95.md)
+and [design history](../../docs/batch_design.md) retain the experiment
+and failure evidence.
 
 ## Verification
 
-1. **CE and JQ are VALID:**
-   ```
-   aws batch describe-compute-environments --compute-environments ff-gpu-spot \
-     --query 'computeEnvironments[0].[state,status]' --region us-east-1
-   aws batch describe-job-queues --job-queues ff-training-queue \
-     --query 'jobQueues[0].[state,status]' --region us-east-1
-   ```
-   Both should return `["ENABLED","VALID"]`.
+Check both compute environments and queues. Expect two entries in each
+response, all `ENABLED` and `VALID`. Verify GPU diversification in the same
+environment and check which launch template, if any, is attached.
 
-2. **Smoke test**: prefer the immutable plan selected by `train-batch.yml`. For
-   the legacy operator path, register the actual built image's full source SHA
-   from a full Git checkout and select a unique request ID before submission:
-   ```
-   export FF_TRAIN_GIT_SHA='<full-40-character-image-source-sha>'
-   export FF_LEGACY_RUN_ID='batch:manual:<unique-request-id>'
-   export FF_JOB_DEFINITION_REVISION='<matching-image-job-definition-revision>'
-   python -m src.scripts.register_training_source --sha "$FF_TRAIN_GIT_SHA"
-   AWS_REGION=us-east-1 python -m src.batch.launch --positions K --seed 42
-   ```
-   Reuse a request ID only for retries of that request; the trainer checks the
-   source against the actual executable before compute. Missing plan/request
-   identity is rejected before upload or submission.
-   Expect: job submitted → RUNNABLE → STARTING → RUNNING → SUCCEEDED, then
-   its exact successful receipt under `models/releases/v3/run-outputs/`.
-   Local model downloads and benchmark history use that receipt rather than
-   another run's newer global head.
+```bash
+aws batch describe-compute-environments \
+  --compute-environments ff-gpu-spot ff-cpu-spot \
+  --query 'computeEnvironments[].[computeEnvironmentName,state,status,computeResources.instanceTypes,computeResources.launchTemplate]'
+aws batch describe-job-queues --job-queues ff-training-queue ff-cpu-training-queue \
+  --query 'jobQueues[].[jobQueueName,state,status,computeEnvironmentOrder]'
+```
 
-3. **Full parallel fanout test:**
-   ```
-   FF_LEGACY_RUN_ID='batch:manual:<new-request-id>' AWS_REGION=us-east-1 python -m src.batch.launch \
-     --positions QB RB WR TE K DST --seed 42
-   ```
-   All six should reach RUNNING simultaneously (six 4-vCPU GPU Spot hosts;
-   the 64 vCPU Spot quota leaves headroom for a second concurrent fan-out or a
-   tune fleet; one diversified g6+g5 Spot CE). Total wall-clock for the
-   "Submit Batch jobs and wait" step measured ~10 min on 2026-05-21
-   — the slowest position dominates, not the sum.
+Preview job structure locally with the [project environment](../../SETUP.md#install).
+These dry runs avoid submission and do not validate live image or data pins.
 
-4. **End-to-end CI:** `gh workflow run train-batch.yml -f positions=K -f seed=42`
-   should run the detect → launch → freshness → benchmark commit → ECS refresh
-   pipeline and write a fresh `benchmark_history/{run_id}.json`.
+```bash
+python -m src.batch.launch --dry-run --positions K --seed 42
+FF_JOB_QUEUE_CPU=ff-cpu-training-queue FF_JOB_DEFINITION_CPU=ff-training-cpu-job \
+  python -m src.batch.launch --dry-run --positions K --seed 42 --split
+```
+
+For a real workflow, set `IMAGE_SHA` to the full 40-character Git SHA of
+an already-built training image with registered revisions. Check the GPU
+mapping first. Include `--split` in the resolution check if the repository
+has `BATCH_SPLIT_ACTIVE=true` to check the CPU revision too.
+
+```bash
+python -m src.scripts.resolve_training_image batch --sha "${IMAGE_SHA:?set the built image source SHA}"
+```
+
+**Manual dispatch bypasses backend selection, incurs compute charges and
+can publish production models, history and predictions and roll ECS.**
+Start with one position when that publication is intended.
+
+```bash
+gh workflow run train-batch.yml --ref main -f positions=K -f seed=42 \
+  -f image_sha="${IMAGE_SHA:?set the built image source SHA}"
+```
+
+Check the selected plan, exact job IDs and successful receipt for each
+position. A split run must finish both training branches and the merge.
+Verify the benchmark history entry, published serving generation and
+`ecs_rollout` before judging the result. If the launcher times out, check
+the original job IDs before resubmitting. A full six-position run may
+queue for capacity even when all resources are healthy.
 
 ## Switch the active trainer
 
-Both training workflows guard on `vars.BATCH_ACTIVE`. The current default is `true`:
-
-| `BATCH_ACTIVE` | Active path |
+| Repository variable | Automatic behavior |
 |---|---|
-| `true` (default since 2026-05-20) | [train-batch.yml](../../.github/workflows/train-batch.yml) — parallel Spot fanout |
-| `false` (or unset) | [train-ec2.yml](../../.github/workflows/train-ec2.yml) — warm g6.xlarge OD (rollback) |
+| `BATCH_ACTIVE=true` | Select Batch on an eligible successful image build on `main` |
+| `BATCH_ACTIVE=false` or unset | Select [warm EC2](../ec2/README.md) |
+| `BATCH_SPLIT_ACTIVE=true` | Submit GPU NN, CPU Ridge/LightGBM and CPU merge jobs per position on Batch |
+| `BATCH_SPLIT_ACTIVE=false` or unset | Run one full GPU job per position on Batch |
 
-Flip with one command:
-
-```
-gh variable set BATCH_ACTIVE --body "true"   # → Batch (active)
-gh variable set BATCH_ACTIVE --body "false"  # → EC2 rollback
-```
-
-The next push to `main` picks up the new value. The EC2 instance can stay
-stopped in parallel — flipping back is instant.
+Check the target backend first. Use `gh variable set BATCH_ACTIVE --body true`
+to select Batch or `gh variable set BATCH_ACTIVE --body false` to select EC2.
+Neither change creates resources or starts training by itself. For EC2, check
+the host and `EC2_TRAINER_INSTANCE_ID`. For Batch, verify the matching
+revision mappings after the next image build.
 
 ## Cost
 
-Spot g6.xlarge in us-east-1: ~$0.35/hr × 6 positions × ~10 min ≈ **~$0.35 per
-full retrain** (estimate post-migration from g4dn; measured baseline was ~$0.16
-on g4dn 2026-05-21). `g5.xlarge` shares the pool and may cost slightly more on
-the runs the allocation strategy places there, but it only picks g5 when g6 is
-pricier or scarcer. Single-position retrains scale down
-linearly. At zero capacity when idle, the CEs have no standing cost. CloudWatch
-logs and ECR storage are free-tier territory for this volume.
-
-Compared to the warm-EC2 g6.xlarge rollback path's idle EBS + active on-demand
-cost (the g4dn/T4 rollback host was retired to g6/L4 on 2026-06-22),
-Spot fanout is still cheaper *and* faster. The earlier g4dn → g6 swap was chosen for
-BF16 support (T4 lacked sm_80+) and `torch.compile` re-eligibility (rejected on
-T4 in D12), not cost — absolute annual delta is ~$25.
+Both compute environments have a configured minimum of zero vCPUs. Check
+actual usage, retries, CPU branches and retained resources such as ECR
+layers, S3 objects, logs and AMI snapshots. The 2026-05-21 g4dn baseline
+was about $0.16 for a full run. The later $0.35 g6 estimate used six
+hosts for ten minutes each. Neither figure estimates a current invoice.
 
 ## Teardown
 
-```
-bash infra/batch/teardown.sh
-```
+[teardown.sh](teardown.sh) is destructive. Check for active jobs and other
+users of the instance role and profile before running
+`bash infra/batch/teardown.sh`. It deregisters job definitions, deletes
+queues and environments, and attempts to remove the legacy SOCI template,
+security group, instance profile and Batch-specific roles. Verify the
+result, including resources that were still in use.
 
-Disables and deletes both GPU and CPU job queues and compute environments,
-deregisters their job definitions, then removes the Batch security group,
-instance profile, and Batch-specific roles. Preserves the shared
-`ecsTaskExecutionRole` used by serving, the ECR repository, the pull-through
-cache rule, the log group, and service-linked roles
-(`AWSServiceRoleForBatch`, `AWSServiceRoleForEC2Spot`).
+The script preserves the shared execution role, service-linked roles,
+ECR repository, pull-through rule and log group. It does not remove the
+warm AMI, its snapshots or the `ff-warm-ami-lt` template.
 
 ## What lives where
 
 | File | Purpose |
 |---|---|
-| `setup.sh` | Idempotent provisioning: IAM, SG, CE (`ff-gpu-spot`, diversified `g6.xlarge` + `g5.xlarge` Spot pool), JQ, JD seed revision. Re-runs skip anything that already exists. Opt-in `FF_BATCH_AMI_ID` attaches a warm AMI via the `ff-warm-ami-lt` launch template (default-unset no-op). |
-| `build-warm-ami.sh` | Build a warm pre-pulled GPU AMI (training image baked onto the latest ECS-GPU AMI) to skip the ~122 s cold-start pull (ADR-0022). `--dry-run` prints the plan. |
-| `teardown.sh` | Reverse-order tear down (JQ → CE → SG → IAM roles + profile); idempotent. |
-| `iam-trust-policy-job.json` | `ecs-tasks.amazonaws.com` trust (job + execution roles). |
-| `iam-trust-policy-instance.json` | `ec2.amazonaws.com` trust (EC2 instance role). |
-| `iam-job-policy.json` | Inline policy on `BatchTrainingRole` — S3 r/w, ECR pull (incl. pull-through hydration), CW Logs. |
+| [setup.sh](setup.sh) | Provision and reconcile the two pools, IAM, queues and initial definitions |
+| [build-warm-ami.sh](build-warm-ami.sh) | Optional custom GPU AMI builder |
+| [teardown.sh](teardown.sh) | Remove the Batch resources described above |
+| [Job trust](iam-trust-policy-job.json), [instance trust](iam-trust-policy-instance.json) | ECS task and EC2 host role trust |
+| [iam-job-policy.json](iam-job-policy.json) | Training bucket, ECR and log permissions |
 
 ## Why Batch + Spot, not warm EC2
 
-See [`docs/batch_design.md`](../../docs/batch_design.md). Short version: warm
-EC2 forced sequential training because one T4 can't host six concurrent NN
-jobs; Spot fanout gives each position its own single-GPU Spot host from a
-diversified g6.xlarge/L4 + g5.xlarge/A10G pool, parallelizing the workload.
-Cold-start (the original blocker) is paid once per host (~120 s full image
-pull) while all six positions train concurrently, so it no longer
-dominates wall-clock the way the sequential warm-EC2 loop did. SOCI
-lazy-loading was evaluated to cut it further but **removed 2026-06-07** —
-it cannot work on ECS-managed Batch; see
-[docs/batch_design.md §2a](../../docs/batch_design.md).
+Independent jobs let positions overlap when Spot capacity is available.
+The warm EC2 workflow runs them sequentially on one host. The original
+choice and subsequent measurements are in
+[ADR-0013](../../docs/adr/0013-spot-fan-out-via-aws-batch.md). The separate
+CPU branches and merge-only publication rule are in
+[ADR-0019](../../docs/adr/0019-split-batch-training-gpu-nn-cpu-ridge-lgbm.md).

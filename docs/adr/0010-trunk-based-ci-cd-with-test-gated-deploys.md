@@ -2,9 +2,19 @@
 
 **Status:** Accepted
 
-**Decision.** All deployments happen from `main`. Three GitHub Actions workflows: [tests.yml](../../.github/workflows/tests.yml) runs on every push and PR; [batch-image.yml](../../.github/workflows/batch-image.yml) builds and registers a new Batch job definition revision when training code changes; [deploy.yml](../../.github/workflows/deploy.yml) builds and pushes the Flask image to ECS. Both deploy workflows gate on `tests.yml` passing.
+**Decision.** Use the pull request as the test gate for changes to `main`.
+[Run Tests](../../.github/workflows/tests.yml) runs on pushes to `main` and on
+PRs targeting `main`, `codex/**` or `claude/**`. The test matrix depends on
+change scope. Verify the PR checks for the exact head before merging.
 
-**Context.** Personal project, single maintainer. Branching models designed for teams add ceremony without benefit. What's actually needed is a ratchet: broken code can't reach production, every push is traceable to a green test run, every image is tagged by SHA for rollback.
+On a qualifying push to `main`, [batch-image.yml](../../.github/workflows/batch-image.yml)
+builds the training image and [deploy.yml](../../.github/workflows/deploy.yml)
+deploys the Flask service. Each has its own path filters and manual dispatch.
+Neither waits for that push's test run. The design relies on the pre-merge
+gate, so check the actual branch protections before assuming enforcement.
+
+**Context.** A single maintainer needs traceable releases and rollback without
+maintaining long-lived environment branches.
 
 **Options considered.**
 
@@ -14,12 +24,18 @@
 | Env branches (dev/staging/prod) | High | Revert + redeploy | Overkill |
 | Manual deploy | None | Manual | Easy to skip tests |
 
-**Chosen: trunk-based + test-gated.** Images are tagged by `${{ github.sha }}`; all historical tags stay in ECR for rollback. Batch job definitions are registered as new *revisions* (never deregistered), so rolling back is "submit a job with definition-name:revision-N-1."
+**Chosen rationale.** Tag images by source SHA. The training build registers
+new GPU and CPU job-definition revisions only on `main` with
+`BATCH_ACTIVE=true`. A branch build for experiments leaves those definitions
+and `:latest` untouched. Before rollback, verify that the selected revision,
+image and input release are available and compatible. The serving workflow
+checks the snapshot against the rendered task definition before updating ECS.
+See [training build plans](../training-build-plans.md) and
+[serving releases](0027-versioned-prediction-and-execution-contracts.md).
 
-**Rejected.** Environment branches would add a staging deploy with nothing behind it — for a personal project the "prod monitoring" is the dashboard on my laptop. Manual deploys were the original state; replacing them was the point.
-
-**References.** [.github/workflows/tests.yml](../../.github/workflows/tests.yml), [batch-image.yml](../../.github/workflows/batch-image.yml), [deploy.yml](../../.github/workflows/deploy.yml). Landed in commit `ffb3119`.
-
+**Rejected alternatives.** The project had no separate staging service to
+justify environment branches. Manual deployments made it easy to skip
+checks. Commit `ffb3119` introduced the automated workflow.
 
 ## Benchmark bookkeeping
 

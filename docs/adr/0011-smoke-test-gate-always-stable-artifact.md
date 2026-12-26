@@ -22,10 +22,21 @@ The `promote.py --to` interface downloads/extracts and smoke-tests the selected 
 |---|---|---|---|
 | Always advance — newest upload is live | Low | None | Matches D10's trunk-based ratchet |
 | Manual promote step (operator approval before live) | High | Every push needs a human | Defeats D10 |
-| **Smoke-test gate + stable/current/previous/history (chosen)** | High | None on success; rollback is a `promote.py` invocation | Compatible with D10 — gate runs in the same CI job |
+| **Smoke-test gate with approved fallback (chosen)** | High | Automatic approval of eligible outputs, explicit model rollback | Validate before conditional publication |
 | ECS canary deploy (split live traffic) | Very high | Needs traffic-splitting infra | Over-engineered for single-task ECS service |
 
-**Chosen rationale.** The smoke test is *non-fatal*: `current` advances on successful conditional publication (so smoke failures are visible in the manifest for post-mortem), but `stable` only moves on success. The frontend resolves the artifact pointer at boot from `stable`, so a failed gate means new ECS tasks keep loading the prior good model while a human investigates. PR #179 (`8c42e88`) closed the operational loop: after a successful train, the workflow now issues `aws ecs update-service --force-new-deployment` so the newly-promoted `stable` is actually consumed by a fresh task instead of staying invisible to the long-running one. The smoke test itself ([src/shared/smoke_test.py](../../src/shared/smoke_test.py)) catches the four failure modes that matter at promotion time: pickle/torch.load deserialization errors after class-path drift, state-dict shape mismatches (feature-count drift between training and the runtime registry), scaler `feature_cols_hash` drift caught by `assert_scaler_matches`, and NaN/Inf predictions on benign input from a collapsed head.
+**Chosen rationale.** The [smoke test](../../src/shared/smoke_test.py) loads
+each required family through the shared [predictor](../../src/prediction/predictor.py),
+runs zero-valued inputs on CPU and checks for missing, empty or non-finite
+heads. This exercises deserialization, checkpoint dimensions and preprocessing
+compatibility. A failed candidate can appear in `current` for investigation
+without displacing an approved model. Even a passing candidate must satisfy
+the source, intent and rollback checks.
+
+PR #179 (`8c42e88`) originally forced an ECS redeployment to pick up new
+`stable` weights. The [serving workflow](0027-versioned-prediction-and-execution-contracts.md)
+now publishes predictions separately. A model promotion or rollback alone
+leaves the existing HTTP snapshot unchanged.
 
 **Rejected.** Manual-promote breaks the trunk-based CI/CD ratchet from D10 — every push would need a human. Canary deploys need real traffic-splitting infrastructure absent on a single-task ECS service. Doing nothing and relying on tests proved insufficient (see Context).
 
@@ -38,7 +49,16 @@ production-path and cohort tests remain necessary for prediction correctness.
 before conditional publication. The legacy `model.tar.gz` mirror remains removed
 as established by D13 layer C.
 
-**References.** [src/shared/smoke_test.py](../../src/shared/smoke_test.py) (smoke test entrypoint + `SmokeTestFailed`), [src/shared/model_sync.py](../../src/shared/model_sync.py) (manifest v3 schema, `build_manifest`/`load_manifest`/`write_manifest`, `_sync_one` consumer with approved-only fallback), [src/batch/train.py](../../src/batch/train.py) (upload → smoke → promote sequence), [src/scripts/promote.py](../../src/scripts/promote.py) (operator rollback CLI), [src/shared/artifact_gc.py](../../src/shared/artifact_gc.py) (suspended retention compatibility entrypoint), [.github/workflows/train-ec2.yml](../../.github/workflows/train-ec2.yml) (ECS force-new-deployment after train). Commit arc: `1b20e9e` (versioned history / PR #104) → `e8bf2a7` (promote CLI / PR #122) → `c7fa2d7` (smoke-test gate + bucket versioning / PR #130) → `8c42e88` (ECS force-rollover / PR #179).
+**References.** [Model manifests](../../src/artifacts/model_sync.py),
+[publication](../../src/artifacts/publication.py),
+[training entrypoint](../../src/batch/train.py),
+[manual promotion](../../src/scripts/promote.py),
+[operator collection](../../src/artifacts/gc.py) and
+[serving snapshots](../../src/artifacts/serving_snapshot.py).
+
+The original sequence was `1b20e9e` (versioned history, #104), `e8bf2a7`
+(promotion CLI, #122), `c7fa2d7` (smoke gate and bucket versioning, #130)
+and `8c42e88` (ECS rollover, #179).
 
 ## Dataset and run identity
 
@@ -47,13 +67,16 @@ per-plan artifact receipts before conditional model publication. Normal Batch
 benchmark/download consumers verify those receipts, including artifact checksum
 and serialized code/dataset/plan provenance, instead of following later global
 promotions. Dataset capture/replay includes K/DST provider calls and distinguishes
-observed empty responses from unavailable sources. The deployment prerequisites,
-source scope, legacy EC2 boundary, and deferred collector requirements are in
-[Training build plans](../training-build-plans.md). Transport implementation now
-lives in `src/artifacts` with `src/shared` module aliases for compatibility.
-The EC2 path retains explicit mutable input selection, but its image is digest
-pinned and its collector follows exact source/run/position receipts. Serving
-cache construction verifies the selected plan/run's output keys before building.
+observed empty responses from unavailable sources.
+
+[EC2 training](../../.github/workflows/train-ec2.yml) pins an image digest
+and the same kind of [immutable data release](0026-coherent-training-data-releases.md).
+It identifies outputs by source, run and position via `FF_LEGACY_RUN_ID`.
+Mutable historical input selection requires the independent, explicit
+`FF_DATA_RELEASE=legacy` override. Serving snapshot construction verifies the
+selected plan or run's output keys. See [training build plans](../training-build-plans.md)
+for prerequisites and retention boundaries. Artifact transport lives in
+`src/artifacts` with `src/shared` aliases for compatibility.
 
 ## Changelog
 

@@ -1,20 +1,17 @@
 # FF Predictor — iOS app
 
-A native **SwiftUI iPhone app** for the Fantasy Football ML project. It's a
-read-only client of the existing public API (configured via `API_BASE_URL`, placeholder `https://fantasy.example.com`) and
-mirrors the web dashboard: live next-week projections, season leaders, model
-accuracy, model-vs-expert comparison, architecture, training history, and docs.
+A read-only SwiftUI iPhone client for the same [API](../src/contracts/api.py)
+as the [web dashboard](../src/serving/frontend/README.md). It shows next-week
+projections, season leaders, accuracy, expert comparisons, architecture,
+training history and docs. Compare Ridge, NN, Attention NN and LightGBM across
+PPR, Half-PPR and Standard scoring.
 
-The app consumes the same JSON the website does, showing all four models (Ridge
-/ NN / Attention NN / LightGBM) side by side across PPR / Half-PPR / Standard
-scoring. The serving app also exposes `/privacy` and `/support` pages for App
-Store metadata.
+## Build & run (on a Mac with Xcode 15+)
 
-## Build & run (on a Mac with Xcode 15+ )
-
-The Xcode project is **generated from `project.yml`** with [XcodeGen](https://github.com/yonaskolb/XcodeGen)
-so the whole app is plain text (authored on Linux). It is gitignored — regenerate
-any time:
+Use Xcode with an iOS 17 or newer iPhone simulator. Install
+[XcodeGen](https://github.com/yonaskolb/XcodeGen) and generate the project from
+the repository root. Keep project changes in [project.yml](project.yml).
+Git ignores the generated project.
 
 ```bash
 brew install xcodegen
@@ -23,96 +20,83 @@ xcodegen generate
 open FFPredictor.xcodeproj
 ```
 
-Then pick an iPhone simulator (iOS 17+) and run. No third-party Swift packages —
-just `URLSession`, Swift Charts, and `WKWebView` (system frameworks).
+Set the [API base URL](#api-base-url) before running. The app uses system
+frameworks including `URLSession`, Swift Charts and `WKWebView`.
 
-If you don't want XcodeGen: create a new Xcode **App** project (SwiftUI, iOS 17),
-delete the template files, drag in `Sources/` (and `Tests/` for the test target),
-and set `Resources/Info.plist` as the Info.plist.
+For a manual build without XcodeGen, create a SwiftUI iOS 17 app project.
+Replace the template files with `Sources/`, add `Tests/` to the test target
+and set `Resources/Info.plist` as the app's Info.plist. The test script below
+uses XcodeGen.
 
 ### API base URL
 
-Defaults to `https://fantasy.example.com` (set `API_BASE_URL` in `Resources/Info.plist` for production). To point at a local Flask
-instance, set `API_BASE_URL` in `Resources/Info.plist` to the host root (e.g.
-`http://127.0.0.1:5050`) and run the server (`python -m src.serving.app` from the
-repo root — see the project SETUP.md). `NSAllowsLocalNetworking` already permits
-loopback cleartext without weakening production TLS. See `Networking/AppConfig.swift`.
+[AppConfig](Sources/Networking/AppConfig.swift) falls back to the placeholder
+`https://fantasy.example.com` when `API_BASE_URL` is empty. Set the key in
+[Resources/Info.plist](Resources/Info.plist) to the host root without `/api`.
+For a simulator on the same Mac as [local Flask](../SETUP.md#run-the-flask-app-locally),
+use `http://127.0.0.1:5050`. A physical phone needs a host it can reach.
+Keep local overrides out of commits.
 
 ## Architecture
 
-- **MVVM**, iOS 17 `@Observable` stores, `async/await` over `URLSession`.
-- `Models/` — `Codable` structs for every endpoint (`Enums.swift` holds the
-  shared `Position` / `ScoringFormat` / `PredictionModel`, which centralizes the
-  three key conventions the API uses for each model).
-- `Networking/` — `APIClient` (actor) + typed `Endpoint`s; `URLCache` for response
-  caching. Stores accept `APIProviding`, allowing isolated transport tests.
-  `Persistence/SnapshotCache` keeps the last snapshot on disk for an instant
-  offline first paint. A failed refresh retains and labels the saved data;
-  successful live fallback replaces it.
-- `Stores/` — one `@Observable` store per screen; `AppState` holds the global
-  scoring + model-display toggles (persisted to `UserDefaults`, same keys as the
-  web's `localStorage`).
-- `Views/` — five-tab `TabView` (Next Week · Leaders · Accuracy · Compare · More),
-  each its own `NavigationStack`. Player detail and wiki docs are value routes.
-- `DesignSystem/` — the web's CSS tokens as Swift (`FFColor`/`FFRadius`), dark-locked.
+- [RootView](Sources/App/RootView.swift) gives each tab its own navigation
+  stack with player and wiki destinations. The [theme](Sources/DesignSystem/Theme.swift)
+  maps dashboard colors and radii to Swift in dark mode.
+- [Models](Sources/Models/) decode API responses. [Shared enums](Sources/Models/Enums.swift)
+  map positions, scoring formats and prediction models to API keys.
+- [APIClient](Sources/Networking/APIClient.swift) uses typed endpoints,
+  `URLSession` and `URLCache`. Stores accept `APIProviding` for transport tests.
+- [Observable stores](Sources/Stores/) manage screen data.
+  [AppState](Sources/Stores/AppState.swift) persists scoring and model choices
+  in `UserDefaults`.
 
-Dense desktop tables are reborn as phone-native screens: Leaders is a card list
-(client filter/sort/search, no pagination), Comparison/History are grouped
-disclosure lists with pill clusters, Architecture is a per-position spec sheet,
-and charts use **Swift Charts**.
+[SnapshotStore](Sources/Stores/SnapshotStore.swift) loads all scoring formats
+from one snapshot. [LeadersStore](Sources/Stores/LeadersStore.swift) filters
+and sorts the rows on the device. If the snapshot endpoint returns 404,
+the app requests predictions for the selected scoring format. Failed refreshes
+leave [cached data](Sources/Persistence/SnapshotCache.swift) marked stale.
+Request generations prevent late responses from replacing a newer selection.
 
 ## Tests
 
-`Tests/DecodingTests.swift` decodes every model against fixtures in
-`Tests/Fixtures/*.json`. Older captured payloads retain backward-compatibility
-coverage. `comparison_current.json` is generated through the local Flask route
-with synthetic data, covering all six positions, ESPN, zero metrics, source
-exclusions, and incomplete reference/forecast coverage. Regenerate or verify it
-from the repository root without contacting production:
+From the repository root, use the [same script as CI](scripts/test.sh) to
+generate the project, compile the app and run decoding, transport and store
+tests on an available iPhone simulator. Set `FFP_SIMULATOR_ID` to choose a
+specific simulator. The script overrides the URL only in the generated test
+app so startup requests stay on localhost.
 
 ```bash
-python -m ios.scripts.generate_comparison_fixture
+bash ios/scripts/test.sh
+```
+
+[Decoding tests](Tests/DecodingTests.swift) use [JSON fixtures](Tests/Fixtures/).
+Older payloads retain backward-compatibility coverage. The
+`comparison_current.json` fixture is generated through the local Flask route
+with synthetic data, covering all six positions, ESPN, zero metrics, source
+exclusions and incomplete reference or forecast coverage. Verify the fixtures
+from the repository root in the [Python environment](../SETUP.md#install).
+Omit `--check` to regenerate an intentionally changed fixture.
+
+```bash
 python -m ios.scripts.generate_comparison_fixture --check
 python -m ios.scripts.generate_client_fixtures --check
 ```
 
 The comparison screen presents the API's sample basis, scoring components,
 cohort definitions, and coverage. Older cached responses without those fields
-show that the metadata is unavailable rather than assuming current semantics.
-Run with **⌘U** in Xcode or:
-
-```bash
-cd ios
-xcodebuild -project FFPredictor.xcodeproj -scheme FFPredictor \
-  -destination 'platform=iOS Simulator,name=iPhone 15,OS=17.0' \
-  CODE_SIGNING_ALLOWED=NO test
-```
-
-This is the layer that's verifiable without the UI.
-
-`bash ios/scripts/test.sh` from the repository root builds the real app and runs
-all decoding, transport, and store tests on an available iPhone simulator. The
-generated test app points to localhost, so startup tasks cannot call production.
+show that the metadata is unavailable.
 The client accepts the API's v1 version header and legacy responses without a
 header, and rejects unknown major versions before decoding.
 
 ## App Store v1
 
-The App Store listing metadata is tracked in `AppStoreMetadata.md`.
+The [listing draft](AppStoreMetadata.md) tracks the intended release metadata,
+privacy answers and screenshot list. The example bundle ID and URLs are
+placeholders. Flask serves `/privacy` and `/support` on the configured host.
 
-- App display name: `Fantasy Football Predictor`
-- Bundle ID: `com.example.ffpredictor`
-- Version/build: `1.0` / `1`
-- Price: free
-- Categories: Sports primary, Entertainment secondary
-- Privacy/support URLs: `https://fantasy.example.com/privacy` and
-  `https://fantasy.example.com/support`
-- App icon: owned, generated from `scripts/generate_app_icon.py`; no team,
-  league, player, text, number, or third-party mark appears in the icon.
-- Player photos: remote NFL/ESPN headshots are disabled for v1 while content
-  rights are unverified; the UI shows app-owned initials/glyph placeholders.
-- Analytics: deferred for v1; no analytics SDK, ads, tracking, accounts, IAP, or
-  subscriptions.
+The [app icon](scripts/generate_app_icon.py) uses original artwork. The app
+uses initials and glyphs while rights to remote player imagery are unverified.
+Version 1 includes no analytics SDK, ads, tracking, accounts or purchases.
 
 ## Not in v1 (future)
 

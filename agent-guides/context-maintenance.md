@@ -48,10 +48,12 @@ source when answering a current-state question; reconcile conflicting sources.
 - Treat settings, model catalogs, quotas, paths and run metrics as dated recall.
   Never restore a historical value merely because it appears in memory. Verify
   the effective user/project/runtime layers before describing or changing it.
-- Follow the active provider's memory-write rules. Codex only writes an update
-  note under `$CODEX_HOME/memories/extensions/ad_hoc/notes/` when explicitly
-  authorized; generated indexes/summaries are not edited directly. An update note
-  does not prove the generated summary or a running task has refreshed.
+- Follow the active provider's memory-write rules. For Codex, write a note
+  only on explicit request, under the notes directory specified by the active
+  session. Leave generated indexes and summaries untouched. The
+  [sync script](../scripts/agent-memory-sync.sh) can target a different tree.
+  Verify its paths separately. A note alone cannot confirm that consolidation
+  or an existing session has refreshed.
 - Claude's generated memory index comes from topic `index_line` frontmatter;
   retain that metadata. Gemini's memory remains private local Markdown. Sync
   details are in the provider references and SETUP.md. Never commit personal
@@ -59,9 +61,13 @@ source when answering a current-state question; reconcile conflicting sources.
 
 ## Validation and budgets
 
-Use `tests/test_agent_context.py` for startup budgets and archive/index integrity.
-For a consolidation, also compare moved evidence against the recorded base commit;
-budgets alone cannot establish that constraints survived. Existing history can be
-large on disk without being preloaded. Plugin catalogs are separate startup inputs:
-curate enabled capabilities for the task, and verify the next task's actual loaded
-catalog rather than treating a removed plugin's directory as active context.
+- Run `pytest tests/test_agent_context.py` for startup budgets, provider
+  imports and incident routes. Check changed links and heading fragments
+  separately. Compare moved constraints and evidence against the base commit.
+- For wiki pages, run `pytest tests/test_wiki.py`. Check the
+  [registry and renderer](../src/serving/wiki.py), [image inputs](../Dockerfile)
+  and [deployment filters](../.github/workflows/deploy.yml) when moving files.
+  ADRs register automatically. Other pages need a registry entry for in-app
+  navigation. Wiki Markdown can redeploy even on a docs-only change.
+- Keep large historical records available on demand. Verify the next task's
+  loaded plugin catalog separately from the files installed on disk.

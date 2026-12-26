@@ -1,62 +1,95 @@
 # Comparison Against Expert Projection Sources
 
-> **Evaluation correction (2026-09-10):** the live Comparison tab now computes
-> every source's metrics from the same cached player-weeks and regular-season
-> actuals restricted to shared projected components, with PPR weights. DST points
-> allowed is excluded because provider definitions differ.
->
-> **Fairness re-audit (2026-09-25):**
-> - The headline cohort is the pregame depth-chart starters. `elite_top24`
->   (prior-season importance) is also served. Neither is selected by any graded
->   forecast.
-> - The archived reference (RotoWire; ESPN for K) is a secondary view.
-> - NFL.com offense is displayed but not graded. Its archive is RotoWire's
->   projection series, and 10 of 18 2025 weekly files were captured before the
->   final injury report.
-> - Provider rows with every published stat at zero are missing forecasts, not
->   zeros.
-> - A row names a winner only when the served model's paired, player-clustered
->   bootstrap interval against the best expert excludes zero under both MAE and
->   RMSE; best of four is context. On the 2025 slate replayed at this audit
->   (generation `a475355f`, 2026-09-25) one row is decided, WR all rows, where
->   the served LightGBM trails the best expert on both metrics; every other row
->   is a tie.
-> - 2025 is the season model changes were compared on, so it is a
->   development-season backtest, not an untouched holdout.
->
-> Seasonal top-12/top-30 and weekly leader capture are separate diagnostics. Earlier tables
-> below are dated research snapshots: the former static summary used modeled-stat
-> actuals and postseason-influenced leader IDs, and coverage was not always shared.
-> Do not read those snapshots as the current scoreboard. See [ADR-0024](adr/0024-fair-comparison-and-evaluation-cohorts.md)
-> for exact selection, scoring, coverage, and availability rules.
+Under **Accuracy → Models vs experts**, the dashboard grades the model used
+to rank players in **Upcoming projections** against independent expert forecasts. It uses the same regular-season
+player-weeks and shared scoring components for every source. This replaced
+the old static summary on 2026-09-10. The 2025 season informed A/B decisions,
+so these results describe a **development-season backtest**.
+
+**September 25, 2026 replay.** On generation `a475355f`, experts led the
+served LightGBM on all WR rows. This was the only comparison with a decisive
+gap on both metrics. Other eligible rows were inconclusive. See
+[ADR-0024](adr/0024-fair-comparison-and-evaluation-cohorts.md#uncertainty-and-winner-rule)
+for the intervals and the information available during the backtest.
+
+<a id="reading-the-comparison-tab"></a>
+
+## Reading Models vs experts
+
+The [comparison builder](../src/prediction/comparison.py) selects each cohort
+before checking forecast coverage. It scores only the regular-season rows
+shared by every included source. The size of the selected cohort and the
+number of comparable player-weeks can differ. A missing forecast never
+promotes the next player into the cohort.
+
+| Position | Graded experts | Scoring detail |
+|---|---|---|
+| QB, RB, WR, TE | RotoWire via Sleeper and ESPN | Apply the position's projected components to forecasts and actuals. A WR rushing-only forecast can legitimately score zero on receiving and fumble components. |
+| K | ESPN | NFL.com cannot supply the matching field-goal yardage and miss counts. |
+| DST | RotoWire via Sleeper and ESPN | Use common defensive components and the yards-allowed tier. Ordinary fantasy totals also include points allowed. |
+
+The pregame depth-chart starters and prior-season elite cohorts use no
+graded forecast for selection. Season leaders (top 12 or 30) and the archived
+expert reference (RotoWire, ESPN for K) carry no verdict. Weekly leader capture
+is a separate ranking diagnostic. NFL.com's offensive archive duplicates
+RotoWire and 10 of its 18 weeks in 2025 predate the final injury report.
+[Scoring](../src/shared/comparison_scoring.py) treats a provider's all-zero
+published stat line as a missing forecast.
+
+[Paired intervals](../src/shared/comparison_uncertainty.py) resample players
+with all their weeks together. For each metric, compare the first eligible
+model in the [position's ranking chain](../src/contracts/api.py) with the best
+expert selected on each draw. A negative gap favors the model. Both 95%
+intervals must exclude zero in the same direction to name a winner. The
+best-of-four model result provides context only. An inconclusive result
+cannot establish equal performance.
+
+**Historical results begin below.** The May and July benchmark tables, the
+per-provider studies and the September ESPN summary used different forecast
+pools and model generations. Statements about “current” artifacts in the
+original findings refer to the dated run in that section. Use ADR-0024 for
+decisions about source eligibility today.
 
 ## Methodology
 
-This document compares our model's weekly fantasy point predictions against published accuracy benchmarks from industry expert sources and academic ML research.
+The studies below compare weekly fantasy point predictions with industry
+projection sources and academic results. The dated tables preserve the
+original scoring, model and coverage choices.
 
-**Our evaluation setup:**
-- **Training data:** 2013-2023 NFL seasons (~11 seasons of weekly player data; 2012 is loaded for prior-season context only, not trained on)
+The historical runs used the following setup.
+
+- **Training data** covered 2013–2023 for the shared splits, with 2012 as prior-season context. The [kicker dataset](../src/k/config.py) starts in 2015.
 - **Validation set:** 2024 NFL season (for hyperparameter tuning and early stopping)
 - **Test set:** 2025 NFL season (never fit or early-stopped on, but used to compare model changes during development, so it is a development-season backtest rather than an untouched holdout)
 - **Scoring format:** Full PPR (1 point per reception)
 - **Primary metric:** MAE (Mean Absolute Error) on total weekly fantasy points
-- **Player pool:** All rostered players at each position with recorded game stats
-- **Prediction style:** Pure pre-game projections using only data available before kickoff
+- **Player pools** varied by study. The model benchmark used eligible game rows. Each source-specific study depended on its own match coverage.
+- **Historical reconstruction** uses prior games and available context. QB participation serves as a proxy for missing pregame role information. This limits claims about what was known before kickoff.
 - **Architectures:** Ridge regression (per-target), Multi-Head NN (shared backbone + per-target heads), Attention NN (per-target heads with per-target attention over player history; opponent-context attention is DST-only since #1175 — QB/RB/WR/TE use single-branch player-history attention), LightGBM (per-target boosted trees). Trained per position (QB, RB, WR, TE, K, DST).
 
-**Important caveats on comparability:**
-- Expert sites and our model were not evaluated on identical player pools or seasons. Expert accuracy rankings (e.g., from Fantasy Football Analytics) cover 2019-2023 and use curated pools (top 20 QBs, top 50 RBs/WRs, top 20 TEs), while our test set covers all 2025 rostered players.
+These limitations affect how the results can be interpreted.
+
+- Published 2019–2023 rankings used curated pools such as top-20 QBs, top-50 RBs and WRs, and top-20 TEs. The 2025 model sample includes lower-volume players.
 - Most expert accuracy rankings report *relative* rankings (1st, 2nd, 3rd by position) rather than raw MAE values, making direct numerical comparison difficult.
 - Scoring format differences (standard vs. half-PPR vs. full PPR) shift absolute point totals and therefore MAE.
-- **NFL.com, Sleeper/RotoWire, FFToday and ESPN** provide per-game projections scored directly below. The Comparison tab grades RotoWire and ESPN; NFL.com offense is a stale copy of RotoWire's series and is listed with its exclusion reason rather than graded; FFToday remains an internal benchmark.
-- **Training loss ≠ evaluation metric.** Our neural nets' yards heads train on MSE (switched from Huber in #870 — Huber's flat large-error gradient under-projected the elite tail), their count heads (TDs, INTs, fumbles) on Poisson NLL, and RB/WR/TE receptions on a zero-truncated negative-binomial hurdle; Ridge and LightGBM fit plain squared error. Every comparison here, though, is on MAE / RMSE / R² over held-out predictions — metrics that don't depend on what any model trained on. Squared error is the consistent scoring rule for the conditional *mean* (which MSE-trained heads and mean-oriented expert projections both target) and absolute error for the conditional *median* (Gneiting 2011), so the MAE we report rewards a functional none of these models was fit to — that is why the training loss and the evaluation metric differ, and why every source is scored head-to-head on the same MAE / RMSE rather than on any model's own objective (Huber, for the record, is consistent only for an intermediate robust "Huber mean" functional — Taggart 2022 — so nothing here is scored with it either). We report MAE (the better-matched summary for heavy-tailed errors) and RMSE side by side — RMSE because it favors the experts' implicit squared-error objective, which makes beating them on it the stronger claim.
-- Despite these limitations, published accuracy thresholds and academic benchmarks provide meaningful context for interpreting our results.
+- The historical studies include NFL.com, Sleeper/RotoWire, FFToday and ESPN.
+  The dashboard grades RotoWire and ESPN, lists the NFL.com exclusion
+  and leaves FFToday as an internal benchmark.
+- **Training and evaluation answer different questions.** Per-head losses
+  depend on the architecture. For example, gated RB/WR/TE attention models
+  use a reception hurdle, while the ungated network uses Huber for that head.
+  See [method contracts](method_contracts.md#41-srcsharedtrainingpy). MAE
+  rewards forecasts near the conditional median. RMSE gives large misses
+  more weight and rewards forecasts near the conditional mean. Both are
+  useful even when a provider's own training objective is unknown (Gneiting
+  2011, Taggart 2022).
+- Published thresholds and academic scores give context only. A lower MAE than another study’s RMSE does not show better accuracy.
 
 ---
 
 ## Our Model Performance
 
-From the 2026-05-29 benchmark run (`benchmark_history/2026-05-29T11-00-49_9de4d84.json`), evaluated on the 2025 test season:
+The [2026-05-29 benchmark](../benchmark_history/2026-05-29T11-00-49_9de4d84.json) measured these results on the 2025 season.
 
 | Model | QB MAE | QB R² | RB MAE | RB R² | WR MAE | WR R² | TE MAE | TE R² | K MAE | K R² | DST MAE | DST R² |
 |-------|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -66,7 +99,10 @@ From the 2026-05-29 benchmark run (`benchmark_history/2026-05-29T11-00-49_9de4d8
 | LightGBM | 6.693 | 0.242 | 4.195 | **0.425** | **4.238** | 0.361 | 3.595 | 0.317 | 4.133 | -0.051 | 5.271 | 0.016 |
 | **Best (MAE)** | NN 6.514 | NN 0.275 | Attn NN 4.179 | LGBM 0.425 | LGBM 4.238 | NN 0.368 | Attn NN 3.508 | NN 0.336 | Ridge 4.008 | Ridge 0.018 | Attn NN 5.107 | NN 0.084 |
 
-> **Vintage note (2026-07-13):** this table is a dated snapshot, kept for the per-target breakdown below. The June–July 2026 retrains moved the fleet — QB most of all: attention-NN QB MAE 6.585 here → **5.791** on the current benchmark run (`benchmark_history/2026-07-05T09-04-24_b8d6c00.json`, the retrain generation serving deploys), after the stale-QB served-artifact regen ([todo/expert-gap-investigation-2026-06.md](../todo/expert-gap-investigation-2026-06.md) §2/§6) and subsequent retrains. The expert head-to-head sections below evaluate the **current served artifacts**, not this snapshot.
+> **2026-07-13 update.** After the [QB artifact repair](../todo/expert-gap-investigation-2026-06.md)
+> and subsequent retraining, attention-NN QB MAE moved from 6.585 in May
+> to **5.791** in the [July 5 benchmark](../benchmark_history/2026-07-05T09-04-24_b8d6c00.json).
+> The paired July studies used that later model generation.
 
 **Per-target MAE breakdown** (Attention NN, in native stat units):
 
@@ -77,7 +113,7 @@ From the 2026-05-29 benchmark run (`benchmark_history/2026-05-29T11-00-49_9de4d8
 | **WR** | receiving_yards: 20.3 yds, receptions: 1.37, receiving_tds: 0.30, fumbles_lost: 0.01 |
 | **TE** | receiving_yards: 14.9 yds, receptions: 1.20, receiving_tds: 0.29, fumbles_lost: 0.01 |
 
-K and DST use bespoke aggregators (signed FG/PAT for K; tier-mapped points/yards-allowed for DST); see [`src/k/config.py`](../src/k/config.py) and [`src/dst/config.py`](../src/dst/config.py) for the per-target target lists.
+For K and DST, see the signed [kicking totals](../src/k/config.py) and the tiered [defensive totals](../src/dst/config.py).
 
 ---
 
@@ -110,9 +146,16 @@ FantasyPros aggregates projections from 40+ expert sources. A 2012 analysis foun
 
 ## NFL.com Head-to-Head Baseline
 
-Unlike the FFA-tracked sources above (which publish only relative accuracy rankings), NFL.com publishes per-game projected raw stats we can score directly through our PPR aggregator and compare to actual results — giving a raw-MAE number that's directly comparable to our model's. Numbers below are produced by [`src/analysis/analysis_nflcom_baseline.py`](../src/analysis/analysis_nflcom_baseline.py), which writes a `nflcom_baseline.json` report (per-position raw MAE for NFL.com projections scored through our PPR aggregator, alongside our model's MAE). That report is regenerated on demand and is not committed to the repo.
+The [NFL.com baseline script](../src/analysis/analysis_nflcom_baseline.py)
+produces an on-demand `nflcom_baseline.json` report. The archive below
+predates the source-independence audit. The current script skips K and DST,
+and the dashboard excludes NFL.com at every position.
 
-**Methodology:** NFL.com weekly projections sourced from the [hvpkod/NFL-Data](https://github.com/hvpkod/NFL-Data) archive, joined to actual stats from the [nflverse stats_player_week](https://github.com/nflverse/nflverse-data) parquet on `(player_id, season, week)`. Both projections and actuals are scored through our internal PPR aggregator (`src.shared.aggregate_targets.predictions_to_fantasy_points`) so the comparison is apples-to-apples. K uses raw FG/PAT distance stats directly (the parquet's `fantasy_points` column is offensive-only). DST is skipped — NFL.com has no DST projections in this archive.
+The original analysis joined [hvpkod/NFL-Data](https://github.com/hvpkod/NFL-Data)
+to [nflverse weekly stats](https://github.com/nflverse/nflverse-data) by
+`player_id`, `season` and `week`. The K row compared bucket-scored projections
+against field-goal yardage and PAT actuals. These components differ, so the K
+gaps below cannot establish a winner. DST had no projections in this archive.
 
 ### NFL.com Accuracy on the 2025 Test Season
 
@@ -129,7 +172,7 @@ Unlike the FFA-tracked sources above (which publish only relative accuracy ranki
 
 > **Dated research snapshot.** This table picks the best of four models after the fact and grades NFL.com (now excluded as a stale RotoWire copy) on different rows from the models. It is not a fair scoreboard; see the live Comparison tab's paired intervals.
 
-Pairing the NFL.com MAEs above with the per-position best from the **current** fleet (the 2026-07-05 benchmark run `benchmark_history/2026-07-05T09-04-24_b8d6c00.json` — the retrain generation serving deploys; see the vintage note above for why this table no longer sources the dated 2026-05-29 snapshot):
+The model column takes the lowest MAE per position in the [July 5 benchmark](../benchmark_history/2026-07-05T09-04-24_b8d6c00.json).
 
 | Position | Our MAE (best model) | NFL.com MAE | Delta |
 |----------|---:|---:|---:|
@@ -151,7 +194,11 @@ The same-sample significance tests below confirm the eyeball read: QB/RB/WR/TE a
 
 ### Significance-tested head-to-head (`analysis_expert_comparison.py`)
 
-The baseline table above scores NFL.com against actuals across every NFL.com-matched row. A second script — [`src/analysis/analysis_expert_comparison.py`](../src/analysis/analysis_expert_comparison.py) — runs the stricter, decision-relevant comparison against **each expert** (NFL.com, Sleeper/RotoWire, and FFToday — see below). For a given expert it joins our model's held-out per-player-week predictions to that expert on the **intersection** where both project, scores both against the same shared-component truth (the script rewrites its `fantasy_points` column to the ADR-0024 component total, so the errors are genuinely *paired*), and adds:
+The [paired research script](../src/analysis/analysis_expert_comparison.py)
+scores each expert on its own intersection with the model, using shared
+components for both forecasts and actuals. Different experts can therefore
+have different sample sizes. The tab uses one common sample across its
+graded sources. The research output includes the following diagnostics.
 
 - **MAE and RMSE** for each side (see the loss-vs-metric caveat above for why both).
 - **Ranking** quality — top-K hit-rate and Spearman ρ — because fantasy is a selection problem and rank metrics are loss-agnostic.
@@ -168,15 +215,39 @@ Because it restricts to the model ∩ NFL.com sample, its per-position N and NFL
 | Top-12 hit rate | 0.491 | 0.491 | — | — | — |
 | Spearman ρ | 0.530 | 0.536 | — | — | — |
 
-The ΔMAE CI spans zero and DM p = 0.24: **QB is a statistical tie**, and on RMSE — the metric tilted *toward* the expert's squared-error objective — the model actually leans *better* (Δ −0.31, DM p = 0.040, bootstrap CI just grazing zero), with the ranking metrics dead even (top-12 hit rate identical to three decimals). Earlier revisions of this table showed a decisive NFL.com QB edge (model MAE 6.596 vs 5.756, Δ +0.840, DM p = 8.6e-7, "statistically real"): that number was computed against the **pre-regen stale QB serving artifacts** — the artifact-vs-data drift `artifact_eval`'s Ridge-tell validation later caught and `regen_served_artifacts` fixed (see [todo/expert-gap-investigation-2026-06.md](../todo/expert-gap-investigation-2026-06.md) §2/§6) — plus an older model generation; the regen and the June–July retrains moved served QB from ~6.6 to ~5.8 full-pool MAE (5.83 on the serving-cache eval, 5.79 on the `b8d6c00` benchmark run). Run it with `python -m src.analysis.analysis_expert_comparison` (defaults to PPR / `TEST_SEASONS` / all positions; writes every expert to the nested `experts` block of `analysis_output/expert_comparison.json`, regenerated on demand and not committed).
+Both QB bootstrap intervals included zero. The RMSE Diebold–Mariano
+test gave p = 0.040, but this does not meet the paired two-metric rule. The
+earlier QB MAE gap (6.596 vs 5.756, Δ +0.840, DM p = 8.6e-7) involved
+[stale serving artifacts and an older fit](../todo/expert-gap-investigation-2026-06.md).
+Regeneration and retraining brought full-pool QB MAE to 5.83 in the serving
+cache and 5.79 in the July 5 benchmark.
+
+The script's default loader runs each selected position pipeline. To run
+`python -m src.analysis.analysis_expert_comparison`, isolate the output paths
+first. The report defaults to PPR and `TEST_SEASONS` and writes
+`analysis_output/expert_comparison.json`. Re-running on a later checkout uses
+that checkout's recipe and inputs.
 
 ### Second expert: Sleeper (RotoWire)
 
-A second expert is wired into the same tool: **RotoWire projections via Sleeper's API** ([`src/analysis/sleeper_loader.py`](../src/analysis/sleeper_loader.py)), offense only (QB/RB/WR/TE), joined to actuals through the nflverse `sleeper_id → gsis_id` crosswalk. It's a *single provider* (not a consensus), and Sleeper's unofficial API is use-at-your-own-risk.
+[Sleeper projections](../src/analysis/sleeper_loader.py) come from one provider,
+RotoWire. Offensive rows use the nflverse `sleeper_id` to `gsis_id` crosswalk.
+DST rows use team IDs. K is excluded.
 
-**Provenance check (the gate before trusting it).** Sleeper doesn't document whether its historical projections are the as-of-kickoff snapshot or a later backfill — and a backfill would inflate RotoWire's apparent accuracy via look-ahead. So we score RotoWire against 2025 actuals — on the players it *actually* projects (Sleeper returns a row for every rostered player; the unprojected placeholders are dropped, else they'd be scored as confident 0.0s and deflate the MAE) — and confirm the error sits in the *plausible expert range*: MAE **QB 6.21, RB 4.32, WR 4.20, TE 3.57** — close to NFL.com's (5.71 / 4.11 / 3.98 / 3.39), a touch higher (RotoWire is marginally less accurate and projects a more selective pool). A backfill would show near-zero error; instead these are genuine pre-game projections (e.g. Lamar Jackson, 2025 Wk1: a fractional **1.78** projected passing TDs, not an integer actual).
+**Capture-time limits.** After dropping placeholders, RotoWire MAE was
+**QB 6.21, RB 4.32, WR 4.20, TE 3.57** in the 2025 source check. The
+corresponding NFL.com values were 5.71, 4.11, 3.98 and 3.39 on different
+samples. Fractional projections such as 1.78 passing TDs for Lamar Jackson in
+Week 1 argue against copying final box scores. They cannot establish when
+a forecast was captured or whether it was revised. The later source audit
+found that NFL.com reproduced RotoWire's series.
 
-**Model vs RotoWire (PPR, 2025)** (model = the served attention NN, scored from the 2026-07-05 predictions-cache snapshot, regenerated 2026-07-13; offense MAEs are on RotoWire's own — more selective — player pool, so the N and model MAE differ from the NFL.com table above). **DST is included because Sleeper provides it and NFL.com does not** — so this is the model's *only* DST head-to-head (team-keyed; all 10 DST targets map, with `special_teams_tds` ← Sleeper's `st_td`). ΔRMSE is shown because that is where RotoWire's surviving edge lives:
+The **July 2026 model vs RotoWire study** used the July 5 attention-NN
+prediction cache, regenerated July 13. Offense results reflect the intersection
+with RotoWire's player pool. At the time, DST used all ten targets including
+`special_teams_tds` from `st_td`. The shared comparison now excludes points
+allowed. The nominal source ranking in the original interpretation below was
+superseded by the September source-independence audit.
 
 | Pos | n | Model MAE | RW MAE | ΔMAE | 95% CI | DM p | ΔRMSE | RMSE DM p |
 |-----|---:|---:|---:|---:|:--:|---:|---:|---:|
@@ -192,11 +263,21 @@ The QB gap between the RotoWire and NFL.com tables (6.24 vs 5.76) is not two exp
 
 ### ESPN historical comparison (added 2026-09-10)
 
-[`src/serving/espn_projections.py`](../src/serving/espn_projections.py) reads ESPN's public fantasy API through the existing timeout/retry client, caches one season per file, and bridges athlete IDs through nflverse's `espn_id` crosswalk; DST uses normalized franchise codes. Requests were verified for 2018–2025. Only regular-season weekly projection entries are accepted (`statSourceId=1`, `statSplitTypeId=1`); actuals, season totals, metadata-only placeholders and the incomplete **2023 Week 1** are excluded. Sparse receiving-only RB forecasts remain valid.
+[The ESPN adapter](../src/data/espn_projections.py) caches one season per
+file and bridges athlete IDs through the nflverse `espn_id` crosswalk. DST
+uses normalized franchise codes. The study checked 2018–2025 regular-season
+weekly forecasts (`statSourceId=1`, `statSplitTypeId=1`). It excluded actuals,
+season totals, metadata-only placeholders and incomplete **2023 Week 1**.
+Sparse receiving-only RB forecasts remain eligible.
 
-All six positions use this project's raw-stat scoring, rather than ESPN's `appliedTotal`. This matters for WR/TE's target set, two-point conversions, kickers (stat 214 is made-FG yardage, allowing `0.1 * yards + XP - misses`), and DST (our PA/YA tiers, with return TDs counted once). Historical K rows lacking made-FG yardage are excluded rather than approximated from buckets. DST applies the same tier function to projected PA/YA as our models and RotoWire; this is not the expectation over ESPN's bucket probabilities. [ESPN stat dictionary maintained by espn-api](https://github.com/cwendt94/espn-api/blob/master/espn_api/football/constant.py).
+The original study rescored raw stats for all six positions. For K,
+[ESPN stat 214](https://github.com/cwendt94/espn-api/blob/master/espn_api/football/constant.py)
+supplied made field-goal yardage. Missing yardage excluded a row. The
+historical DST results applied tiers to projected points and yards allowed,
+counting return touchdowns once. The current comparison excludes the
+points-allowed tier.
 
-The refreshed **2025 expert-versus-actual** PPR summary has these ESPN results. These are source-specific samples, not evidence that ESPN beats another source or our model; the paired script supplies that comparison.
+The following **2025 ESPN results** were measured on source-specific samples. They cannot establish a cross-source winner.
 
 | Position | Matched rows | MAE | RMSE | R² |
 |---|---:|---:|---:|---:|
@@ -209,15 +290,33 @@ The refreshed **2025 expert-versus-actual** PPR summary has these ESPN results. 
 
 **Provenance limit:** ESPN does not document immutable kickoff snapshots. Fractional forecasts and substantial forecast errors argue against wholesale box-score substitution in the checked data, but do not prove point-in-time integrity. Missing projections stay missing. The 2023 Week 1 exclusion must remain unless a separately verified archive fills it. The 2018–2021 QB archive contains many tiny backup forecasts, so a naive near-exact-error threshold can mistake that cohort for backfilled actuals.
 
-Regenerate the dashboard summary with `python -m src.analysis.build_comparison_summary`; run the paired comparison with `python -m src.analysis.analysis_expert_comparison`. Both include ESPN by default. The summary rebuild also refreshes other expert statistics and actual-based top-12/top-30 cohorts against current nflverse data. Model training inputs and weights are unaffected.
+[The static summary builder](../src/analysis/build_comparison_summary.py)
+writes source statistics and retrospective leader sets. Its stored accuracy
+values and IDs do not drive dashboard grading. To reproduce that grading,
+use the published prediction table and the matching archived reference.
 
-An ESPN load/scoring failure leaves per-row values null in the current process, but the incomplete frame is not persisted or uploaded as a reusable prediction cache. The next cold boot can retry the feed; an already complete on-disk snapshot is preserved.
+The [off-container builder](../src/prediction/build_snapshot.py) checks
+provider completeness before publishing a serving generation. Recovery
+happens during a new build. Restarting an artifact-only worker will reload
+a published snapshot.
 
 ### Third expert: FFToday (the ≥2013 archive)
 
-**FFToday's free weekly projection archive** ([`src/analysis/fftoday_loader.py`](../src/analysis/fftoday_loader.py), wired into `analysis_expert_comparison`) is the panel's deep-history source: a genuine pre-kickoff archive back to **2010** with the correct historical slate (historical teams, since-retired players — unlike FantasyPros' current-roster-filtered history pages, see [todo/new-sources-research-2026-06.md](../todo/new-sources-research-2026-06.md)). Offense only (QB/RB/WR/TE; no K grid that maps to our targets, no DST), no fumble column (`fumbles_lost` scored as 0, a ~0.1 pt/game contributor), name-joined to `gsis_id` at **99.0%** over 2013–2025 (38,275 rows). ToS: redistribution-restricted — **internal benchmark only**, never a serving surface, never a feature.
+The [FFToday loader](../src/analysis/fftoday_loader.py) reads archived weekly
+offense grids dating to 2010. The 2013–2025 study matched 99.0% of 38,275
+rows by name to GSIS IDs, including retired players and historical teams.
+FFToday omitted fumbles, which the study treated as zero (roughly 0.1 point
+per game). K and DST are outside this study. Keep the data **internal to
+benchmarking** and out of serving and model features.
+See the [source investigation](../todo/new-sources-research-2026-06.md).
 
-**Backfill vet (the gate before trusting it) — CLEAN, full archive (2026-07-06).** The hvpkod near-exact-match test (`expert_intervals.lookahead_seasons`) over all 13 seasons × QB/RB/WR/TE (n = 36,788 joined rows, actuals scored through the same aggregator as the NFL.com baseline): per-season near-exact fractions run **2.5–9.4%** against the 30% flag threshold, residual σ stays **5.6–9.3** (a backfilled feed reads σ≈0; the hvpkod NFL.com 2021–2023 seasons were caught exactly this way), and **zero seasons flag**. These are genuine ex-ante forecasts across the entire archive — which matters because FFToday is now the panel's only *verified pre-kickoff* source before 2018 (NFL.com is genuine 2024+ only, RotoWire 2018+), so multi-season ordering diagnostics can extend to 2013 (the iso_edge extension is tracked in [todo/expert-edge-action-plan.md](../todo/expert-edge-action-plan.md)).
+The 2026-07-06 backfill screen checked 36,788 joined rows across
+13 seasons and four positions. Near-exact matches ranged from 2.5% to 9.4%
+against a 30% flag threshold. Residual standard deviation ranged from 5.6
+to 9.3 points. No season triggered the check that had detected backfilled
+NFL.com data for 2021–2023. This supports historical analysis back to 2013
+but cannot verify kickoff-time capture. See the
+[research plan](../todo/expert-edge-action-plan.md).
 
 **Full-pool accuracy vs actuals (PPR, 2013–2025 pooled):** MAE **QB 6.13, RB 5.95, WR 7.16, TE 5.02**; signed bias +0.72 / +0.58 / **+2.66** / +0.39. Two reads: FFToday projects a much *deeper* slate than NFL.com/RotoWire (bench-depth rows included), so these levels are **not comparable** to the other experts' pool-specific MAEs — and FFToday systematically **over-projects WR** by ~2.7 pts/game, by far its largest bias.
 
@@ -264,20 +363,25 @@ Fantasy Projection Lab and Fantasy Football Analytics provide general benchmarks
 
 ## Position-by-Position Analysis
 
+> These figures describe the May 29 benchmark. The industry bands are
+> descriptive. In particular, the old comparison with NFL.com K uses
+> incompatible scoring components and cannot establish a win.
+
 ### Quarterbacks
 
 **Our best MAE: 6.514 (Multi-Head NN)** --- falls within the 5.0-7.0 "established systems" range.
 
 QBs are generally considered the most predictable position due to consistent volume (30+ pass attempts per game), yet our R² is moderate (0.242–0.275 across models). The per-target breakdown reveals why: `passing_tds` and `rushing_tds` carry meaningful per-game volatility (a QB throwing 1 vs. 3 TDs swings the score by 8 fantasy points), and this volatility limits any model's predictive power on a weekly basis. The `passing_yards` head alone accounts for the bulk of fantasy-point variance (MAE 68 yards × 0.04 pts/yd ≈ 2.7 fantasy points).
 
-The deep learning NLP study (arXiv:2111.02874) reported a comparable RMSE of 6.78 using ESPN text features, suggesting our QB MAE of 6.51 is in line with neural-network approaches in the literature. The Multi-Head NN edges the other architectures here by a narrow margin (and LightGBM is actually the weakest on QB this run), so no single family has a decisive edge on this high-variance position.
+The cited ESPN text study reported RMSE of 6.78. Its metric differs from
+the QB MAE of 6.51 above, so those numbers cannot rank the two methods.
 
 ### Running Backs
 
 **Our best MAE: 4.179 (Attention NN)** --- in the "competitive" range (< 5.0), narrowly.
 
 RBs are among the most volatile fantasy positions due to game-script dependence and TD variance, making a sub-5 MAE a solid result. For context:
-- The k-NN academic benchmark reported RB RMSE of 4.19, and our MAE of 4.18 is below that (MAE ≤ RMSE by definition).
+- The k-NN study reported RB RMSE of 4.19. Compare it with like-for-like RMSE on the same player pool before drawing a conclusion.
 - Our best R² of 0.425 (LightGBM) is just under the 0.53–0.61 range reported by Kapania's multi-season Stanford study — but our test set is the full 2025 RB pool, not just starters, which suppresses R² on a noisier denominator.
 - Per-target MAE distributes the error: rushing_yards 18.1 yds × 0.1 ≈ 1.8 pts; receiving_yards 9.5 yds × 0.1 ≈ 1.0 pt; receptions 0.98 × 1.0 ≈ 1.0 pt; rushing_tds 0.32 × 6 ≈ 1.9 pts. TDs remain the dominant single source of error in fantasy-point space.
 
@@ -312,9 +416,15 @@ DST landed via commit `cc0c627` with a 10-target attention model (sacks, INTs, f
 
 ## Key Findings
 
-1. **All six positions are now in the "competitive" or "established" MAE bands.** QB / DST sit in the 5.0–7.0 "established systems" band; RB / WR / TE / K all clear the < 5.0 "competitive" threshold. The previous gap where K/DST results were pending is closed (this iteration of the doc).
+> **Original May–July 2026 interpretation.** The September audit supersedes
+> the expert ranking and win claims below. The studies counted NFL.com and
+> RotoWire separately, used different samples across providers and included
+> the incompatible NFL.com K total. Read the [comparison rules](adr/0024-fair-comparison-and-evaluation-cohorts.md)
+> before using these results.
 
-2. **No single architecture wins everywhere.** Multi-Head NN wins QB; Attention NN wins RB / TE / DST; LightGBM wins WR; Ridge wins K. (Per-position winners here are the dated 2026-05-29 snapshot; on the current `b8d6c00` run the mapping shifts — LightGBM takes QB, Attention NN takes WR, Multi-Head NN takes TE — but four distinct families still split the six positions, so the conclusion is unchanged.) This is the strongest signal yet that maintaining a diverse model portfolio is worth the training cost — the per-position routing in `src.benchmarking.benchmark` picks the actual best architecture per position rather than locking in one family.
+1. **The May snapshot placed all six best MAEs below 7.0.** QB and DST were in the 5.0–7.0 range. RB, WR, TE and K fell below 5.0.
+
+2. **The lowest MAE varied by position and run.** In May, the Multi-Head NN led at QB, the Attention NN at RB, TE and DST, LightGBM at WR and Ridge at K. In the July benchmark, LightGBM moved ahead at QB, Attention NN at WR and Multi-Head NN at TE. These retrospective minima do not identify the model selected for a future game.
 
 3. **Dated research snapshot (2026-07-13; it grades NFL.com offense and K, both since excluded).** The live tab's paired intervals (2026-09-25 replay of generation `a475355f`) find every cohort row a statistical tie for the best of four models, while the served models lose WR (all rows) on both metrics and trail the best expert on RMSE alone at RB and TE; the first out-of-sample record (2026 weeks 1–2, pre-kickoff archived forecasts, a session replay not yet committed) has the Attention NN behind RotoWire by +0.26 MAE [+0.10, +0.43] pooled, with the served WR model LightGBM +0.49 and the Attention NN +0.52 at WR. As of that snapshot: **no expert held a significant MAE edge at any position on the then-served artifacts; the experts' surviving edge was the boom/bust tail + rank ordering at RB/WR.** NFL.com, RotoWire (via Sleeper), and FFToday all publish scoring-grade raw projections we can join to actuals. On 2025 (served attention NN, 2026-07-05 predictions-cache snapshot, regenerated 2026-07-13) the paired significance test (player-clustered bootstrap CI + Diebold-Mariano) shows **every ΔMAE CI at QB/RB/WR/TE either spanning zero or favoring the model, against all three experts** — including QB vs NFL.com (Δ +0.133, p = 0.24), where earlier revisions reported a decisive loss (Δ +0.840, p = 8.6e-7) that traced to the pre-regen stale QB serving artifacts ([todo/expert-gap-investigation-2026-06.md](../todo/expert-gap-investigation-2026-06.md) §2/§6), and RB/WR vs RotoWire (Δ +0.075 / +0.011, p = 0.20 / 0.81), previously significant losses from the same era. The only significant MAE separations now run **in the model's favor**: TE vs FFToday (Δ −0.18, DM p = 0.03, CI excluding zero — the model's first significant same-sample win at a skill position) and, more tentatively, K vs NFL.com (Δ −0.165, DM p = 0.04, though the primary bootstrap CI grazes zero on MAE; the RMSE CI does exclude it). The model **ties RotoWire on DST** (Δ −0.04, p = 0.49) — a head-to-head only Sleeper enables. What remains statistically real for the experts is the **RMSE + ordering edge at RB/WR**: vs RotoWire ΔRMSE +0.23 / +0.25 (DM p ≤ 8.4e-4) with Spearman trailing at both, and vs NFL.com ΔRMSE +0.12 at WR (p = 0.015) — the boom/bust-tail + rank-ordering gap the multi-season rolling-origin study replicates every season. Expert strength still orders NFL.com > RotoWire > FFToday. Four scripts back this: `src/analysis/analysis_nflcom_baseline.py` (NFL.com vs actuals), `src/analysis/sleeper_loader.py` (RotoWire ingest + a provenance/look-ahead gate), `src/analysis/fftoday_loader.py` (FFToday archive ingest, vet-gated), and `src/analysis/analysis_expert_comparison.py` (same-sample model-vs-each-expert with ranking + paired bootstrap / Diebold-Mariano significance). Reports regenerate on demand; none is committed.
 

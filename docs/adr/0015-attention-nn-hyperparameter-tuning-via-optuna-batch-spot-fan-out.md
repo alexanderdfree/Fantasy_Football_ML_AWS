@@ -7,9 +7,22 @@ and constant-liar sampling by default. The NN, LightGBM, and attention-knob
 tuners explicitly retain `multivariate=False, constant_liar=False` so a
 dependency upgrade does not silently change the existing study recipe.
 
-**Decision.** Tune the attention-NN architecture + optimizer knobs with Optuna. Each Spot g6.xlarge runs one position's study (`n_jobs=1`); six positions fan out in parallel via the same Batch infrastructure D13 uses for training. The SQLite study DB round-trips to `s3://{bucket}/tune_nn/{pos}/study.db` on every trial completion and on `SIGTERM`, so a Spot reclaim resumes the search on Batch's retry instead of starting over. Loss-config (Huber δ, loss weights, `head_losses`, `gated_targets`) is **excluded** from the search; see Rejected.
+**Decision.** Use one Optuna study per position and submit one GPU job per
+selected position through [Batch](0013-spot-fan-out-via-aws-batch.md). The
+[launcher](../../src/tuning/launch_tune.py) pins a compatible data release for
+the selected image. Loss settings stay outside the search.
 
-**Context.** The existing [src/tuning/tune_lgbm.py](../../src/tuning/tune_lgbm.py) runs Optuna for LightGBM on the warm-EC2 path (sequential, ~50 trials × ~5s each ≈ minutes per position). For the attention NN that doesn't compose: a single NN trial is 5–10× longer than an LGBM trial, and the warm path serializes positions. 30 trials × 6 positions × ~2 min/trial on one host ≈ 6 hours wall-clock per full retune; that's slow enough to break the "run it, eyeball it, iterate" loop the LGBM tuner enables. The attention NN was hand-tuned in lieu (edit `src/{pos}/config.py`, rerun `python -m src.{pos}.run_pipeline`, eyeball `benchmark_history/`), which the [ablate_rb_gate.py](../../src/tuning/ablate_rb_gate.py) pattern partially formalized for hand-picked variants.
+| Scope | Positions | Search |
+|---|---|---|
+| `full` (default) | QB, RB, WR, TE, K, DST | Attention sizing, static backbone, optimizer and scheduler |
+| `history` | QB, RB, WR, TE | Sequence length and raw game-token bundles, holding the rest of the production recipe fixed |
+
+**Context.** The original [LightGBM tuner](../../src/tuning/tune_lgbm.py)
+used a sequential warm-host budget of roughly 50 five-second trials per
+position. Attention trials took 5–10 times longer. The planning estimate of
+30 two-minute trials for each of six positions came to six hours in sequence.
+The following comparison describes that initial design. Trial concurrency
+and seed handling have since changed.
 
 **Options considered.**
 
@@ -21,20 +34,67 @@ dependency upgrade does not silently change the existing study recipe.
 | Ray Tune with distributed sampler | ~30 min (with intra-position parallelism) | high (heavy dep, RDS for shared storage) | yes |
 | Per-trial parallelism on one host | n/a — single T4 oversubscribes; trials thrash VRAM | high | n/a |
 
-**Chosen rationale.** Fan-out by *position*, not by *trial*. The 24-vCPU Spot quota (D13) is sized for six g6.xlarge exactly; each container runs Optuna `n_jobs=1` because the single L4 (formerly T4 pre-2026-05-31) oversubscribes if multiple trials race. This is the same shape `train-batch.yml` already proved out: same compute environment, same Docker image (the entry point dispatches on a new `--mode={train,tune}` flag on [src/batch/train.py](../../src/batch/train.py)), same `Host EC2*` retry strategy. The S3 study-DB checkpoint closes the Spot-reclaim gap that would otherwise undo trial progress — on startup we pull `study.db` if present and Optuna's `load_if_exists=True` resumes from the last-completed trial; `remaining = n_trials - completed` accounts for the work already done so a retry doesn't re-run finished trials.
+**Chosen rationale.** Position-level jobs isolate failures and let separate
+studies run concurrently. The original fleet fit six four-vCPU jobs in its
+24-vCPU quota and ran one trial per GPU. The 2026-05-31 migration moved
+the GPU jobs from T4 to L4. Check current capacity before launching. Within a job, the Batch defaults now select the backend and size
+the worker pool automatically. On supported Linux L4 and A10G hosts this
+uses NVIDIA MPS processes, bounded by available CPUs and container memory.
+The thread backend shares one runtime. See [tune_nn.py](../../src/tuning/tune_nn.py)
+for the backend and CUDA graph checks.
 
-The trial objective is the minimum validation PPR fantasy-point RMSE from the attention NN training curve (`result["attn_history"]["val_fantasy_rmse_ppr"]`; each trial forces `nn_selection_metric="fantasy_rmse_ppr"` so checkpoint selection, pruning and the objective share one quantity whatever the production selector is) — **val-only, no test contamination**. The pipeline reports that per-epoch selection score via the `epoch_callback` hook on `MultiHeadTrainer` (the only invasive change inside `src/shared/`), gated to attention trainer kinds so the regular NN's earlier phase doesn't bleed into the pruner's monotonic trajectory. Stacked trials score each member's RMSE over all validation rows and average the member RMSEs per epoch (no pooling of member predictions, no batch-mean RMSE). Both scopes live in fresh objective namespaces (`scheduler_v3_fp_rmse_ppr_v1`, `history_v3_fp_rmse_ppr_v1`, with the existing execution/ensemble suffixes) so combined-loss studies are never resumed with incomparable scores. HyperbandPruner (`min_resource=8`) kills clearly-bad trials at low epoch counts; without pruning, 30 NN trials × ~2 min each per position would dominate wall-clock past the Spot retry budget.
+**Validation objective.** Each trial sets `nn_selection_metric="fantasy_rmse_ppr"`.
+The objective is the minimum validation PPR fantasy-point RMSE across epochs.
+The attention epoch callback feeds the same quantity to Hyperband
+(`min_resource=8`), without using test metrics. Stacked trials compute each
+member's RMSE over all validation rows, average those RMSEs at each epoch,
+then minimize across epochs. Batch defaults to stacked seeds for QB/RB/WR/TE
+and eager trials for K/DST. Validate candidate settings against an eager
+production baseline before adopting them.
 
-**Rejected.**
-- **Searching loss-config (`HUBER_DELTAS`, `LOSS_WEIGHTS`, `head_losses`, `gated_targets`)**: `LOSS_WEIGHTS` derives from `HUBER_DELTAS` (2.0/δ for the Huber heads at the time of this decision; 1/δ for the MSE yards heads since the PR #870 Huber→MSE switch) — a coupling, not two independent axes ([src/qb/config.py](../../src/qb/config.py)). Searching deltas + deriving weights also blows up the dimensionality past what ~30 trials resolve. Hand-tune loss-config via `ablate_rb_gate.py` instead. Captured as a Stop rule in [AGENTS.md](../../AGENTS.md).
-- **Ray Tune**: heavyweight dep; the 24-vCPU Spot quota means the only parallelism worth distributing is across positions, which Batch already does without a new framework. Reconsider if the quota grows past one g4dn per position.
-- **Warm-EC2 sequential like `tune_lgbm.py`**: 6× too slow for NN trial wall-clock. The LGBM tuner stays on that path because LGBM trials are short enough that the simpler infrastructure wins.
-- **Shared PostgreSQL Optuna storage** (one study across hosts, true parallel sampling): operational overhead (RDS instance, connection strings, race-condition handling) unjustified for the personal-project scale. Per-position SQLite + S3 checkpoint gives the resilience without the moving parts.
-- **`scheduler_type` in the search space** (`onecycle` ↔ `cosine_warm_restarts`): switching scheduler families requires the matching scheduler-specific cfg keys (`onecycle_max_lr`, `cosine_t0`, etc.) to be present, which the position configs don't guarantee. Out of scope until the cfg builder enforces both sets.
+**Study identity and restart.** [Storage naming](../../src/tuning/tune_nn_storage.py)
+separates the full and history objectives (`scheduler_v3_fp_rmse_ppr_v1` and
+`history_v3_fp_rmse_ppr_v1`), execution profile and stacked-seed regime.
+A Batch job checkpoints SQLite to
+`s3://{bucket}/tune_nn/{version}/{pos}/study.db`. Thread mode uploads after
+each trial. In MPS mode the parent uploads periodically and at completion.
+The SIGTERM handler attempts a final upload. A retry restores the available
+checkpoint and counts completed trials toward the requested budget.
+Uncheckpointed work can be lost.
 
-**Consequence.** A new opt-in workflow ([.github/workflows/retune-nn-batch.yml](../../.github/workflows/retune-nn-batch.yml)) is `workflow_dispatch`-only — tuning is a research operation, not part of the push-driven training cadence. NO ECS refresh, NO `benchmark_history` commit (the workflow produces config *recommendations* printed as paste-ready `{POS}_ATTN_*` / `{POS}_NN_*` constants; operators hand-paste winners into the affected `src/{pos}/config.py` and let the normal training path produce the actual model on the next push). The matrix-per-position structure means one Spot failure surfaces independently in the Actions UI without cancelling the others; the aggregator job (`if: always()`) collates whatever made it to S3. All six positions are supported once K/DST's `run()` signatures accept `config=`. Container dispatch goes through a single `--mode={train,tune}` flag on `src/batch/train.py` so there's no second job definition, no second Docker image — D8's "two images, not six" property is preserved.
+**Rejected alternatives and revisions.**
 
-**References.** [src/tuning/tune_nn.py](../../src/tuning/tune_nn.py) (Optuna study, HyperbandPruner, `_S3Checkpoint`, SIGTERM handler), [src/tuning/aggregate_results.py](../../src/tuning/aggregate_results.py) (per-position merge), [src/tuning/launch_tune.py](../../src/tuning/launch_tune.py) (Batch job submitter; reuses `wait_for_jobs` + `RETRY_STRATEGY` from [src/batch/launch.py](../../src/batch/launch.py)), [src/batch/train.py](../../src/batch/train.py) (`--mode=tune` dispatch), [src/shared/training.py](../../src/shared/training.py) (`epoch_callback` hook on `MultiHeadTrainer`), [src/shared/pipeline.py](../../src/shared/pipeline.py) (`_ATTENTION_TRAINERS` gate + `result["attn_history"]` exposure), [.github/workflows/retune-nn-batch.yml](../../.github/workflows/retune-nn-batch.yml) (matrix per position + aggregator job). PR arc: #269 (MVP tuner + epoch_callback + pre-PR hook content-inspector), #272 (Batch fan-out + `--mode=tune` + `--checkpoint-s3` + workflow), this PR (K/DST `run(config=)` extension + ADR).
+- **Loss configuration.** Loss weights and scales are coupled. The original
+  Huber rule used `2.0/δ`, and the post-#870 MSE yardage convention uses
+  `1/δ`. Sampling those independently yields inconsistent combinations.
+  Even deriving weights after sampling deltas adds too many dimensions for
+  the original trial budget. Use [explicit variants](../../src/tuning/ablate_rb_gate.py)
+  and follow the [modeling stop rules](../../agent-guides/stop-rules.md#modeling-and-features).
+- **Ray Tune and shared PostgreSQL.** Batch already distributes positions.
+  SQLite checkpoints avoided another framework and the cost and operational
+  complexity of a shared database.
+- **Sequential warm EC2.** The six-position NN estimate was too slow.
+  LightGBM has its own CPU trial and core-leasing policy.
+- **Scheduler choice.** The initial design excluded `scheduler_type` because
+  each family needs distinct parameters. The full scope now samples
+  `onecycle` or `cosine_warm_restarts` with matching attention-specific
+  overrides. History scope leaves the scheduler fixed.
+
+**Consequence.** The [retuning workflow](../../.github/workflows/retune-nn-batch.yml)
+runs only on manual dispatch. Its position matrix continues after individual
+failures. If input parsing succeeded, aggregation runs even after a failed
+position and collects available S3 results. Check each position's job before
+using the recommendations. The workflow reuses the training image with
+`--mode=tune`. It neither deploys models nor commits benchmark history.
+
+**References.** [Container dispatch](../../src/batch/train.py),
+[epoch callbacks](../../src/shared/training.py),
+[attention pipeline](../../src/shared/pipeline.py),
+[Batch retries and polling](../../src/batch/launch.py) and
+[result aggregation](../../src/tuning/aggregate_results.py).
+PR #269 introduced the tuner, epoch callback and pre-PR content check.
+PR #272 added Batch fan-out, checkpointing and the workflow. Extending
+`run(config=...)` to K/DST completed full-scope support.
 
 ## Changelog
 
