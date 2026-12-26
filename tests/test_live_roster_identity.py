@@ -336,6 +336,18 @@ def test_birthday_still_disambiguates_namesakes_without_weekly_id_evidence(sourc
     assert frame.attrs["recovered_ids"] == {"4431346": "00-0040598"}
 
 
+@pytest.mark.parametrize("birthday", ["2002-01-21", None])
+@pytest.mark.parametrize("status", ["INA", "RES"])
+def test_matching_identity_keeps_all_weekly_eligibility_evidence(sources, birthday, status):
+    _, reference = sources
+    other = reference.assign(espn_id="4431346", birth_date=birthday, status=status)
+    frame = fetch(pd.concat([reference, other], ignore_index=True))
+    assert frame.empty
+    assert frame.attrs["recovered_ids"] == {}
+    unresolved = frame.attrs["source_metadata"]["unresolved_players"]
+    assert unresolved[0]["reason"] == f"eligibility_unconfirmed:ACT,{status}"
+
+
 @pytest.mark.parametrize("status", ["EXE", "INA", "RES", "UNKNOWN"])
 def test_fallback_cannot_turn_uncertain_eligibility_into_active_player(sources, status):
     _, reference = sources
