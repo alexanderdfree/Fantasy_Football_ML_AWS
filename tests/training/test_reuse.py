@@ -144,11 +144,12 @@ def test_callbacks_are_executed_instead_of_reused(environment):
 
 
 def test_literal_slice_bounds_and_step_are_part_of_code_identity():
+    # Use positive steps so CPython folds each slice into a constant.
     functions = (
         lambda x: x[:5:2],
         lambda x: x[1:5:2],
         lambda x: x[1:6:2],
-        lambda x: x[1:5:-1],
+        lambda x: x[1:5:3],
     )
     assert len({code_identity(fn.__code__) for fn in functions}) == len(functions)
 
