@@ -94,7 +94,7 @@ jobs:
       - name: Export only this validation revision and its tracked test fixtures
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/codex/count-integration-current-20261226
+          test "$GITHUB_REF" = refs/heads/codex/count-integration-reviewed-20261226
           mkdir .diagnostic-checkout
           git archive --format=tar HEAD | tar -x -C .diagnostic-checkout
           mkdir -p .diagnostic-checkout/.git/refs
