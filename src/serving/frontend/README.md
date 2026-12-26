@@ -1,34 +1,49 @@
 # Dashboard sources and client contracts
 
-Edit `src/`; rebuild the committed serving artifact with `npm run build`.
-`api.js` checks response version headers and the shared envelope before views
-interpret forecast values. `api-contract.json` is exported from
-`src.contracts.api`; `api-contract.js` carries the boundary's JSDoc types.
-Legacy servers without headers remain readable, while unsupported major versions
-fail visibly. Absent forecasts remain distinct from numeric zero.
+Edit the [React sources](src/) and rebuild the committed `../static/js/app.js`
+with [esbuild](build.mjs). Never edit the bundle directly. Commit the rebuilt
+bundle with any source changes that affect it.
 
-Run the rendered dashboard checks locally:
+## Build and test
+
+From the repository root with Node.js 22 (the version used in
+[client CI](../../../.github/workflows/client-contracts.yml)), run
 
 ```bash
+cd src/serving/frontend
 npm ci
+npm run test:unit
 npm run build
 npx playwright install chromium
 npm test
 ```
 
-Playwright serves the real dashboard bundle and vendored assets on localhost.
-API fixtures are generated from local Flask routes; all external requests are
-blocked. Tests cover scoring changes, degraded forecasts, missing/malformed
-snapshots, player details, comparison metadata, and unsupported API versions.
+Use `npm run watch` for continuous rebuilds. The unit tests run in Node.
+Playwright serves the real bundle and vendored assets on `127.0.0.1:4173`
+and intercepts API calls using local fixtures. Browser tests cover desktop
+and mobile layouts, scoring changes, degraded forecasts, missing or malformed
+snapshots, player details, comparison metadata and unsupported API versions.
 
-From the repository root, refresh the shared contract and fixtures with:
+## Shared API contract
+
+[api.js](src/api.js) passes version headers and responses to the
+[contract validator](src/api-contract.js). Legacy responses without headers
+remain readable. Unsupported major versions fail visibly, and absent
+forecasts remain distinct from numeric zero.
+
+After a [Python contract](../../contracts/api.py) or response change, check
+the generated [contract](src/api-contract.json) and the
+[fixtures shared with iOS](../../../ios/Tests/Fixtures/) from the repository
+root in the [Python environment](../../../SETUP.md#install).
 
 ```bash
-python -m src.contracts.export
-python -m ios.scripts.generate_client_fixtures
-python -m ios.scripts.generate_comparison_fixture
+python -m src.contracts.export --check
+python -m ios.scripts.generate_client_fixtures --check
+python -m ios.scripts.generate_comparison_fixture --check
 ```
 
-Each command accepts `--check` for freshness verification. The Python fixture
-tests verify real producer behavior; the narrow client CI workflow validates
-the shared fixture envelopes, runs Chromium, and compiles/tests the Swift app.
+For an intentional change, omit `--check` on the affected command to regenerate
+its output, inspect the diff and rebuild the bundle. The
+[fixture tests](../../../tests/test_client_fixture_generation.py) check Flask
+responses. The client workflow checks the shared contract, runs Chromium and
+[tests the Swift app](../../../ios/README.md#tests).
