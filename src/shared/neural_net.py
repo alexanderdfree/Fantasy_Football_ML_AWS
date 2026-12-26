@@ -1,5 +1,7 @@
 """Generic multi-head neural network for fantasy point decomposition."""
 
+import copy
+import math
 import os
 
 import numpy as np
@@ -8,6 +10,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.prediction.bundle import record_constructor
+from src.shared.count_math import (
+    _count_loss_inputs,
+    _log1p_div_minus_one,
+    _log_exprel,
+    _nb2_zero_mass_terms,
+)
 from src.shared.position_config import poisson_log_rate_targets
 
 
@@ -21,6 +29,13 @@ def apply_non_negative(val: torch.Tensor, name: str, non_negative: set) -> torch
     if name in non_negative:
         return torch.clamp(val, min=0.0)
     return val
+
+
+def _checkpoint_uses_log_rate(marker: torch.Tensor | None) -> bool:
+    version = marker.item() if marker is not None else 0
+    if version not in (0, 1):
+        raise RuntimeError(f"Unsupported Poisson log-rate version: {version}")
+    return bool(version)
 
 
 class PoissonLogRateHead(nn.Sequential):
@@ -44,7 +59,7 @@ class PoissonLogRateHead(nn.Sequential):
             state_dict[key] = self._log_rate_version.new_tensor(False)
         # Resolve once at load time, not via a tensor-dependent branch in the
         # forward pass (which also runs under vmap and CUDA graph capture).
-        self.uses_log_rate = bool(state_dict[key].item())
+        self.uses_log_rate = _checkpoint_uses_log_rate(state_dict[key])
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -292,14 +307,31 @@ def _build_backbone(
 def ztnb2_conditional_mean(mu: torch.Tensor, log_alpha: torch.Tensor) -> torch.Tensor:
     """E[Y | Y > 0] for NB-2 with untruncated mean mu and dispersion alpha.
 
-    log1p/expm1 avoid cancellation for small means. Do probability arithmetic
-    in at least FP32 even when the surrounding NN forward uses autocast.
+    Share the likelihood's effective parameters and stable zero-mass terms.
+    Evaluate the mean in log space: materializing alpha or dividing by a tiny
+    positive mass can overflow even when the mean and gradients are finite.
+    Probability arithmetic uses at least FP32, preserving FP64 callers.
     """
-    if mu.dtype in (torch.float16, torch.bfloat16):
-        mu, log_alpha = mu.float(), log_alpha.float()
-    alpha = log_alpha.exp().clamp(min=1e-6)
-    log_p_zero = -torch.log1p(alpha * mu) / alpha
-    return mu / (-torch.expm1(log_p_zero))
+    return _ztnb2_log_conditional_mean(mu, log_alpha).exp()
+
+
+def _ztnb2_log_conditional_mean(mu: torch.Tensor, log_alpha: torch.Tensor) -> torch.Tensor:
+    """Log conditional mean, also usable before multiplying a small hurdle gate."""
+    mu, log_alpha = _count_loss_inputs(mu, log_alpha)
+    mu, log_alpha, r, z = _nb2_zero_mass_terms(mu, log_alpha)
+    log_product = mu.log() + log_alpha
+    small_product = log_product < math.log(0.001)
+    product = torch.exp(
+        torch.where(small_product, log_product, torch.full_like(log_product, math.log(0.001)))
+    )
+    # mu/z = alpha*mu/log1p(alpha*mu). Near zero, the series preserves
+    # the dispersion gradient instead of subtracting equal log derivatives.
+    log_mu_over_z = torch.where(
+        small_product,
+        -torch.log1p(_log1p_div_minus_one(product)),
+        log_product - r.log(),
+    )
+    return log_mu_over_z - _log_exprel(-z)
 
 
 class GatedHead(nn.Module):
@@ -375,8 +407,8 @@ class GatedHead(nn.Module):
         mu = self.value_mu(trunk).squeeze(-1) + 1e-6
         log_alpha = self.value_log_alpha(trunk).squeeze(-1)
         if self.correct_ztnb_mean:
-            conditional_mean = ztnb2_conditional_mean(mu, log_alpha)
-            expected = torch.sigmoid(gate_logit.to(conditional_mean.dtype)) * conditional_mean
+            log_mean = _ztnb2_log_conditional_mean(mu, log_alpha)
+            expected = (F.logsigmoid(gate_logit.to(log_mean.dtype)) + log_mean).exp()
         else:
             expected = torch.sigmoid(gate_logit) * mu
         return expected, gate_logit, mu, log_alpha
@@ -387,35 +419,36 @@ def load_warm_start_state(model: nn.Module, state_dict: dict) -> None:
 
     Inference and early-stop restoration honor checkpoint semantics. A warm
     start is a new training run, so an old checkpoint must not silently disable
-    the new fit's configured expectation correction.
+    the new fit's configured expectation or reinterpret a saved Poisson link.
     """
     modes = {
         name: head.correct_ztnb_mean
         for name, head in model.named_modules()
         if isinstance(head, GatedHead)
     }
-    poisson_modes = {
-        name: (
-            head.uses_log_rate,
-            {key: value.detach().clone() for key, value in head[-1].state_dict().items()},
-        )
-        for name, head in model.named_modules()
-        if isinstance(head, PoissonLogRateHead)
-    }
-    model.load_state_dict(state_dict)
+    # A re-saved legacy head has an explicit False marker. Plain raw-rate
+    # heads have no buffer at all, so adapt only this key before strict load.
+    transfer = copy.copy(state_dict)
+    reset = []
+    for name, head in getattr(model, "heads", {}).items():
+        if not isinstance(head, nn.Sequential):
+            continue
+        key = f"heads.{name}._log_rate_version"
+        was_log = _checkpoint_uses_log_rate(transfer.pop(key, None))
+        requested = isinstance(head, PoissonLogRateHead) and head.uses_log_rate
+        if isinstance(head, PoissonLogRateHead):
+            transfer[key] = head._log_rate_version
+        if was_log != requested:
+            # Output weights cannot be reinterpreted across links. Preserve
+            # the new fit's initialization while checking all saved shapes.
+            reset.append((head[-1], copy.deepcopy(head[-1].state_dict())))
+    model.load_state_dict(transfer)
+    for layer, initialization in reset:
+        layer.load_state_dict(initialization)
     for name, head in model.named_modules():
         if name in modes:
             head.correct_ztnb_mean = modes[name]
             head._ztnb_mean_version.fill_(int(modes[name]))
-        if name in poisson_modes:
-            requested, initialization = poisson_modes[name]
-            if requested and not head.uses_log_rate:
-                # Raw-rate output weights cannot be reinterpreted as log-rates.
-                # Reuse the trunk, retaining this fit's train-only initialization
-                # for the changed output link.
-                head[-1].load_state_dict(initialization)
-            head.uses_log_rate = requested
-            head._log_rate_version.fill_(requested)
 
 
 class MultiHeadNet(nn.Module):

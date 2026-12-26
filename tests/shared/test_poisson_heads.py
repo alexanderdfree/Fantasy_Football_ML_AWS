@@ -2,10 +2,15 @@
 
 import importlib
 
+import joblib
 import numpy as np
 import pytest
 import torch
+from sklearn.preprocessing import FunctionTransformer
 
+from src.prediction.bundle import write_bundle
+from src.prediction.predictor import Predictor
+from src.shared.artifact_integrity import wrap_state_dict, write_scaler_meta
 from src.shared.neural_net import (
     GatedHead,
     MultiHeadNet,
@@ -16,6 +21,7 @@ from src.shared.neural_net import (
     build_multihead_net_with_history,
     build_multihead_net_with_nested_history,
     initialize_poisson_heads,
+    load_warm_start_state,
 )
 from src.shared.position_pipeline import build_pipeline_config
 from src.shared.registry import get_inference_spec
@@ -180,6 +186,87 @@ def test_legacy_poisson_shorthand_and_ab_override():
         {**cfg, "nn_poisson_log_rate": False}, input_dim=3, targets=["count"]
     )
     assert not isinstance(legacy.heads["count"], PoissonLogRateHead)
+
+
+@pytest.mark.parametrize("source_link", ["legacy", "resaved_legacy", "log"])
+@pytest.mark.parametrize("request_log", [False, True])
+def test_warm_start_transfers_only_compatible_output_weights(source_link, request_log):
+    def build(log):
+        return MultiHeadNet(
+            input_dim=3,
+            target_names=["count", "yards"],
+            backbone_layers=[8],
+            head_hidden=4,
+            log_rate_targets={"count"} if log else set(),
+        ).eval()
+
+    source = build(source_link != "legacy")
+    if source_link == "resaved_legacy":
+        source.load_state_dict(build(False).state_dict())
+    with torch.no_grad():
+        source.heads["count"][-1].weight.fill_(0.3)
+        source.heads["count"][-1].bias.fill_(-2.0)
+    saved = source.state_dict()
+    original = {key: value.clone() for key, value in saved.items()}
+
+    destination = build(request_log)
+    initialize_poisson_heads(destination, {"count": np.array([0, 0, 0, 1])})
+    fresh = {k: v.clone() for k, v in destination.heads["count"][-1].state_dict().items()}
+    load_warm_start_state(destination, saved)
+
+    assert saved.keys() == original.keys()
+    for key, value in saved.items():
+        torch.testing.assert_close(value, original[key])
+    restored = destination.state_dict()
+    for key, value in restored.items():
+        if key.endswith("_log_rate_version"):
+            assert value.item() is request_log
+        elif key.startswith("heads.count.2.") and request_log != (source_link == "log"):
+            torch.testing.assert_close(value, fresh[key.rsplit(".", 1)[1]])
+        else:
+            torch.testing.assert_close(value, original[key])
+    assert ("count_log_rate" in destination(torch.zeros(2, 3))) is request_log
+
+
+@pytest.mark.parametrize("version", [2, 0.5])
+def test_unsupported_link_is_never_silently_interpreted_as_log_rate(version):
+    model, _ = _small_model("flat")
+    state = model.state_dict()
+    state["heads.count._log_rate_version"] = torch.tensor(version)
+    with pytest.raises(RuntimeError, match="Unsupported Poisson log-rate version"):
+        model.load_state_dict(state)
+    with pytest.raises(RuntimeError, match="Unsupported Poisson log-rate version"):
+        load_warm_start_state(model, state)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_bundle_load_uses_saved_output_link(tmp_path, legacy):
+    pc = importlib.import_module("src.rb.config").POSITION_CONFIG
+    cfg = build_pipeline_config("RB", pc)
+    cfg["nn_poisson_log_rate"] = not legacy
+    features = ["a", "b", "c"]
+    targets = cfg["targets"]
+    model = build_multihead_net(cfg, input_dim=len(features), targets=targets).eval()
+    with torch.no_grad():
+        model.heads["fumbles_lost"][-1].weight.zero_()
+        model.heads["fumbles_lost"][-1].bias.fill_(-1)
+    # Older self-describing bundles predate the constructor argument entirely.
+    if legacy:
+        model._constructor_spec["kwargs"].pop("log_rate_targets")
+        cfg.pop("nn_poisson_log_rate")
+    joblib.dump(FunctionTransformer(), tmp_path / "nn_scaler.pkl")
+    write_scaler_meta(tmp_path / "nn_scaler_meta.json", features, targets)
+    torch.save(
+        wrap_state_dict(model.state_dict(), features, targets), tmp_path / "rb_multihead_nn.pt"
+    )
+    write_bundle(tmp_path, "RB", "nn", cfg, features, model)
+    predictor = Predictor.from_bundle(tmp_path, "nn", position="RB")
+    inputs = predictor.zero_inputs()
+    actual = predictor.predict_raw(inputs)
+    expected = model.predict_numpy(inputs.values, torch.device("cpu"))
+    for target in targets:
+        np.testing.assert_array_equal(actual[target], expected[target])
+    np.testing.assert_allclose(actual["fumbles_lost"], 0.0 if legacy else np.exp(-1))
 
 
 def test_stacked_loss_keeps_negative_log_rate_gradients():

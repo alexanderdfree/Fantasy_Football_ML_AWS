@@ -1,5 +1,28 @@
 # Inheritance preprocessing and reception expectation — PR validation
 
+## Review status on 2026-12-25
+
+Keep #1575 open as a tracking proposal. The September results below describe
+the revisions and experiments named there. No historical run establishes the
+behavior of this rebased combination or a combined selector change. The
+[66-cell September 17 study](model-default-repair/results.md) and
+[198-cell September 23 round](audit-development-20260923/README.md) retain
+their own source pins and missing-cohort disclosures.
+
+Proven arithmetic errors in #1613 and #1608 can be corrected despite a
+forecast regression once the technical checks pass. The log-rate remedy in
+#1604 still needs review of its initialization and migration. The optional
+WR magnitude transform in #1605 remains held separately. This combined branch
+retains the transform for comparison. The new comparison uses stable count
+likelihoods in both arms and leaves `nn_bounded_flag_range` unchanged.
+
+Use AWS Batch Spot for any new fitting, including model and scaler fixtures.
+The local commands below document past runs only. A fresh production
+comparison must verify saved inference, all affected positions and controls,
+matched seeds, and the available cohorts under ADR-0024.
+
+## Historical September 2026 record
+
 The two requested correctness fixes are implemented. The inheritance scaler is
 enabled for **WR only**. Corrected zero-truncated negative-binomial expectations
 apply to the affected reception heads at **RB/WR/TE**. QB/K/DST retain their

@@ -49,3 +49,32 @@ def test_legacy_warm_start_preserves_both_requested_output_links():
     current.load_state_dict(legacy.state_dict())
     assert not count.uses_log_rate
     assert not current.heads["receptions"].correct_ztnb_mean
+
+
+def test_reverse_warm_start_keeps_legacy_links_and_reuses_compatible_weights():
+    source = torch.nn.Module()
+    source.heads = torch.nn.ModuleDict(
+        {
+            "fumbles_lost": PoissonLogRateHead(torch.nn.Linear(2, 1)),
+            "receptions": GatedHead(2, correct_ztnb_mean=True),
+        }
+    )
+    destination = torch.nn.Module()
+    destination.heads = torch.nn.ModuleDict(
+        {
+            "fumbles_lost": torch.nn.Sequential(torch.nn.Linear(2, 1)),
+            "receptions": GatedHead(2, correct_ztnb_mean=False),
+        }
+    )
+    with torch.no_grad():
+        source.heads["fumbles_lost"][-1].bias.fill_(-100)
+        destination.heads["fumbles_lost"][-1].bias.fill_(0.25)
+    state = source.state_dict()
+    load_warm_start_state(destination, state)
+    assert destination.heads["fumbles_lost"][-1].bias.item() == 0.25
+    assert not destination.heads["receptions"].correct_ztnb_mean
+    assert destination.heads["receptions"]._ztnb_mean_version.item() == 0
+    for key, tensor in destination.heads["receptions"].named_parameters():
+        torch.testing.assert_close(tensor, state[f"heads.receptions.{key}"])
+    assert state["heads.receptions._ztnb_mean_version"].item() == 1
+    assert state["heads.fumbles_lost._log_rate_version"].item()

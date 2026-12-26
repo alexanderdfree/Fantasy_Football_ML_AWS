@@ -11,7 +11,14 @@ regression test and retains the explicit dependency on the contracts migration.
 
 **File(s):** `src/shared/feature_build.py`, `src/shared/pipeline.py`,
 `src/shared/neural_net.py`, configuration/factory/registry wiring and
-`src/tuning/ab_inheritance_reception.py` (PR pending).
+`src/tuning/ab_inheritance_reception.py` (PR #1575, original `eb50c4ab`).
+
+**2026-12-25 review.** The WR transform remains optional and held. In the
+rebased comparison, a reused fit previously inherited the process RNG seed
+and cached predictions could skip the saved-model check. Record the requested
+run seed and reuse provenance, reload the model for parity and verify the
+saved expectation markers. Preserve certified missing actuals through scoring.
+The historical results below apply only to their original source pins.
 
 **What:** On the sealed September baseline, all 92 positive WR inheritance rows
 were mapped to +4 by z-score clipping, collapsing 34 distinct float32 input

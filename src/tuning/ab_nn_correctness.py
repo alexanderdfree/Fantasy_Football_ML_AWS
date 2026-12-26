@@ -1,8 +1,9 @@
-"""Compare the consolidated NN correctness policies against main's legacy outputs.
+"""Compare legacy output links and scaling with the combined #1575 proposal.
 
 Run a real one-position smoke before the full five-position, three-seed grid.
-Production recipes supply WR-only magnitude scaling; no other feature or loss
-setting is changed. This remains eager so sparse per-head diagnostics survive.
+Both arms use the same stabilized count likelihoods. The candidate enables
+WR-only magnitude scaling alongside corrected means and log rates. This
+eager comparison isolates those settings and is not a current-main baseline.
 """
 
 import sys
@@ -12,6 +13,7 @@ from src.tuning.ab_poisson_log_rate import metric_fn as poisson_metrics
 
 POSITIONS = ["QB", "RB", "WR", "TE", "DST"]
 SEEDS = [42, 123, 7]
+SUPPORTS_STACKED = False
 
 
 def legacy(config):

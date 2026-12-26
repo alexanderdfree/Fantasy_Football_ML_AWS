@@ -3,7 +3,7 @@
 - **File(s):** `src/shared/neural_net.py`, `training.py`, `pipeline.py`,
   `position_config.py`, `position_pipeline.py`, `registry.py`; regression tests
   in `tests/shared/test_poisson_heads.py`; comparison spec
-  `src/tuning/ab_poisson_log_rate.py`. PR pending.
+  `src/tuning/ab_poisson_log_rate.py`. PR #1575, original `eb50c4ab`.
 - **What:** The September 10 architecture audit replayed the July 13 stable
   artifacts and found attention fumbles identically zero for all 1,643 RB,
   2,498 WR, and 1,281 TE holdout rows, plus all 544 DST safety predictions.
