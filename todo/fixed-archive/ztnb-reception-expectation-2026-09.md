@@ -73,6 +73,22 @@ artifacts that stacked execution does not produce. Focused no-fit tests exercise
 real production gate maps, reject missing/wrong markers, keep missing actuals
 fail-closed, and verify CUDA auto-mode selects the eager harness path.
 
+**Rebase onto #1589 (source `e7be5987`).** Replaying an exact fit skips trainer
+seeding. The observer uses the cell's declared seed for its filenames and
+results, records reuse and cohort status, and always reloads the saved models
+for parity. Use `--fresh` to require new fits as well. The CPU ensemble checks
+exercise both hurdle families using integer counts and the TE attention
+learning rate of 0.001 for gated paths. On Apple Silicon with PyTorch 2.14
+and the earlier synthetic rate of 0.01, the Poisson case passed the clipped
+gradient comparison but failed the post-Adam parameter check on
+`history_norms.0.weight`. After two epochs one of 24 gate logits differed by
+0.00085047, beyond the absolute 0.0005 plus 1% relative tolerance. Adam can
+amplify small differences between stacked and individual FP32 reductions.
+The tests keep the same tolerances and require bitwise equality on the
+original injected-gradient schedule (0.003, 0.001, 0.0005). A separate
+exploratory run prepending 0.01 to that schedule also failed bitwise equality
+on `heads.b.0.bias`. No trajectory parity at 0.01 is claimed.
+
 **Measured regression (dated evidence underlying the former hold):**
 
 - WR, 3 seeds (42/123/7), NVIDIA L4 FP32/TF32, CUDA graphs, 2025 test season,

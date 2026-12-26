@@ -9,9 +9,10 @@ reception head, so the arms are identical elsewhere. The full 2x2 grid
 version of this module; the magnitude arms set component 1's
 ``nn_magnitude_features``, which this branch does not carry.
 
-Held-out comparisons use shared projected components. Saved models/scalers
+Development-season comparisons use shared projected components. Saved models/scalers
 are reconstructed through the serving primitives in every eager cell, so an
-apparently good training result cannot hide inference drift.
+apparently good training result cannot hide inference drift. Use ``--fresh``
+when collecting fresh training evidence instead of replaying exact fits.
 """
 
 from __future__ import annotations
@@ -130,7 +131,8 @@ def metric_fn(result, position):
     splits = [
         pd.read_parquet(context.splits_dir / f"{name}.parquet") for name in ("train", "val", "test")
     ]
-    restored = build_test_df_from_artifacts(position, *splits, model_dir=str(model_dir))
+    # A prediction-cache hit would skip loading the cell's saved model entirely.
+    restored = build_test_df_from_artifacts(position, *splits, model_dir=str(model_dir), fresh=True)
     keys = ["player_id", "season", "week"]
     restored = restored.set_index(keys).loc[pd.MultiIndex.from_frame(frame[keys])]
     out["inference_parity"] = {}
@@ -145,14 +147,17 @@ def metric_fn(result, position):
     if folder := os.environ.get("FF_FIX_AB_OUTPUT"):
         destination = Path(folder)
         destination.mkdir(parents=True, exist_ok=True)
-        stem = f"{position}_{_ARM}_{torch.initial_seed()}"
+        # Replayed fits skip training and leave the process RNG seed untouched.
+        stem = f"{position}_{_ARM}_{context.seed}"
         frame.to_parquet(destination / f"{stem}.parquet", index=False)
         (destination / f"{stem}.json").write_text(
             json.dumps(
                 {
                     "position": position,
                     "arm": _ARM,
-                    "seed": torch.initial_seed(),
+                    "seed": context.seed,
+                    "reuse": result.get("reuse", {}),
+                    "cohorts": result.get("cohorts", {}),
                     "metrics": out,
                     "reference": reference,
                 },
@@ -171,6 +176,7 @@ if __name__ == "__main__":
     parser.add_argument("--positions", nargs="+", default=POSITIONS)
     parser.add_argument("--seeds", nargs="+", type=int, default=SEEDS)
     parser.add_argument("--only", nargs="+", default=None)
+    parser.add_argument("--fresh", action="store_true", help="Bypass exact fit reuse")
     parser.add_argument("-j", type=int, default=2)
     args = parser.parse_args()
     aggregate = run_ab(
@@ -179,6 +185,7 @@ if __name__ == "__main__":
         seeds=args.seeds,
         only=args.only,
         jobs=args.j,
+        fresh=args.fresh,
         stacked_seeds=False,
     )
     if folder := os.environ.get("FF_FIX_AB_OUTPUT"):
