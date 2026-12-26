@@ -1,5 +1,6 @@
 """Generic multi-head neural network for fantasy point decomposition."""
 
+import copy
 import os
 
 import numpy as np
@@ -23,6 +24,13 @@ def apply_non_negative(val: torch.Tensor, name: str, non_negative: set) -> torch
     return val
 
 
+def _checkpoint_uses_log_rate(marker: torch.Tensor | None) -> bool:
+    version = marker.item() if marker is not None else 0
+    if version not in (0, 1):
+        raise RuntimeError(f"Unsupported Poisson log-rate version: {version}")
+    return bool(version)
+
+
 class PoissonLogRateHead(nn.Sequential):
     """Plain head MLP whose output is a log-rate, with checkpointed semantics.
 
@@ -44,7 +52,7 @@ class PoissonLogRateHead(nn.Sequential):
             state_dict[key] = self._log_rate_version.new_tensor(False)
         # Resolve once at load time, not via a tensor-dependent branch in the
         # forward pass (which also runs under vmap and CUDA graph capture).
-        self.uses_log_rate = bool(state_dict[key].item())
+        self.uses_log_rate = _checkpoint_uses_log_rate(state_dict[key])
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -345,25 +353,25 @@ def load_warm_start_state(model: nn.Module, state_dict: dict) -> None:
     start is a new training run, so an old checkpoint must not silently disable
     the new fit's configured Poisson output link.
     """
-    poisson_modes = {
-        name: (
-            head.uses_log_rate,
-            {key: value.detach().clone() for key, value in head[-1].state_dict().items()},
-        )
-        for name, head in model.named_modules()
-        if isinstance(head, PoissonLogRateHead)
-    }
-    model.load_state_dict(state_dict)
-    for name, head in model.named_modules():
-        if name in poisson_modes:
-            requested, initialization = poisson_modes[name]
-            if requested and not head.uses_log_rate:
-                # Raw-rate output weights cannot be reinterpreted as log-rates.
-                # Reuse the trunk, retaining this fit's train-only initialization
-                # for the changed output link.
-                head[-1].load_state_dict(initialization)
-            head.uses_log_rate = requested
-            head._log_rate_version.fill_(requested)
+    # A re-saved legacy head has an explicit False marker. Plain raw-rate
+    # heads have no buffer at all, so adapt only this key before strict load.
+    transfer = copy.copy(state_dict)
+    reset = []
+    for name, head in model.heads.items():
+        if not isinstance(head, nn.Sequential):
+            continue
+        key = f"heads.{name}._log_rate_version"
+        was_log = _checkpoint_uses_log_rate(transfer.pop(key, None))
+        requested = isinstance(head, PoissonLogRateHead) and head.uses_log_rate
+        if isinstance(head, PoissonLogRateHead):
+            transfer[key] = head._log_rate_version
+        if was_log != requested:
+            # Output weights cannot be reinterpreted across links. Preserve
+            # the new fit's initialization while checking all saved shapes.
+            reset.append((head[-1], copy.deepcopy(head[-1].state_dict())))
+    model.load_state_dict(transfer)
+    for layer, initialization in reset:
+        layer.load_state_dict(initialization)
 
 
 class MultiHeadNet(nn.Module):

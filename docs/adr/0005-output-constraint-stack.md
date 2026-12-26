@@ -59,10 +59,19 @@ recorded z-scores as high as 19.5.
 
 ## Changelog
 
-- **2026-09-18 — Proposed (held): log-rate outputs for ungated Poisson heads.**
-  Isolated from #1575 as held draft PR #1604; not accepted until it passes the
-  dual-metric + protected-cohort gate. New training would use log-rate outputs
-  for ungated heads whose loss family is `poisson_nll`: the predicted raw count
+- **2026-12-25 — Checkpoint migration review for draft PR #1604.**
+  A warm start preserves the destination output link. When the link changes
+  in either direction, it reuses the trunk and keeps the destination final
+  layer's initialization. A saved false marker has the same meaning as a
+  missing marker. Unsupported versions fail loading. As clarified on
+  September 24, the gradient defect warrants repair even if both forecast
+  metrics do not improve. The link and initialization remain proposals
+  pending affected-position pipeline comparisons, cohort review and
+  integrated checkpoint validation with #1608.
+
+- **2026-09-18 — Proposed log-rate outputs for ungated Poisson heads.**
+  Isolated from #1575 as draft PR #1604. New training would use log-rate outputs
+  for ungated heads whose loss family is `poisson_nll`. The predicted raw count
   is `exp(log_rate)` and the loss consumes the log-rate directly with
   `log_input=True`. A clamped negative output previously received zero gradient
   even when its label was positive; the stable RB/WR/TE attention fumble heads,

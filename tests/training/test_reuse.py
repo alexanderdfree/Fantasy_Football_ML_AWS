@@ -103,6 +103,8 @@ def test_changes_to_data_config_seed_or_regime_force_fitting(environment, monkey
     run("RB", cfg, df, df, df, context=environment)
     run("RB", cfg, df, df, df, context=replace(environment, seed=7))
     run("RB", {**cfg, "nn_lr": cfg["nn_lr"] * 2}, df, df, df, context=environment)
+    other_link = {**cfg, "nn_poisson_log_rate": not cfg["nn_poisson_log_rate"]}
+    run("RB", other_link, df, df, df, context=environment)
     changed = df.copy()
     changed.iloc[0, 0] += 1
     run("RB", cfg, changed, df, df, context=environment)
@@ -111,7 +113,7 @@ def test_changes_to_data_config_seed_or_regime_force_fitting(environment, monkey
         lambda device=None: {"device": "cpu", "regime": "other"},
     )
     run("RB", cfg, df, df, df, context=environment)
-    assert len(calls) == 5
+    assert len(calls) == 6
 
 
 def test_raw_side_input_change_fresh_and_default_training_bypass(environment, monkeypatch):

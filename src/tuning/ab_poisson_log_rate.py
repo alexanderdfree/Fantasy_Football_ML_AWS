@@ -7,14 +7,17 @@ seeds. K has no Poisson heads; its unchanged architecture is contract-tested.
     python -m src.tuning.launch_ab --spec src.tuning.ab_poisson_log_rate --positions RB --seeds 42
 
 The spec retains all production model/loss settings except the output-link
-switch. Full fantasy metrics accompany per-head bias, RMSE and zero fraction;
-sparse-event MAE alone rewards a collapsed zero predictor.
+switch. Shared-component fantasy metrics accompany per-head bias, RMSE and
+zero fraction. Sparse-event MAE alone rewards a collapsed zero predictor.
 """
 
 import sys
 
 import numpy as np
 
+from src.shared.comparison_scoring import comparison_actuals, comparison_model_totals
+from src.shared.evaluation_cohorts import regular_season_rows
+from src.shared.position_config import poisson_log_rate_targets
 from src.shared.registry import get_config
 from src.tuning.ab_harness import Variant, ab_main, default_metric_fn
 
@@ -42,22 +45,30 @@ VARIANTS = [
 
 
 def metric_fn(result, position):
-    metrics = default_metric_fn(result, position)
-    frame = result["test_df"]
+    # The harness default uses full fantasy points. Keep all model and head
+    # diagnostics on the same regular-season rows and projected components.
+    frame = comparison_model_totals(regular_season_rows(result["test_df"]), position, rescore=True)
+    frame["fantasy_points"] = comparison_actuals(frame, position)
+    if frame.empty or frame["fantasy_points"].isna().any():
+        raise ValueError(f"Shared actual components unavailable for {position}")
     cfg = get_config(position)
-    poisson = {t for t, family in cfg["head_losses"].items() if family == "poisson_nll"}
+    # Report both arms on the same targets, including the legacy shorthand.
+    poisson = poisson_log_rate_targets(
+        cfg.get("head_losses") or {}, cfg.get("poisson_targets") or ()
+    )
+    diagnostics = {}
     for model, prefix in (("NN", "nn"), ("Attention NN", "attn_nn")):
         for target in sorted(poisson):
             column = f"pred_{prefix}_{target}"
             if column not in frame:
                 raise ValueError(
-                    f"Sparse-head validation requires {column}; use eager execution "
+                    f"Sparse-head validation requires {column}. Use eager execution "
                     "(--no-stacked-seeds) so per-target predictions are retained."
                 )
             predicted = frame[column].to_numpy(dtype=float)
             actual = frame[target].to_numpy(dtype=float)
             error = predicted - actual
-            metrics[f"{model}:{target}"] = {
+            diagnostics[f"{model}:{target}"] = {
                 "mae": float(np.abs(error).mean()),
                 "rmse": float(np.sqrt(np.square(error).mean())),
                 "bias": float(error.mean()),
@@ -69,7 +80,11 @@ def metric_fn(result, position):
                 ),
                 "n": len(actual),
             }
-    return metrics
+    for prefix in ("nn", "attn_nn"):
+        total = f"pred_{prefix}_total"
+        if total not in frame or not np.isfinite(frame[total]).all():
+            raise ValueError(f"Shared forecast components unavailable for {total}")
+    return {**default_metric_fn({"test_df": frame}, position), **diagnostics}
 
 
 def main(argv=None):
