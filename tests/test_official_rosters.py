@@ -219,6 +219,20 @@ def test_conflicting_weekly_espn_ids_remain_unresolved_without_incoming_espn(sou
     assert verify(sources) is None
 
 
+@pytest.mark.parametrize("same_gsis", [True, False])
+def test_dob_exception_requires_a_unique_weekly_id_mapping_in_both_directions(sources, same_gsis):
+    sources.espn["roster_birth_date"] = "2001-03-19"
+    sources.reference["espn_id"] = "4431580"
+    duplicate = sources.reference.assign(
+        team="LAC",
+        espn_id="11111" if same_gsis else "4431580",
+        player_id="00-0041172" if same_gsis else "00-9999999",
+    )
+    sources.reference = pd.concat([sources.reference, duplicate], ignore_index=True)
+    assert verify(sources, espn=True) is None
+    assert not sources.calls
+
+
 @pytest.mark.parametrize("espn_id", ["invalid", "4431580.5", "-1"])
 def test_malformed_nonmissing_weekly_espn_id_is_not_treated_as_absent(sources, espn_id):
     sources.reference.loc[0, "espn_id"] = espn_id

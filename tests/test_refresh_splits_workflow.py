@@ -335,7 +335,7 @@ def test_recovery_step_closes_stale_splits_issue_on_success():
             close_step = step
             break
     assert close_idx is not None, "refresh job must auto-close stale-splits alert on green recovery"
-    assert str(close_step.get("if", "")).strip() == "success()"
+    assert str(close_step.get("if", "")).strip() == "success() && github.ref == 'refs/heads/main'"
     assert close_idx > upload_idx
     assert "gh issue create" not in (close_step.get("run", "") or "")
 

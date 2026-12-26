@@ -65,31 +65,39 @@ def resolve_player(player: dict, reference: pd.DataFrame) -> tuple[str | None, s
     if player.get("crosswalk_name"):
         query_names.add(name_key(player["crosswalk_name"]))
     candidates = []
+    explicit_ids = set()
     for row in group.to_dict("records"):
         if not (query_names & _names(row)):
             continue
         espn = pd.to_numeric(row.get("espn_id"), errors="coerce")
-        if pd.notna(espn) and (espn % 1 or str(int(espn)) != player["espn_id"]):
-            return None, "conflicting_espn_identity"
+        # A missing or different birthday prevents active recovery, but cannot
+        # erase a weekly ID binding and let a namesake claim that identity.
+        if player_id(row.get("espn_id")) is not None:
+            if pd.isna(espn) or espn <= 0 or espn % 1 or str(int(espn)) != player["espn_id"]:
+                return None, "conflicting_espn_identity"
+            explicit_ids.add(row["player_id"])
         row_birthday = _birth_date(row.get("birth_date"))
-        explicit_espn_match = bool(
-            player.get("espn_id")
-            and pd.notna(espn)
-            and not (espn % 1)
-            and str(int(espn)) == player["espn_id"]
-        )
-        if row_birthday is None or birthday is None or (
-            row_birthday != birthday and not explicit_espn_match
+        if row_birthday is None or birthday is None:
+            continue
+        # A DOB discrepancy can only be referred for independent official
+        # DEV/CUT verification. It must never create an active projection.
+        if row_birthday != birthday and not (
+            row.get("status") in {"DEV", "CUT"} and pd.notna(espn)
         ):
             continue
         candidates.append(row)
     identities = {row["player_id"] for row in candidates}
-    if len(identities) != 1:
-        return None, "ambiguous_identity" if identities else "unmatched_identity"
+    if len(identities | explicit_ids) > 1:
+        return None, "ambiguous_identity"
+    if not identities:
+        return None, "unmatched_identity"
     pid = next(iter(identities))
     # An exempt/reserve player can remain in ESPN's offense group. A fallback
     # requires corroborated active eligibility; don't silently add that player.
-    statuses = {str(row.get("status", "UNKNOWN")) for row in candidates}
+    # The birthday identifies a player. It cannot resolve contradictory
+    # eligibility on another weekly row for that same team, position and ID.
+    same_player = group.loc[group["player_id"].eq(pid)]
+    statuses = set(same_player["status"].astype(str)) if "status" in same_player else {"UNKNOWN"}
     if statuses != {"ACT"}:
         return None, "eligibility_unconfirmed:" + ",".join(sorted(statuses))
     return pid, "weekly_roster_name_dob"

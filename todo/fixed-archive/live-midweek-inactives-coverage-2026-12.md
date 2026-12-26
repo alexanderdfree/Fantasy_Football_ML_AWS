@@ -41,6 +41,23 @@ window, exclude matched players from active projections, stamp `status='INA'` in
 corroboration without admitting active players, and add an `if: success()`
 auto-close step to `.github/workflows/refresh-splits.yml`.
 
+**Review of #1670 (`de83f8f4`).** The DOB exception also allowed a weekly ESPN
+ID to override a conflicting birth date for active projections. Keep that
+exception exclusive to independently verified inactive identities and require
+a dated alias for active-name recovery. Count official lists only for the
+scheduled slate, including teams with only defensive scratches. Report missing
+lists after each team's 90-minute deadline through
+`src/contracts/upcoming_status.py`. Only a successful refresh on main can
+close the stale-splits alert.
+
+**Follow-up review (#1674)** At `73d762fe` a birthday filter could hide a
+weekly ESPN ID belonging to a namesake. Preserve those bindings when checking
+for conflicts. A slow refresh could also use an observation time from before
+publication of a scratch. Use the retrieval time for live articles and the
+completion time for team coverage, retaining an explicit cutoff for replay.
+Require a recognized position before counting an entry so a pending-list
+message cannot establish coverage.
+
 **Lesson:** Multi-day NFL weeks expose the cadence mismatch between 5-minute
 `schedules` score updates and nightly `player_stats`/`team_stats` releases:
 pre-week history gates must enforce `week < target_week`. Fixture tests for HTML

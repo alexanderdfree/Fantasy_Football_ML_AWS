@@ -300,6 +300,54 @@ def test_ambiguous_same_name_and_birthday_remains_unresolved(sources):
     assert frame.attrs["source_metadata"]["unresolved_players"][0]["reason"] == "ambiguous_identity"
 
 
+@pytest.mark.parametrize("birthday", ["2002-01-21", None])
+@pytest.mark.parametrize(
+    ("espn_id", "reason"),
+    [
+        (4431346.0, "ambiguous_identity"),
+        ("123", "conflicting_espn_identity"),
+        ("not-a-number", "conflicting_espn_identity"),
+    ],
+)
+def test_weekly_id_conflict_survives_birthday_filter(sources, birthday, espn_id, reason):
+    _, reference = sources
+    other = reference.assign(player_id="00-0099999", espn_id=espn_id, birth_date=birthday)
+    verify = Mock(side_effect=AssertionError("Identity conflicts cannot establish exclusion"))
+    frame = espn_live.fetch_active_rosters(
+        {"9": "GB"},
+        season=2026,
+        week=1,
+        rosters_df=pd.concat([reference, other], ignore_index=True),
+        official_roster_verifier=SimpleNamespace(verify_inactive_identity=verify),
+    )
+    assert frame.empty
+    assert frame.attrs["recovered_ids"] == {}
+    metadata = frame.attrs["source_metadata"]
+    assert metadata["status"] == "partial"
+    assert metadata["unresolved_players"][0]["reason"] == reason
+    assert metadata["verified_exclusions"] == []
+    verify.assert_not_called()
+
+
+def test_birthday_still_disambiguates_namesakes_without_weekly_id_evidence(sources):
+    _, reference = sources
+    other = reference.assign(player_id="00-0099999", birth_date="2002-01-21")
+    frame = fetch(pd.concat([other, reference], ignore_index=True))
+    assert frame.attrs["recovered_ids"] == {"4431346": "00-0040598"}
+
+
+@pytest.mark.parametrize("birthday", ["2002-01-21", None])
+@pytest.mark.parametrize("status", ["INA", "RES"])
+def test_matching_identity_keeps_all_weekly_eligibility_evidence(sources, birthday, status):
+    _, reference = sources
+    other = reference.assign(espn_id="4431346", birth_date=birthday, status=status)
+    frame = fetch(pd.concat([reference, other], ignore_index=True))
+    assert frame.empty
+    assert frame.attrs["recovered_ids"] == {}
+    unresolved = frame.attrs["source_metadata"]["unresolved_players"]
+    assert unresolved[0]["reason"] == f"eligibility_unconfirmed:ACT,{status}"
+
+
 @pytest.mark.parametrize("status", ["EXE", "INA", "RES", "UNKNOWN"])
 def test_fallback_cannot_turn_uncertain_eligibility_into_active_player(sources, status):
     _, reference = sources
@@ -326,6 +374,24 @@ def test_conflicting_espn_identity_is_not_overridden(sources):
 def test_missing_birthday_in_espn_is_not_a_name_only_match(sources):
     payload, reference = sources
     del payload["athletes"][0]["items"][0]["dateOfBirth"]
+    assert fetch(reference).empty
+
+
+def test_explicit_weekly_espn_id_cannot_override_dob_for_active_recovery(sources):
+    _, reference = sources
+    reference["espn_id"] = "4431346"
+    reference["birth_date"] = "2002-01-21"
+    result = fetch(reference)
+    assert result.empty
+    assert result.attrs["recovered_ids"] == {}
+    assert result.attrs["source_metadata"]["status"] == "partial"
+
+
+@pytest.mark.parametrize("dob", [None, "2002-01-21"])
+def test_crosswalk_alias_requires_a_verified_birthday(sources, monkeypatch, dob):
+    _, reference = sources
+    reference["full_name"] = "Marcus Redman"
+    monkeypatch.setattr(espn_live, "_espn_to_crosswalk_alias", {"4431346": ("Marcus Redman", dob)})
     assert fetch(reference).empty
 
 

@@ -6,6 +6,8 @@
 
 - 2026-12-25 · Fix mid-week upcoming-week history cutoff (`week < target_week`), add official NFL.com 90-minute gameday inactives with `INA` vacancy parity and `:47` gameday crons, repair ATL/IND roof HTML parsers, resolve Week 16 roster/practice identity gaps, and auto-close `refresh-splits` alert issues on recovery · (PR pending) · → ADR-0018
 
+- 2026-12-25 · Restrict the date-of-birth exception to verified exclusions and disclose missing gameday lists by kickoff window · (follow-up to #1670) · → ADR-0018
+
 - 2026-12-25 · Group dashboard pages by task, add a model guide and separate release notes from weekly accuracy · (PR #1669) · → ADR-0023
 
 - 2026-12-26 · Use one benchmark command parser and rolling-origin option. Direct position CV stays available. · (PR #1672) · → ADR-0001

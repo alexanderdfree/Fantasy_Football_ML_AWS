@@ -91,7 +91,10 @@ team, name and position, profile date of birth, and unique requested-week GSIS
 reference must agree; available ESPN identity fields must agree too, except that
 an explicit bidirectional `espn_id` match in `rosters_weekly` can corroborate an
 ESPN record whose `roster_birth_date` disagrees while both official NFL sources
-still agree on date of birth. When `ff_playerids` links an `espn_id` to a
+still agree on date of birth. This exception is limited to verified exclusions.
+An active fallback always requires matching dates of birth. Weekly records
+for the recovered player, team and position must also agree on active status.
+When `ff_playerids` links an `espn_id` to a
 canonical name and matching date of birth without a populated `gsis_id`, that
 `espn_id`-bound alias may join the current-week `rosters_weekly` reference. Only
 the verified persistent `DEV` and `CUT` statuses currently establish an
@@ -103,6 +106,13 @@ recovered IDs or projection rows. For practice-report matching only, the
 official roster verifier may also corroborate other official statuses (including
 `ACT` when a player returns from IR while ESPN still lists them in an inactive
 group) without admitting that player to active projections.
+
+The builder checks gameday inactive coverage for each scheduled team once
+its kickoff is 90 minutes away. A club needs a listed player with a recognized
+position. A heading or pending notice alone leaves its list unverified.
+Live checks use the observation time at the source so a slow refresh can
+include new scratches. Unavailable or partial reports, unresolved names and
+missing lists flag degraded `data_quality` while preserving usable projections.
 
 During multi-day NFL weeks, `build_upcoming_week_frame` requires completed
 player and team box scores strictly for weeks before the target week
@@ -178,6 +188,8 @@ undocumented and carries no assumed publication or availability guarantee. See
 - **2026-12-26** — Retire the unused standalone K/DST weather lookup. All six
   positions share the verified schedule. A single validated ESPN injury report
   supplies both vacancies and game status.
+
+- **2026-12-25** — Require corroborated dates of birth for active fallback identities and verify both directions of a weekly ID link for inactive exceptions. Report missing gameday lists by kickoff window. Follow-up to #1670.
 
 - **2026-10-19** — Add verified Sleeper actual-snap recovery for missing live-season history cells, preserving native observations, cohorts, archived inputs and residual source warnings. (PR #1655.)
 

@@ -994,6 +994,9 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
         roster = roster[~roster["player_id"].isin(out_ids)].copy()
 
     with live_source_cache(CACHE_DIR):
+        # A slow roster refresh can cross the 90-minute reporting deadline.
+        # Let the source observe its own clock. The build start still records
+        # the age of the earliest inputs in inputs_fetched_at.
         inactives_report = official_inactives.fetch_official_inactives(
             season,
             week,
@@ -1001,7 +1004,6 @@ def refresh_upcoming_week_cache(force: bool = False) -> dict | None:
             scheduled_teams=set(slate["recent_team"]),
             rosters_df=rosters_df,
             schedule_rows=sched_rows,
-            now=now,
         )
     inactive_ids = inactives_report.inactive_ids
     roster_source["gameday_inactive_excluded_players"] = int(
