@@ -172,6 +172,84 @@ def template_identity(data):
     return hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def initialization_plan(ec2, bake, data, rate):
+    """Pin both AMI roots. Never replace a fleet-supplied root mapping."""
+    mappings = data.get("BlockDeviceMappings", [])
+    if any(m.get("Ebs", {}).get("VolumeInitializationRate") for m in mappings):
+        raise ValueError("Existing volume initialization rate conflicts with the control")
+    if rate is None:
+        return None
+    if type(rate) is not int or rate != 300:
+        raise ValueError("Only the measured 300 MiB/s intervention is supported")
+    ids = {"cold": bake["source_ami"], "warm": bake["candidate_ami"]}
+    images = {
+        item["ImageId"]: item for item in ec2.describe_images(ImageIds=list(ids.values()))["Images"]
+    }
+    roots = {}
+    for arm, image_id in ids.items():
+        image = images[image_id]
+        device = image["RootDeviceName"]
+        if any(m.get("DeviceName") == device for m in mappings):
+            raise ValueError("Existing root mapping conflicts with the volume initialization trial")
+        ebs = next(
+            (m.get("Ebs", {}) for m in image["BlockDeviceMappings"] if m["DeviceName"] == device),
+            {},
+        )
+        if not ebs.get("SnapshotId") or not ebs.get("DeleteOnTermination"):
+            raise ValueError("Expected a disposable AMI root backed by a snapshot")
+        roots[arm] = {
+            "device": device,
+            "snapshot_id": ebs["SnapshotId"],
+            "rate": rate if arm == "warm" else None,
+        }
+    return roots
+
+
+def warm_changes(bake, data, plan):
+    """Apply the same explicit warm-only override for measurement and activation."""
+    changes = {"ImageId": bake["candidate_ami"]}
+    # CreateLaunchTemplateVersion does not inherit explicit snapshot IDs
+    # from SourceVersion. Preserve the entire measured block mapping.
+    if "BlockDeviceMappings" in data:
+        changes["BlockDeviceMappings"] = copy.deepcopy(data["BlockDeviceMappings"])
+    if plan:
+        changes["BlockDeviceMappings"] = [
+            *data.get("BlockDeviceMappings", []),
+            {
+                "DeviceName": plan["warm"]["device"],
+                "Ebs": {
+                    "VolumeInitializationRate": plan["warm"]["rate"],
+                    "DeleteOnTermination": True,
+                },
+            },
+        ]
+    return changes
+
+
+def observed_root(ec2, instance):
+    """Read the host's attached root, never infer the effective rate from a template."""
+    device = instance["RootDeviceName"]
+    volume_id = next(
+        m["Ebs"]["VolumeId"] for m in instance["BlockDeviceMappings"] if m["DeviceName"] == device
+    )
+    volume = ec2.describe_volumes(VolumeIds=[volume_id])["Volumes"][0]
+    if volume["VolumeId"] != volume_id or not any(
+        a["InstanceId"] == instance["InstanceId"]
+        and a["Device"] == device
+        and a["State"] == "attached"
+        and a["DeleteOnTermination"]
+        for a in volume["Attachments"]
+    ):
+        raise ValueError("Cannot verify root volume ownership and disposal")
+    return {
+        "volume_id": volume_id,
+        "instance_id": instance["InstanceId"],
+        "device": device,
+        "snapshot_id": volume["SnapshotId"],
+        "rate": volume.get("VolumeInitializationRate"),
+    }
+
+
 def check_template_ami(resources):
     if resources.get("imageId") or any(
         row.get("imageIdOverride") for row in resources.get("ec2Configuration", [])
@@ -225,8 +303,13 @@ def create_resources(aws, baseline, bake, name, instance_type, arm, state, path)
     _, data = template(ec2, baseline["computeResources"])
     if template_identity(data) != state["template_identity"]:
         raise ValueError("Launch-template settings changed during the canary")
-    data = {**data, "ImageId": bake["candidate_ami"] if arm == "warm" else bake["source_ami"]}
+    plan = state.get("volume_initialization")
+    changes = warm_changes(bake, data, plan) if arm == "warm" else {"ImageId": bake["source_ami"]}
+    data = {**data, **changes}
     owned = {"name": name, "arm": arm, "instance_type": instance_type, "jobs": {}}
+    if plan:
+        owned["root"] = plan[arm]
+        owned["template_identity"] = template_identity(data)
     state["resources"].append(owned)
     save(path, state)  # deterministic names survive an interrupted create response
     tag = {"ff-purpose": "warm-ami-canary", "ff-warm-ami-run": state["id"]}
@@ -419,6 +502,11 @@ def lifecycle(aws, owned, job):
         "pull_started_at": pull_start,
         "pull_stopped_at": pull_end,
     }
+    if "root" in owned:
+        measurements = owned.setdefault("observed_roots", {})
+        if instance["InstanceId"] not in measurements:
+            measurements[instance["InstanceId"]] = observed_root(aws["ec2"], instance)
+        result["root"] = measurements[instance["InstanceId"]]
     if job.get("startedAt"):
         result["container_start_seconds"] = job["startedAt"] / 1000 - pull_end
     if job.get("stoppedAt") and job.get("startedAt"):
@@ -503,30 +591,89 @@ def metric_values(metrics):
     }
 
 
-def valid_metrics(metrics):
-    cohorts = metrics.get("cohorts")
-    required = {
-        "seasonal_actual_top24",
-        "weekly_actual_top24",
-        "elite_top24",
-        "weekly_reference_top24",
-    }
-    if not isinstance(cohorts, dict) or not required <= cohorts.keys():
+def _finite_scores(scores, names):
+    return isinstance(scores, dict) and all(
+        type(scores.get(k)) in (int, float) and math.isfinite(scores[k]) for k in names
+    )
+
+
+def _valid_cohorts(position, cohorts):
+    from src.evaluation import MODELS
+    from src.shared.evaluation_cohorts import REFERENCE_VERSION, build_cohorts
+
+    def digest(value):
+        return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+    if position not in POSITIONS or not isinstance(cohorts, dict):
         return False
-    if not any(
-        cohorts[key].get("status") == "available" and cohorts[key].get("models") for key in required
-    ):
+    measured = False
+    # The public contract supplies the required definitions, scoring basis
+    # and position-specific raw heads, including for unavailable cohorts.
+    for name, contract in build_cohorts(position, None).items():
+        row = cohorts.get(name)
+        if not isinstance(row, dict) or any(
+            row.get(k) != contract[k] for k in ("definition", "actual_basis", "scoring_components")
+        ):
+            return False
+        status, n, models = row.get("status"), row.get("n"), row.get("models")
+        if status == "unavailable":
+            reason = row.get("reason")
+            if (
+                not isinstance(reason, str)
+                or not reason.strip()
+                or "n" not in row
+                or n is not None
+                or models != {}
+            ):
+                return False
+            continue
+        if type(n) is not int or n <= 0 or not digest(row.get("cohort_hash")):
+            return False
+        if name == "weekly_reference_top24":
+            missing = row.get("missing_reference_weeks")
+            if (
+                type(missing) is not int
+                or missing < 0
+                or status != ("partial" if missing else "available")
+                or not digest(row.get("reference_hash"))
+                or row.get("reference_version") != REFERENCE_VERSION
+                or type(row.get("reference_n")) is not int
+                or row["reference_n"] < n
+            ):
+                return False
+        elif status != "available":
+            return False
+        if not isinstance(models, dict) or not MODELS.keys() <= models.keys():
+            return False
+        ranking = name == "weekly_actual_top24"
+        fields = (
+            ("hit_rate", "points_captured", "lineup_regret") if ranking else ("mae", "rmse", "bias")
+        )
+        for scores in models.values():
+            if not _finite_scores(scores, fields):
+                return False
+            count = scores.get("n_weeks" if ranking else "n")
+            if type(count) is not int or not 0 < count <= n:
+                return False
+            if ranking and not 0 <= scores["hit_rate"] <= 1:
+                return False
+            if not ranking and (count != n or min(scores["mae"], scores["rmse"]) < 0):
+                return False
+        measured = True
+    return measured
+
+
+def valid_metrics(metrics):
+    if not _valid_cohorts(metrics.get("position"), metrics.get("cohorts")):
         return False
     if not {"ridge_metrics", "nn_metrics", "attn_nn_metrics", "lgbm_metrics"} <= metrics.keys():
         return False
     models = [value for key, value in metrics.items() if key.endswith("_metrics")]
     return all(
         isinstance(value, dict)
-        and isinstance(value.get("total"), dict)
-        and type(value["total"].get(name)) in (int, float)
-        and math.isfinite(value["total"][name])
+        and _finite_scores(value.get("total"), ("mae", "rmse"))
+        and min(value["total"]["mae"], value["total"]["rmse"]) >= 0
         for value in models
-        for name in ("mae", "rmse")
     )
 
 
@@ -553,6 +700,7 @@ def assess(state):
     errors, timings, seen_hosts = [], {}, set()
     # Legacy records only allowed the original baked image.
     execution = state.get("execution", state["bake"])
+    plan = state.get("volume_initialization")
     for kind in TYPES:
         savings = {name: [] for name in ("pull", "total", "execution", "pipeline")}
         covered = set()
@@ -571,6 +719,26 @@ def assess(state):
                 for pos, row in resource["jobs"].items():
                     timing = row.get("lifecycle", {})
                     metrics = row.get("metrics", {})
+                    if plan or "root" in resource or "root" in timing:
+                        root = timing.get("root", {})
+                        expected = (plan or {}).get(arm, {})
+                        template_key = (
+                            "warm_template_identity" if arm == "warm" else "template_identity"
+                        )
+                        if (
+                            not expected.get("snapshot_id")
+                            or not expected.get("device")
+                            or expected.get("rate") != (300 if arm == "warm" else None)
+                            or resource.get("root") != expected
+                            or not resource.get("template_identity")
+                            or resource["template_identity"] != state.get(template_key)
+                            or not root.get("volume_id")
+                            or root.get("instance_id") != timing.get("instance_id")
+                            or any(k not in root or root[k] != v for k, v in expected.items())
+                        ):
+                            errors.append(
+                                f"{kind}/{pair}/{arm}/{pos}: unverified volume initialization"
+                            )
                     if (
                         row.get("status") != "SUCCEEDED"
                         or timing.get("ami") != expected_ami
@@ -799,6 +967,7 @@ def canary(
     *,
     template_revision=None,
     image_sha="",
+    volume_initialization_rate=None,
 ):
     from src.data.release import resolve_compatible_release, resolve_release
     from src.scripts.wait_data_release import producer_hashes_at_revision
@@ -812,6 +981,7 @@ def canary(
         raise ValueError("The live fleet must be a valid Spot environment")
     check_template_ami(baseline["computeResources"])
     _, template_data = template(aws["ec2"], baseline["computeResources"])
+    plan = initialization_plan(aws["ec2"], bake, template_data, volume_initialization_rate)
     expected = producer_hashes_at_revision(execution["source_sha"])
     selected, release = (
         resolve_release(aws["s3"], bucket, release_id=dataset_id)
@@ -829,6 +999,10 @@ def canary(
         "dataset_id": selected,
         "baseline": baseline,
         "template_identity": template_identity(template_data),
+        "volume_initialization": plan,
+        "warm_template_identity": template_identity(
+            {**template_data, **warm_changes(bake, template_data, plan)}
+        ),
         "resources": [],
         "smoke": smoke,
     }
@@ -923,6 +1097,16 @@ def activate(aws, evidence, output, rollback=False):
             raise ValueError("Base AMI or training dependencies changed; rebuild and canary first")
         if template_identity(data) != evidence.get("template_identity"):
             raise ValueError("Launch-template settings differ from the measured canary")
+        plan = evidence.get("volume_initialization")
+        rate = plan["warm"]["rate"] if plan else None
+        if initialization_plan(ec2, evidence["bake"], data, rate) != plan:
+            raise ValueError("AMI roots differ from the measured canary")
+        changes = warm_changes(evidence["bake"], data, plan)
+        expected_template = template_identity({**data, **changes})
+        if expected_template != evidence.get(
+            "warm_template_identity", evidence["template_identity"]
+        ):
+            raise ValueError("Warm template differs from the measured canary")
         # Adding a version to a live $Latest template would change its
         # resolved target before the receipt is saved or Batch is updated.
         live_version = current["computeResources"].get("launchTemplate", {}).get("version")
@@ -930,7 +1114,7 @@ def activate(aws, evidence, output, rollback=False):
             row = ec2.create_launch_template_version(
                 LaunchTemplateId=previous["launchTemplateId"],
                 SourceVersion=previous["version"],
-                LaunchTemplateData={"ImageId": evidence["bake"]["candidate_ami"]},
+                LaunchTemplateData=changes,
             )["LaunchTemplateVersion"]
             target = {
                 "launchTemplateId": row["LaunchTemplateId"],
@@ -939,7 +1123,7 @@ def activate(aws, evidence, output, rollback=False):
         else:
             row = ec2.create_launch_template(
                 LaunchTemplateName="ff-warm-" + uuid.uuid4().hex[:12],
-                LaunchTemplateData={**data, "ImageId": evidence["bake"]["candidate_ami"]},
+                LaunchTemplateData={**data, **changes},
             )["LaunchTemplate"]
             target = {
                 "launchTemplateId": row["LaunchTemplateId"],
@@ -955,6 +1139,14 @@ def activate(aws, evidence, output, rollback=False):
         "rollback": rollback,
     }
     save(output, receipt)
+    if not rollback:
+        resolved, created = template(ec2, {"launchTemplate": target})
+        if (
+            resolved != target
+            or created.get("ImageId") != receipt["candidate_ami"]
+            or template_identity(created) != expected_template
+        ):
+            raise RuntimeError("Created launch template differs from the measured AMI and settings")
     if recovering and current["state"] != "DISABLED":
         batch.update_compute_environment(computeEnvironment="ff-gpu-spot", state="DISABLED")
         disabled = wait_until(
@@ -1017,7 +1209,7 @@ def activate(aws, evidence, output, rollback=False):
         _, installed = template(ec2, final["computeResources"])
         if (
             installed.get("ImageId") != evidence["bake"]["candidate_ami"]
-            or template_identity(installed) != evidence["template_identity"]
+            or template_identity(installed) != expected_template
         ):
             raise RuntimeError("Activated template does not match the measured AMI and settings")
     receipt["verified"] = True
@@ -1037,6 +1229,12 @@ def main(argv=None):
     parser.add_argument("--bucket", default=os.getenv("S3_BUCKET", ""))
     parser.add_argument("--data-release", default="")
     parser.add_argument("--image-sha", default="")
+    parser.add_argument(
+        "--volume-initialization-rate",
+        type=int,
+        choices=[300],
+        help="Canary only. Paid EBS initialization in MiB/s for warm roots.",
+    )
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--smoke-instance", choices=TYPES, default=TYPES[0])
@@ -1050,6 +1248,8 @@ def main(argv=None):
         help="Optional experiments/warm-ami/ S3 prefix for controller recovery",
     )
     args = parser.parse_args(argv)
+    if args.volume_initialization_rate is not None and args.action != "canary":
+        parser.error("--volume-initialization-rate requires canary")
     if args.template_revision is not None and (
         args.action != "canary" or args.template_revision < 1
     ):
@@ -1099,6 +1299,7 @@ def main(argv=None):
             args.smoke_instance,
             template_revision=args.template_revision,
             image_sha=args.image_sha,
+            volume_initialization_rate=args.volume_initialization_rate,
         )
     if args.action == "cleanup":
         cleanup_run(aws, value, args.input)

@@ -272,31 +272,43 @@ def test_latest_promoted_once_after_complete_main_matrix(
         assert "--image-tag latest" in call and ecr_env["DIGEST"] in call
 
 
-@pytest.mark.parametrize("changed", ["src/batch/train.py", "src/batch/tests/test_train.py"])
-def test_retry_keeps_newer_training_aliases_but_ignores_test_only_changes(
-    tmp_path, training_checkout, ecr_env, changed
+@pytest.mark.parametrize(
+    "changed,messages,promote_expected",
+    [
+        ("src/batch/train.py", ["next"], False),
+        ("src/batch/tests/test_train.py", ["next"], True),
+        ("src/batch/train.py", ["[docs-only] clarification"], True),
+        ("src/batch/train.py", ["squash\n\n* clarification [docs-only]"], True),
+        ("src/batch/train.py", ["next\n\nProse mentioning [docs-only]"], False),
+        ("src/batch/train.py", ["next", "[docs-only] clarification"], False),
+        ("src/batch/train.py", ["[docs-only] first", "second\n\n* [docs-only] note"], True),
+    ],
+)
+def test_retry_preserves_latest_only_for_newer_image_builds(
+    tmp_path, training_checkout, ecr_env, changed, messages, promote_expected
 ):
     repo, _ = training_checkout
     upstream = tmp_path / "upstream"
     subprocess.run(["git", "clone", "-q", str(repo), upstream], check=True)
     source = upstream / changed
     source.parent.mkdir(parents=True)
-    source.touch()
-    subprocess.run(["git", "add", "src"], cwd=upstream, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-qm",
-            "next",
-        ],
-        cwd=upstream,
-        check=True,
-    )
+    for index, message in enumerate(messages):
+        source.write_text(f"# revision {index}\n")
+        subprocess.run(["git", "add", "src"], cwd=upstream, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                message,
+            ],
+            cwd=upstream,
+            check=True,
+        )
     shutil.copytree(repo / "infra", upstream / "infra")
     subprocess.run(["git", "remote", "set-url", "origin", str(upstream)], cwd=upstream, check=True)
     promote = _steps("batch-image.yml", "register")[-1]
@@ -307,7 +319,7 @@ def test_retry_keeps_newer_training_aliases_but_ignores_test_only_changes(
         capture_output=True,
         check=True,
     )
-    assert Path(ecr_env["TRACE"]).exists() == ("tests/" in changed)
+    assert Path(ecr_env["TRACE"]).exists() == promote_expected
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="Batch registration requires jq")

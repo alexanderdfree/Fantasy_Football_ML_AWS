@@ -25,6 +25,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import marshal
 import os
 import pickle
 import tempfile
@@ -37,7 +38,7 @@ import numpy as np
 import pandas as pd
 
 from src import config
-from src.training.reuse_identity import code_identity
+from src.training.reuse_identity import Uncacheable, code_identity
 
 CACHE_ROOT = Path(".cache") / "features"
 _LRU_SIZE = 8
@@ -174,12 +175,18 @@ def _callable_fingerprint(fn: Callable) -> dict:
             },
         }
     code = getattr(fn, "__code__", None) or getattr(type(fn).__call__, "__code__", None)
+    # A source import and a .pyc import can have different marshal intern
+    # flags for identical bytecode. Share the whole-fit semantic identity.
+    try:
+        implementation = code_identity(code) if code is not None else None
+    except Uncacheable:
+        # Unusual constants (e.g. complex literals) still need to distinguish
+        # callbacks. Format 0 stores no string interning or object references.
+        implementation = "marshal0:" + hashlib.sha256(marshal.dumps(code, 0)).hexdigest()
     return {
         "module": getattr(fn, "__module__", None),
         "name": getattr(fn, "__qualname__", repr(fn)),
-        # Marshal encodes interpreter bookkeeping that can change on the
-        # first instrumented call. Use the same semantic fields as fit reuse.
-        "code": code_identity(code) if code is not None else None,
+        "code": implementation,
         "defaults": getattr(fn, "__defaults__", None),
         "kwdefaults": getattr(fn, "__kwdefaults__", None),
         "closure": [cell.cell_contents for cell in (getattr(fn, "__closure__", None) or ())],

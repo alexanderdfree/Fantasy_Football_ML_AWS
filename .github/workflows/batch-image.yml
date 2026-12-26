@@ -474,13 +474,18 @@ jobs:
           # but don't roll back either alias. Mirror the push paths above.
           git fetch --no-tags --filter=blob:none origin refs/heads/main
           git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
-          newer=$(git rev-list -1 --first-parent "$GITHUB_SHA..FETCH_HEAD" -- \
+          newer=$(git rev-list --first-parent "$GITHUB_SHA..FETCH_HEAD" -- \
             src requirements.txt infra/batch/training-ecr.sh .github/workflows/batch-image.yml \
             ':(exclude,glob)**/tests/**' ':(exclude,glob)**/*.md')
-          if [[ -n "$newer" ]]; then
-            echo "Newer training source $newer on main. Leaving latest tags unchanged."
+          # Match check-docs-only. A skipped comment change won't publish
+          # an image, but can follow a substantive change that will.
+          for sha in $newer; do
+            if git log -1 --format=%B "$sha" | awk 'NR==1 || /^\* /' | grep -F '[docs-only]' >/dev/null; then
+              continue
+            fi
+            echo "Newer training source $sha on main. Leaving latest tags unchanged."
             exit 0
-          fi
+          done
           source infra/batch/training-ecr.sh
           if [[ "$CPU_ENABLED" == true ]]; then
             promote_training_image "$AWS_REGION" "$ECR_REPOSITORY_CPU" "$GITHUB_SHA"

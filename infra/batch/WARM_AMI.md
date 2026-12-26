@@ -24,8 +24,10 @@ python infra/batch/warm_ami.py rollback --input activation.json --output rollbac
 ```
 
 `warm-ami.yml` provides these operations as a dispatch-only workflow. Each run
-keeps its evidence under `experiments/warm-ami/control/<workflow-run>-<attempt>/`
-and as a workflow artifact. Supply the preceding manifest, canary or activation
+keeps its evidence and operator log in private S3 under
+`experiments/warm-ami/control/<workflow-run>-<attempt>/`. The Actions summary
+contains the operation status and recovery prefix. Do not attach the raw
+receipts to public artifacts. Supply the preceding manifest, canary or activation
 JSON object key for the next operation. The workflow uses the configured
 `S3_BUCKET` secret and accepts keys under its controller prefix only.
 Canaries checkpoint their controller state to
@@ -89,13 +91,28 @@ investigate, compare each cold/warm pair's `jobs.RB.lifecycle` with
 in the Batch log group to compare the `batch_resources` CPU, memory and disk
 counters on images with that instrumentation. Execution includes process
 startup and upload. The pipeline is a subset. Do not add those timings.
-An incomplete or slower run cannot justify a switch. The default workflow
-does not change volume settings or enable paid snapshot acceleration.
+An incomplete or slower run cannot justify a switch.
+
+By default the controller leaves the volume configuration unchanged. To test
+paid [EBS provisioned initialization](https://docs.aws.amazon.com/ebs/latest/userguide/initalize-volume.html)
+in a **separate** run, add `--volume-initialization-rate 300` to `canary`.
+This requests 300 MiB/s on the warm root only. Each initialized volume adds
+a charge based on snapshot data size. The driver refuses conflicting root
+mappings, keeps the stock arm unchanged and verifies each instance's attached
+volume, snapshot, actual rate and delete-on-termination setting. An unsupported
+or ignored override fails the evidence check. Use a new output path and keep
+the entire original trial. Never combine pairs from different settings.
+
+All original timing and parity thresholds apply to this trial. Activation
+using passing rate evidence would apply the exact measured rate to new GPU
+hosts and would incur that additional cost per root volume. Rollback restores
+the previous template or stock launch configuration.
 
 Remove the retired `FF_BATCH_AMI_ID` override from setup invocations. Use the
 controller for activation and retain the original activation receipt for rollback.
-Activation requires an idle valid fleet, creates a numeric launch-template
-version that preserves existing settings, and changes only its AMI selection.
+Activation requires an idle valid fleet and pins a numeric launch-template
+version. Its only changes are the AMI selection and any explicitly measured
+warm root initialization override.
 The controller checks the non-image template settings against the measured
 canary and rejects competing `computeResources.imageId` or
 `ec2Configuration[].imageIdOverride` values before and after activation.

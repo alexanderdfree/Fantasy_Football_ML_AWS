@@ -6,6 +6,7 @@ import os
 import pickle
 import sys
 import threading
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
@@ -202,6 +203,36 @@ class TestCacheKey:
         replacement.__module__ = cfg["filter_fn"].__module__
         cfg["filter_fn"] = replacement
         assert feature_cache.cache_key("RB", df, df, None, cfg) != before
+
+    def test_code_identity_ignores_compiler_metadata_but_keeps_bindings(self):
+        def factory(offset, default):
+            def callback(value=default):
+                return value + offset
+
+            return callback
+
+        fn = factory(1, 2)
+        copied = types.FunctionType(
+            fn.__code__.replace(co_firstlineno=1000),
+            fn.__globals__,
+            argdefs=fn.__defaults__,
+            closure=fn.__closure__,
+        )
+        fingerprint = feature_cache._callable_fingerprint
+        assert fingerprint(fn) == fingerprint(copied)
+        assert fingerprint(fn) != fingerprint(factory(3, 2))
+        assert fingerprint(fn) != fingerprint(factory(1, 3))
+
+    def test_unusual_constants_do_not_collapse_callback_identity(self):
+        def callback():
+            return 2j
+
+        other = types.FunctionType(
+            callback.__code__.replace(co_consts=(None, 3j)), callback.__globals__
+        )
+        fingerprint = feature_cache._callable_fingerprint
+        assert fingerprint(callback)["code"].startswith("marshal0:")
+        assert fingerprint(callback)["code"] != fingerprint(other)["code"]
 
     def test_helper_source_change_invalidates(self, tmp_path, monkeypatch):
         source = tmp_path / "helper.py"
