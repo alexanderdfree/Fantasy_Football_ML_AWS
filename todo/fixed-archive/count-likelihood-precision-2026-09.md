@@ -47,3 +47,12 @@ own values and gradients against the Decimal reference in two different row
 orders. The second replay changes the contents of all three input buffers in
 place. A CPU test covers both vmap members. The replay check requires native
 CUDA on sm_80 or newer.
+
+## Boundary checks from integration review
+
+The count recurrence now moves scalar CPU inputs to the accelerator before
+adding a dimension. Negative counts contribute no probability mass and missing
+counts remain missing. Only an observed zero receives the ordinary NB zero
+mass. The dispersion floor uses the bounded exponential to choose the active
+gradient branch, including the nearest FP32 values on both sides. The GPU
+probe seeds only the generator whose state it restores.
