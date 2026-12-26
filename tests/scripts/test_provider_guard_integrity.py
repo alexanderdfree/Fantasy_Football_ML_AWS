@@ -107,17 +107,15 @@ def test_guards_compare_resolved_paths(repos, tmp_path, provider, case):
     assert result.returncode == expected, result.stderr
 
 
+@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
 @pytest.mark.parametrize(
-    "provider,filename",
+    "filename",
     [
-        ("claude", "my file.py"),
+        "my file.py",
         pytest.param(
-            "claude",
             "first.py\nsecond.py",
             marks=pytest.mark.skipif(os.name == "nt", reason="Unix filename"),
         ),
-        ("codex", "my file.py"),
-        ("gemini", "my file.py"),
     ],
 )
 def test_formatter_preserves_paths_and_skips_symlink_escape(repos, provider, filename):
@@ -150,6 +148,29 @@ def test_formatter_preserves_paths_and_skips_symlink_escape(repos, provider, fil
         )
         assert result.returncode == 0, result.stderr
     assert (worktree / "calls").read_text().split("\0") == ["format", "--no-cache", str(target), ""]
+
+
+@pytest.mark.skipif(not HAS_JQ, reason="Codex formatter hook requires jq")
+def test_codex_formatter_handles_multiple_patch_paths_once(repos):
+    _, worktree = repos
+    names = ["first.py", "file two.py"]
+    for name in names:
+        (worktree / name).touch()
+    ruff = worktree / ".venv/bin/ruff"
+    ruff.parent.mkdir(parents=True)
+    ruff.write_text('#!/bin/sh\nprintf "%s\\n" "$3" >> calls\n')
+    ruff.chmod(0o755)
+    patch = "\n".join(
+        ["*** Begin Patch", *(f"*** Update File: {name}" for name in names * 2), "*** End Patch"]
+    )
+    subprocess.run(
+        ["bash", str(ROOT / ".codex/hooks/ruff-format.sh")],
+        input=json.dumps({"cwd": str(worktree), "tool_input": {"command": patch}}),
+        cwd=worktree,
+        text=True,
+        check=True,
+    )
+    assert (worktree / "calls").read_text().splitlines() == [str(worktree / name) for name in names]
 
 
 def _merge_hook(provider, worktree, metadata, response):
@@ -191,6 +212,10 @@ def _merge_hook(provider, worktree, metadata, response):
         "offline",
         "matching",
         "symlink",
+        "linked_parent_data",
+        "linked_parent_splits",
+        "linked_parent_file",
+        "linked_worktree_file",
         "docs",
         "sealed_parent",
         "sealed_worktree",
@@ -209,6 +234,18 @@ def test_only_matching_completed_merge_promotes_splits(repos, provider, case):
     elif case == "symlink":
         shutil.rmtree(worktree / "data/splits")
         (worktree / "data/splits").symlink_to(main / "data/splits")
+    elif case.startswith("linked_"):
+        # A single linked file must prevent the entire promotion, even if
+        # earlier files in the copy order are regular local parquets.
+        link = {
+            "linked_parent_data": main / "data",
+            "linked_parent_splits": main / "data/splits",
+            "linked_parent_file": main / "data/splits/test.parquet",
+            "linked_worktree_file": worktree / "data/splits/test.parquet",
+        }[case]
+        external = main.parent / "external"
+        link.rename(external)
+        link.symlink_to(external, target_is_directory=external.is_dir())
     elif case == "sealed_parent":
         (main / "data/splits/release-inputs.json").write_text("{}")
     elif case == "sealed_worktree":
@@ -262,3 +299,6 @@ def test_only_matching_completed_merge_promotes_splits(repos, provider, case):
         assert "could not refresh main" in result.stderr
     elif case.startswith("sealed"):
         assert "sealed data" in result.stderr
+    elif case.startswith("linked_"):
+        assert "symlink" in result.stderr
+        assert link.is_symlink()

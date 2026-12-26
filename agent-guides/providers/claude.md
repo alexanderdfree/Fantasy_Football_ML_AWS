@@ -17,8 +17,9 @@ Start with [AGENTS.md](../../AGENTS.md), the shared router and core invariants. 
   fast-forwards a clean parent on `main` with `pull --ff-only`. Separately,
   it copies changed, locally built split parquets only when `origin/main`
   still matches the verified merge and [scope_positions](../../src/scripts/scope_positions.py)
-  identifies a training change. Copying is skipped if the merging worktree's
-  `data/splits` is a symlink or if either checkout has a sealed release. Both steps are best effort.
+  identifies a training change. Copying is skipped if either checkout has a
+  sealed release or a symlink at `data`, `data/splits` or any split parquet.
+  Both steps are best effort.
 - **`memory-sync-stop.sh`** (Stop) — best-effort `scripts/agent-memory-sync.sh all push`, pushing changed local Claude/Codex/Gemini memory trees to their separate S3 prefixes.
 
 ## The pre-PR / post-PR flow
