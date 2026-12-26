@@ -16,6 +16,7 @@ import { PlayerModal } from "./PlayerModal.jsx";
 import { NextWeekView } from "./views/NextWeek.jsx";
 import { SeasonLeadersView } from "./views/SeasonLeaders.jsx";
 import { ModelPerformanceView } from "./views/ModelPerformance.jsx";
+import { SeasonAccuracyView } from "./views/SeasonAccuracy.jsx";
 import { ComparisonView } from "./views/Comparison.jsx";
 import { ArchitectureView } from "./views/Architecture.jsx";
 import { WikiView } from "./views/Wiki.jsx";
@@ -39,6 +40,11 @@ const GROUPS = [
     ] },
     { label: "Accuracy", pages: [
         {
+            id: "season-accuracy", title: "2026 season tracker", View: SeasonAccuracyView,
+            description: "See how the forecasts published before kickoff held up against actual fantasy scores in the 2026 regular season.",
+            scoring: true, related: "model-guide",
+        },
+        {
             id: "model-performance", title: "Model accuracy", View: ModelPerformanceView,
             description: "Compare the four models on full fantasy scores. Select a position for a breakdown by stat.",
             scoring: true, related: "model-guide",
@@ -50,7 +56,7 @@ const GROUPS = [
         },
         {
             id: "timeline", title: "Weekly accuracy", View: TimelineView,
-            description: "Review each week of the regular season. Models and experts are scored on the same players and stats.",
+            description: "Compare models and experts on the same players and stats in the 2025 development backtest. For published 2026 forecasts, see the season tracker.",
             scoring: true, related: "releases",
         },
     ] },

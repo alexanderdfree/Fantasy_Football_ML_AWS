@@ -65,6 +65,7 @@ test("the standalone file works away from the checkout without sibling assets or
     for (const [name, ready] of [
         ["Upcoming projections", "#homepage-body tr[data-player-id]"],
         ["Past results", "#predictions-body tr[data-player-id]"],
+        ["2026 season tracker", "#season-week-1"],
         ["Model accuracy", "#pos-model-detail .pos-model-card"],
         ["Models vs experts", "#comparison-all-body tr"],
         ["Weekly accuracy", "#timeline-table tbody tr"],
@@ -89,6 +90,11 @@ test("the standalone file works away from the checkout without sibling assets or
             await expect(page.locator("#ridge-r2")).toHaveText("0.774");
             await page.getByRole("button", { name: "Standard" }).click();
             await expect(page.locator("#ridge-r2")).toHaveText("0.766");
+        }
+        if (name === "2026 season tracker") {
+            await page.locator("#season-week-1 button").click();
+            await expect(page.locator("#season-games-1")).toContainText("West at East");
+            await expect(page.locator(".preview-banner")).toContainText("Sample data only");
         }
         if (name === "Past results") {
             await page.locator("#predictions-body .col-player").first().click();

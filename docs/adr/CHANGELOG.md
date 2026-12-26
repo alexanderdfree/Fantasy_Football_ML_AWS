@@ -1,5 +1,7 @@
 # ADR Changelog
 
+- 2026-12-26 · Grade archived production forecasts by game in the 2026 season tracker · (PR pending) · → ADR-0018
+
 - 2026-12-26 · Share report requests in React and single-response loading in Swift. · (PR pending) · → ADR-0023
 
 - 2026-12-25 · Isolate the file-based dashboard preview and portable HTML export from Flask · (PR #1677) · → ADR-0023

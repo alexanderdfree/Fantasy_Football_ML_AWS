@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef } from "react";
 const ICONS = {
     homepage: "M4 5h16v16H4z M8 3v4m8-4v4M4 10h16M9 15h6m-3-3 3 3-3 3",
     predictions: "M4 4h16v16H4z M4 9h16M10 9v11M4 14h16",
+    "season-accuracy": "M3 5h18v16H3z M8 3v4m8-4v4M3 10h18M8 15l3 3 5-5",
     "model-performance": "M4 20V10h3v10z M11 20V4h3v16z M18 20v-7h3v7z",
     comparison: "M12 4v16m-4 0h8M3 7h18M6 7l-4 8h8L6 7Zm12 0-4 8h8l-4-8Z",
     timeline: "M3 18l6-7 4 3 8-10M15 4h6v6",

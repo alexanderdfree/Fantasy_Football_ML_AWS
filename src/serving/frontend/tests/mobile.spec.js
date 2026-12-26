@@ -9,6 +9,37 @@ const wikiPath = "docs/archive/design_weather_and_odds.md";
 const models = ["ridge", "nn", "attn_nn", "lgbm"];
 const modelLabels = { ridge: "Ridge", nn: "Neural Net", attn_nn: "Attention NN", lgbm: "LightGBM", espn: "ESPN" };
 
+function trackerFixture(scoring) {
+    // One exact QB forecast and one WR miss. Only the WR's error changes with scoring.
+    const miss = { ppr: 6, half_ppr: 5, standard: 4 }[scoring];
+    const stats = (n, projected, mae = null, rmse = mae) => ({
+        n, projected, models: Object.fromEntries(models.map(m => [m, { mae, rmse, bias: mae }])),
+    });
+    const none = stats(0, 0);
+    const empty = { ALL: none, QB: none, RB: none, WR: none, TE: none, K: none, DST: none };
+    const graded = { ...empty, ALL: stats(2, 2, miss / 2, miss / Math.SQRT2), QB: stats(1, 1, 0), WR: stats(1, 1, miss) };
+    const game = {
+        game_id: "2026_01_BUF_KC", away_team: "BUF", home_team: "KC", completed: true,
+        kickoff: "2026-09-13T17:00:00Z", published_at: "2026-09-13T16:45:00Z", generated_at: "2026-09-13T16:42:00Z",
+        revision: "abcdef0", sha256: "a".repeat(64), status: "graded", n: 2, projected: 2,
+    };
+    return {
+        schema_version: 1, season: 2026, as_of: "2026-09-21T12:00:00Z", scoring,
+        summary: { ...graded, ALL: { ...graded.ALL, projected: 3 }, TE: stats(0, 1) },
+        weeks: [
+            { week: 1, by_position: graded, games: [game] },
+            { week: 2, by_position: { ...empty, ALL: stats(0, 1), TE: stats(0, 1) }, games: [
+                { ...game, game_id: "2026_02_NE_MIA", away_team: "NE", home_team: "MIA",
+                    kickoff: "2026-09-20T17:00:00Z", published_at: "2026-09-20T16:35:00Z", generated_at: "2026-09-20T16:30:00Z",
+                    status: "pending_results", n: 0, projected: 1 },
+                { game_id: "2026_02_NYJ_IND", away_team: "NYJ", home_team: "IND", completed: true,
+                    kickoff: "2026-09-20T17:00:00Z", published_at: null, generated_at: null,
+                    revision: null, sha256: null, status: "no_publication", n: 0, projected: 0 },
+            ] },
+        ],
+    };
+}
+
 async function localAPI(page, { longWiki = false } = {}) {
     const snapshot = structuredClone(fixtures.snapshot);
     const architecture = structuredClone(fixtures.architecture);
@@ -52,6 +83,7 @@ async function localAPI(page, { longWiki = false } = {}) {
             scoring: snapshot.scoring, generated_at: new Date().toISOString(),
         };
         else if (url.pathname === "/api/comparison") body = comparison;
+        else if (url.pathname === "/api/season_accuracy") body = trackerFixture(scoring);
         else if (url.pathname === "/api/model_architecture") body = architecture;
         else if (url.pathname === "/api/metrics") body = Object.fromEntries(
             ["Ridge Regression", "Neural Network", "Attention NN", "LightGBM"].map(label => [label, {
@@ -178,12 +210,17 @@ for (const width of [320, 375, 390, 768, 820, 1024, 1440]) {
         // Distinct queries force document navigation; hash-only goto does not remount App.
         for (const [view, ready] of [
             ["homepage", "#homepage-body > tr"], ["model-performance", "#pos-model-detail .pos-model-card"],
+            ["season-accuracy", "#season-week-1 button"],
             ["comparison", "#comparison-all-body > tr"], ["model-architecture", "#arch-config-table tbody tr"],
             ["wiki", "#wiki-content h1"], ["history", "#history-body > tr"], ["timeline", "#timeline-table tbody tr"],
             ["model-guide", "#view-model-guide"], ["releases", ".release-card"],
         ]) {
             await page.goto(`/?mobile-layout=${view}#${view}`);
             await expect(page.locator(ready).first()).toBeVisible();
+            if (view === "season-accuracy") {
+                await page.locator(ready).click();
+                await expect(page.locator("#season-games-1")).toContainText("BUF at KC");
+            }
             if (view === "model-architecture") {
                 const accordion = page.locator(".arch-accordion").filter({ has: page.locator(".arch-pos-label", { hasText: /^QB$/ }) });
                 await accordion.locator("summary").click();
@@ -297,7 +334,7 @@ test("desktop navigation groups pages by task and preserves player controls acro
     const nav = page.getByRole("navigation", { name: "Main navigation" });
     for (const [group, titles] of [
         ["Players", ["Upcoming projections", "Past results"]],
-        ["Accuracy", ["Model accuracy", "Models vs experts", "Weekly accuracy"]],
+        ["Accuracy", ["2026 season tracker", "Model accuracy", "Models vs experts", "Weekly accuracy"]],
         ["Models", ["Model guide", "Model architecture"]],
         ["Project", ["Training runs", "Release notes", "Project wiki"]],
     ]) {
@@ -391,6 +428,60 @@ test("short screens reveal the selected page and preserve wiki bookmarks", async
     await page.getByRole("link", { name: "Upcoming projections" }).click();
     await expect(page).toHaveURL("/");
     await expect(page.locator("#homepage-body > tr")).toHaveCount(6);
+});
+
+test("season tracking preserves real zeroes, publication gaps and scoring changes", async ({ page }) => {
+    await localAPI(page);
+    await page.goto("/#season-accuracy");
+    const ridge = page.locator('#season-summary [data-model="ridge"] .season-value');
+    const positions = page.locator("#season-position-filter");
+    await expect(ridge).toHaveText("3.00");
+    await expect(page.locator("#season-summary")).toContainText("2 / 3 player-weeks");
+    await expect(page.locator("#season-chart")).toBeVisible();
+    await page.locator("#season-week-1 button").click();
+    await expect(page.locator("#season-games-1")).toContainText("16:45");
+    await expect(page.locator("#season-games-1 code")).toHaveAttribute("title", `SHA-256 ${"a".repeat(64)}`);
+    await page.locator("#season-week-2 button").click();
+    await expect(page.locator("#season-games-2")).toContainText("Awaiting results");
+    await expect(page.locator("#season-games-2")).toContainText("No pregame forecast");
+    await expect(page.locator("#season-week-2")).not.toContainText("0.00");
+    await page.locator("#season-metric-filter").getByRole("button", { name: "RMSE" }).click();
+    await expect(ridge).toHaveText("4.24");
+    await positions.getByRole("button", { name: "QB" }).click();
+    await expect(ridge).toHaveText("0.00");
+    await positions.getByRole("button", { name: "TE" }).click();
+    await expect(page.locator("#view-season-accuracy")).toContainText("No graded player-weeks");
+    await expect(page.locator("#season-chart")).toHaveCount(0);
+    await positions.getByRole("button", { name: "WR" }).click();
+    await expect(ridge).toHaveText("6.00");
+    await page.locator("#scoring-filter").getByRole("button", { name: "Standard" }).click();
+    await expect(ridge).toHaveText("4.00");
+});
+
+test("the tracker flags a failed refresh and drops old grades if the selected report is invalid", async ({ page }) => {
+    await localAPI(page);
+    const late = trackerFixture("standard");
+    const game = late.weeks[0].games[0];
+    game.published_at = game.kickoff;
+    await page.route("**/api/season_accuracy?*", route => route.fulfill({
+        json: { ...trackerFixture("ppr"), refresh_failed: true },
+    }), { times: 1 });
+    await page.goto("/#season-accuracy");
+    await expect(page.locator("#season-week-1")).toBeVisible();
+    await expect(page.getByText(/Could not refresh the tracker/)).toBeVisible();
+    for (const [label, response] of [
+        ["Half PPR", { status: 503 }],
+        ["Standard", { json: late }],
+        ["Full PPR", { json: trackerFixture("standard") }],
+    ]) {
+        await page.route("**/api/season_accuracy?*", route => route.fulfill(response), { times: 1 });
+        await Promise.all([
+            page.waitForResponse("**/api/season_accuracy?*"),
+            page.locator("#scoring-filter").getByRole("button", { name: label }).click(),
+        ]);
+        await expect(page.getByRole("alert")).toContainText("2026 season accuracy is unavailable");
+        await expect(page.locator("#season-week-1")).toHaveCount(0);
+    }
 });
 
 test("release notes share a pending weekly accuracy request", async ({ page }) => {

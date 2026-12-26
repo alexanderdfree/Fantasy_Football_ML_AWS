@@ -8,7 +8,7 @@ bundle with any source changes that affect it.
 
 Open [the dashboard template](../templates/index.html) directly from a local
 checkout. File URLs open the Model guide by default. The sidebar and mobile
-menu let you explore all ten pages with synthetic examples. The preview uses
+menu let you explore all eleven pages with synthetic examples. The preview uses
 the committed React bundle and Chart.js without Flask, models or network access.
 The example scores, comparisons, release notes and wiki excerpts only illustrate
 the interface. Some details, including individual stat breakdowns, are unavailable.
@@ -20,6 +20,8 @@ you have edited the sources. Keep the generated HTML out of version control.
 
 For real results use the [Flask dashboard](../../../SETUP.md#run-the-flask-app-locally)
 over HTTP. A missing API response never switches that dashboard to sample data.
+The [2026 tracker](../../../SETUP.md#2026-season-tracker) uses a separate
+aggregate report built from versioned publications. Its URL is `#season-accuracy`.
 
 ## Build and test
 
