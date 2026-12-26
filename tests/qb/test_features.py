@@ -5,6 +5,8 @@ import pandas as pd
 import pytest
 
 from src.qb.features import _compute_features, add_specific_features, fill_nans
+from src.qb.run_pipeline import CONFIG
+from src.shared.feature_build import build_position_features
 from tests.shared.position_fixtures import check_train_mean_fill
 
 
@@ -132,6 +134,48 @@ def test_zero_denominators(zero_stats):
     games = _make_player_games(n_weeks=4, **dict.fromkeys(zero_stats, 0))
     _compute_features(games)
     assert not games[FEATURE_COLS].isin([np.inf, -np.inf]).any().any()
+
+
+@pytest.mark.unit
+def test_prior_qbr_uses_training_mean_and_replays_fitted_value():
+    qbr = "prior_season_mean_qbr_total"
+    games = "prior_season_games_played"
+    points = "prior_season_mean_pts_added"
+    assert qbr in CONFIG["get_feature_columns_fn"]()
+    assert qbr in CONFIG["attn_static_features"]
+    specific = list(CONFIG["specific_features"])
+
+    def frame(season, ratings):
+        df = _make_player_games(season=season, n_weeks=len(ratings))
+        df["_schedule_merged"] = df["_team_box_score_merged"] = True
+        df[qbr] = ratings
+        df[games] = [10.0, 12.0, float("nan")]
+        df[points] = [2.0, 4.0, float("nan")]
+        return df
+
+    def prepare(train_ratings, fitted_state=None):
+        return build_position_features(
+            frame(2023, train_ratings),
+            frame(2024, [95.0, None, None]),
+            frame(2025, [0.0, None, None]),
+            CONFIG,
+            [qbr, games, points],
+            fitted_state=fitted_state,
+        )
+
+    train, val, test = prepare([40.0, 70.0, None])
+    assert train[qbr].tolist() == [40.0, 70.0, 55.0]
+    assert val[qbr].tolist() == [95.0, 55.0, 55.0]
+    assert test[qbr].tolist() == [0.0, 55.0, 55.0]
+    assert test[games].tolist() == [10.0, 12.0, 0.0]
+    assert test[points].tolist() == [2.0, 4.0, 0.0]
+    assert CONFIG["specific_features"] == specific
+
+    state = train.attrs["preprocessing_state"]
+    assert state["fill_values"][qbr] == 55.0
+    # A later prediction build may see a different set of historical rows.
+    _, _, replay = prepare([10.0, 20.0, None], fitted_state=state)
+    assert replay[qbr].tolist() == test[qbr].tolist()
 
 
 @pytest.mark.unit

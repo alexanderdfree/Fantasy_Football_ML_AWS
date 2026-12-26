@@ -136,4 +136,10 @@ def _compute_features(df: pd.DataFrame) -> None:
 
 def fill_nans(train_df, val_df, test_df, qb_feature_cols):
     """Fill NaNs in QB-specific feature columns using training set statistics."""
+    # QBR is an upstream prior, so the position-specific list omits it.
+    # A missing ESPN rating can also occur for returning QBs. Keep the zero
+    # sentinel for prior games played, but impute this rate at the train mean.
+    prior_qbr = "prior_season_mean_qbr_total"
+    if prior_qbr in train_df and prior_qbr not in qb_feature_cols:
+        qb_feature_cols = [*qb_feature_cols, prior_qbr]
     return fill_nans_with_train_means(train_df, val_df, test_df, qb_feature_cols)
