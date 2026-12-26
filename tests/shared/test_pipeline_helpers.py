@@ -165,6 +165,44 @@ def test_build_scheduler_unknown_raises():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("static_cols", [None, ["prior_a", "matchup_c"]])
+def test_attention_without_feature_cols_passes_static_inputs_to_scaler(monkeypatch, static_cols):
+    """Callers can supply already-filtered arrays without the wider feature list."""
+    from src.shared import pipeline
+
+    class ReachedScaler(Exception):
+        pass
+
+    def check_inputs(*arrays, feature_cols, **kwargs):
+        assert feature_cols == static_cols
+        assert all(array is features for array in arrays)
+        raise ReachedScaler
+
+    monkeypatch.setattr(pipeline, "_scale_xs", check_inputs)
+    monkeypatch.setattr(pipeline, "seed_everything", lambda seed: None)
+    features = np.ones((3, 2))
+    cfg = {"attn_static_features": static_cols} if static_cols else {}
+    with pytest.raises(ReachedScaler):
+        pipeline._train_attention_nn(
+            features,
+            features,
+            features,
+            hist_train=None,
+            mask_train=None,
+            hist_val=None,
+            mask_val=None,
+            hist_test=None,
+            mask_test=None,
+            y_train_dict={},
+            y_val_dict={},
+            y_test_dict={},
+            cfg=cfg,
+            targets=[],
+            seed=42,
+        )
+
+
+@pytest.mark.unit
 def test_attn_saved_static_cols_filters_flat_path():
     """Flat path (``attn_static_from_df`` unset/False — QB/RB/WR/TE/DST):
     ``_train_attention_nn`` fit the scaler on the get_attn_static_columns-
