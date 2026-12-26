@@ -18,6 +18,10 @@ rebased comparison, a reused fit previously inherited the process RNG seed
 and cached predictions could skip the saved-model check. Record the requested
 run seed and reuse provenance, reload the model for parity and verify the
 saved expectation markers. Preserve certified missing actuals through scoring.
+The positive-only MAE and RMSE also used the untruncated rate in `0f753113`.
+For corrected checkpoints, `src/shared/evaluation.py` now takes the conditional
+mean from the evaluation output while the likelihood continues to use the
+untruncated rate. Legacy checkpoint diagnostics keep their original behavior.
 The historical results below apply only to their original source pins.
 
 **What:** On the sealed September baseline, all 92 positive WR inheritance rows

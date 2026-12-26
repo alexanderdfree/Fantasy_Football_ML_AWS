@@ -1067,6 +1067,10 @@ class MultiHeadNetWithHistory(nn.Module):
                 preds[f"{name}_gate_logit"] = gate_logit
                 preds[f"{name}_value_mu"] = mu
                 preds[f"{name}_value_log_alpha"] = log_alpha
+                if head.correct_ztnb_mean and not self.training:
+                    # Positive-only diagnostics need the conditional mean. Keep
+                    # the NLL rate separate and avoid dividing by a tiny gate.
+                    preds[f"{name}_value_conditional_mean"] = ztnb2_conditional_mean(mu, log_alpha)
             else:
                 val = head(head_input).squeeze(-1)
                 _store_plain_head_prediction(preds, name, head, val, self.non_negative_targets)

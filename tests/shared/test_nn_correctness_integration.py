@@ -1,17 +1,66 @@
 """Combined checkpoint policies must survive legacy warm starts together."""
 
+import math
+
 import numpy as np
 import pytest
 import torch
 
+from src.shared.evaluation import build_gate_info, compute_target_metrics
 from src.shared.neural_net import (
     GatedHead,
+    MultiHeadNetWithHistory,
     PoissonLogRateHead,
     initialize_poisson_heads,
     load_warm_start_state,
 )
 
 pytestmark = pytest.mark.unit
+
+
+def test_warm_start_uses_requested_mean_for_positive_only_diagnostics():
+    def model(correct):
+        return MultiHeadNetWithHistory(
+            static_dim=2,
+            game_dim=1,
+            target_names=["receptions", "fumbles_lost"],
+            backbone_layers=[4],
+            d_model=2,
+            n_attn_heads=1,
+            gated=True,
+            gated_targets=["receptions"],
+            head_losses={"receptions": "hurdle_negbin", "fumbles_lost": "poisson_nll"},
+            correct_ztnb_mean=correct,
+            log_rate_targets={"fumbles_lost"} if correct else set(),
+        ).eval()
+
+    source, destination = model(False), model(True)
+    head = source.heads["receptions"]
+    with torch.no_grad():
+        for p in head.parameters():
+            p.zero_()
+        head.value_mu[0].bias.fill_(math.log(math.expm1(1 - 1e-6)))
+    state = source.state_dict()
+    load_warm_start_state(destination, state)
+    inputs = (np.zeros((2, 2)), np.zeros((2, 3, 1)), np.ones((2, 3), dtype=bool))
+    truth = {"receptions": np.array([0.0, 2.0])}
+
+    def conditional_error():
+        predictions = destination.predict_numpy(*inputs, torch.device("cpu"))
+        np.testing.assert_allclose(predictions["receptions_value_mu"], 1, atol=1e-6)
+        metrics = compute_target_metrics(
+            truth,
+            predictions,
+            ["receptions"],
+            gate_info=build_gate_info(predictions, ["receptions"]),
+        )
+        return metrics["receptions"]["cond_mae"]
+
+    # NB-2 with mu = alpha = 1 has conditional mean 2. Both its latent
+    # rate and its reported marginal mean (gate 1/2) are 1 here.
+    assert conditional_error() == pytest.approx(0, abs=1e-6)
+    destination.load_state_dict(state)
+    assert conditional_error() == pytest.approx(1, abs=1e-6)
 
 
 def test_legacy_warm_start_preserves_both_requested_output_links():
