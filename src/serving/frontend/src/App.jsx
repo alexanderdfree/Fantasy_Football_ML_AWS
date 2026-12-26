@@ -120,6 +120,7 @@ export function App() {
     const { View } = page;
     const related = PAGES.get(page.related);
     // Snapshot-first bootstrap (zero server compute; falls back to the live API).
+    const bootstrapStarted = useRef(false);
     const [bootstrap, setBootstrap] = useState({
         ready: false, usingSnapshot: false, snapshotData: null, weeks: [], teams: [], degraded: [],
     });
@@ -133,10 +134,11 @@ export function App() {
     };
 
     // Preload past results on either player page. Direct visits to the guide
-    // and other reports don't need the full player snapshot.
+    // and other reports don't need the full player snapshot. The request is
+    // owned by App so leaving a player page doesn't discard a pending result.
     useEffect(() => {
-        if (!playerPage || bootstrap.ready) return;
-        let cancelled = false;
+        if (!playerPage || bootstrapStarted.current) return;
+        bootstrapStarted.current = true;
         (async () => {
             try {
                 const snap = await fetchJSON("/api/snapshot");
@@ -144,16 +146,14 @@ export function App() {
                     // Teams aren't carried in the snapshot payload — derive them
                     // from the rows we already have (scoring-invariant).
                     const teams = [...new Set((snap.scoring.ppr || []).map((p) => p.team).filter(Boolean))].sort();
-                    if (!cancelled) {
-                        setBootstrap({
-                            ready: true,
-                            usingSnapshot: true,
-                            snapshotData: snap,
-                            weeks: snap.weeks || [],
-                            teams,
-                            degraded: snap.degraded_positions || [],
-                        });
-                    }
+                    setBootstrap({
+                        ready: true,
+                        usingSnapshot: true,
+                        snapshotData: snap,
+                        weeks: snap.weeks || [],
+                        teams,
+                        degraded: snap.degraded_positions || [],
+                    });
                     return;
                 }
             } catch (_e) {
@@ -164,22 +164,19 @@ export function App() {
                     fetchJSON("/api/weeks").catch(() => ({ weeks: [] })),
                     fetchJSON("/api/teams").catch(() => ({ teams: [] })),
                 ]);
-                if (!cancelled) {
-                    setBootstrap({
-                        ready: true,
-                        usingSnapshot: false,
-                        snapshotData: null,
-                        weeks: weeksData.weeks || [],
-                        teams: teamsData.teams || [],
-                        degraded: [],
-                    });
-                }
+                setBootstrap({
+                    ready: true,
+                    usingSnapshot: false,
+                    snapshotData: null,
+                    weeks: weeksData.weeks || [],
+                    teams: teamsData.teams || [],
+                    degraded: [],
+                });
             } catch (_e) {
-                if (!cancelled) setBootstrap((b) => ({ ...b, ready: true }));
+                setBootstrap((b) => ({ ...b, ready: true }));
             }
         })();
-        return () => { cancelled = true; };
-    }, [playerPage, bootstrap.ready]);
+    }, [playerPage]);
 
     // Routing: normalize the initial hash, follow back/forward.
     useEffect(() => {
@@ -242,7 +239,10 @@ export function App() {
             <Header
                 theme={theme}
                 onToggleTheme={onToggleTheme}
-                onOpenMenu={() => {
+                onOpenMenu={(event) => {
+                    // WebKit doesn't focus a clicked button. Give the native
+                    // dialog an opener to return to on Escape or dismissal.
+                    event.currentTarget.focus({ preventScroll: true });
                     menuRef.current.showModal();
                     menuRef.current.querySelector('[aria-current="page"]').focus();
                 }}

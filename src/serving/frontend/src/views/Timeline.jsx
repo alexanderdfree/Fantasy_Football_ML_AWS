@@ -84,9 +84,29 @@ function EdgeValue({ value }) {
 
 // Every filter participates in the cache key; responses never relabel old data.
 const timelineCache = new Map();
+const pendingTimelines = new Map();
 
-function useTimeline(scoring, group = "offense", season = "") {
-    const query = `/api/timeline?${new URLSearchParams({ scoring, group, ...(season ? { season } : {}) })}`;
+function loadTimeline(query) {
+    if (!pendingTimelines.has(query)) {
+        const request = fetchJSON(query)
+            .then((data) => {
+                if (data.schema_version !== 2) throw new Error("Data is updating. Reload this page to try again.");
+                timelineCache.set(query, data);
+                return data;
+            })
+            .finally(() => pendingTimelines.delete(query));
+        pendingTimelines.set(query, request);
+    }
+    return pendingTimelines.get(query);
+}
+
+function useTimeline(scoring, { group = "offense", season = "", releasesOnly = false } = {}) {
+    const requested = `/api/timeline?${new URLSearchParams({ scoring, group, ...(season ? { season } : {}) })}`;
+    // The same changelog travels with every response. For release notes only,
+    // reuse any loaded or pending timeline before asking for a new evaluation.
+    const query = releasesOnly
+        ? timelineCache.keys().next().value ?? pendingTimelines.keys().next().value ?? requested
+        : requested;
     const [response, setResponse] = useState(null);
     const payload = response?.query === query ? response.data : timelineCache.get(query);
     const error = response?.query === query ? response.error : null;
@@ -95,10 +115,8 @@ function useTimeline(scoring, group = "offense", season = "") {
         const cached = timelineCache.get(query);
         if (cached) { setResponse({ query, data: cached }); return undefined; }
         let cancelled = false;
-        fetchJSON(query)
+        loadTimeline(query)
             .then((data) => {
-                if (data.schema_version !== 2) throw new Error("Data is updating. Reload this page to try again.");
-                timelineCache.set(query, data);
                 if (!cancelled) setResponse({ query, data });
             })
             .catch((e) => {
@@ -114,7 +132,7 @@ function useTimeline(scoring, group = "offense", season = "") {
 export function TimelineView({ scoring, theme }) {
     const [group, setGroup] = useState("offense");
     const [season, setSeason] = useState("");
-    const { payload, error } = useTimeline(scoring, group, season);
+    const { payload, error } = useTimeline(scoring, { group, season });
     const [sort, setSort] = useState({ key: "week", order: "desc" });
 
     const labels = (payload && payload.model_labels) || FAMILY_LABELS;
@@ -246,9 +264,7 @@ export function TimelineView({ scoring, theme }) {
 }
 
 export function ReleaseNotesView({ scoring = "ppr" }) {
-    // Every timeline response includes the same changelog, independent of the
-    // weekly results. Reuse the default query and its cache even without a summary.
-    const { payload, error } = useTimeline(scoring);
+    const { payload, error } = useTimeline(scoring, { releasesOnly: true });
     const [family, setFamily] = useState("ALL");
     const releases = payload?.releases || [];
     const families = ["ALL", ...new Set(releases.map((r) => r.family))];

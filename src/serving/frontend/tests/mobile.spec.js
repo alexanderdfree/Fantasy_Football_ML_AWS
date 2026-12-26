@@ -104,6 +104,19 @@ async function documentFits(page) {
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
 }
 
+// Let the page change while the fixture response is still in flight.
+async function holdAPI(page, endpoint) {
+    const requests = [];
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    await page.route(url => url.pathname === endpoint, async route => {
+        requests.push(route.request());
+        await pending;
+        await route.fallback();
+    });
+    return { requests, release };
+}
+
 for (const width of [320, 375, 390, 768, 820, 1024, 1440]) {
     test(`dashboard controls and populated views fit ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 });
@@ -309,6 +322,21 @@ test("desktop navigation groups pages by task and preserves player controls acro
     await expect(nav.locator('a[aria-current="page"]')).toHaveText("Model guide");
 });
 
+test("a snapshot started on Upcoming projections survives a visit to the guide", async ({ page }) => {
+    await localAPI(page);
+    const { requests, release } = await holdAPI(page, "/api/snapshot");
+    await page.goto("/");
+    await expect.poll(() => requests.length).toBe(1);
+    const main = page.getByRole("main");
+    await main.getByRole("link", { name: "Model guide" }).click();
+    await expect(page.locator("#view-model-guide")).toBeVisible();
+    release();
+    await (await requests[0].response()).finished();
+    await page.getByRole("navigation").getByRole("link", { name: "Past results" }).click();
+    await expect(page.locator("#predictions-body > tr")).toHaveCount(6);
+    expect(requests).toHaveLength(1);
+});
+
 test("the model guide works without player data and links back to the matching reports", async ({ page }) => {
     const requests = [];
     page.on("request", (request) => {
@@ -361,9 +389,30 @@ test("short screens reveal the selected page and preserve wiki bookmarks", async
     await expect(page.locator("#homepage-body > tr")).toHaveCount(6);
 });
 
-test("weekly accuracy links to separate release notes with model filters", async ({ page }) => {
+test("release notes share a pending weekly accuracy request", async ({ page }) => {
     await localAPI(page);
+    const { requests, release } = await holdAPI(page, "/api/timeline");
     await page.goto("/#timeline");
+    await expect.poll(() => requests.length).toBe(1);
+    await page.getByRole("main").getByRole("link", { name: "Release notes" }).click();
+    await expect(page.locator("#view-releases")).toBeVisible();
+    release();
+    await expect(page.locator(".release-card")).toHaveCount(2);
+    expect(requests).toHaveLength(1);
+});
+
+test("release notes reuse filtered weekly data and offer separate model filters", async ({ page }) => {
+    await localAPI(page);
+    const queries = [];
+    page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (url.pathname === "/api/timeline") queries.push([url.searchParams.get("group"), url.searchParams.get("scoring")]);
+    });
+    await page.goto("/#timeline");
+    await expect(page.locator("#timeline-table tbody tr")).toHaveCount(1);
+    await page.getByRole("button", { name: "D/ST" }).click();
+    await expect(page.locator("#timeline-table tbody tr")).toHaveCount(1);
+    await page.getByRole("button", { name: "Standard" }).click();
     await expect(page.locator("#timeline-table tbody tr")).toHaveCount(1);
     await expect(page.locator(".release-card")).toHaveCount(0);
     await page.getByRole("main").getByRole("link", { name: "Release notes" }).click();
@@ -371,6 +420,7 @@ test("weekly accuracy links to separate release notes with model filters", async
     await expect(page.locator("#timeline-table")).toHaveCount(0);
     const releases = page.locator(".release-card");
     await expect(releases).toHaveCount(2);
+    expect(queries).toEqual([["offense", "ppr"], ["dst", "ppr"], ["dst", "standard"]]);
     const family = page.getByRole("group", { name: "Model family" });
     await family.getByRole("button", { name: "Attention NN" }).click();
     await expect(releases).toHaveCount(1);
