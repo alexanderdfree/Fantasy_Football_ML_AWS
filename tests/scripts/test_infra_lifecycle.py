@@ -28,6 +28,47 @@ def _stub_aws(tmp_path, source):
     return str(bin_dir) + os.pathsep + os.environ["PATH"]
 
 
+@pytest.mark.parametrize(
+    ("origin", "override", "expected"),
+    [
+        ("https://github.com/example/forecast.git", "", "example/forecast"),
+        ("git@github.com:example/forecast.git", "", "example/forecast"),
+        ("https://github.com/example/forecast", "team/fork", "team/fork"),
+        ("https://github.com/example/forecast", "bad|value", None),
+    ],
+)
+def test_bootstrap_sets_dashboard_repo_without_aws(tmp_path, origin, override, expected):
+    source = (_ROOT / "infra/aws/bootstrap.sh").read_text()
+    # Exercise the actual slug resolution and template substitution in isolation.
+    slug = source[source.index("BENCHMARK_REPO_SLUG=") : source.index(': > "$OUT_FILE"')]
+    render = source[source.index("TASK_DEF_JSON=") : source.index("TASK_DEF_FILE=")]
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", origin], check=True)
+    result = subprocess.run(
+        ["bash", "-euc", "log() { :; }\n" + slug + render + 'echo "$TASK_DEF_JSON"'],
+        env={
+            **os.environ,
+            "REPO_ROOT": str(tmp_path),
+            "SCRIPT_DIR": str(_ROOT / "infra/aws"),
+            "BENCHMARK_REPO_SLUG": override,
+            "GITHUB_REPOSITORY": "",
+            "REGION": "us-east-1",
+            "ACCOUNT_ID": "test",
+            "ECR_URI": "test",
+            "IMAGE_TAG": "bootstrap",
+            "TASK_BUCKET_VALUE": "test",
+        },
+        capture_output=True,
+        text=True,
+    )
+    if expected is None:
+        assert result.returncode == 1 and not result.stdout
+        return
+    assert result.returncode == 0, result.stderr
+    environment = json.loads(result.stdout)["containerDefinitions"][0]["environment"]
+    assert [v["value"] for v in environment if v["name"] == "BENCHMARK_REPO_SLUG"] == [expected]
+
+
 def test_bootstrap_requests_certificate_for_deployed_application_host(tmp_path):
     source = (_ROOT / "infra/aws/bootstrap.sh").read_text()
     declarations = "\n".join(

@@ -151,7 +151,7 @@ jobs:
           python -m src.artifacts.deployment --live task-definition.json \
             --desired infra/aws/task-definition.json --output task-definition.json
 
-      - name: Update image in task definition
+      - name: Update image and GitHub links in task definition
         id: render-task-def
         # SHA-pinned per CodeQL actions/unpinned-tag; version is recorded below.
         uses: aws-actions/amazon-ecs-render-task-definition@8d79160660ad39c402a16e5fc7cd2a32e8f7d6b7  # v1.9.1
@@ -159,6 +159,8 @@ jobs:
           task-definition: task-definition.json
           container-name: fantasy-predictor
           image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          environment-variables: |
+            BENCHMARK_REPO_SLUG=${{ github.repository }}
 
       - name: Acquire maintenance publication lease
         if: vars.FF_MAINTENANCE_LOCK_TABLE != ''
