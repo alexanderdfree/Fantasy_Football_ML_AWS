@@ -57,6 +57,9 @@ def preprocess(raw_df: pd.DataFrame) -> pd.DataFrame:
     no_snaps = (
         df["snap_pct"].isna() if "snap_pct" in df.columns else pd.Series(True, index=df.index)
     )
+    if "_played_offense" in df:
+        # Keep the game without turning an unknown rate into an observation.
+        no_snaps &= ~df.pop("_played_offense").eq(True).fillna(False)
     df = df[~(all_zero & no_snaps)].copy()
 
     from src.shared.comparison_truth import preserve_comparison_source_availability

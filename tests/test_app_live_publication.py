@@ -101,6 +101,23 @@ def builder_boundary(monkeypatch, tmp_path):
     )
 
 
+@pytest.mark.parametrize("missing", ["no_slate", "no_schedule", "no_roster"])
+def test_missing_inputs_preserve_last_good_artifact(builder_boundary, monkeypatch, missing):
+    if missing == "no_slate":
+        monkeypatch.setattr(espn_live, "fetch_slate", lambda *a: (pd.DataFrame(), pd.DataFrame()))
+    elif missing == "no_schedule":
+        slate, _ = espn_live.fetch_slate(2026, 1)
+        monkeypatch.setattr(espn_live, "fetch_slate", lambda *a: (slate, pd.DataFrame()))
+    else:
+        monkeypatch.setattr(live.nfl_source, "rosters_weekly", lambda *a: pd.DataFrame())
+        monkeypatch.setattr(espn_live, "fetch_active_rosters", lambda *a, **kw: pd.DataFrame())
+    with pytest.raises(SystemExit, match="no_roster" if missing == "no_roster" else "no_slate"):
+        live.main()
+    assert upcoming.read_cached_artifact() == builder_boundary.good
+    builder_boundary.uploads.assert_not_called()
+    builder_boundary.build.assert_not_called()
+
+
 @pytest.mark.parametrize("upload_ok", [True, False])
 def test_verified_offseason_requires_successful_publication(
     builder_boundary, monkeypatch, upload_ok

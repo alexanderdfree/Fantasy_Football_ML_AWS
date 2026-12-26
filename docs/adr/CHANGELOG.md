@@ -20,6 +20,8 @@
 
 - 2026-12-25 · Group dashboard pages by task, add a model guide and separate release notes from weekly accuracy · (PR #1669) · → ADR-0023
 
+- 2026-12-26 · Reconcile snap identities, enforce a single rate per game and admit verified 2012 context · (PR #1681) · → ADR-0026
+
 - 2026-12-26 · Use one benchmark command parser and rolling-origin option. Direct position CV stays available. · (PR #1672) · → ADR-0001
 - 2026-12-26 · Share the position callable loader, tiny configuration and model checks across the six positions. Remove unweighted raw-stat totals. · (PR #1672) · → ADR-0002
 - 2026-12-26 · Retire the unused ElasticNet training and CV branches. Keep Ridge, both neural families, LightGBM and the separate opt-in TabPFN benchmark. · (PR #1672) · → ADR-0003

@@ -47,6 +47,7 @@ def _ensure_metrics():
             if (
                 app_pkg.current_cache().get("snapshot_generation") == directory.name
                 and "metrics_by_format" in app_pkg.current_cache()
+                and app_pkg.capture_published_snapshot() is not None
             ):
                 return
             if _try_hydrate_from_disk():
@@ -212,6 +213,8 @@ def _discard_invalidated_generation():
             "positions_failed_mtime",
             "position_load_errors",
             "position_details",
+            "model_bundle_ids",
+            "model_metadata",
         ):
             owner.cache[key] = {}
 

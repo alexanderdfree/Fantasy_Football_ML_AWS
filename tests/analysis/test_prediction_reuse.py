@@ -1,3 +1,5 @@
+import os
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,6 +12,52 @@ from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.registry import get_inference_spec
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "first_step", "args"),
+    [
+        ("artifact_eval._main", "artifact_eval._run", []),
+        ("attn_weekly_accuracy.main", "attn_weekly_accuracy.collect", []),
+        ("cohort_analysis.main", "cohort_analysis._report", ["--with-model-error"]),
+        ("tier_expert_comparison.main", "tier_expert_comparison._run", []),
+    ],
+)
+def test_fresh_cli_override_restores_environment_on_error(
+    monkeypatch, entrypoint, first_step, args
+):
+    from importlib import import_module
+
+    module, name = entrypoint.split(".")
+    main = getattr(import_module(f"src.analysis.{module}"), name)
+    monkeypatch.setenv("FF_FRESH", "0")
+    monkeypatch.setattr(sys, "argv", [module, "--fresh", *args])
+
+    def fail(*args, **kwargs):
+        assert os.environ["FF_FRESH"] == "1"
+        raise RuntimeError("analysis failed")
+
+    monkeypatch.setattr(f"src.analysis.{first_step}", fail)
+    with pytest.raises(RuntimeError, match="analysis failed"):
+        main()
+    assert os.environ["FF_FRESH"] == "0"
+
+
+def test_fresh_cli_does_not_disable_reuse_for_following_invocations(monkeypatch):
+    from src.analysis import artifact_eval
+    from src.training.reuse import fresh_requested
+
+    monkeypatch.delenv("FF_FRESH", raising=False)
+    observed = []
+
+    def run(args):
+        observed.append(fresh_requested())
+
+    monkeypatch.setattr(artifact_eval, "_run", run)
+    artifact_eval._main(["--fresh", "--positions"])
+    artifact_eval._main(["--positions"])
+    assert observed == [True, False]
+    assert "FF_FRESH" not in os.environ
 
 
 @pytest.fixture

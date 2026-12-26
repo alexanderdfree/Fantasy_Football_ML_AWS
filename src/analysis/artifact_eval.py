@@ -38,6 +38,7 @@ import torch
 
 from src.shared.aggregate_targets import predictions_to_fantasy_points
 from src.shared.registry import get_inference_spec
+from src.tuning._execution import _worker_environment
 
 
 def _device() -> torch.device:
@@ -339,9 +340,11 @@ def _main(argv: list[str] | None = None) -> None:
         help="With --validate, raise (non-zero exit) if any position's artifact is stale.",
     )
     args = parser.parse_args(argv)
-    if args.fresh:
-        os.environ["FF_FRESH"] = "1"
+    with _worker_environment({"FF_FRESH": "1"} if args.fresh else {}):
+        _run(args)
 
+
+def _run(args: argparse.Namespace) -> None:
     if args.sync:
         warn_if_sync_noop()
         from src.artifacts.model_sync import sync_models_from_s3

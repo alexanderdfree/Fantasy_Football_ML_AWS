@@ -206,6 +206,40 @@ class TestCacheKey:
 
 @pytest.mark.unit
 class TestLoadOrCompute:
+    @pytest.mark.parametrize(("position", "alternate"), [("WR", "TE"), ("TE", "WR")])
+    def test_receiver_helper_binding_invalidates_prepared_frames(
+        self, monkeypatch, position, alternate
+    ):
+        from functools import partial
+        from importlib import import_module
+
+        from src.shared.registry import get_config
+        from tests.wr.conftest import make_wr_player_games
+
+        features = import_module(f"src.{position.lower()}.features")
+        cfg = get_config(position)
+        df = make_wr_player_games().assign(receiving_tds=0)
+        calls = []
+
+        def compute():
+            calls.append(1)
+            return cfg["add_features_fn"](df.copy(), df.copy(), df.copy())
+
+        def load():
+            return feature_cache.load_or_compute(position, df, df, df, cfg, compute)[0]
+
+        original = features._compute_features
+        before = feature_cache.preparation_identity(position, cfg)
+        assert f"team_{position.lower()}_target_share_L3" in load()
+        rebound = partial(features.compute_receiver_features, position=alternate)
+        monkeypatch.setattr(features, "_compute_features", rebound)
+        assert feature_cache.preparation_identity(position, cfg) != before
+        assert f"team_{alternate.lower()}_target_share_L3" in load()
+        feature_cache.clear_in_memory_cache()
+        monkeypatch.setattr(features, "_compute_features", original)
+        assert f"team_{position.lower()}_target_share_L3" in load()
+        assert len(calls) == 2
+
     def test_miss_then_hit_in_memory(self):
         df = _toy_df()
         cfg = _toy_cfg()

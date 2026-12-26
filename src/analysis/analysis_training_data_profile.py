@@ -5,28 +5,18 @@ markdown profile covering:
 
   1. Overview (shapes, grain, season/week coverage, position mix, dtypes)
   2. Column classification (engineered families, raw stats, targets, labels)
-  3. Completeness — structural nulls (position-specific stat columns) vs.
-     genuine missingness (cold-start / external-source coverage gaps)
+  3. Completeness by column and position
   4. Target distributions per position — min/pX/mean/max, zero%, skew, shape
   5. Fantasy-points label distribution and pairwise variant correlations
-  6. Temporal drift (train 2013–23 → val 2024 → test 2025 target means)
+  6. Temporal drift (train, validation and test target means)
   7. Integrity checks (duplicate key rows, season_type, cross-split season overlap)
-  8. Data-quality flags (empty columns, K inconsistency, schema drift, sentinels)
+  8. Data-quality flags (empty columns, coverage changes, missing columns)
   9. Relationship summary (top fantasy-points correlates, high-|r| pairs)
- 10. Recommended follow-ups (collinearity audit, empty-column drop, drift watch)
+ 10. Recommended follow-ups based on observed coverage and correlations
 
-All heavy lifting (NaN→0 imputation, target derivation) is *reported on* in the
-note-mode this file adopts — no production data is written. ``fumbles_lost`` is
-derived from its three source columns to match ``src/shared/position_data.py``.
-
-K is incidentally present in the splits (14/0/543 rows across train/val/test)
-and is excluded from this profile; K trains from its own PBP loader.
-DST is absent from the unified splits entirely.
-
-**NaN policy** (matches ``src/shared/feature_build.py:110``): null rates are
-reported as-is; no ``dropna`` — that would silently profile only the
-veteran-heavy subset (see ``feedback_analysis_match_production_nan_handling``
-memory entry and issue #594).
+Schema and integrity checks cover every input row. Target summaries and
+relationships use only QB/RB/WR/TE. Null rates describe the source data
+before imputation. The correlation matrix uses zero-filled numeric columns.
 
 Outputs (``analysis_output/`` is gitignored):
   - ``analysis_output/training_data_profile.md``  (full markdown report)
@@ -185,19 +175,21 @@ def _dist_table(title: str, items: list, L: list) -> None:
 
 def build_profile() -> str:
     """Build and return the full markdown profile string."""
-    tr = _add_fumbles_lost(pd.read_parquet(f"{SPLITS_DIR}/train.parquet"))
-    va = _add_fumbles_lost(pd.read_parquet(f"{SPLITS_DIR}/val.parquet"))
-    te = _add_fumbles_lost(pd.read_parquet(f"{SPLITS_DIR}/test.parquet"))
-    splits = {"train": tr, "val": va, "test": te}
-    orig_cols = [c for c in tr.columns if c != "fumbles_lost"]
+    splits = {
+        name: pd.read_parquet(f"{SPLITS_DIR}/{name}.parquet") for name in ("train", "val", "test")
+    }
+    tr = splits["train"]
+    orig_cols = tr.columns
+    skill = {name: df[df["position"].isin(SKILL)] for name, df in splits.items()}
+    skill_train = _add_fumbles_lost(skill["train"])
 
     L: list[str] = []
 
     L.append("# Training Data Profile — QB/RB/WR/TE unified splits\n")
     L.append(
-        "Source: `data/splits/{train,val,test}.parquet`. Read-only. "
-        "`fumbles_lost` derived (sum of three `*_fumbles_lost` parts) per `src/shared/position_data.py`. "
-        "K rows are incidental and excluded; DST uses a separate team-week loader.\n"
+        f"Read-only source: `{SPLITS_DIR}/{{train,val,test}}.parquet`. "
+        "File-level checks include all positions. Targets, label means and correlations "
+        "cover only QB/RB/WR/TE. `fumbles_lost` sums the available loss components.\n"
     )
 
     # 1. Overview
@@ -210,19 +202,19 @@ def build_profile() -> str:
         srange = f"{sn[0]}–{sn[-1]}" if len(sn) > 1 else str(sn[0])
         mem = df.memory_usage(deep=True).sum() / 1e6
         L.append(
-            f"| {name} | {srange} | {len(df):,} | {len(orig_cols)} | {mem:.0f} | "
+            f"| {name} | {srange} | {len(df):,} | {len(df.columns)} | {mem:.0f} | "
             f"{pc.get('QB', 0):,} | {pc.get('RB', 0):,} | {pc.get('WR', 0):,} | "
             f"{pc.get('TE', 0):,} | {pc.get('K', 0):,} |"
         )
     L.append("")
-    dtype_str = ", ".join(f"{k}×{v}" for k, v in tr[orig_cols].dtypes.value_counts().items())
+    dtype_str = ", ".join(f"{k}×{v}" for k, v in tr.dtypes.value_counts().items())
     L.append(
-        f"**Grain**: one row per `(player_id, season, week)`, REG-season only. "
+        "**Expected grain**: one row per `(player_id, season, week)`, REG-season only. "
         f"**Dtypes (train)**: {dtype_str}.\n"
     )
 
     # 2. Column classification
-    L.append("## 2. Column classification\n")
+    L.append("## 2. Column classification (train)\n")
     buckets: dict[str, list[str]] = {}
     for c in orig_cols:
         buckets.setdefault(_classify(c), []).append(c)
@@ -240,7 +232,9 @@ def build_profile() -> str:
 
     # 3. Completeness
     L.append("## 3. Completeness (train)\n")
-    nr = tr[orig_cols].isna().mean()
+    # A missing column has no rate. A present, all-null column has rate 1.
+    rates = pd.DataFrame({name: df.isna().mean() for name, df in splits.items()})
+    nr = rates.loc[orig_cols, "train"]
     bands = [
         ("Complete (>99% non-null)", (nr < 0.01).sum()),
         ("Mostly complete (95–99%)", ((nr >= 0.01) & (nr < 0.05)).sum()),
@@ -254,32 +248,25 @@ def build_profile() -> str:
     empty = sorted(nr[nr == 1.0].index)
     L.append(
         f"\n**Fully-empty columns ({len(empty)})** — 100% null in train: "
-        + ", ".join(f"`{c}`" for c in empty)
+        + (", ".join(f"`{c}`" for c in empty) or "none")
         + ".\n"
     )
     sparse = nr[(nr >= 0.20) & (nr < 1.0)].sort_values(ascending=False)
     struct, genuine = [], []
+    by_position = tr[sparse.index].isna().groupby(tr["position"], observed=True).mean()
     for c in sparse.index:
-        perpos = {p: tr.loc[tr["position"] == p, c].isna().mean() for p in SKILL}
-        home = min(perpos, key=perpos.get)
-        (struct if perpos[home] < 0.05 else genuine).append((c, sparse[c], home, perpos[home]))
+        home = by_position[c].idxmin()
+        best = by_position.at[home, c]
+        (struct if best < 0.05 else genuine).append((c, sparse[c], home, best))
     if struct:
-        L.append(
-            f"**Sparse but structural ({len(struct)})** — position-specific stat columns "
-            "(null for other positions, ~complete within their home position):\n"
-        )
+        L.append(f"**Sparse overall ({len(struct)})** with <5% nulls in at least one position:\n")
         L.append("| Column | overall null% | home pos | null% in home |")
         L.append("|---|---:|---|---:|")
         for c, ov, home, hn in struct[:8]:
             L.append(f"| `{c}` | {ov:.0%} | {home} | {hn:.0%} |")
         L.append("")
     if genuine:
-        L.append(
-            f"**Sparse beyond position structure ({len(genuine)})** — cold-start / "
-            "external-source coverage gaps. Dominated by `prior_season_*` (null for "
-            "first-season players — rookie cold-start) and early-seasons QBR/epa coverage. "
-            "All are imputed to 0 at pipeline time (`feature_build.py:110`):\n"
-        )
+        L.append(f"**Sparse overall ({len(genuine)})** with ≥5% nulls in every position:\n")
         L.append("| Column | overall null% | best pos | null% in best pos |")
         L.append("|---|---:|---|---:|")
         for c, ov, home, hn in genuine[:12]:
@@ -290,11 +277,11 @@ def build_profile() -> str:
     L.append("## 4. Target distributions (position-aware) + fantasy-point labels\n")
     _dist_table(
         "Fantasy points (all skill rows, train)",
-        [(c, tr[c]) for c in FANTASY_COLS if c in tr.columns],
+        [(c, skill_train[c]) for c in FANTASY_COLS if c in skill_train.columns],
         L,
     )
     for p in SKILL:
-        sub = tr[tr["position"] == p]
+        sub = skill_train[skill_train["position"] == p]
         _dist_table(
             f"{p} targets (within {p} rows, train)",
             [(t, sub[t]) for t in TARGETS[p] if t in sub.columns],
@@ -302,7 +289,7 @@ def build_profile() -> str:
         )
 
     # 6. Temporal drift
-    L.append("## 6. Temporal drift (train 2013–23 → val 2024 → test 2025)\n")
+    L.append("## 6. Temporal drift (QB/RB/WR/TE)\n")
     L.append("Mean of headline targets per split:")
     L.append("")
     L.append("| Metric | scope | train | val | test |")
@@ -315,30 +302,34 @@ def build_profile() -> str:
         ("receptions", "WR"),
     ]
     for m, scope in drift_items:
-        if scope == "all":
-            vals = [splits[s][m].mean() for s in ("train", "val", "test")]
-        else:
-            vals = [
-                splits[s].loc[splits[s]["position"] == scope, m].mean()
-                for s in ("train", "val", "test")
-            ]
-        L.append(f"| `{m}` | {scope} | {vals[0]:.2f} | {vals[1]:.2f} | {vals[2]:.2f} |")
+        vals = []
+        for df in skill.values():
+            rows = df if scope == "all" else df[df["position"] == scope]
+            mean = rows[m].mean() if m in rows else None
+            vals.append(f"{mean:.2f}" if pd.notna(mean) else "unavailable")
+        L.append(f"| `{m}` | {scope} | " + " | ".join(vals) + " |")
     L.append("")
-    nrt = pd.DataFrame({s: splits[s][orig_cols].isna().mean() for s in ("train", "val", "test")})
-    swing = nrt[(nrt.max(axis=1) - nrt.min(axis=1)) > 0.5]
-    swing = swing[swing.min(axis=1) < 1.0]
+    missing = {name: rates.index.difference(df.columns) for name, df in splits.items()}
+    common = rates.dropna()
+    all_empty = common.index[common.eq(1).all(axis=1)]
+    test_only = common.index[common[["train", "val"]].eq(1).all(axis=1) & common["test"].lt(1)]
+    swing = common[common.max(axis=1) - common.min(axis=1) > 0.5]
+    L.append("**Column availability across all positions**\n")
+    for name, cols in missing.items():
+        if len(cols):
+            L.append(f"- Missing from {name} ({len(cols)}): " + ", ".join(f"`{c}`" for c in cols))
+    L.append(f"- Shared columns: {len(common)}. All-null in every split: {len(all_empty)}.")
+    L.append(f"- Shared columns with values only in test: {len(test_only)}.\n")
     if len(swing):
         L.append(
-            f"**Availability drift ({len(swing)} cols)** — null-rate swings >50% across splits. "
-            "These are raw stat columns (e.g. `game_id`, `def_*`, `misc_yards`, `fumble_recovery_*`) "
-            "absent in train/val but populated in test(2025) from a newer nflverse schema. "
-            "None are whitelisted model features — benign now but splits are not schema-uniform.\n"
+            f"**Availability drift ({len(swing)} cols)** — null rates differ by more than "
+            "50 percentage points across splits.\n"
         )
         L.append("| Column | train null% | val null% | test null% |")
         L.append("|---|---:|---:|---:|")
         for c in swing.index[:15]:
             L.append(
-                f"| `{c}` | {nrt.loc[c, 'train']:.0%} | {nrt.loc[c, 'val']:.0%} | {nrt.loc[c, 'test']:.0%} |"
+                f"| `{c}` | {swing.loc[c, 'train']:.0%} | {swing.loc[c, 'val']:.0%} | {swing.loc[c, 'test']:.0%} |"
             )
         L.append("")
 
@@ -365,92 +356,82 @@ def build_profile() -> str:
     L.append("## 8. Data-quality flags\n")
     L.append("| Severity | Finding |")
     L.append("|---|---|")
-    L.append(
-        f"| HIGH | **{len(empty)} fully-empty (100%-null) columns** carried in every split "
-        f"(`fg_*`, `def_*`, `penalties`, `punt_returns`, `kickoff_returns`, `game_id`, etc.) — "
-        "dead weight; should be dropped from the split builder (see TODO.md). |"
-    )
-    L.append(
-        f"| MED | **Schema drift at the 2024→2025 boundary**: {len(swing)} raw columns are "
-        "100%-null in train/val but fully populated in test(2025) from a newer nflverse schema. "
-        "None are whitelisted features today, but future feature additions reading these would "
-        "silently train on all-null and test on real data. |"
-    )
-    kc = {s: int((splits[s]["position"] == "K").sum()) for s in ("train", "val", "test")}
-    L.append(
-        f"| MED | **K rows are inconsistent** ({kc['train']}/{kc['val']}/{kc['test']}) — "
-        "incidental presence; K trains from its own PBP loader, not these splits. |"
-    )
-    fp_neg = int((tr["fantasy_points"] < 0).sum())
-    L.append(
-        f"| INFO | {fp_neg} train rows have negative `fantasy_points` "
-        f"(min {tr['fantasy_points'].min():.2f}) — expected (INT/fumble-heavy games). |"
-    )
-    sp0 = int((tr["snap_pct"] == 0).sum()) if "snap_pct" in tr else 0
-    L.append(
-        f"| INFO | {sp0:,} zero-`snap_pct` rows (rostered / ~no snaps) — "
-        "relevant to returner, role-player, and injury-return analysis. |"
-    )
+    followups = []
+    if any(len(cols) for cols in missing.values()):
+        L.append("| MED | Column names differ between splits. See §6 for missing columns. |")
+        followups.append("Reconcile missing columns with the split builder and upstream schema.")
+    if len(all_empty):
+        L.append(
+            "| MED | All-null across all splits: " + ", ".join(f"`{c}`" for c in all_empty) + " |"
+        )
+        followups.append(
+            f"Check source coverage and consumers of the {len(all_empty)} all-null columns before removing them."
+        )
+    if len(test_only):
+        L.append(
+            "| MED | Observations only in test: " + ", ".join(f"`{c}`" for c in test_only) + " |"
+        )
+        followups.append(
+            "Check training coverage before using columns with observations only in test."
+        )
+    if len(swing):
+        L.append(
+            f"| MED | {len(swing)} shared columns have a null-rate range above 50 percentage points. |"
+        )
+        followups.append(
+            "Check the availability changes in §6 against source coverage and position mix."
+        )
+    if not followups:
+        L.append(
+            "| INFO | No missing columns, all-null columns across splits, test-only observations or large null-rate changes detected. |"
+        )
+    if "fantasy_points" in skill_train:
+        fp_neg = int((skill_train["fantasy_points"] < 0).sum())
+        L.append(f"| INFO | {fp_neg:,} QB/RB/WR/TE train rows have negative `fantasy_points`. |")
+    if "snap_pct" in tr:
+        sp0 = int((tr["snap_pct"] == 0).sum())
+        L.append(f"| INFO | {sp0:,} train rows have zero `snap_pct`. |")
     L.append("")
 
     # 9. Relationships
-    L.append("## 9. Relationships\n")
-    num = tr[orig_cols].select_dtypes("number").fillna(0.0)
+    L.append("## 9. Relationships (QB/RB/WR/TE, train)\n")
+    num = skill["train"].select_dtypes("number").fillna(0.0)
     num = num.loc[:, num.std() > 0]
-    fp_corr = (
-        num.corrwith(num["fantasy_points"])
-        .drop(labels=[c for c in FANTASY_COLS if c in num.columns], errors="ignore")
-        .pipe(lambda s: s.reindex(s.abs().sort_values(ascending=False).index))
-    )
-    L.append("**Top correlates of `fantasy_points`** (all skill rows, NaN→0):\n")
-    L.append("| Feature | r |")
-    L.append("|---|---:|")
-    for c, r in fp_corr.head(10).items():
-        L.append(f"| `{c}` | {r:.3f} |")
-    L.append("")
+    if "fantasy_points" in num:
+        fp_corr = (
+            num.corrwith(num["fantasy_points"])
+            .drop(labels=FANTASY_COLS, errors="ignore")
+            .pipe(lambda s: s.reindex(s.abs().sort_values(ascending=False).index))
+        )
+        L.append("**Top correlates of `fantasy_points`** (NaN→0):\n")
+        L.append("| Feature | r |")
+        L.append("|---|---:|")
+        for c, r in fp_corr.head(10).items():
+            L.append(f"| `{c}` | {r:.3f} |")
+        L.append("")
     corr = num.corr().to_numpy()
-    cn = num.columns.tolist()
-    n_high_r = sum(
-        1 for i in range(len(cn)) for j in range(i + 1, len(cn)) if abs(corr[i, j]) > 0.95
-    )
-    L.append(
-        f"**{n_high_r} numeric pairs have |r|>0.95** — almost all window-redundancy "
-        "(e.g. `ewma_passing_yards_L3`↔`_L5`) and the four near-identical `fantasy_points` "
-        "variants. Deep VIF / condition-number audit: "
-        "`python -m src.analysis.analysis_feature_audit QB RB WR TE`.\n"
-    )
-    fp_vars = [c for c in FANTASY_COLS if c in tr.columns]
-    L.append(
-        "Fantasy-point variants are near-identical (differ only by reception weight): "
-        + "; ".join(f"`{fp_vars[0]}`~`{c}` r={tr[fp_vars[0]].corr(tr[c]):.4f}" for c in fp_vars[1:])
-        + ".\n"
-    )
+    n_high_r = int(np.triu(np.abs(corr) > 0.95, k=1).sum())
+    L.append(f"**{n_high_r} numeric pairs have |r|>0.95** after zero filling.\n")
+    fp_vars = [c for c in FANTASY_COLS if c in num]
+    if len(fp_vars) > 1:
+        L.append(
+            "Fantasy-point correlations after zero filling: "
+            + ", ".join(
+                f"`{fp_vars[0]}`~`{c}` r={num[fp_vars[0]].corr(num[c]):.4f}" for c in fp_vars[1:]
+            )
+            + ".\n"
+        )
 
     # 10. Follow-ups
     L.append("## 10. Recommended follow-ups\n")
-    L.append(
-        "1. **Drop the 63 fully-empty columns** from `src/data/split.py` / "
-        "`src/features/engineer.py` — they cost 15–20 MB of split memory and "
-        "muddy automated feature scans (see TODO.md)."
-    )
-    L.append(
-        "2. **Reconcile schema drift** — make train/val/test schema-uniform; "
-        "the test(2025) split contains 56 columns absent in train/val."
-    )
-    L.append(
-        "3. **Multicollinearity audit** — "
-        "`python -m src.analysis.analysis_feature_audit QB RB WR TE`; "
-        f"the {n_high_r} |r|>0.95 pairs are the entry point."
-    )
-    L.append(
-        "4. **Target zero-inflation** — confirm gated/Poisson head choices match the "
-        "empirical zero rates in §4 (QB rushing_tds 88% zero, WR fumbles_lost 98%)."
-    )
-    L.append(
-        "5. **Drift watch** — test(2025) headline target means are visibly lower "
-        "(fantasy_points 6.72 vs train 8.78); confirm this is a partial-season "
-        "artifact vs genuine distribution shift before the next retrain."
-    )
+    if n_high_r:
+        followups.append(
+            f"Review the {n_high_r} highly correlated pairs using "
+            "`python -m src.analysis.analysis_feature_audit QB RB WR TE`."
+        )
+    L.extend(f"{i}. {item}" for i, item in enumerate(followups, 1))
+    if not followups:
+        L.append("No follow-ups triggered by the column coverage and correlation checks.")
     L.append("")
 
     return "\n".join(L)

@@ -1,17 +1,20 @@
 """Convert nflreadpy Polars frames to the pipeline's pandas schema.
 
 Keep loader names and arguments stable: snapshot capture and replay use
-them to identify each request. Team-week stats and QBR read nflverse
-parquet releases directly.
+them to identify each request. Team-week stats, QBR and the verified 2012
+snap-count supplement read nflverse parquet releases directly.
 """
 
 from __future__ import annotations
 
+import hashlib
+import io
 import time
 
 import nflreadpy as _nflreadpy
 import pandas as pd
 import polars as pl
+import requests
 
 from src.data.providers.snapshot import snapshot_source
 
@@ -119,9 +122,49 @@ def schedules(seasons: list[int]) -> pd.DataFrame:
     return _to_pandas(_nflreadpy.load_schedules(_native_int_seasons(seasons)))
 
 
+# nflreadpy 0.1.5's snap_counts_2012 release is empty. The alternate feed
+# also changes later seasons, so admit only the audited 2012 file (#1567).
+# Before changing this pin, reconcile all 23,832 native GSIS player-weeks
+# with the bridge, 267 scheduled games (teams/weeks), and participation.
+_SNAPS_2012_URL = (
+    "https://github.com/nflverse/nflverse-data/releases/download/snap_counts/"
+    "snap_counts_new_2012.parquet"
+)
+_SNAPS_2012_SHA256 = "9e65092e6cbe6f93b6539b41c5dae8d130ca5ff467610143f5ae71530d91a553"
+
+
+class _UnverifiedSnapSource(ValueError):
+    """The optional 2012 supplement needs a new reconciliation."""
+
+
+@snapshot_source
+def _snap_counts_2012(expected_sha256: str) -> pd.DataFrame:
+    """Capture the verified response separately, including its native IDs."""
+    response = requests.get(_SNAPS_2012_URL, timeout=30)
+    response.raise_for_status()
+    if hashlib.sha256(response.content).hexdigest() != expected_sha256:
+        raise _UnverifiedSnapSource("2012 snap counts changed since reconciliation")
+    return pd.read_parquet(io.BytesIO(response.content))
+
+
 @snapshot_source
 def snap_counts(seasons: list[int]) -> pd.DataFrame:
-    return _to_pandas(_nflreadpy.load_snap_counts(_native_int_seasons(seasons)))
+    """Preserve historical captures and supplement only a fresh, missing 2012."""
+    seasons = _native_int_seasons(seasons)
+    legacy = _to_pandas(_nflreadpy.load_snap_counts(seasons))
+    if 2012 not in seasons or legacy["season"].eq(2012).any():
+        return legacy
+    try:
+        context = _snap_counts_2012(_SNAPS_2012_SHA256)
+        if not set(legacy.columns).issubset(context):
+            raise _UnverifiedSnapSource("incompatible snap-count schemas")
+    except (requests.RequestException, _UnverifiedSnapSource) as exc:
+        # Keep the explicit missing-year contract. Release integrity and
+        # snapshot replay errors must still reach the caller.
+        print(f"WARNING: 2012 snap coverage remains unknown ({exc})")
+        return legacy
+    context = context[legacy.columns].astype(legacy.dtypes)
+    return pd.concat([context, legacy], ignore_index=True)
 
 
 @snapshot_source
@@ -154,8 +197,7 @@ def teams() -> pd.DataFrame:
 def team_week_stats_release(season: int) -> pd.DataFrame:
     """One season of team-week stats from the nflverse ``stats_team`` release.
 
-    The one wrapper that reads a release parquet *directly* rather than via an
-    ``nflreadpy`` loader: DST's ``build_data`` depends on the full team-week
+    DST's ``build_data`` depends on the full team-week
     defensive/ST schema (``def_tds``/``def_safeties``/``def_fumbles_forced``/
     ``fg_blocked``/``pat_blocked``/...) the player-stats loaders don't expose. It
     lives here so every nflverse fetch stays centralized and monkeypatchable in

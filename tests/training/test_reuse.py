@@ -1,4 +1,5 @@
 from dataclasses import replace
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -148,6 +149,17 @@ def test_frame_order_and_dtype_are_part_of_identity():
     assert digest(stable(frame)) != digest(stable(frame.astype("float32")))
 
 
+def test_receiver_feature_partial_binds_position_in_source_identity(monkeypatch):
+    from src.training.reuse_identity import source_identity
+    from src.wr import features
+
+    original = source_identity("WR")
+    monkeypatch.setattr(
+        features, "_compute_features", partial(features.compute_receiver_features, position="TE")
+    )
+    assert source_identity("WR") != original
+
+
 def test_unavailable_cache_does_not_hide_real_fit_failures(environment):
     @training_entrypoint
     def fail(position, cfg, seed=42, *, context=None):
@@ -177,3 +189,128 @@ def test_functools_wraps_cannot_hide_active_trainer_changes(environment, monkeyp
     result = run("RB", cfg, df, df, df, context=environment)
     assert calls == [42, 42]
     assert not result["reuse"]["cache_hit"]
+
+
+@pytest.mark.parametrize("wrapper", ["partial", "instance"])
+def test_runtime_callable_replacements_force_fresh_fits(environment, monkeypatch, wrapper):
+    from src.shared import pipeline as production
+
+    def multiply(value, *, scale):
+        return value * scale
+
+    class Experiment:
+        def __init__(self, scale):
+            self.scale = scale
+
+        def __call__(self, value):
+            return multiply(value, scale=self.scale)
+
+    cfg = get_config("RB")
+    df = frames(cfg)
+    calls = []
+    run = pipeline(calls)
+    for scale in (1, 2):
+        replacement = partial(multiply, scale=scale) if wrapper == "partial" else Experiment(scale)
+        monkeypatch.setattr(production, "_train_nn", replacement)
+        result = run("RB", cfg, df, df, df, context=environment)
+        assert not result["reuse"]["cache_hit"]
+    assert calls == [42, 42]
+
+
+@pytest.mark.parametrize("family", ["RidgeMultiTarget", "LightGBMMultiTarget"])
+def test_rebinding_imported_model_class_does_not_reuse_fits(environment, monkeypatch, family):
+    from src.shared import pipeline as production
+
+    original = getattr(production, family)
+
+    def experiment(scale):
+        class Variant(original):
+            def predict(self, *args, **kwargs):
+                raw = super().predict(*args, **kwargs)
+                return {target: value * scale for target, value in raw.items()}
+
+        return Variant
+
+    cfg = get_config("RB")
+    df = frames(cfg)
+    calls = []
+    run = pipeline(calls)
+    baseline = run("RB", cfg, df, df, df, context=environment)
+    for scale in (2, 3):
+        monkeypatch.setattr(production, family, experiment(scale))
+        result = run("RB", cfg, df, df, df, context=environment)
+        assert not result["reuse"]["cache_hit"]
+    monkeypatch.setattr(production, family, original)
+    restored = run("RB", cfg, df, df, df, context=environment)
+    assert restored["reuse"]["cache_hit"]
+    assert restored["reuse"]["reused_from"] == baseline.run_id
+    assert calls == [42, 42, 42]
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["class", "type"])
+def test_exporting_generated_model_does_not_hide_rebinding(environment, monkeypatch, dynamic):
+    import sys
+
+    from src.shared import pipeline as production
+
+    original = production.RidgeMultiTarget
+
+    def experiment(scale):
+        def predict(self, *args, **kwargs):
+            raw = original.predict(self, *args, **kwargs)
+            return {target: value * scale for target, value in raw.items()}
+
+        if dynamic:
+            return type("RidgeMultiTarget", (original,), {"predict": predict})
+
+        class RidgeMultiTarget(original):
+            pass
+
+        RidgeMultiTarget.predict = predict
+        return RidgeMultiTarget
+
+    cfg = get_config("RB")
+    df = frames(cfg)
+    calls = []
+    run = pipeline(calls)
+    for scale in (2, 3):
+        replacement = experiment(scale)
+        monkeypatch.setattr(sys.modules[__name__], "RidgeMultiTarget", replacement, raising=False)
+        monkeypatch.setattr(production, "RidgeMultiTarget", replacement)
+        result = run("RB", cfg, df, df, df, context=environment)
+        assert not result["reuse"]["cache_hit"]
+    assert calls == [42, 42]
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["class", "type"])
+def test_replacing_export_and_import_together_forces_fresh_fit(environment, monkeypatch, dynamic):
+    import sklearn.linear_model
+
+    from src.shared import models
+
+    original = models.Ridge
+
+    def experiment(scale):
+        def predict(self, X):
+            return scale * original.predict(self, X)
+
+        if dynamic:
+            return type("Ridge", (original,), {"predict": predict})
+
+        class ScaledRidge(original):
+            pass
+
+        ScaledRidge.predict = predict
+        return ScaledRidge
+
+    cfg = get_config("RB")
+    df = frames(cfg)
+    calls = []
+    run = pipeline(calls)
+    for scale in (2, 3):
+        replacement = experiment(scale)
+        monkeypatch.setattr(sklearn.linear_model, "Ridge", replacement)
+        monkeypatch.setattr(models, "Ridge", replacement)
+        result = run("RB", cfg, df, df, df, context=environment)
+        assert not result["reuse"]["cache_hit"]
+    assert calls == [42, 42]

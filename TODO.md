@@ -15,9 +15,6 @@ source eligibility.
 - **Design doc:** [todo/audit-model-fix-isolation-2026-09.md](todo/audit-model-fix-isolation-2026-09.md) — one diagnostic image with module switches, one `ab_harness` fan-out (`baseline_rep` + `fix1`…`fix5` + `stack`) and a no-fit identity gate for the model/data-preparation fixes held out of `codex/audit-runtime-correctness` (#1565). Building the branch, spec and gate, and launching cells, each need an explicit owner go.
 ### [PLAN] Synthetic history follow-ups (ADR-0029) — QB/RB/WR/TE/DST shipped; K next
 - **Tracker:** the "Follow-up sequence" in [docs/adr/0029-synthetic-player-history-diagnostics.md](docs/adr/0029-synthetic-player-history-diagnostics.md). Schema 2/3 (forecast context + `src/analysis/synthetic_replay.py`), the transform layer (`src/analysis/synthetic_transforms.py`, preset fixtures, `src/analysis/synthetic_response.py`), the RB/WR/TE registry entries + `src/analysis/synthetic_history_sources.py`, and DST (team donors, the never-resampled opponent-offense stream, raw-cache exporter) landed; next PR: K (nested per-kick history, `kicks.parquet`, four-dimensional tensors). Each PR stays under `src/analysis/`, `tests/analysis/`, `docs/adr/` (no retrain or benchmark gate).
-### [OPEN] TE train frame carries duplicated game rows from a player-id bridge collision (2017, `00-0032430`)
-- **What:** the prepared TE train frame (`_prepare_position_data("TE", …)`) has three games duplicated for `00-0032430` (MIN, 2017 weeks 15-17): identical weekly stats, two different `snap_pct_raw` values (0.74/0.28, 0.66/0.12, 0.63/0.03). The raw snap counts list two PFR ids for those games (`MorgDa01` David Morgan and `CartKy01` Kyle Carter) and the player-id bridge resolves both to the same GSIS id, so the snap merge fans out. Surfaced by the ADR-0029 TE source export; the synthetic-history donor pool excludes that player-season and records it (`donor_pool_exclusions`) rather than repairing it. QB/RB/WR train frames have no duplicate keys.
-- **Fix:** verify which PFR id belongs to `00-0032430` in `player_id_bridge_v2` (`src/data/`), correct the bridge (or make the snap merge dedupe by GSIS id and reject one-to-many bridges loudly), then confirm `pd.DataFrame.duplicated(["player_id", "season", "week"])` is empty for every position's prepared train frame. Touches `src/data/`, so it fires the six-position retrain gate; expect a Δ≈0 retrain (six rows).
 ### [TESTED, REJECTED] Bounded-flag scaling for injury ordinal codes — encoding is NOT the lever (2026-09-08)
 - **Verdict:** measured flat on the Batch GPU fleet and **left default-OFF**. The input-space pathology below is real and reproducible, but fixing it does not change the model's questionable-cohort behaviour beyond seed noise. **Do not re-propose "stop z-scoring the injury flags" without a new mechanism** — this A/B already ran.
 - **Run:** `s3://${S3_BUCKET}/ab_runs/ab_flag_scaling-20260908T030047Z-92051b3/` — QB/RB/WR/TE × {baseline, range=1.0, range=4.0} × 3 seeds = 36 cells, 0 failed, image `92051b3`. Ridge-invariance sentinel Δ=0.000000 on **all 24** treatment cells, confirming the change is genuinely NN-only.
@@ -163,29 +160,6 @@ Review whether lazy construction would improve import diagnostics. Check
 tests and callers that access the module-level config before changing that
 interface. This follow-up dates to #314 (L-S17).
 
-<a id="low-63-fully-empty-columns-carried-in-every-unified-split-dead-weight"></a>
-<a id="low-datasplits-schema-non-uniform-test2025-carries-56-raw-columns-absent-in-trainval"></a>
-
-### [LOW] Verify empty columns and availability drift on one data release
-
-The earlier [data profile](src/analysis/analysis_training_data_profile.py)
-reported 63 columns empty in training and 56 columns with large differences
-in availability across splits. These tests can overlap. The first counts
-training columns with 100% missing values. The second flags null rates that
-differ by more than 50 percentage points between splits.
-
-- Recheck `game_id`, `def_*`, return stats and fumble recovery fields on the
-  same [data release](docs/adr/0026-coherent-training-data-releases.md) across
-  [training, validation and test](src/config.py). Distinguish a missing column
-  from a present column with missing values and from an observed zero.
-- Trace uses in the [loader](src/data/loader.py), [feature builder](src/features/engineer.py),
-  [split builder](src/data/split.py), position configs, historical and live
-  prediction, and evaluation before pruning any field. K and DST also build
-  position-specific frames. Review [split checks](.github/workflows/refresh-splits.yml)
-  if the schema changes.
-- Confirm any storage savings and compare prepared inputs directly on all six
-  positions. A matching Ridge MAE alone cannot establish equivalence.
-
 ---
 
 ## Archive (Fixed)
@@ -205,6 +179,15 @@ when resolving a non-trivial issue. Older design history lives in the
 
 These older questions were closed by checking the implementation. No model
 or runtime change was required.
+
+<a id="low-63-fully-empty-columns-carried-in-every-unified-split-dead-weight"></a>
+<a id="low-datasplits-schema-non-uniform-test2025-carries-56-raw-columns-absent-in-trainval"></a>
+
+- The [data profile](src/analysis/analysis_training_data_profile.py) now
+  measures column availability in each split. All 352 columns contained
+  observations in every split in the December 2026 baseline replay. No
+  column's null rate differed by more than 50 percentage points across splits.
+  The old counts of 63 empty and 56 test-only columns did not reproduce.
 
 <a id="low-_cache-dict-grows-without-eviction"></a>
 <a id="uncertain-kdst-index-collision-in-_load_base_data_locked"></a>

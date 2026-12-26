@@ -26,7 +26,6 @@ import contextlib
 import hashlib
 import inspect
 import json
-import marshal
 import os
 import pickle
 import tempfile
@@ -39,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from src import config
+from src.training.reuse_identity import code_identity
 
 CACHE_ROOT = Path(".cache") / "features"
 _LRU_SIZE = 8
@@ -127,6 +127,7 @@ def _config_fingerprint(cfg: dict) -> dict:
 
     return {
         "callbacks": {name: _callable_fingerprint(cfg[name]) for name in _CALLBACK_KEYS},
+        "feature_helpers": _feature_helpers(cfg["add_features_fn"]),
         "feature_cols": list(cfg["get_feature_columns_fn"]()),
         "specific_features": list(cfg.get("specific_features") or []),
         "targets": list(cfg.get("targets") or []),
@@ -141,6 +142,23 @@ def _config_fingerprint(cfg: dict) -> dict:
         "attn_history_stats": list(cfg.get("attn_history_stats") or []),
         "opp_attn_history_stats": list(cfg.get("opp_attn_history_stats") or []),
         "opp_attn_kind": cfg.get("opp_attn_kind", "defense"),
+    }
+
+
+def _feature_helpers(fn: Callable) -> dict:
+    """Bind feature builders that the split wrapper looks up by name.
+
+    WR and TE both call a module-level _compute_features partial. Its bound
+    position can change without changing the wrapper's code or defaults.
+    """
+    if isinstance(fn, partial):
+        fn = fn.func
+    if not inspect.isfunction(fn):
+        return {}
+    return {
+        name: _callable_fingerprint(helper)
+        for name, helper in inspect.getclosurevars(fn).globals.items()
+        if inspect.isfunction(helper) or isinstance(helper, partial)
     }
 
 
@@ -159,7 +177,9 @@ def _callable_fingerprint(fn: Callable) -> dict:
     return {
         "module": getattr(fn, "__module__", None),
         "name": getattr(fn, "__qualname__", repr(fn)),
-        "code": hashlib.sha256(marshal.dumps(code)).hexdigest() if code is not None else None,
+        # Marshal encodes interpreter bookkeeping that can change on the
+        # first instrumented call. Use the same semantic fields as fit reuse.
+        "code": code_identity(code) if code is not None else None,
         "defaults": getattr(fn, "__defaults__", None),
         "kwdefaults": getattr(fn, "__kwdefaults__", None),
         "closure": [cell.cell_contents for cell in (getattr(fn, "__closure__", None) or ())],
@@ -223,7 +243,7 @@ def _side_input_fingerprint() -> dict:
 def preparation_identity(position: str, cfg: dict) -> str:
     """Shared recipe/side-input identity for feature caches and tuning memos."""
     payload = {
-        "version": 2,
+        "version": 3,
         "config": _config_fingerprint(cfg),
         "recipe": _recipe_fingerprint(position, cfg),
         "side_inputs": _side_input_fingerprint(),

@@ -41,6 +41,7 @@ from src.evaluation.metrics import (
     per_model_metrics,
 )
 from src.shared.comparison_scoring import comparison_model_totals
+from src.tuning._execution import _worker_environment
 
 # The four trained models we compare; ATTN is the subject of the study.
 MODELS = {
@@ -414,14 +415,13 @@ def main() -> None:
         help="shared format for expert comparisons",
     )
     args = p.parse_args()
-    if args.fresh:
-        os.environ["FF_FRESH"] = "1"
 
     positions = [x.upper() for x in args.positions]
     seeds = [int(s) for s in str(args.seeds).split(",") if s.strip()]
     print(f"Positions: {positions}  Seeds: {seeds}")
 
-    df = collect(positions, seeds, args.cache, args.scoring if args.experts else None)
+    with _worker_environment({"FF_FRESH": "1"} if args.fresh else {}):
+        df = collect(positions, seeds, args.cache, args.scoring if args.experts else None)
     print(f"Collected {len(df)} prediction rows across {df['position'].nunique()} positions.")
 
     out: list[str] = [

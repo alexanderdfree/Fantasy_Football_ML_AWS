@@ -149,6 +149,16 @@ _TEAM_CODES = {
 _VERIFIED_ALIASES = {"00-0040547": ("Nathan Carter",)}
 
 
+def snap_team_codes(values: pd.Series) -> pd.Series:
+    """Use the same gamebook and schedule codes throughout snap reconciliation."""
+    return (
+        values.astype("string")
+        .str.strip()
+        .str.upper()
+        .replace({"": pd.NA, "WSH": "WAS", "JAC": "JAX", "LAR": "LA", **_TEAM_CODES})
+    )
+
+
 def valid_player_ids(values: pd.Series) -> pd.Series:
     """Do not let pandas match missing identifiers to other missing identifiers."""
     return values.notna() & ~values.astype(str).str.strip().str.lower().isin(_MISSING_IDS)
@@ -210,16 +220,21 @@ def bridge_snap_counts(
 
     Name matching is an exact normalized match scoped to team and season,
     never a fuzzy/global-name guess. Ambiguous fallback keys stay unresolved.
-    Existing authoritative crosswalk matches always win.
+    Only unambiguous crosswalk matches take precedence over roster evidence.
     """
     out = snaps.reset_index(drop=True).copy()
     out["gsis_id"] = pd.Series(pd.NA, index=out.index, dtype="string")
+    ambiguous_pfr = pd.Index([])
     if {"pfr_id", "gsis_id"}.issubset(ids):
         primary = ids.loc[
             valid_player_ids(ids["pfr_id"]) & valid_player_ids(ids["gsis_id"]),
             ["pfr_id", "gsis_id"],
-        ].sort_values(["pfr_id", "gsis_id"])
-        primary = primary.drop_duplicates("pfr_id").set_index("pfr_id")["gsis_id"]
+        ].drop_duplicates()
+        # Repeated pairs agree. Conflicting pairs (e.g. Carter/Morgan in 2017)
+        # must fall through to roster evidence or two teammates can share an ID.
+        conflicts = primary.duplicated("pfr_id", keep=False)
+        ambiguous_pfr = primary.loc[conflicts, "pfr_id"].unique()
+        primary = primary.loc[~conflicts].set_index("pfr_id")["gsis_id"]
         out["gsis_id"] = out["pfr_player_id"].map(primary).astype("string")
 
     def fill_unique(reference: pd.DataFrame, keys: list[str]) -> None:
@@ -244,7 +259,9 @@ def bridge_snap_counts(
         fill_unique(ref, ["pfr_player_id", "season"])
 
     if {"pfr_id", "espn_id"}.issubset(ids) and {"espn_id", "season", "player_id"}.issubset(rosters):
-        crosswalk = ids[["pfr_id", "espn_id"]].copy()
+        # The same conflicted crosswalk can also attribute both teammates to
+        # just one ESPN ID (Harris/Ripkowski in 2015). It is not independent evidence.
+        crosswalk = ids.loc[~ids["pfr_id"].isin(ambiguous_pfr), ["pfr_id", "espn_id"]].copy()
         roster_ids = rosters[["espn_id", "season", "player_id"]].copy()
         for source in (crosswalk, roster_ids):
             source["espn_id"] = pd.to_numeric(source["espn_id"], errors="coerce")
@@ -258,7 +275,7 @@ def bridge_snap_counts(
 
     if {"player", "team", "season"}.issubset(out):
         out["_name"] = out["player"].fillna("").map(normalize_player_name)
-        out["_team"] = out["team"].replace(_TEAM_CODES)
+        out["_team"] = snap_team_codes(out["team"])
         candidates = []
         for source, team_col, names in (
             (rosters, "team", ("full_name", "player_name")),
@@ -271,7 +288,7 @@ def bridge_snap_counts(
                     continue
                 ref = source[["player_id", "season", team_col, name]].copy()
                 ref["_name"] = ref[name].fillna("").map(normalize_player_name)
-                ref["_team"] = ref[team_col].replace(_TEAM_CODES)
+                ref["_team"] = snap_team_codes(ref[team_col])
                 ref = ref.rename(columns={"player_id": "gsis_id"})
                 candidates.append(ref[["gsis_id", "season", "_team", "_name"]])
         if metadata is not None and {"gsis_id", "last_name"}.issubset(metadata):
@@ -302,7 +319,7 @@ def bridge_snap_counts(
                     .rename(columns={"player_id": "gsis_id", "team": "_team"})
                     .drop_duplicates()
                 )
-                contexts["_team"] = contexts["_team"].replace(_TEAM_CODES)
+                contexts["_team"] = snap_team_codes(contexts["_team"])
                 ref = contexts.merge(pd.concat(aliases, ignore_index=True), on="gsis_id")
                 candidates.append(ref)
         if candidates:

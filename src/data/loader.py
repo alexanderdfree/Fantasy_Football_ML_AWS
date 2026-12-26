@@ -27,6 +27,7 @@ from src.data.identity import (
     load_player_id_bridge,
     load_player_metadata,
     schedule_team_code_normalization,
+    snap_team_codes,
     valid_player_ids,
 )
 from src.data.participation import restore_offensive_appearances
@@ -44,6 +45,75 @@ _DEPTH_CANONICAL_COLS = ["gsis_id", "season", "week", "formation", "depth_team"]
 # ESPN code set already matches the schedule's exactly; this only future-proofs
 # against a legacy code reappearing.
 _TEAM_CODE_NORMALIZATION = schedule_team_code_normalization()
+
+
+def _resolve_snap_teams(weekly, source, keys):
+    """Use a player-week fallback only when all recorded team names agree."""
+
+    weekly = weekly.assign(_snap_team=snap_team_codes(weekly["recent_team"]))
+    source["_snap_team"] = snap_team_codes(source.pop("team"))
+    if weekly["_snap_team"].isna().any() or source["_snap_team"].isna().any():
+        # Include both feeds. A missing team must not attach a second club's
+        # snaps to the weekly row or create a null-to-null match in a collision.
+        columns = [*keys, "_snap_team"]
+        teams = pd.concat([weekly[columns], source[columns]], ignore_index=True)
+        known = teams.dropna(subset=["_snap_team"]).drop_duplicates()
+        ambiguous = known.duplicated(keys, keep=False)
+        lookup = known.loc[~ambiguous].set_index(keys)["_snap_team"]
+        for frame in (weekly, source):
+            missing = frame["_snap_team"].isna()
+            index = pd.MultiIndex.from_frame(frame.loc[missing, keys])
+            frame.loc[missing, "_snap_team"] = lookup.reindex(index).array
+        if ambiguous.any():
+            collisions = pd.MultiIndex.from_frame(known.loc[ambiguous, keys])
+            unresolved = source["_snap_team"].isna()
+            source = source.loc[
+                ~(unresolved & pd.MultiIndex.from_frame(source[keys]).isin(collisions))
+            ]
+    return weekly, source
+
+
+def _attach_snap_pct(weekly: pd.DataFrame, snaps: pd.DataFrame) -> pd.DataFrame:
+    """Join at most one observation per player-game, preserving observed zeros."""
+    keys = ["player_id", "season", "week"]
+    columns = ["gsis_id", "season", "week", "offense_pct"]
+    if "offense_snaps" in snaps:
+        columns.append("offense_snaps")
+    if "team" in snaps and "recent_team" in weekly:
+        columns.append("team")
+    source = (
+        snaps[columns]
+        .dropna(subset=["gsis_id"])
+        .rename(columns={"gsis_id": "player_id", "offense_pct": "snap_pct"})
+    )
+    if "team" in source:
+        # A crosswalk collision can put the same ID on two different clubs
+        # in one week. Keep the original weekly team spelling in the output.
+        weekly, source = _resolve_snap_teams(weekly, source, keys)
+        keys.append("_snap_team")
+    rates = source[[*keys, "snap_pct"]].drop_duplicates()
+    # Missing evidence does not dispute a measured rate, including zero.
+    # Identical rows have already collapsed, so keep a lone missing value
+    # only when the group has no observation at all.
+    missing_duplicate = rates["snap_pct"].isna() & rates.duplicated(keys, keep=False)
+    rates = rates.loc[~missing_duplicate].copy()
+    conflicts = rates.duplicated(keys, keep=False)
+    if conflicts.any():
+        print(f"WARNING: ignoring {int(conflicts.sum())} conflicting snap percentages")
+        rates.loc[conflicts, "snap_pct"] = float("nan")
+        rates = rates.drop_duplicates(keys)
+    if "offense_snaps" in source and rates["snap_pct"].isna().any():
+        # A disputed or missing rate can still identify a played zero-stat
+        # game. Require positive counts from every observation for that game.
+        played = pd.to_numeric(source["offense_snaps"], errors="coerce").gt(0).fillna(False)
+        confirmed = (
+            source.assign(_played_offense=played)
+            .groupby(keys, dropna=False)["_played_offense"]
+            .all()
+        )
+        rates = rates.join(confirmed, on=keys, validate="one_to_one")
+    result = weekly.merge(rates, on=keys, how="left", validate="many_to_one")
+    return result.drop(columns="_snap_team", errors="ignore")
 
 
 def _is_espn_offense(pos_grp: pd.Series) -> pd.Series:
@@ -361,7 +431,8 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
 
         weekly = weekly_f.result()
         # Weekly aliases include midseason team changes and short stints.
-        rosters = pd.concat([rosters_f.result(), weekly_rosters_f.result()], ignore_index=True)
+        weekly_rosters = weekly_rosters_f.result()
+        rosters = pd.concat([rosters_f.result(), weekly_rosters], ignore_index=True)
         schedules = schedules_f.result()
         snap_counts = snap_counts_f.result()
         injuries = injuries_f.result()
@@ -430,12 +501,10 @@ def load_raw_data(seasons: list[int] | None = None, cache_dir: str = CACHE_DIR) 
                     print(f"WARNING: NFL name variants unavailable ({exc}); retaining resolved IDs")
                 else:
                     snap_counts = bridge_snap_counts(snap_counts, ids, rosters, weekly, metadata)
-        weekly = restore_offensive_appearances(weekly, snap_counts, roster_pos)
-        snap_merged = snap_counts[["gsis_id", "season", "week", "offense_pct"]].dropna(
-            subset=["gsis_id"]
+        weekly = restore_offensive_appearances(
+            weekly, snap_counts, roster_pos, weekly_rosters=weekly_rosters
         )
-        weekly = merge_player_weeks(weekly, snap_merged)
-        weekly.rename(columns={"offense_pct": "snap_pct"}, inplace=True)
+        weekly = _attach_snap_pct(weekly, snap_counts)
     except DataReleaseError:
         raise
     except Exception as e:
