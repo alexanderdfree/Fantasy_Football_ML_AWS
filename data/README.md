@@ -24,7 +24,14 @@ may share them with another checkout. Check where they point before rebuilding.
 
 - The [loader](../src/data/loader.py) joins weekly statistics, rosters, schedules,
   snap counts, injuries and depth charts. The [nflverse adapter](../src/data/nfl_source.py)
-  normalizes source columns.
+  normalizes source columns. A fresh release shares each season's play-by-play
+  download across red-zone, defensive scoring and kicker calculations. Each
+  projection still has its own [replay check](../tests/data/test_refresh_sources.py).
+- [Grouped windows](../src/features/windows.py) shift the input statistics once
+  and restrict each lookback to its group. The caller supplies chronological
+  rows and chooses the keys, including team stints for player form and
+  cross-season history for kickers. [Window tests](../tests/test_refresh_windows.py)
+  compare the results with independent pandas calculations.
 - [Schedule features](../src/shared/weather_features.py) join game-level weather
   and betting lines to team-weeks. The [original design](../docs/archive/design_weather_and_odds.md)
   records the feature rationale.

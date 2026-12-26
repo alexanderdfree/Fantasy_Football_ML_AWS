@@ -66,6 +66,13 @@ Captured provider response files are included in the sealed inventory. Retained
 releases without captures can only replay their existing historical derived
 caches with network fallback forbidden.
 
+Within one build, the [producer](../../src/data/build.py) shares a season's
+play-by-play download across red-zone, D/ST and kicker requests. The adapter
+retains only the columns these consumers use and discards them on exit.
+[Capture and replay](../../tests/data/test_refresh_sources.py) still identify
+each request by its full projection. Concurrent source loaders inherit the
+caller's capture or replay context and combine results in request order.
+
 ## Completeness and identity
 
 An absent upstream season is recorded in coverage metadata. The legacy 2012
@@ -112,6 +119,8 @@ Identity sources are part of the release rather than a per-run network lookup.
 - [Training-data audit incident](../../todo/fixed-archive/training-data-audit-remediation-2026-09.md)
 
 ## Changelog
+
+- 2026-12-26 · Reuse seasonal play-by-play downloads within one release while preserving individual provider records.
 
 - **2026-12-26** — Recover verified 2012 participation for new releases and prevent conflicting snap identities from multiplying player-weeks. (PR #1681.)
 
