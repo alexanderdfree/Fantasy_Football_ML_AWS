@@ -331,7 +331,7 @@ function SeasonReport({ report, source, metric, scoring, asOf, theme }) {
                         <p>ESPN and Sleeper cover quarterbacks, running backs, wide receivers and tight ends. The player-week count follows the position filter. Game counts cover all four positions.</p>
                         <p>We count forecasts with a value in all three scoring formats and exclude all-zero placeholders. A forecast needs a matching result in all three formats to receive a grade.</p>
                         {source === "espn" ? (
-                            <p>Results use ESPN’s Full PPR total. We subtract half a point per reception for Half PPR and a full point per reception for Standard.</p>
+                            <p>ESPN can report results before the weekly NFL box scores arrive. We require a recorded event or separate evidence of participation. We subtract half a point per reception from ESPN’s Full PPR total for Half PPR and a full point for Standard.</p>
                         ) : (
                             <p>Sleeper totals include passing, rushing and receiving yards and touchdowns, interceptions, receptions and fumbles lost. We exclude two early Week 1 publications because we could not verify that they used the same nine stats.</p>
                         )}

@@ -25,6 +25,7 @@ _COLUMNS = [
     "espn_actual_ppr",
     "espn_actual_half_ppr",
     "espn_actual_standard",
+    "espn_has_event",
 ]
 
 
@@ -95,7 +96,14 @@ def load_espn_results(season: int, weeks: Iterable[int]) -> pd.DataFrame:
             rec = stats.get(espn_live._STAT_ID_RECEPTIONS, 0)
             if not _number(rec) or rec < 0 or not float(rec).is_integer():
                 continue
-            rows.append((week, team, player_id, ppr, ppr - 0.5 * rec, ppr - rec))
+            # Win/loss and game metadata can be present for a backup who
+            # never took a snap. A stat line with only those keys needs
+            # independent participation evidence, even if appliedTotal is 0.
+            has_event = any(
+                key not in {"155", "156", "210"} and _number(value) and value != 0
+                for key, value in stats.items()
+            )
+            rows.append((week, team, player_id, ppr, ppr - 0.5 * rec, ppr - rec, has_event))
 
     results = pd.DataFrame(rows, columns=_COLUMNS)
     if results.duplicated(["week", "player_id"]).any():

@@ -2853,132 +2853,156 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 2
+          "n": 2,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 2
+          "n": 2,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 2
+          "n": 2,
+          "rmse": 5.0
         }
       },
       "Q2": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q3": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q4": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 2
+          "n": 2,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 2
+          "n": 2,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 2
+          "n": 2,
+          "rmse": 5.0
         }
       }
     },
@@ -2987,28 +3011,33 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 2
+          "n": 2,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": null
       },
@@ -3016,28 +3045,33 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": null
       },
@@ -3045,28 +3079,33 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": null
       },
@@ -3074,28 +3113,33 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 2
+          "n": 2,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": null
       }
@@ -3105,132 +3149,156 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 2
+          "n": 2,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 2
+          "n": 2,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 2
+          "n": 2,
+          "rmse": 5.0
         }
       },
       "Q2": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q3": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q4": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 2
+          "n": 2,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 2
+          "n": 2,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 2
+          "n": 2,
+          "rmse": 5.0
         }
       }
     },
@@ -3239,132 +3307,156 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 2
+          "n": 2,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 2
+          "n": 2,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 2
+          "n": 2,
+          "rmse": 5.0
         }
       },
       "Q2": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q3": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q4": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 3.0,
           "mae": 3.0,
-          "n": 1
+          "n": 1,
+          "rmse": 3.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       }
     },
@@ -3374,132 +3466,156 @@
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 2
+          "n": 2,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 9.0,
           "mae": 9.0,
-          "n": 2
+          "n": 2,
+          "rmse": 9.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 2
+          "n": 2,
+          "rmse": 5.0
         }
       },
       "Q2": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 9.0,
           "mae": 9.0,
-          "n": 1
+          "n": 1,
+          "rmse": 9.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q3": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 1
+          "n": 1,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 1
+          "n": 1,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 9.0,
           "mae": 9.0,
-          "n": 1
+          "n": 1,
+          "rmse": 9.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 1
+          "n": 1,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 1
+          "n": 1,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 1
+          "n": 1,
+          "rmse": 5.0
         }
       },
       "Q4": {
         "attn_nn": {
           "bias": 2.0,
           "mae": 2.0,
-          "n": 2
+          "n": 2,
+          "rmse": 2.0
         },
         "espn": {
           "bias": 6.0,
           "mae": 6.0,
-          "n": 2
+          "n": 2,
+          "rmse": 6.0
         },
         "lgbm": {
           "bias": 9.0,
           "mae": 9.0,
-          "n": 2
+          "n": 2,
+          "rmse": 9.0
         },
         "nflcom": null,
         "nn": {
           "bias": 1.0,
           "mae": 1.0,
-          "n": 2
+          "n": 2,
+          "rmse": 1.0
         },
         "ridge": {
           "bias": 0.0,
           "mae": 0.0,
-          "n": 2
+          "n": 2,
+          "rmse": 0.0
         },
         "rotowire": {
           "bias": 5.0,
           "mae": 5.0,
-          "n": 2
+          "n": 2,
+          "rmse": 5.0
         }
       }
     }

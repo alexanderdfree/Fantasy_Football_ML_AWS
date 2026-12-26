@@ -225,7 +225,7 @@ def _by_position(rows, fmt):
     }
 
 
-def build_report(schedule, actuals, publications, as_of):
+def build_report(schedule, actuals, publications, as_of, *, espn_results=None):
     """Return the aggregate artifact and a separate local audit of player-week joins."""
     as_of = _as_utc(as_of)
     games = defaultdict(list)
@@ -293,6 +293,15 @@ def build_report(schedule, actuals, publications, as_of):
         ],
     )
     rows = rows.merge(actuals, how="left", on=_KEYS, validate="one_to_one")
+    if espn_results is not None:
+        # ESPN can report a completed game before the weekly NFL box scores
+        # arrive. Never require a model grade, but do require evidence the
+        # player participated before accepting a metadata-only stat line.
+        rows = rows.merge(
+            espn_results, on=["week", "team", "player_id"], how="left", validate="many_to_one"
+        )
+        supported = rows.espn_has_event.eq(True) | rows.ppr.notna()
+        rows.loc[~supported, [f"espn_actual_{fmt}" for fmt in SCORING_FORMATS]] = np.nan
     # All model columns use the same sample. A zero on either side is real.
     rows["matched"] = np.isfinite(rows[[*columns, *SCORING_FORMATS]].astype(float)).all(axis=1)
     _expert_masks(rows)
@@ -435,13 +444,10 @@ def main():
     as_of = datetime.now(UTC)
     played = schedule.loc[schedule.completed & schedule.kickoff.lt(as_of)]
     espn = load_espn_results(SEASON, played.week.unique())
-    actuals = actuals.merge(
-        espn, on=["week", "team", "player_id"], how="left", validate="many_to_one"
-    )
     publications = load_publications(
         s3, args.bucket, upcoming._s3_artifact_key(), played.kickoff.unique()
     )
-    reports, rows = build_report(schedule, actuals, publications, as_of)
+    reports, rows = build_report(schedule, actuals, publications, as_of, espn_results=espn)
     body = json.dumps(reports, allow_nan=False, separators=(",", ":")).encode()
     decode_report(body)
     if args.audit:

@@ -298,7 +298,11 @@ def test_conditional_publication_preserves_last_good_games():
             if week != i + 2
         ]
     )
-    pubs = {START + DAY: publication(player("a", 0), player("b", 1, team="A1", opponent="H1"))}
+    pubs = {
+        START + DAY: publication(
+            dict(player("a", 0), espn_pred=1), player("b", 1, team="A1", opponent="H1")
+        )
+    }
     data, _ = tracker.build_report(schedule, actuals((1, "a", "NE", 0)), pubs, START + 3 * DAY)
     body = json.dumps(data).encode()
     s3 = Mock()
@@ -312,7 +316,7 @@ def test_conditional_publication_preserves_last_good_games():
     tracker.publish(s3, "bucket", "key", body)
     assert s3.put_object.call_args.kwargs["IfNoneMatch"] == "*"
     s3.get_object.side_effect = None
-    for mode in ("changed", "pending", "partial", "older", "matchup", "good"):
+    for mode in ("changed", "pending", "partial", "lost_expert", "older", "matchup", "good"):
         old = json.loads(body)
         for item in old.values():
             if mode != "older":
@@ -325,6 +329,11 @@ def test_conditional_publication_preserves_last_good_games():
                 pending["sha256"] = "c" * 64
             if mode == "matchup":
                 item["weeks"][-1]["games"][0]["away_team"] = "other"
+            if mode == "lost_expert":
+                item["weeks"][0]["games"][0]["experts"]["espn"]["n"] = 1
+                for groups in (item["summary"], item["weeks"][0]["by_position"]):
+                    for position in ("WR", "ALL"):
+                        groups[position]["experts"]["espn"].update(n=1, rmse=1, mae=1, bias=1)
             if mode == "partial":
                 # A game can remain graded despite the loss of all but one player.
                 item["weeks"][0]["games"][0].update(n=20, projected=20)
@@ -390,6 +399,31 @@ def test_missing_native_coverage_and_legacy_sleeper_never_use_model_points():
     assert data["ppr"]["summary"]["ALL"]["n"] == 1
     for values in data["ppr"]["summary"]["ALL"]["experts"].values():
         assert values["projected"] == 0 and values["rmse"] is None
+
+
+def test_espn_game_events_do_not_need_a_model_box_score_but_metadata_alone_does():
+    ids = ["td", "target", "bench", "snap", "other-club"]
+    pub = publication(*(dict(player(pid, 3), espn_pred=2) for pid in ids))
+    results = pd.DataFrame(
+        {
+            "player_id": ids,
+            "week": 1,
+            "team": ["NE", "NE", "NE", "NE", "SEA"],
+            "espn_has_event": [True, True, False, False, True],
+            **{f"espn_actual_{fmt}": [6, 0, 0, 0, 8] for fmt in SCORING_FORMATS},
+        }
+    )
+    data, rows = tracker.build_report(
+        pd.DataFrame([game()]),
+        actuals((1, "snap", "NE", 0)),
+        {START: pub},
+        START + DAY,
+        espn_results=results,
+    )
+    assert rows.loc[rows.espn_matched, "player_id"].tolist() == ["td", "target", "snap"]
+    assert data["ppr"]["summary"]["ALL"]["n"] == 1
+    assert data["ppr"]["summary"]["ALL"]["experts"]["espn"]["n"] == 3
+    assert tracker.decode_report(json.dumps(data).encode()) == data
 
 
 @pytest.mark.parametrize("invalid", ["missing", "total", "nonfinite", "nflcom", "negative"])

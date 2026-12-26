@@ -8,9 +8,8 @@ model artifacts land on disk. Budget: < 20s per position on CPU.
 Companion file: ``tests/test_reproducibility.py`` covers bit-identical
 predictions across seeded re-runs; this file focuses on completion + shape.
 
-All four test functions share a single module-scoped pipeline invocation
-per position (indirect parametrization), so a position trains once per
-module — not four times — saving ~3x wall clock vs. the previous setup.
+The four per-position tests reuse one module-scoped fit. Separate QB split
+runs cover attention and LightGBM, including saved-bundle validation scores.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ from tests._skip_helpers import require_splits
 
 @pytest.fixture(scope="module")
 def pipeline_run(request, tmp_path_factory):
-    """Run the pipeline once per position; all tests in this module reuse it.
+    """Run the pipeline once per position for the shared smoke checks.
 
     Indirect parametrization supplies the position via ``request.param``.
     Returns a dict with:
@@ -69,21 +68,33 @@ def _check_saved_validation_score(result, models_dir, position, family, selectio
     """Recompute the reported PPR score through the saved inference bundle."""
     from src.prediction.predictor import PredictionInputs, Predictor
 
-    device = next(result.models[family].parameters()).device if family == "nn" else None
+    neural = family in {"nn", "attn_nn"}
+    device = next(result.models[family].parameters()).device if neural else None
     loaded = Predictor.from_bundle(models_dir, family, position=position, device=device)
     assert loaded.bundle is not None
     # Use the exact validation rows and batch boundaries of the selected run.
-    x = result.prepared.X_val
-    batch = result.recipe["nn_batch_size"] if family == "nn" else len(x)
+    if family == "attn_nn":
+        # Reconstruct the complete QB validation history before slicing. A
+        # per-batch rebuild would erase games in earlier batches for the player.
+        validation = loaded.inputs_from_frame(result.prepared.val)
+        x = validation.values
+        batch = result.recipe["attn_batch_size"]
+    else:
+        x = result.prepared.X_val
+        batch = result.recipe["nn_batch_size"] if family == "nn" else len(x)
     predicted = []
     for start in range(0, len(x), batch):
-        inputs = PredictionInputs(loaded.schema, x[start : start + batch])
+        part = slice(start, start + batch)
+        history = (
+            (validation.history[part], validation.history_mask[part]) if family == "attn_nn" else ()
+        )
+        inputs = PredictionInputs(loaded.schema, x[part], *history)
         predicted.append(loaded.score(loaded.predict_raw(inputs), "ppr"))
     errors = np.concatenate(predicted) - loaded.score(result.prepared.y_val, "ppr")
     assert selection["metric"] == "fantasy_rmse_ppr"
     assert selection["scoring_format"] == "ppr"
     assert selection["score"] == pytest.approx(np.sqrt(np.mean(errors**2)))
-    if family == "nn":
+    if neural:
         for name, state in result.models[family].state_dict().items():
             assert state.equal(loaded.model.state_dict()[name]), name
         assert selection["validation_metrics"]["val_fantasy_mae_ppr"] == pytest.approx(
@@ -227,7 +238,9 @@ def test_pipeline_split_branch_carries_rankings(tmp_path_factory, branch):
         cfg["lgbm_num_leaves"] = 4
     else:
         cfg["train_base_nn"] = True
-        cfg["train_attention_nn"] = False
+        cfg["train_attention_nn"] = True
+        cfg["attn_batch_size"] = cfg["nn_batch_size"]
+        cfg["nn_epochs"] = 3
         cfg["train_ridge"] = False
         cfg["train_lightgbm"] = False
 
@@ -237,7 +250,7 @@ def test_pipeline_split_branch_carries_rankings(tmp_path_factory, branch):
 
     # Partial runs expose their evaluation frame too. Check the selected
     # branch and fitted families directly instead of using frame absence.
-    families = {"ridge", "lgbm"} if branch == "cpu" else {"nn"}
+    families = {"ridge", "lgbm"} if branch == "cpu" else {"nn", "attn_nn"}
     assert result.recipe["_artifact_branch"] == branch
     assert set(result["per_target_preds"]) == families
     assert {name for name, model in result.models.items() if model is not None} == families
@@ -247,14 +260,16 @@ def test_pipeline_split_branch_carries_rankings(tmp_path_factory, branch):
 
     extracted = _extract_metrics("QB", result)
     if branch == "nn":
-        history = result["history"]
-        selection = history["checkpoint_selection"]
-        assert selection["metric"] == "fantasy_rmse_ppr"
-        assert selection["scoring_format"] == "ppr"
-        assert selection["epoch"] >= 1
-        assert np.isfinite(selection["score"])
-        assert selection["score"] == history["val_fantasy_rmse_ppr"][selection["epoch"] - 1]
-        assert extracted["nn_selection"] == selection
+        for family, key in (("nn", "history"), ("attn_nn", "attn_history")):
+            history = result[key]
+            selection = history["checkpoint_selection"]
+            assert selection["epoch"] >= 1
+            assert np.isfinite(selection["score"])
+            assert selection["score"] == history["val_fantasy_rmse_ppr"][selection["epoch"] - 1]
+            assert extracted[f"{family}_selection"] == selection
+            _check_saved_validation_score(
+                result, workdir / "qb" / "outputs" / "models", "QB", family, selection
+            )
     else:
         assert result["ridge_selection"]["metric"] == "mean_cv_fantasy_rmse_ppr"
         assert result["ridge_selection"]["n_folds"] > 0

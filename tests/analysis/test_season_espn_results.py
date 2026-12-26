@@ -82,11 +82,12 @@ def test_single_stock_league_fetch_uses_weekly_result_team_and_scoring(source, p
         "espn_actual_ppr",
         "espn_actual_half_ppr",
         "espn_actual_standard",
+        "espn_has_event",
     ]
     assert results.values.tolist() == [
-        [3, "LA", "one", 8.5, 7, 5.5],
-        [4, "LA", "one", 0, 0, 0],
-        [5, "LA", "one", -2, -2, -2],
+        [3, "LA", "one", 8.5, 7, 5.5, True],
+        [4, "LA", "one", 0, 0, 0, False],
+        [5, "LA", "one", -2, -2, -2, True],
     ]
 
 
