@@ -1,8 +1,8 @@
 {
-  "run_id": "2026-12-26T06:10:15_f118a87b",
-  "timestamp": "2026-12-26T06:10:15",
-  "git_hash": "f118a87b",
-  "note": "CPU validation after #1672 on regenerated snap-history splits, with training-mean prior QBR",
+  "run_id": "2026-12-26T06:25:31_983d5e19",
+  "timestamp": "2026-12-26T06:25:31",
+  "git_hash": "983d5e19",
+  "note": "CPU validation after #1672 on regenerated snap-history splits",
   "positions": [
     "QB"
   ],
@@ -485,16 +485,16 @@
       },
       "lgbm_top12": 0.519,
       "phase_seconds": {
-        "prepare_data": 5.7,
+        "prepare_data": 7.4,
         "ridge_tune": 2.1,
         "ridge_fit": 0.1,
-        "lgbm_train": 3.9,
-        "nn_train": 21.9,
-        "attn_nn_train": 34.8,
-        "train_models_total": 56.7,
-        "backtest": 0.3,
+        "lgbm_train": 6.3,
+        "nn_train": 22.5,
+        "attn_nn_train": 34.0,
+        "train_models_total": 56.6,
+        "backtest": 0.4,
         "save_artifacts": 0.1,
-        "figures": 5.2
+        "figures": 3.7
       },
       "cohorts": {
         "week1": {
@@ -993,24 +993,24 @@
           }
         },
         "evaluation_data_id": "a19c7c71ed09dd8e2d2172bbf8127bdd5dbef39fe2ab33f68aa1ff1c05d0ec85",
-        "training_data_id": "22e584fa100e62f03d1c4580f0e21591dd439644f468b95d2f88e601a104e4f7",
+        "training_data_id": "642517b5904207607aa1b374a5db73dbbe391e141273c04b2e84e353c3bfc1b5",
         "dataset_id": null,
         "model_bundle_ids": {
-          "attn_nn": "42ae55a5bdaab2f6ce8eb072f231267481c082e7287de2abd7c641cca84fc6d7",
-          "lgbm": "050a1d55f0a80fc45a20da1db217fd38bfeb5fb2197791dad19177231f25f748",
-          "nn": "fe5bbcd04dd5941390df7e836308aa625113906c68599a2d6d173cbdfa7195b9",
-          "ridge": "bb891a786b8f88780b5d9271fe8b33a5d24ae0a37bdc0ed1bc6bfdf48816ab42"
+          "attn_nn": "16a2a26adeb12b33dfd44878e5ceaca1a41991a6a1d28c04ebc23e63eb4dcf8d",
+          "lgbm": "b62c41fe8b865aaa9b76695e6fefcef6e8cd5de0546b133bd4e8273a4f6a324b",
+          "nn": "4accfb45d4a5fb56e8a94258ead680863a39499b0963ac16cb5bd7dd66a5b2f5",
+          "ridge": "4bb62f3ee80515677f83c8eef5dd426c8d7db0aceca11a34ec39022569584b00"
         },
         "execution_regime": "eager",
-        "run_id": "7a9cd3cf7394468b9167baa0e1770ba6",
+        "run_id": "829bc8e3d0304fe6a73a0c1c2feefba7",
         "build_plan_id": null,
         "code_id": null,
         "schema_version": 1
       },
-      "elapsed_sec": 72.2
+      "elapsed_sec": 73.6
     }
   ],
   "code_fingerprints": {
-    "QB": "71b0a2ffcdac5f5b468599d8388283e959a833740b1ea2045df41bb2a49e9c5b"
+    "QB": "9d2a47745e619bba5064bf72e2dee6d098e8e99159936ba1d2d0e922e35d066f"
   }
 }

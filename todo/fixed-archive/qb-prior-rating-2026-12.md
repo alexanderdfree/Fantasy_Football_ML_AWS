@@ -1,6 +1,7 @@
 ### [FIXED] Missing prior QB ratings were treated as measured zeros
 
-**Files** — `src/qb/features.py`, `tests/qb/test_features.py` (a22433a0, #1521).
+**Files** — `src/qb/features.py`, `tests/qb/test_features.py` (a22433a0, #1521)
+and `src/prediction/frames.py` (983d5e19).
 
 **What** — The QB whitelist includes `prior_season_mean_qbr_total` but the
 position-specific fill list omitted it. The final zero fill affected returning
@@ -12,6 +13,13 @@ measured zero, prior games and points added unchanged. On the local replay,
 rows needed a fill. The observed training mean was 55.309567. All four saved
 families recorded it. Replaying the fitted state after changing historical
 ratings preserved the filled test values.
+
+QB weights from before the bundle format have no saved imputation values.
+For those weights the prediction loader keeps the historical zero fill.
+Replaying the same seed-42 zero-fill weights with and without the original
+bundle descriptors gave identical prior ratings and identical PPR predictions
+on all 687 test rows for Ridge, NN, attention and LightGBM. Bundled weights
+continue to use their own saved preprocessing.
 
 **Results** — LightGBM's MAE increased in every seed. The missing-QBR
 subgroup's LightGBM bias rose from +1.1707 to +1.2656. Ridge improved
