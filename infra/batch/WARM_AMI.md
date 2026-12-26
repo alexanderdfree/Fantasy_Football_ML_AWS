@@ -81,19 +81,39 @@ version that preserves existing settings, and changes only its AMI selection.
 The controller checks the non-image template settings against the measured
 canary and rejects competing `computeResources.imageId` or
 `ec2Configuration[].imageIdOverride` values before and after activation.
-Repeat the canary after a template change.
+Repeat the canary after a template change. Every configured instance type
+must have passing paired measurements. An untested GPU type or a family
+wildcard blocks activation.
 It preserves purchase mode, minimum/maximum capacity, instance types and network
 settings. If the active template uses `$Latest`, the controller creates a separate
 template to preserve the prior selection until the update.
 Running jobs are never deliberately terminated by activation; the Batch update
 policy allows existing work to finish. See [infrastructure updates](https://docs.aws.amazon.com/batch/latest/userguide/infrastructure-updates.html).
 
+If a rollout leaves Batch `INVALID`, use `rollback` with the original
+activation receipt written before the update. On an idle fleet the
+controller verifies the environment, cluster, candidate AMI and pinned
+template revision against the receipt. It disables placement, restores
+the previous template, waits for `VALID` and re-enables placement only if
+the original fleet was enabled. A mismatch or running job blocks recovery.
+If the controller stops after the previous template is already restored,
+inspect the saved rollback and original activation receipts. Check the
+live fleet and cluster ARNs, numeric template or stock selection, absence
+of AMI overrides, resource membership, zero running tasks and `VALID` status.
+If everything matches and the original fleet was enabled, an operator can
+restore placement with an enable-only update to that environment and verify
+`ENABLED` and `VALID`. A fresh rollback will deliberately refuse a different
+active template.
+For other causes, inspect the status reason and follow
+[AWS Batch recovery guidance](https://docs.aws.amazon.com/batch/latest/userguide/invalid_compute_environment.html).
+
 Canary cleanup checks ownership tags before terminating its unfinished jobs or
 deleting its queues, environments and launch templates. Its temporary job
 definition survives between pairs. Both final cleanup and explicit recovery
 check the active definition's family and run tags before deregistering it.
-If a controller or CI
-runner is interrupted, download its latest state and run:
+Cleanup continues across independent arms, checkpoints each success and
+reports all failures. If teardown fails or the runner is interrupted,
+download the latest state and retry the remaining work.
 
 ```sh
 python infra/batch/warm_ami.py cleanup --input canary.json

@@ -116,6 +116,7 @@ def _fit(position, branch, context):
         "execution": execution,
         "captures": captures,
         "metrics": metrics,
+        "cohorts": result["cohorts"],
         "phase_seconds": result["phase_seconds"],
     }
 
@@ -221,6 +222,36 @@ def _run_pack(positions, seed, args, cores):
     }
 
 
+def _cohort_identity(pos, cohorts):
+    """Compare selection, truth and coverage, never the predictions being tested."""
+    from src.shared.evaluation_cohorts import build_cohorts
+
+    # The canonical empty result names every mandatory cohort. Additional
+    # diagnostic slices (e.g. week1) have counts but no status/hash contract.
+    mandatory = build_cohorts(pos, None).keys()
+    if not cohorts or not mandatory <= cohorts.keys():
+        raise ValueError(f"{pos} missing cohort evidence")
+    identity = {}
+    for name, entry in cohorts.items():
+        status = entry.get("status")
+        if status == "unavailable":
+            if not entry.get("reason") or entry["n"] is not None or entry["models"]:
+                raise ValueError(f"{pos} invalid unavailable cohort {name}")
+        elif name in mandatory and (
+            status not in {"available", "partial"}
+            or not entry.get("cohort_hash")
+            or entry.get("n") is None
+        ):
+            raise ValueError(f"{pos} missing cohort identity for {name}")
+        identity[name] = {k: v for k, v in entry.items() if k != "models"}
+        # Weekly ranking reports evaluated weeks, the other blocks report rows.
+        count = "n_weeks" if name == "weekly_actual_top24" else "n"
+        identity[name]["coverage"] = {
+            model: scores[count] for model, scores in entry["models"].items()
+        }
+    return identity
+
+
 def _summary(packs, args):
     """Compare only like-for-like fresh fits. Preserve paired seed variation."""
     cells = {(p["width"], row["position"], p["seed"]): row for p in packs for row in p["cells"]}
@@ -231,10 +262,17 @@ def _summary(packs, args):
             times = [p["wall_s"] for p in packs if (p["width"], p["seed"]) == (width, seed)]
             groups[seed] = {"gpu_seconds": sum(times), "slowest_pack_s": max(times)}
         comparisons = {}
+        incomplete = {}
         for pos in args.positions:
             reference = [cells[1, pos, seed] for seed in args.seeds]
             candidates = [cells[width, pos, seed] for seed in args.seeds]
             first = reference[0]
+            identity = _cohort_identity(pos, first.get("cohorts"))
+            incomplete[pos] = {
+                name: block
+                for name, block in identity.items()
+                if block.get("status") in {"partial", "unavailable"}
+            }
             for row in reference + candidates:
                 if (
                     row["data_id"] != first["data_id"]
@@ -242,6 +280,8 @@ def _summary(packs, args):
                     or row["metrics"].keys() != first["metrics"].keys()
                 ):
                     raise ValueError(f"{pos} input, graph regime or metric set changed")
+                if _cohort_identity(pos, row.get("cohorts")) != identity:
+                    raise ValueError(f"{pos} cohort availability or population changed")
             comparisons[pos] = {}
             for metric in first["metrics"]:
                 base = [r["metrics"][metric] for r in reference]
@@ -253,7 +293,11 @@ def _summary(packs, args):
                     "paired_delta_sd": statistics.stdev(deltas) if len(base) > 1 else None,
                     "max_abs_delta": max(map(abs, deltas)),
                 }
-        summary[width] = {"timings": groups, "metrics": comparisons}
+        summary[width] = {
+            "timings": groups,
+            "metrics": comparisons,
+            "incomplete_cohorts": incomplete,
+        }
     return summary
 
 

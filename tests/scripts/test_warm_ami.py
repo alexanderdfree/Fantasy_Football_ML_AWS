@@ -368,6 +368,119 @@ def test_cleanup_verifies_even_a_recorded_templates_live_ownership(tmp_path):
     ec2.delete_launch_template.assert_not_called()
 
 
+def test_cleanup_checkpoints_other_arms_and_reports_each_failure(tmp_path):
+    from infra.batch.warm_ami import cleanup
+
+    batch, ec2 = Mock(), Mock()
+    batch.describe_compute_environments.side_effect = [
+        TimeoutError("first arm timed out"),
+        {"computeEnvironments": []},
+        {"computeEnvironments": [{"tags": {"ff-warm-ami-run": "another"}}]},
+    ]
+    batch.describe_job_queues.return_value = {"jobQueues": []}
+    ec2.describe_launch_templates.return_value = {
+        "LaunchTemplates": [
+            {"LaunchTemplateId": "lt-two", "Tags": [{"Key": "ff-warm-ami-run", "Value": "ours"}]}
+        ]
+    }
+    state = {
+        "id": "ours",
+        "resources": [{"name": name, "jobs": {}} for name in ("one", "two", "three")],
+    }
+    path = tmp_path / "state.json"
+    with pytest.raises(ExceptionGroup) as result:
+        cleanup({"batch": batch, "ec2": ec2}, state, path)
+    assert [type(e) for e in result.value.exceptions] == [TimeoutError, ValueError]
+    assert [r.get("cleaned", False) for r in json.loads(path.read_text())["resources"]] == [
+        False,
+        True,
+        False,
+    ]
+    ec2.delete_launch_template.assert_called_once_with(LaunchTemplateId="lt-two")
+    batch.delete_compute_environment.assert_not_called()
+
+
+@pytest.mark.parametrize("original_state", ["ENABLED", "DISABLED"])
+def test_invalid_idle_fleet_rollback_recovers_original_template_and_state(tmp_path, original_state):
+    from infra.batch.warm_ami import activate
+
+    batch, ec2, ecs = Mock(), Mock(), Mock()
+    aws = {"batch": batch, "ec2": ec2, "ecs": ecs}
+    target = {"launchTemplateId": "lt-a", "version": "7"}
+    selected = {"launchTemplateId": "lt-a", "version": "8"}
+    original = {
+        "status": "VALID",
+        "state": original_state,
+        "ecsClusterArn": "cluster",
+        "computeEnvironmentArn": "fleet",
+        "computeResources": {
+            "type": "SPOT",
+            "minvCpus": 0,
+            "maxvCpus": 64,
+            "desiredvCpus": 0,
+            "instanceTypes": ["g6.xlarge", "g5.xlarge"],
+            "subnets": ["subnet-one"],
+            "securityGroupIds": ["sg-one"],
+            "launchTemplate": target,
+        },
+    }
+    failed = copy.deepcopy(original)
+    failed["status"] = "INVALID"
+    failed["computeResources"]["launchTemplate"] = selected
+    receipt = {
+        "rollback": False,
+        "previous_environment": original,
+        "previous_template": target,
+        "selected_template": selected,
+        "candidate_ami": "ami-warm",
+    }
+    ec2.describe_launch_template_versions.side_effect = lambda LaunchTemplateId, Versions: {
+        "LaunchTemplateVersions": [
+            {
+                "LaunchTemplateId": LaunchTemplateId,
+                "VersionNumber": int(Versions[0]),
+                "LaunchTemplateData": {"ImageId": "ami-warm" if Versions == ["8"] else "ami-old"},
+            }
+        ]
+    }
+    batch.describe_compute_environments.return_value = {"computeEnvironments": [failed]}
+    ecs.list_tasks.return_value = {"taskArns": []}
+    out = tmp_path / "rollback.json"
+    with pytest.raises(RuntimeError, match="valid"):
+        activate(aws, paired_evidence(), out)
+    with pytest.raises(ValueError, match="original activation receipt"):
+        activate(aws, {**receipt, "candidate_ami": "other"}, out, rollback=True)
+    with pytest.raises(ValueError, match="active template changed"):
+        activate(aws, {**receipt, "selected_template": target}, out, rollback=True)
+    ecs.list_tasks.return_value = {"taskArns": ["busy"]}
+    with pytest.raises(RuntimeError, match="GPU jobs"):
+        activate(aws, receipt, out, rollback=True)
+    batch.update_compute_environment.assert_not_called()
+
+    ecs.list_tasks.return_value = {"taskArns": []}
+    responses = [failed]
+    if original_state == "ENABLED":
+        responses.append({**failed, "state": "DISABLED"})
+    restored = copy.deepcopy(original)
+    restored["state"] = "DISABLED"
+    restored["computeResources"]["instanceTypes"].reverse()
+    responses.append(restored)
+    if original_state == "ENABLED":
+        responses.append(original)
+    batch.describe_compute_environments.side_effect = [
+        {"computeEnvironments": [row]} for row in responses
+    ]
+    activate(aws, receipt, out, rollback=True)
+    changes = [c.kwargs for c in batch.update_compute_environment.call_args_list]
+    assert [c.get("state") for c in changes] == (
+        ["DISABLED", None, "ENABLED"] if original_state == "ENABLED" else [None]
+    )
+    update = next(c for c in changes if "computeResources" in c)
+    assert update["computeResources"]["launchTemplate"] == target
+    assert not update["updatePolicy"]["terminateJobsOnUpdate"]
+    assert json.loads(out.read_text())["verified"]
+
+
 def test_stock_rollback_explicitly_removes_template_and_refreshes_ami(tmp_path, monkeypatch):
     from infra.batch import warm_ami
 
@@ -491,6 +604,12 @@ def test_activation_never_advances_live_latest_before_recording_receipt(tmp_path
     monkeypatch.setattr(warm_ami, "validate_bake", lambda *a: None)
     receipt = tmp_path / "activation.json"
     evidence = paired_evidence()
+    current["computeResources"]["instanceTypes"].append("g7e.xlarge")
+    with pytest.raises(ValueError, match="without paired canary"):
+        warm_ami.activate(aws, evidence, receipt)
+    batch.update_compute_environment.assert_not_called()
+    ec2.create_launch_template.assert_not_called()
+    current["computeResources"]["instanceTypes"].pop()
     evidence["template_identity"] = warm_ami.template_identity({"UserData": "changed"})
     with pytest.raises(ValueError, match="differ from the measured canary"):
         warm_ami.activate(aws, evidence, receipt)

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.analysis import benchmark_gpu_packing as bench
+from src.shared.evaluation_cohorts import build_cohorts
 from src.shared.position import Position
 
 pytestmark = pytest.mark.unit
@@ -51,6 +52,7 @@ def test_native_loaders_use_private_outputs(monkeypatch, tmp_path, position, bra
 
     monkeypatch.setattr(pd, "read_parquet", lambda path: path.name)
     monkeypatch.setattr(MultiHeadTrainer, "train", lambda self: None)
+    cohorts = build_cohorts(position, None)
 
     def fit(*frames, seed, config, context):
         assert not context.reuse_results
@@ -73,6 +75,7 @@ def test_native_loaders_use_private_outputs(monkeypatch, tmp_path, position, bra
             "data_id": "abc",
             "phase_seconds": {"prepare_data": 1.0},
             "execution": context.metadata(device="cuda:0"),
+            "cohorts": cohorts,
             **{
                 f"{m}_metrics": {"total": {"mae": 1.0, "rmse": 2.0}}
                 for m in ("nn", "attn_nn", "ridge", "lgbm")
@@ -83,13 +86,19 @@ def test_native_loaders_use_private_outputs(monkeypatch, tmp_path, position, bra
     with bench.isolated_outputs(str(tmp_path), seed=123) as ctx:
         result = bench._fit(position, branch, ctx)
     assert not ctx.output_root.exists()
+    assert result["cohorts"] == cohorts
     assert result["captures"][1]["model"] == (position != "K")
     assert ("ridge/total/mae" in result["metrics"]) == (branch == "full")
 
 
 def _cell(pos, value=2.0):
     return dict(
-        position=pos, data_id="input", metrics={"nn/total/mae": value}, captures=["step"], ok=True
+        position=pos,
+        data_id="input",
+        metrics={"nn/total/mae": value},
+        captures=["step"],
+        ok=True,
+        cohorts=build_cohorts(pos, None),
     )
 
 
@@ -132,6 +141,10 @@ def test_report_paired_deltas_with_mixed_launch_order(tmp_path, monkeypatch):
     report = json.loads((dest / "report.json").read_text())
     assert report["ok"]
     assert report["source"] == "a" * 40
+    assert report["packs"][0]["cells"][0]["cohorts"] == build_cohorts("QB", None)
+    unavailable = report["comparison"]["2"]["incomplete_cohorts"]["DST"]["elite_top24"]
+    assert unavailable["status"] == "unavailable"
+    assert unavailable["reason"] == "held_out_rows_missing"
     assert [p["width"] for p in report["packs"]] == [1, 1, 2, 2, 1, 1, 1, 1, 2]
     assert report["comparison"]["1"]["timings"]["1"] == {"gpu_seconds": 8, "slowest_pack_s": 4}
     assert report["comparison"]["2"]["timings"]["1"] == {"gpu_seconds": 5, "slowest_pack_s": 5}
@@ -198,6 +211,79 @@ def test_unmatched_regimes_rejected(mismatch):
     packs[1]["cells"][0].update(mismatch)
     with pytest.raises(ValueError, match="changed"):
         bench._summary(packs, SimpleNamespace(widths=[1, 2], positions=["RB"], seeds=[42]))
+
+
+def test_production_cohort_contract_distinguishes_population_from_scores():
+    import copy
+
+    import pandas as pd
+
+    from src.shared.evaluation_cohorts import PRIOR_IMPORTANCE_COLUMN, REFERENCE_VERSION
+
+    frame = pd.DataFrame(
+        {
+            "player_id": [f"p{i}" for i in range(24)],
+            "position": "WR",
+            "season": 2025,
+            "week": 1,
+            "receiving_yards": range(24),
+            "receiving_tds": 0,
+            "fumbles_lost": 0,
+            "receptions": 0,
+            "fantasy_points": range(24),
+            PRIOR_IMPORTANCE_COLUMN: range(24),
+            "pred_nn_total": range(24),
+            "pred_attn_nn_total": range(24),
+        }
+    )
+    reference = frame.assign(reference_version=REFERENCE_VERSION, reference_rank=range(1, 25))
+    frame = pd.concat([frame, frame.assign(week=2)], ignore_index=True)
+    cohorts = build_cohorts("WR", frame, reference=reference)
+    packs = [dict(width=w, seed=42, cells=[_cell("WR")], wall_s=3) for w in (1, 2)]
+    args = SimpleNamespace(widths=[1, 2], positions=["WR"], seeds=[42])
+    packs[0]["cells"][0]["cohorts"] = cohorts
+    other = packs[1]["cells"][0]
+    other["cohorts"] = copy.deepcopy(cohorts)
+    other["cohorts"]["elite_top24"]["models"]["NN"]["mae"] += 1
+    summary = bench._summary(packs, args)
+    assert summary[2]["incomplete_cohorts"]["WR"]["weekly_reference_top24"]["status"] == "partial"
+    assert (
+        other["cohorts"]["elite_top24"]["models"]["NN"]["mae"]
+        == cohorts["elite_top24"]["models"]["NN"]["mae"] + 1
+    )
+    for key, field in (
+        ("elite_top24", "cohort_hash"),
+        ("weekly_reference_top24", "reference_hash"),
+        ("weekly_reference_top24", "status"),
+        ("week1", "n"),
+        ("seasonal_actual_top24", "scoring_components"),
+    ):
+        other["cohorts"] = copy.deepcopy(cohorts)
+        other["cohorts"][key][field] = "available" if field == "status" else "changed"
+        with pytest.raises(ValueError, match="cohort"):
+            bench._summary(packs, args)
+    for name, field in (("weekly_actual_top24", "n_weeks"), ("elite_top24", "n")):
+        other["cohorts"] = copy.deepcopy(cohorts)
+        other["cohorts"][name]["models"]["NN"][field] -= 1
+        with pytest.raises(ValueError, match="cohort"):
+            bench._summary(packs, args)
+
+
+def test_unavailable_cohort_requires_explicit_matching_reason():
+    packs = [dict(width=w, seed=42, cells=[_cell("RB")], wall_s=3) for w in (1, 2)]
+    args = SimpleNamespace(widths=[1, 2], positions=["RB"], seeds=[42])
+    candidate = packs[1]["cells"][0]["cohorts"]
+    candidate["elite_top24"]["reason"] = "prior_season_scores_missing"
+    with pytest.raises(ValueError, match="cohort"):
+        bench._summary(packs, args)
+    for pack in packs:
+        pack["cells"][0]["cohorts"]["elite_top24"].pop("reason")
+    with pytest.raises(ValueError, match="cohort"):
+        bench._summary(packs, args)
+    for pack in packs:
+        pack["cells"][0]["cohorts"].pop("elite_top24")
+    with pytest.raises(ValueError, match="cohort"):
+        bench._summary(packs, args)
 
 
 @pytest.mark.parametrize("positions", [["K"], ["WR", "K"]])

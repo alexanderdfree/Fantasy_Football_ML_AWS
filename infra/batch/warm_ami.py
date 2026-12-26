@@ -603,112 +603,123 @@ def assess(state):
 
 
 def cleanup(aws, state, path):
-    from botocore.exceptions import ClientError
-
-    batch, ec2 = aws["batch"], aws["ec2"]
+    failures = []
     for owned in state["resources"]:
         if owned.get("cleaned"):
             continue
-        name = owned["name"]
-        ce = compute_environment(batch, name)
-        queues = batch.describe_job_queues(jobQueues=[name])["jobQueues"]
-        for resource in [ce, *queues]:
-            if resource and resource.get("tags", {}).get("ff-warm-ami-run") != state["id"]:
-                raise ValueError(f"Refusing to clean resources not owned by this canary: {name}")
         try:
-            templates = ec2.describe_launch_templates(
-                **(
-                    {"LaunchTemplateIds": [owned["launch_template"]]}
-                    if owned.get("launch_template")
-                    else {"Filters": [{"Name": "launch-template-name", "Values": [name]}]}
-                )
-            )["LaunchTemplates"]
+            _cleanup_arm(aws, state, owned)
+            owned["cleaned"] = True
+            save(path, state, strict=False)
+        except Exception as error:
+            error.add_note(f"Warm AMI canary arm: {owned['name']}")
+            failures.append(error)
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise ExceptionGroup("Multiple warm AMI canary arms failed cleanup", failures)
+
+
+def _cleanup_arm(aws, state, owned):
+    from botocore.exceptions import ClientError
+
+    batch, ec2 = aws["batch"], aws["ec2"]
+    name = owned["name"]
+    ce = compute_environment(batch, name)
+    queues = batch.describe_job_queues(jobQueues=[name])["jobQueues"]
+    for resource in [ce, *queues]:
+        if resource and resource.get("tags", {}).get("ff-warm-ami-run") != state["id"]:
+            raise ValueError(f"Refusing to clean resources not owned by this canary: {name}")
+    try:
+        templates = ec2.describe_launch_templates(
+            **(
+                {"LaunchTemplateIds": [owned["launch_template"]]}
+                if owned.get("launch_template")
+                else {"Filters": [{"Name": "launch-template-name", "Values": [name]}]}
+            )
+        )["LaunchTemplates"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] not in {
+            "InvalidLaunchTemplateId.NotFound",
+            "InvalidLaunchTemplateId.NotFoundException",
+        }:
+            raise
+        templates = []
+    for launch in templates:
+        tags = {tag["Key"]: tag["Value"] for tag in launch.get("Tags", [])}
+        if tags.get("ff-warm-ami-run") != state["id"]:
+            raise ValueError("Refusing to delete an unowned launch template")
+    if queues:
+        for row in owned["jobs"].values():
+            if not row.get("job_id"):
+                found = [
+                    j
+                    for page in batch.get_paginator("list_jobs").paginate(
+                        jobQueue=name,
+                        filters=[{"name": "JOB_NAME", "values": [row["job_name"]]}],
+                    )
+                    for j in page.get("jobSummaryList", [])
+                    if j["jobName"] == row["job_name"]
+                ]
+                for job in found:
+                    if job["status"] not in {"SUCCEEDED", "FAILED"}:
+                        batch.terminate_job(jobId=job["jobId"], reason="Owned AMI canary cleanup")
+            else:
+                jobs = batch.describe_jobs(jobs=[row["job_id"]])["jobs"]
+                if jobs and (
+                    jobs[0]["jobQueue"] != queues[0]["jobQueueArn"]
+                    or jobs[0]["jobName"] != row["job_name"]
+                ):
+                    raise ValueError("Refusing to terminate a job outside the owned canary")
+                if jobs and jobs[0]["status"] not in {"SUCCEEDED", "FAILED"}:
+                    batch.terminate_job(jobId=row["job_id"], reason="Owned AMI canary cleanup")
+        if queues[0]["status"] != "DELETING":
+            batch.update_job_queue(jobQueue=name, state="DISABLED")
+            wait_until(
+                lambda name=name: batch.describe_job_queues(jobQueues=[name])["jobQueues"],
+                lambda q: (
+                    not q
+                    or (q[0]["state"] == "DISABLED" and q[0]["status"] in {"VALID", "INVALID"})
+                ),
+                300,
+                name + " disable",
+            )
+            batch.delete_job_queue(jobQueue=name)
+        wait_until(
+            lambda name=name: batch.describe_job_queues(jobQueues=[name])["jobQueues"],
+            lambda q: not q,
+            600,
+            name + " delete",
+        )
+    if ce:
+        if ce["status"] != "DELETING":
+            batch.update_compute_environment(computeEnvironment=name, state="DISABLED")
+            wait_until(
+                lambda name=name: compute_environment(batch, name),
+                lambda c: (
+                    not c or (c["state"] == "DISABLED" and c["status"] in {"VALID", "INVALID"})
+                ),
+                300,
+                name + " disable",
+                allow_invalid=True,
+            )
+            batch.delete_compute_environment(computeEnvironment=name)
+        wait_until(
+            lambda name=name: compute_environment(batch, name),
+            lambda c: not c,
+            600,
+            name + " delete",
+            allow_invalid=True,
+        )
+    for launch in templates:
+        try:
+            ec2.delete_launch_template(LaunchTemplateId=launch["LaunchTemplateId"])
         except ClientError as exc:
             if exc.response["Error"]["Code"] not in {
                 "InvalidLaunchTemplateId.NotFound",
                 "InvalidLaunchTemplateId.NotFoundException",
             }:
                 raise
-            templates = []
-        for launch in templates:
-            tags = {tag["Key"]: tag["Value"] for tag in launch.get("Tags", [])}
-            if tags.get("ff-warm-ami-run") != state["id"]:
-                raise ValueError("Refusing to delete an unowned launch template")
-        if queues:
-            for row in owned["jobs"].values():
-                if not row.get("job_id"):
-                    found = [
-                        j
-                        for page in batch.get_paginator("list_jobs").paginate(
-                            jobQueue=name,
-                            filters=[{"name": "JOB_NAME", "values": [row["job_name"]]}],
-                        )
-                        for j in page.get("jobSummaryList", [])
-                        if j["jobName"] == row["job_name"]
-                    ]
-                    for job in found:
-                        if job["status"] not in {"SUCCEEDED", "FAILED"}:
-                            batch.terminate_job(
-                                jobId=job["jobId"], reason="Owned AMI canary cleanup"
-                            )
-                else:
-                    jobs = batch.describe_jobs(jobs=[row["job_id"]])["jobs"]
-                    if jobs and (
-                        jobs[0]["jobQueue"] != queues[0]["jobQueueArn"]
-                        or jobs[0]["jobName"] != row["job_name"]
-                    ):
-                        raise ValueError("Refusing to terminate a job outside the owned canary")
-                    if jobs and jobs[0]["status"] not in {"SUCCEEDED", "FAILED"}:
-                        batch.terminate_job(jobId=row["job_id"], reason="Owned AMI canary cleanup")
-            if queues[0]["status"] != "DELETING":
-                batch.update_job_queue(jobQueue=name, state="DISABLED")
-                wait_until(
-                    lambda name=name: batch.describe_job_queues(jobQueues=[name])["jobQueues"],
-                    lambda q: (
-                        not q
-                        or (q[0]["state"] == "DISABLED" and q[0]["status"] in {"VALID", "INVALID"})
-                    ),
-                    300,
-                    name + " disable",
-                )
-                batch.delete_job_queue(jobQueue=name)
-            wait_until(
-                lambda name=name: batch.describe_job_queues(jobQueues=[name])["jobQueues"],
-                lambda q: not q,
-                600,
-                name + " delete",
-            )
-        if ce:
-            if ce["status"] != "DELETING":
-                batch.update_compute_environment(computeEnvironment=name, state="DISABLED")
-                wait_until(
-                    lambda name=name: compute_environment(batch, name),
-                    lambda c: (
-                        not c or (c["state"] == "DISABLED" and c["status"] in {"VALID", "INVALID"})
-                    ),
-                    300,
-                    name + " disable",
-                    allow_invalid=True,
-                )
-                batch.delete_compute_environment(computeEnvironment=name)
-            wait_until(
-                lambda name=name: compute_environment(batch, name),
-                lambda c: not c,
-                600,
-                name + " delete",
-                allow_invalid=True,
-            )
-        for launch in templates:
-            try:
-                ec2.delete_launch_template(LaunchTemplateId=launch["LaunchTemplateId"])
-            except ClientError as exc:
-                if exc.response["Error"]["Code"] not in {
-                    "InvalidLaunchTemplateId.NotFound",
-                    "InvalidLaunchTemplateId.NotFoundException",
-                }:
-                    raise
-        owned["cleaned"] = True
-        save(path, state, strict=False)
 
 
 def cleanup_run(aws, state, path):
@@ -817,19 +828,41 @@ def canary(aws, bake, path, bucket, dataset_id, timeout, smoke=False, smoke_inst
     return 0 if passed else 1
 
 
-def activate(aws, evidence, output, rollback=False):
-    batch, ec2 = aws["batch"], aws["ec2"]
-    current = compute_environment(batch, "ff-gpu-spot")
-    if current["status"] != "VALID" or current["computeResources"]["desiredvCpus"] != 0:
-        raise RuntimeError(
-            "Wait for the GPU fleet to become valid and idle before changing its AMI"
-        )
+def _idle_template(aws, current):
+    if current["computeResources"]["desiredvCpus"] != 0:
+        raise RuntimeError("Wait for the GPU fleet to become idle before changing its AMI")
     if aws["ecs"].list_tasks(cluster=current["ecsClusterArn"], desiredStatus="RUNNING")["taskArns"]:
         raise RuntimeError(
             "GPU jobs are running; leave them undisturbed and retry after they finish"
         )
     check_template_ami(current["computeResources"])
-    previous, data = template(ec2, current["computeResources"])
+    return template(aws["ec2"], current["computeResources"])
+
+
+def _verify_invalid_recovery(current, evidence, data):
+    original = evidence.get("previous_environment", {})
+    if (
+        original.get("status") != "VALID"
+        or original.get("state") not in {"ENABLED", "DISABLED"}
+        or not current.get("computeEnvironmentArn")
+        or original.get("computeEnvironmentArn") != current["computeEnvironmentArn"]
+        or original.get("ecsClusterArn") != current["ecsClusterArn"]
+        or not evidence.get("candidate_ami")
+        or data.get("ImageId") != evidence["candidate_ami"]
+        or not evidence["selected_template"].get("version", "").isdigit()
+        or current["computeResources"].get("launchTemplate", {}).get("version")
+        != evidence["selected_template"]["version"]
+    ):
+        raise ValueError("Cannot match invalid GPU fleet to the original activation receipt")
+
+
+def activate(aws, evidence, output, rollback=False):
+    batch, ec2 = aws["batch"], aws["ec2"]
+    current = compute_environment(batch, "ff-gpu-spot")
+    recovering = rollback and current["status"] == "INVALID"
+    if current["status"] != "VALID" and not recovering:
+        raise RuntimeError("Wait for the GPU fleet to become valid before changing its AMI")
+    previous, data = _idle_template(aws, current)
     if rollback:
         if evidence.get("rollback") is not False:
             raise ValueError("Rollback requires the original activation receipt")
@@ -838,7 +871,12 @@ def activate(aws, evidence, output, rollback=False):
                 "The active template changed since activation; inspect before rollback"
             )
         target = evidence["previous_template"]
+        if recovering:
+            _verify_invalid_recovery(current, evidence, data)
     else:
+        live_types = current["computeResources"].get("instanceTypes")
+        if not live_types or not set(live_types).issubset(TYPES):
+            raise ValueError("GPU fleet includes instance types without paired canary evidence")
         if evidence.get("smoke") or not assess(evidence)["passed"]:
             raise ValueError("Full paired canary gates have not passed")
         validate_bake(evidence["bake"], aws)
@@ -878,6 +916,18 @@ def activate(aws, evidence, output, rollback=False):
         "rollback": rollback,
     }
     save(output, receipt)
+    if recovering and current["state"] != "DISABLED":
+        batch.update_compute_environment(computeEnvironment="ff-gpu-spot", state="DISABLED")
+        disabled = wait_until(
+            lambda: compute_environment(batch, "ff-gpu-spot"),
+            lambda c: c["state"] == "DISABLED" and c["status"] in {"VALID", "INVALID"},
+            300,
+            "GPU AMI recovery disable",
+            allow_invalid=True,
+        )
+        if _idle_template(aws, disabled) != (previous, data):
+            raise RuntimeError("GPU launch template changed during recovery")
+        _verify_invalid_recovery(disabled, evidence, data)
     batch.update_compute_environment(
         computeEnvironment="ff-gpu-spot",
         computeResources={
@@ -896,16 +946,34 @@ def activate(aws, evidence, output, rollback=False):
 
     final = wait_until(
         lambda: compute_environment(batch, "ff-gpu-spot"),
-        lambda c: c["status"] == "VALID" and selected(c),
+        lambda c: (
+            c["status"] == "VALID" and (not recovering or c["state"] == "DISABLED") and selected(c)
+        ),
         1800,
         "GPU AMI rollout",
+        allow_invalid=recovering,
     )
     for key in ("type", "minvCpus", "maxvCpus", "instanceTypes", "subnets", "securityGroupIds"):
-        if final["computeResources"][key] != current["computeResources"][key]:
+        before, after = current["computeResources"][key], final["computeResources"][key]
+        if key in {"instanceTypes", "subnets", "securityGroupIds"}:
+            # A reordered AWS response must not strand a recovered fleet disabled.
+            before, after = sorted(before), sorted(after)
+        if before != after:
             raise RuntimeError(f"Unexpected capacity/network drift during activation: {key}")
     check_template_ami(final["computeResources"])
     if not selected(final):
         raise RuntimeError("Batch did not select the pinned launch-template version")
+    if recovering:
+        if final.get("computeEnvironmentArn") != current["computeEnvironmentArn"]:
+            raise RuntimeError("GPU fleet changed during recovery")
+        if evidence["previous_environment"]["state"] == "ENABLED":
+            batch.update_compute_environment(computeEnvironment="ff-gpu-spot", state="ENABLED")
+            wait_until(
+                lambda: compute_environment(batch, "ff-gpu-spot"),
+                lambda c: c["status"] == "VALID" and c["state"] == "ENABLED" and selected(c),
+                300,
+                "GPU AMI recovery enable",
+            )
     if not rollback:
         _, installed = template(ec2, final["computeResources"])
         if (
