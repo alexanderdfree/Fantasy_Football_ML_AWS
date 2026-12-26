@@ -12,7 +12,15 @@ def _count_loss_inputs(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
         dtype = torch.promote_types(dtype, tensor.dtype)
     if not dtype.is_floating_point or dtype in (torch.float16, torch.bfloat16):
         dtype = torch.float32
-    return tuple(tensor.to(dtype=dtype) for tensor in tensors)
+    # PyTorch permits CPU scalar operands with accelerator tensors. Move only
+    # those scalars before the NB recurrence adds a dimension to its operands.
+    device = next((t.device for t in tensors if t.device.type != "cpu"), None)
+    return tuple(
+        t.to(device=device, dtype=dtype)
+        if t.ndim == 0 and t.device.type == "cpu"
+        else t.to(dtype=dtype)
+        for t in tensors
+    )
 
 
 def _log_exprel(x: torch.Tensor) -> torch.Tensor:
@@ -40,11 +48,16 @@ def _log1p_div_minus_one(x: torch.Tensor) -> torch.Tensor:
 
 
 def _nb2_zero_mass_terms(
-    mu: torch.Tensor, log_alpha: torch.Tensor
+    mu: torch.Tensor, log_alpha: torch.Tensor, *, alpha_already_clamped: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Effective NB parameters, r=log1p(alpha*mu), and z=-log(P0)=r/alpha."""
     mu = mu.clamp_min(1e-10)
-    log_alpha = log_alpha.clamp_min(math.log(1e-6))
+    if not alpha_already_clamped:
+        # The rounded FP32 log floor exponentiates to *below* 1e-6. Use the
+        # original alpha-domain clamp decision without ever exponentiating
+        # large positive logits. Direct alpha callers already clamped before log.
+        below_floor = log_alpha.clamp_max(0).exp() < 1e-6
+        log_alpha = torch.where(below_floor, math.log(1e-6), log_alpha)
     log_alpha_mu = log_alpha + mu.log()
     r = torch.logaddexp(torch.zeros_like(log_alpha_mu), log_alpha_mu)
     # Near zero, the log-alpha derivative of z must not subtract almost

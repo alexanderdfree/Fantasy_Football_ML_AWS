@@ -17,13 +17,19 @@ def test_count_probe_refuses_cpu(monkeypatch):
 
 
 @pytest.mark.unit
-def test_count_probe_verifies_both_replays_on_native_cuda():
+def test_count_probe_verifies_both_replays_on_native_cuda(monkeypatch):
     import torch
 
     from src.analysis.verify_count_likelihoods import verify_count_likelihoods
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("Requires native CUDA sm_80 or newer")
+
+    def reject_global_seed(*args, **kwargs):
+        pytest.fail("The CUDA probe must not reseed unrelated devices")
+
+    monkeypatch.setattr(torch, "manual_seed", reject_global_seed)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", reject_global_seed)
     report = verify_count_likelihoods()
     assert report["passed_cases"] == 6
     assert report["graph_replays"] == 12
