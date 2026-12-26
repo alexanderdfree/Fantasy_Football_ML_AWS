@@ -50,7 +50,7 @@ def test_diff_includes_commits_both_rename_paths_index_worktree_and_new_files(
 
 
 def test_mixed_scopes_use_one_pytest_process_and_one_fixture_check():
-    plan = local_checks.commands({"src/contracts/comparison.py", "src/rb/features.py"}, full=False)
+    plan = local_checks.commands({"src/contracts/api.py", "src/rb/features.py"}, full=False)
     assert [cmd[2] for cmd in plan] == [
         "ruff",
         "ruff",
@@ -103,12 +103,25 @@ def test_whole_suite_fallback(files, full):
 
 def test_missing_base_dry_run_is_conservative(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
+    frontend = tmp_path / "src/serving/frontend/tests"
+    frontend.mkdir(parents=True)
+    (frontend / "view.test.js").touch()
     monkeypatch.setattr(sys, "argv", ["local_checks", "--dry-run", "--base", "missing"])
     assert local_checks.main() == 0
     output = capsys.readouterr()
     assert "Cannot determine" in output.err
+    assert "node --test" in output.out
+    assert "view.test.js" in output.out
+    assert "src.contracts.export --check" in output.out
+    assert "unittest discover" in output.out
     assert "pytest -m unit" in output.out
     assert "--ignore" not in output.out
+
+
+def test_clean_tree_runs_all_python_units_without_requiring_node():
+    plan = local_checks.commands(set(), full=False)
+    assert [cmd[2] for cmd in plan] == ["ruff", "ruff", "pytest"]
+    assert plan[-1][-1] == "tests/"
 
 
 def test_failed_lint_stops_before_pytest(monkeypatch):

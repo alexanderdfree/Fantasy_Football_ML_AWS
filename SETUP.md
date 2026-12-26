@@ -479,12 +479,13 @@ failure and prints elapsed times. It uses the [CI test selector](src/scripts/sco
 for commits since the merge base with `origin/main` (override with `--base REF`),
 staged and unstaged edits, and untracked files. It runs the selected **unit**
 tests together and reports the 25 slowest durations. A position change selects
-that position. Shared model code, unknown paths, a missing base, a clean tree
-or `--full` select every Python unit test. Documentation changes usually need
+that position. Shared model code, unknown paths, a clean tree or `--full`
+select every Python unit test. Documentation changes usually need
 only Ruff. Agent guidance also gets link and metadata checks.
 
 Frontend source or bundle changes run Node unit tests. Contract changes
-check the generated API file and run the wire contract tests.
+check the generated API file and run the wire contract tests. If Git cannot
+resolve the base or list changes, the runner includes all of these checks.
 Follow the [frontend build steps](#frontend-build-dashboard-ui) for bundle changes.
 
 Use this for iteration. The pre-PR gate still requires the full unit suite

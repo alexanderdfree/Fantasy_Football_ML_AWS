@@ -45,16 +45,19 @@ def pytest_paths(shards: list[str]) -> list[str]:
     return paths
 
 
-def commands(files: set[str], *, full: bool) -> list[list[str]]:
+def commands(files: set[str] | None, *, full: bool) -> list[list[str]]:
+    """A failed Git query (None) must include checks outside the Python suite."""
+    unknown = files is None
+    files = files or set()
     python = [sys.executable, "-m"]
     checks = [
         [*python, "ruff", "check", "--no-cache", "."],
         [*python, "ruff", "format", "--check", "--no-cache", "."],
     ]
-    if any(p.startswith(("src/contracts/", "tests/contracts/")) for p in files):
+    if unknown or any(p.startswith(("src/contracts/", "tests/contracts/")) for p in files):
         checks.append([*python, "src.contracts.export", "--check"])
         checks.append([*python, "unittest", "discover", "-s", "tests/contracts"])
-    if any(
+    if unknown or any(
         p.startswith("src/serving/frontend/") or p == "src/serving/static/js/app.js" for p in files
     ):
         tests = sorted(Path("src/serving/frontend/tests").glob("*.test.js"))
@@ -62,7 +65,7 @@ def commands(files: set[str], *, full: bool) -> list[list[str]]:
             raise FileNotFoundError("No dashboard unit tests found")
         checks.append(["node", "--test", *map(str, tests)])
 
-    shards = list(ALL_TEST_SHARDS) if full else compute_test_shards(files)
+    shards = list(ALL_TEST_SHARDS) if full or not files else compute_test_shards(files)
     paths = pytest_paths(shards)
     if "shared" not in shards and any(
         p in {"AGENTS.md", "CODEX.md", "CLAUDE.md", "GEMINI.md"}
@@ -88,9 +91,9 @@ def main() -> int:
     try:
         files = changed_files(args.base)
     except (OSError, subprocess.CalledProcessError):
-        print("Cannot determine changed paths. Running all Python unit tests.", file=sys.stderr)
-        files = set()
-    for command in commands(files, full=args.full or not files):
+        print("Cannot determine changed paths. Selecting all local checks.", file=sys.stderr)
+        files = None
+    for command in commands(files, full=args.full):
         print("+", shlex.join(command), flush=True)
         if args.dry_run:
             continue
