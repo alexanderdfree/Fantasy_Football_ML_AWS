@@ -27,6 +27,7 @@ from src.data.identity import (
     load_player_id_bridge,
     load_player_metadata,
     schedule_team_code_normalization,
+    snap_team_codes,
     valid_player_ids,
 )
 from src.data.participation import restore_offensive_appearances
@@ -49,11 +50,8 @@ _TEAM_CODE_NORMALIZATION = schedule_team_code_normalization()
 def _resolve_snap_teams(weekly, source, keys):
     """Use a player-week fallback only when all recorded team names agree."""
 
-    def normalized(team):
-        return team.astype("string").str.strip().replace({"": pd.NA, **_TEAM_CODE_NORMALIZATION})
-
-    weekly = weekly.assign(_snap_team=normalized(weekly["recent_team"]))
-    source["_snap_team"] = normalized(source.pop("team"))
+    weekly = weekly.assign(_snap_team=snap_team_codes(weekly["recent_team"]))
+    source["_snap_team"] = snap_team_codes(source.pop("team"))
     if weekly["_snap_team"].isna().any() or source["_snap_team"].isna().any():
         # Include both feeds. A missing team must not attach a second club's
         # snaps to the weekly row or create a null-to-null match in a collision.

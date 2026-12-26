@@ -149,6 +149,16 @@ _TEAM_CODES = {
 _VERIFIED_ALIASES = {"00-0040547": ("Nathan Carter",)}
 
 
+def snap_team_codes(values: pd.Series) -> pd.Series:
+    """Use the same gamebook and schedule codes throughout snap reconciliation."""
+    return (
+        values.astype("string")
+        .str.strip()
+        .str.upper()
+        .replace({"": pd.NA, "WSH": "WAS", "JAC": "JAX", "LAR": "LA", **_TEAM_CODES})
+    )
+
+
 def valid_player_ids(values: pd.Series) -> pd.Series:
     """Do not let pandas match missing identifiers to other missing identifiers."""
     return values.notna() & ~values.astype(str).str.strip().str.lower().isin(_MISSING_IDS)
@@ -265,7 +275,7 @@ def bridge_snap_counts(
 
     if {"player", "team", "season"}.issubset(out):
         out["_name"] = out["player"].fillna("").map(normalize_player_name)
-        out["_team"] = out["team"].replace(_TEAM_CODES)
+        out["_team"] = snap_team_codes(out["team"])
         candidates = []
         for source, team_col, names in (
             (rosters, "team", ("full_name", "player_name")),
@@ -278,7 +288,7 @@ def bridge_snap_counts(
                     continue
                 ref = source[["player_id", "season", team_col, name]].copy()
                 ref["_name"] = ref[name].fillna("").map(normalize_player_name)
-                ref["_team"] = ref[team_col].replace(_TEAM_CODES)
+                ref["_team"] = snap_team_codes(ref[team_col])
                 ref = ref.rename(columns={"player_id": "gsis_id"})
                 candidates.append(ref[["gsis_id", "season", "_team", "_name"]])
         if metadata is not None and {"gsis_id", "last_name"}.issubset(metadata):
@@ -309,7 +319,7 @@ def bridge_snap_counts(
                     .rename(columns={"player_id": "gsis_id", "team": "_team"})
                     .drop_duplicates()
                 )
-                contexts["_team"] = contexts["_team"].replace(_TEAM_CODES)
+                contexts["_team"] = snap_team_codes(contexts["_team"])
                 ref = contexts.merge(pd.concat(aliases, ignore_index=True), on="gsis_id")
                 candidates.append(ref)
         if candidates:

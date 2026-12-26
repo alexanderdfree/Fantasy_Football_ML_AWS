@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from src.data.identity import schedule_team_code_normalization
+from src.data.identity import snap_team_codes
 
 _KEYS = ["player_id", "season", "week"]
 _OFFENSIVE_POSITIONS = {"QB", "RB", "WR", "TE"}
@@ -50,16 +50,21 @@ _EVENT_TOTALS = (
 )
 
 
-def _resolve_appearance_teams(candidates, weekly_rosters, norm):
+def _resolve_appearance_teams(candidates, weekly_rosters):
     """A player without a stat line needs independent evidence to break a team tie."""
-    multiple = candidates.groupby(_KEYS)["recent_team"].transform("nunique").gt(1)
+    teams = candidates.groupby(_KEYS)["recent_team"]
+    multiple = teams.transform("nunique").gt(1)
+    # Complete partial records only from a unique observed club.
+    candidates["recent_team"] = candidates["recent_team"].fillna(
+        teams.transform("first").where(~multiple)
+    )
     if not multiple.any():
         return candidates
     if weekly_rosters is None or not {*_KEYS, "team"}.issubset(weekly_rosters):
         return candidates.loc[~multiple]
-    clubs = weekly_rosters[[*_KEYS, "team"]].dropna().copy()
-    clubs["team"] = clubs["team"].replace(norm)
-    clubs = clubs.drop_duplicates().drop_duplicates(_KEYS, keep=False)
+    clubs = weekly_rosters[[*_KEYS, "team"]].copy()
+    clubs["team"] = snap_team_codes(clubs["team"])
+    clubs = clubs.dropna().drop_duplicates().drop_duplicates(_KEYS, keep=False)
     roster_team = clubs.set_index(_KEYS)["team"].reindex(
         pd.MultiIndex.from_frame(candidates[_KEYS])
     )
@@ -95,25 +100,29 @@ def restore_offensive_appearances(
         roster_positions, on=["player_id", "season"], how="inner", validate="many_to_one"
     )
     played = played.loc[played["position"].isin(_OFFENSIVE_POSITIONS)].copy()
-    norm = schedule_team_code_normalization()
     for col in ("recent_team", "opponent_team"):
-        played[col] = played[col].replace(norm)
+        played[col] = snap_team_codes(played[col])
     # Resolve the club before filtering by counts or game coverage. Either
     # filter can otherwise make one side of a crosswalk collision disappear.
-    played = _resolve_appearance_teams(played, weekly_rosters, norm)
-    played = played.loc[played["offense_snaps"].gt(0)]
+    played = _resolve_appearance_teams(played, weekly_rosters)
+    played = played.loc[played["offense_snaps"].gt(0) & played["recent_team"].notna()]
     games = weekly.loc[weekly["season_type"].eq("REG"), ["season", "week", "recent_team"]].copy()
-    games["recent_team"] = games["recent_team"].replace(norm)
+    games["recent_team"] = snap_team_codes(games["recent_team"])
     played = played.merge(
         games.drop_duplicates(), on=["season", "week", "recent_team"], how="inner"
     )
     # Never choose a matchup based on which record has more snaps.
-    played = played.drop_duplicates([*_KEYS, "recent_team", "opponent_team"])
-    played = played.drop_duplicates(_KEYS, keep=False).sort_values(_KEYS)
+    opponents = played.groupby(_KEYS)["opponent_team"]
+    played = played.loc[opponents.transform("nunique").le(1)].copy()
+    played["opponent_team"] = played.groupby(_KEYS)["opponent_team"].transform("first")
+    played = played.drop_duplicates(_KEYS).sort_values(_KEYS)
     if played.empty:
         return weekly
 
     restored = played.reindex(columns=weekly.columns).copy()
+    for col in ("recent_team", "opponent_team"):
+        if col in weekly:
+            restored[col] = restored[col].astype(weekly[col].dtype)
     restored["season_type"] = "REG"
     for col in _EVENT_TOTALS:
         if col in restored:

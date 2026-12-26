@@ -68,6 +68,34 @@ def test_restore_played_game_preserves_existing_stats_and_missing_rates():
     pd.testing.assert_frame_equal(restore_offensive_appearances(out, snaps, rosters), out)
 
 
+@pytest.mark.parametrize("column", ["team", "opponent"])
+@pytest.mark.parametrize("missing", [None, "", "  "])
+def test_incomplete_duplicate_keeps_the_known_matchup(column, missing):
+    weekly, snaps, rosters = _inputs()
+    game = snaps.loc[snaps.week.eq(2)]
+    rows = pd.concat([game.assign(**{column: missing}), game], ignore_index=True)
+    result = restore_offensive_appearances(weekly, rows, rosters)
+    assert len(result) == 4
+    assert result.iloc[-1][["recent_team", "opponent_team"]].tolist() == ["LV", "KC"]
+
+
+@pytest.mark.parametrize(
+    "alias, club", [("ARZ", "ARI"), ("BLT", "BAL"), ("CLV", "CLE"), ("HST", "HOU"), ("SL", "LA")]
+)
+def test_appearance_club_tie_uses_weekly_gamebook_codes(alias, club):
+    weekly, snaps, rosters = _inputs()
+    game = snaps.loc[snaps.week.eq(2)].assign(team=club)
+    rows = pd.concat([game.assign(team="KC", opponent=club), game], ignore_index=True)
+    roster = pd.DataFrame(
+        {"player_id": "TE", "season": 2023, "week": 2, "team": [alias, club, " "]}
+    )
+    result = restore_offensive_appearances(
+        weekly.assign(recent_team=club), rows, rosters, weekly_rosters=roster
+    )
+    assert len(result) == 4
+    assert result.iloc[-1].recent_team == club
+
+
 @pytest.mark.parametrize(
     "case",
     [
