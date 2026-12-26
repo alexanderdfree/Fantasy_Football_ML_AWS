@@ -192,6 +192,47 @@ def test_conditional_errors_follow_saved_law_without_changing_likelihood_rate(ve
     )
 
 
+@pytest.mark.parametrize("log_alpha", [50.0, 100.0, 400.0])
+def test_reporting_preserves_large_positive_errors_with_a_small_gate(log_alpha):
+    model = MultiHeadNetWithHistory(
+        static_dim=2,
+        game_dim=2,
+        target_names=["receptions"],
+        backbone_layers=[4],
+        gated=True,
+        gated_targets=["receptions"],
+        head_losses={"receptions": "hurdle_negbin"},
+    )
+    head = model.heads["receptions"]
+    with torch.no_grad():
+        for parameter in head.parameters():
+            parameter.zero_()
+        # mu=1. A small gate keeps the marginal near one. The conditional
+        # mean squared (50), or the mean itself (100), exceeds FP32.
+        # At 400 even a direct FP64 square overflows.
+        head.value_mu[0].bias.fill_(math.log(math.expm1(1 - 1e-6)))
+        head.value_log_alpha.bias.fill_(log_alpha)
+        head.gate[-1].bias.fill_(math.log(log_alpha) - log_alpha)
+    predictions = model.predict_numpy(
+        np.zeros((2, 2)), np.ones((2, 3, 2)), np.ones((2, 3), dtype=bool), torch.device("cpu")
+    )
+    assert predictions["receptions"].dtype == np.float32
+    np.testing.assert_allclose(predictions["receptions"], 1.0, rtol=1e-5)
+    conditional = math.exp(log_alpha) / log_alpha
+    np.testing.assert_allclose(
+        predictions["receptions_value_conditional_mean"], conditional, rtol=1e-5
+    )
+    with np.errstate(over="raise"):
+        metrics = compute_target_metrics(
+            {"receptions": np.array([0, 2], dtype=np.float32)},
+            predictions,
+            ["receptions"],
+            gate_info=build_gate_info(predictions, model.gated_targets),
+        )["receptions"]
+    for metric in ("cond_mae", "cond_rmse"):
+        assert metrics[metric] == pytest.approx(conditional - 2, rel=1e-5)
+
+
 def test_checkpoint_controls_new_and_legacy_expectation(tmp_path):
     inputs = torch.zeros((1, 2), dtype=torch.float64)
     new = _controlled_head(True)

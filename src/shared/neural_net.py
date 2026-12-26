@@ -1039,7 +1039,18 @@ class MultiHeadNetWithHistory(nn.Module):
                 opp_h = torch.FloatTensor(X_opp_history).to(device)
                 opp_m = torch.BoolTensor(opp_history_mask).to(device)
             preds = self.forward(s, h, m, opp_h, opp_m)
-            return {k: v.cpu().numpy() for k, v in preds.items()}
+            result = {k: v.cpu().numpy() for k, v in preds.items()}
+            for name in self.gated_targets:
+                key = f"{name}_value_conditional_mean"
+                if key in result and not np.isfinite(result[key]).all():
+                    # A tiny gate can keep the forecast finite even when the
+                    # positive mean overflows FP32. Only retry this diagnostic
+                    # on the CPU, where FP64 is available even for MPS callers.
+                    result[key] = ztnb2_conditional_mean(
+                        torch.from_numpy(result[f"{name}_value_mu"]).double(),
+                        torch.from_numpy(result[f"{name}_value_log_alpha"]).double(),
+                    ).numpy()
+            return result
 
 
 class MultiHeadNetWithNestedHistory(nn.Module):
