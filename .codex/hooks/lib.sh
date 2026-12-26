@@ -117,25 +117,27 @@ codex_patch_paths() {
     -e 's/^\*\*\* Move to: //p'
 }
 
-codex_tool_paths() {
+codex_direct_path() {
   local input="$1"
   local jq_bin="$2"
-  local direct=""
   if [ -n "$jq_bin" ]; then
-    direct=$(printf '%s' "$input" | "$jq_bin" -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null || true)
+    printf '%s' "$input" | "$jq_bin" -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null || true
   elif [ -n "$codex_python_bin" ]; then
-    direct=$(printf '%s' "$input" | "$codex_python_bin" -c 'import json, sys
+    printf '%s' "$input" | "$codex_python_bin" -c 'import json, sys
 sys.stdout.reconfigure(newline="\n")
 try:
     ti = json.load(sys.stdin).get("tool_input") or {}
 except Exception:
     sys.exit(0)
-print(ti.get("file_path") or ti.get("notebook_path") or "")' 2>/dev/null || true)
+path = ti.get("file_path") or ti.get("notebook_path")
+if path:
+    print(path)' 2>/dev/null || true
   fi
-  if [ -n "$direct" ]; then
-    printf '%s\n' "$direct"
-  fi
-  codex_hook_command "$input" "$jq_bin" | codex_patch_paths
+}
+
+codex_tool_paths() {
+  codex_direct_path "$@"
+  codex_hook_command "$@" | codex_patch_paths
 }
 
 codex_json_context() {
