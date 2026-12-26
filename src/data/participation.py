@@ -52,12 +52,7 @@ _EVENT_TOTALS = (
 
 def _resolve_appearance_teams(candidates, weekly_rosters):
     """A player without a stat line needs independent evidence to break a team tie."""
-    teams = candidates.groupby(_KEYS)["recent_team"]
-    multiple = teams.transform("nunique").gt(1)
-    # Complete partial records only from a unique observed club.
-    candidates["recent_team"] = candidates["recent_team"].fillna(
-        teams.transform("first").where(~multiple)
-    )
+    multiple = candidates.groupby(_KEYS)["recent_team"].transform("nunique").gt(1)
     if not multiple.any():
         return candidates
     if weekly_rosters is None or not {*_KEYS, "team"}.issubset(weekly_rosters):
@@ -105,12 +100,24 @@ def restore_offensive_appearances(
     # Resolve the club before filtering by counts or game coverage. Either
     # filter can otherwise make one side of a crosswalk collision disappear.
     played = _resolve_appearance_teams(played, weekly_rosters)
+    # A synthetic appearance needs a positive count attached to that club
+    # on the same source record. Never borrow the club from a zero-snap row.
     played = played.loc[played["offense_snaps"].gt(0) & played["recent_team"].notna()]
-    games = weekly.loc[weekly["season_type"].eq("REG"), ["season", "week", "recent_team"]].copy()
+    game_keys = ["season", "week", "recent_team"]
+    columns = [*game_keys, "opponent_team"] if "opponent_team" in weekly else game_keys
+    games = weekly.loc[weekly["season_type"].eq("REG"), columns].copy()
     games["recent_team"] = snap_team_codes(games["recent_team"])
-    played = played.merge(
-        games.drop_duplicates(), on=["season", "week", "recent_team"], how="inner"
-    )
+    if "opponent_team" in games:
+        games["_opponent"] = snap_team_codes(games.pop("opponent_team"))
+        grouped = games.groupby(game_keys)["_opponent"]
+        games = games.loc[grouped.transform("nunique").le(1)].copy()
+        games["_opponent"] = games.groupby(game_keys)["_opponent"].transform("first")
+    played = played.merge(games.drop_duplicates(game_keys), on=game_keys, validate="many_to_one")
+    if "_opponent" in played:
+        expected = played.pop("_opponent")
+        played["opponent_team"] = played["opponent_team"].fillna(expected)
+        played = played.loc[expected.isna() | played["opponent_team"].eq(expected)]
+    played = played.loc[played["recent_team"].ne(played["opponent_team"]).fillna(True)]
     # Never choose a matchup based on which record has more snaps.
     opponents = played.groupby(_KEYS)["opponent_team"]
     played = played.loc[opponents.transform("nunique").le(1)].copy()

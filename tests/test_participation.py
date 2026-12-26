@@ -79,6 +79,27 @@ def test_incomplete_duplicate_keeps_the_known_matchup(column, missing):
     assert result.iloc[-1][["recent_team", "opponent_team"]].tolist() == ["LV", "KC"]
 
 
+@pytest.mark.parametrize("opponent", ["LV", "DEN", None])
+def test_unattributed_positive_count_cannot_borrow_a_zero_snap_club(opponent):
+    weekly, snaps, rosters = _inputs()
+    game = snaps.loc[snaps.week.eq(2)].assign(offense_snaps=0, offense_pct=np.nan)
+    incomplete = game.assign(team=None, opponent=opponent, offense_snaps=12, offense_pct=0.2)
+    rows = pd.concat([game, incomplete], ignore_index=True)
+    weekly_rosters = rosters.assign(week=2, team="KC")
+    out = restore_offensive_appearances(weekly, rows, rosters, weekly_rosters=weekly_rosters)
+    pd.testing.assert_frame_equal(out, weekly)
+
+
+def test_restoration_requires_a_compatible_weekly_matchup():
+    weekly, snaps, rosters = _inputs()
+    game = snaps.loc[snaps.week.eq(2)]
+    for opponent in ("DEN", "LV"):
+        result = restore_offensive_appearances(weekly, game.assign(opponent=opponent), rosters)
+        pd.testing.assert_frame_equal(result, weekly)
+    restored = restore_offensive_appearances(weekly, game.assign(opponent=None), rosters)
+    assert restored.iloc[-1].opponent_team == "KC"
+
+
 @pytest.mark.parametrize(
     "alias, club", [("ARZ", "ARI"), ("BLT", "BAL"), ("CLV", "CLE"), ("HST", "HOU"), ("SL", "LA")]
 )
