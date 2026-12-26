@@ -146,3 +146,11 @@ the gate and rate were co-trained under the legacy reporting, so the corrected
 expectation shifts the attention forecast upward (positive bias). Disclose that
 effect while validating the correction's technical integrity; optional tuning
 and accuracy promotion retain their own gates.
+
+## Positive-count diagnostics after integration
+
+A small gate can keep the forecast finite when its conditional mean exceeds
+FP32. At the NumPy reporting boundary, recompute an overflowing conditional
+mean from its original parameters in CPU FP64. Accumulate the diagnostic
+errors in FP64 and scale extreme residuals before squaring. This leaves the
+training graph and the reported gate-weighted forecast unchanged.

@@ -50,8 +50,14 @@ def _gate_metrics(y_true: np.ndarray, gate_logit: np.ndarray, value_mu: np.ndarr
     pos_mask = y_true > 0
     if pos_mask.any():
         cond_err = value_mu[pos_mask] - y_true[pos_mask]
-        cond_mae = float(np.mean(np.abs(cond_err)))
-        cond_rmse = float(np.sqrt(np.mean(cond_err**2)))
+        # Very dispersed positive means can be finite even when squaring
+        # them would overflow FP64. Leave ordinary reductions unchanged.
+        largest = np.max(np.abs(cond_err))
+        scale = largest if largest > np.sqrt(np.finfo(np.float64).max / cond_err.size) else 1.0
+        if scale != 1:
+            cond_err = cond_err / scale
+        cond_mae = float(np.mean(np.abs(cond_err)) * scale)
+        cond_rmse = float(np.sqrt(np.mean(cond_err**2)) * scale)
     else:
         cond_mae = None
         cond_rmse = None
@@ -153,7 +159,14 @@ def build_gate_info(preds: dict, gated_targets: list[str]) -> dict | None:
     info = {}
     for t in gated_targets:
         gl = preds.get(f"{t}_gate_logit")
-        mu = preds.get(f"{t}_value_conditional_mean", preds.get(f"{t}_value_mu"))
+        # Square positive-count errors in FP64 even when the conditional
+        # mean itself fits FP32. Keep direct and legacy gate inputs intact.
+        positive = preds.get(f"{t}_value_conditional_mean")
+        mu = (
+            preds.get(f"{t}_value_mu")
+            if positive is None
+            else np.asarray(positive, dtype=np.float64)
+        )
         if gl is not None and mu is not None:
             info[t] = {"gate_logit": np.asarray(gl), "value_mu": np.asarray(mu)}
     return info or None
