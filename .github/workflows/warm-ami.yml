@@ -9,7 +9,7 @@ on:
         options: [build, canary, check, activate, rollback, cleanup]
         default: check
       evidence_uri:
-        description: Prior manifest/canary/activation JSON under s3://__S3_BUCKET__/experiments/warm-ami/control/ (unused for build)
+        description: Prior evidence key under experiments/warm-ami/control/ (unused for build)
         default: ""
       image_uri:
         description: Image to bake; blank resolves current training image (build only)
@@ -40,6 +40,7 @@ jobs:
     timeout-minutes: 360
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
       ACTION: ${{ inputs.action }}
       INPUT_URI: ${{ inputs.evidence_uri }}
       IMAGE_URI: ${{ inputs.image_uri }}
@@ -69,18 +70,16 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
       - name: Resolve operator inputs
         run: |
+          : "${S3_BUCKET:?Configure the training bucket before dispatch}"
           mkdir -p "$RUNNER_TEMP/warm-ami"
           if [ "$ACTION" != build ]; then
             python - <<'PY'
           import os
-          from urllib.parse import urlparse
-          value = urlparse(os.environ['INPUT_URI'])
-          if (value.scheme != 's3' or value.netloc != '__S3_BUCKET__'
-              or not value.path.startswith('/experiments/warm-ami/control/')
-              or '..' in value.path.split('/') or not value.path.endswith('.json')):
+          import re
+          if not re.fullmatch(r'experiments/warm-ami/control/[0-9]+-[0-9]+/[a-z-]+\.json', os.environ['INPUT_URI']):
               raise SystemExit('Select a prior warm-AMI controller JSON artifact')
           PY
-            aws s3 cp "$INPUT_URI" "$RUNNER_TEMP/warm-ami/input.json" --only-show-errors
+            aws s3 cp "s3://$S3_BUCKET/$INPUT_URI" "$RUNNER_TEMP/warm-ami/input.json" --only-show-errors
           fi
       - name: Execute selected operation
         run: |
@@ -103,14 +102,14 @@ jobs:
             fi
             python infra/batch/warm_ami.py "$ACTION" \
               --input "$RUNNER_TEMP/warm-ami/input.json" --region "$AWS_REGION" \
-              --checkpoint-prefix "$CONTROL_PREFIX" "${flags[@]}"
+              --bucket "$S3_BUCKET" --checkpoint-prefix "$CONTROL_PREFIX" "${flags[@]}"
           fi
       - name: Preserve evidence
         if: always()
         run: |
           if [ -d "$RUNNER_TEMP/warm-ami" ]; then
             aws s3 sync "$RUNNER_TEMP/warm-ami/" \
-              "s3://__S3_BUCKET__/$CONTROL_PREFIX/" --only-show-errors
+              "s3://$S3_BUCKET/$CONTROL_PREFIX/" --only-show-errors
           fi
       - uses: actions/upload-artifact@v7
         if: always()

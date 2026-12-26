@@ -12,6 +12,7 @@ The manifest stays ineligible until the AMI is available and tagged. The
 GPU digest before comparing the current base image and dependency layers.
 
 ```sh
+export S3_BUCKET="${S3_BUCKET:?set the training bucket}"
 FF_WARM_AMI_BUILDER_TYPE=m7a.large FF_WARM_AMI_MANIFEST=bake.json \
   bash infra/batch/build-warm-ami.sh ACCOUNT.dkr.ecr.us-east-1.amazonaws.com/ff-training:FULL_SHA
 python infra/batch/warm_ami.py check --input bake.json
@@ -25,7 +26,9 @@ python infra/batch/warm_ami.py rollback --input activation.json --output rollbac
 `warm-ami.yml` provides these operations as a dispatch-only workflow. Each run
 keeps its evidence under `experiments/warm-ami/control/<workflow-run>-<attempt>/`
 and as a workflow artifact. Supply the preceding manifest, canary or activation
-JSON URI for the next operation. Canaries checkpoint their controller state to
+JSON object key for the next operation. The workflow uses the configured
+`S3_BUCKET` secret and accepts keys under its controller prefix only.
+Canaries checkpoint their controller state to
 S3 before creating or submitting work. A local operator can enable the same
 recovery journal with `--checkpoint-prefix experiments/warm-ami/control/<id>`.
 

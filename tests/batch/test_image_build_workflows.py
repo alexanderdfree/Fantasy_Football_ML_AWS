@@ -173,6 +173,7 @@ esac
         **os.environ,
         **workflow["env"],
         "AWS_REGION": "us-east-1",
+        "S3_BUCKET": "fixture-bucket",
         "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
         "CPU_ENABLED": cpu_enabled,
         "GITHUB_SHA": sha,
@@ -191,8 +192,8 @@ esac
     assert "resourceRequirements" not in cpu
     assert {"name": "FF_DEVICE", "value": "cpu"} in cpu["environment"]
     assert (tmp_path / "stashed").read_text().splitlines() == [
-        f"8 s3://__S3_BUCKET__/job-def-revisions/{sha}.txt",
-        f"12 s3://__S3_BUCKET__/job-def-revisions/cpu/{sha}.txt",
+        f"8 s3://fixture-bucket/job-def-revisions/{sha}.txt",
+        f"12 s3://fixture-bucket/job-def-revisions/cpu/{sha}.txt",
     ]
 
 

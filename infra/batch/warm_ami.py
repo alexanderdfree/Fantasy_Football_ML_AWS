@@ -927,7 +927,7 @@ def main(argv=None):
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--region", default="us-east-1")
-    parser.add_argument("--bucket", default="__S3_BUCKET__")
+    parser.add_argument("--bucket", default=os.getenv("S3_BUCKET", ""))
     parser.add_argument("--data-release", default="")
     parser.add_argument("--image-sha", default="")
     parser.add_argument("--timeout", type=int, default=1800)
@@ -948,6 +948,8 @@ def main(argv=None):
         parser.error("Choose a new --output path to preserve existing evidence")
     if args.timeout < 60:
         parser.error("--timeout must be at least 60 seconds")
+    if (args.action == "canary" or args.checkpoint_prefix) and not args.bucket.strip():
+        parser.error("Set --bucket or S3_BUCKET for canaries and recovery checkpoints")
     aws = clients(args.region)
     if args.checkpoint_prefix:
         if not args.checkpoint_prefix.startswith(

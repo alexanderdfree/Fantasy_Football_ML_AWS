@@ -273,6 +273,7 @@ def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
     workflow = yaml.safe_load((ROOT / ".github/workflows/warm-ami.yml").read_text())
     assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
     assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["warm-ami"]["env"]["S3_BUCKET"] == "${{ secrets.S3_BUCKET }}"
     for step in workflow["jobs"]["warm-ami"]["steps"]:
         if "run" in step:
             checked = subprocess.run(
@@ -280,6 +281,18 @@ def test_operator_workflow_is_manual_and_its_shell_blocks_parse():
             )
             assert checked.returncode == 0, checked.stderr
     assert "--checkpoint-prefix" in (ROOT / ".github/workflows/warm-ami.yml").read_text()
+
+
+def test_canary_requires_a_bucket_before_contacting_aws(tmp_path, monkeypatch):
+    from infra.batch import warm_ami
+
+    manifest = tmp_path / "bake.json"
+    manifest.write_text("{}")
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr(warm_ami, "clients", lambda _: pytest.fail("contacted AWS"))
+    with pytest.raises(SystemExit) as error:
+        warm_ami.main(["canary", "--input", str(manifest), "--output", str(tmp_path / "out")])
+    assert error.value.code == 2
 
 
 def test_cleanup_deletes_invalid_disabled_environment(tmp_path):
