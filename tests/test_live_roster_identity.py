@@ -241,7 +241,7 @@ def test_primary_absent_from_current_week_is_not_presumed_active(sources, monkey
         season=2026,
         week=1,
         rosters_df=reference,
-        official_roster_verifier=SimpleNamespace(verify_unlisted_cut=verify),
+        official_roster_verifier=SimpleNamespace(verify_unlisted_exclusion=verify),
     )
     assert frame.empty
     verify.assert_called_once()

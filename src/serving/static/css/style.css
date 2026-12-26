@@ -544,12 +544,24 @@ body:has(.page-menu[open]) { overflow: hidden; }
     background: rgba(61, 139, 255, 0.10);
     border: 1px solid rgba(61, 139, 255, 0.30);
     border-left: 3px solid var(--accent);
-    color: var(--text-muted);
+    color: var(--text-secondary);
     padding: 10px 14px;
     border-radius: 6px;
     font-size: 13px;
     margin: 0 0 12px;
 }
+
+.homepage-banner a { color: var(--accent-secondary); }
+.homepage-banner summary { cursor: pointer; }
+.projection-notes {
+    display: grid;
+    gap: 6px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    overflow-wrap: anywhere;
+}
+.projection-notes strong { color: var(--text-primary); margin-right: 6px; }
 
 .pill:disabled {
     opacity: 0.4;

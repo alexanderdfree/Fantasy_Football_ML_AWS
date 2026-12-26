@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from src.data import official_rosters as official
+from src.data.espn_live import fetch_active_rosters
 
 pytestmark = pytest.mark.unit
 
@@ -195,7 +196,7 @@ def test_unlisted_cut_requires_crosswalk_and_profile_identity(sources, status):
     alias = ("Miller Moss", "2002-03-19")
 
     def check(ref=current, bound=alias):
-        return verifier.verify_unlisted_cut(sources.espn, "00-0041172", bound, ref)
+        return verifier.verify_unlisted_exclusion(sources.espn, "00-0041172", bound, ref)
 
     result = check()
     if status == "CUT":
@@ -210,6 +211,190 @@ def test_unlisted_cut_requires_crosswalk_and_profile_identity(sources, status):
     assert check(current.assign(espn_id="4431580")) is None
     assert check(current.assign(player_id="00-0041172", team="LAC")) is None
     assert check(current.iloc[:0]) is None
+
+
+@pytest.fixture
+def retirement(monkeypatch):
+    # Detroit, 2026 week 16. The fantasy crosswalk gives 1995, ESPN and
+    # nflverse players give 1996. The last season's ACT is not the NGS status.
+    data = SimpleNamespace(
+        html=roster_html(name="Jahmyr Gibbs", position="RB", status="ACT").replace(
+            "Chicago Bears", "Detroit Lions"
+        ),
+        weekly=pd.DataFrame(
+            [
+                dict(
+                    team="DET",
+                    position="RB",
+                    status="ACT",
+                    full_name="Jahmyr Gibbs",
+                    season=2026,
+                    week=16,
+                    espn_id="4429795",
+                    player_id="00-0039139",
+                )
+            ]
+        ),
+        players=pd.DataFrame(
+            [
+                dict(
+                    display_name="Justin Jackson",
+                    birth_date="1996-04-22",
+                    latest_team="DET",
+                    gsis_id="00-0034440",
+                    espn_id="3116136",
+                    esb_id="JAC283219",
+                    position="RB",
+                    last_season=2022,
+                    status="ACT",
+                    ngs_status="RET",
+                    ngs_status_short_description="R/Retired",
+                )
+            ]
+        ),
+        move_season=2023,
+        move=dict(
+            date="2023-08-10",
+            transaction_type="reserve-list",
+            transaction_code="RE02",
+            description="Reserve/Retired",
+            full_name="Justin Jackson",
+            gsis_id="00-0034440",
+            esb_id="JAC283219",
+            from_team="DET",
+            to_team="DET",
+        ),
+        other_moves=[],
+    )
+
+    def moves(season):
+        if season == data.move_season:
+            return pd.DataFrame([data.move, *data.other_moves]).assign(season=season)
+        return pd.DataFrame([data.move]).assign(
+            season=season, date=f"{season}-08-10", gsis_id="other", esb_id="other"
+        )
+
+    monkeypatch.setattr(official, "_read_html", lambda url: data.html)
+    monkeypatch.setattr(
+        official.nfl_source,
+        "teams",
+        lambda: pd.DataFrame({"team_abbr": ["DET"], "team_name": ["Detroit Lions"]}),
+    )
+    monkeypatch.setattr(official.nfl_source, "player_metadata", lambda: data.players)
+    monkeypatch.setattr(official.nfl_source, "transactions_release", moves)
+    return data
+
+
+def retirement_result(data):
+    athlete = {
+        "id": "3116136",
+        "displayName": "Justin Jackson",
+        "position": {"abbreviation": "RB"},
+        "dateOfBirth": "1996-04-22T07:00Z",
+    }
+    roster = fetch_active_rosters(
+        {"8": "DET"},
+        season=2026,
+        week=16,
+        rosters_df=data.weekly,
+        official_roster_verifier=official.OfficialRosterVerifier(2026, 16),
+        id_maps=({"3116136": "00-0034440"}, {"3116136": ("Justin Jackson", "1995-04-22")}),
+        payloads={
+            "8": {
+                "season": {"year": 2026},
+                "athletes": [{"position": "offense", "items": [athlete]}],
+            }
+        },
+    )
+    assert roster.empty and not roster.attrs["recovered_ids"]
+    return roster.attrs["source_metadata"]
+
+
+def test_confirmed_retirement_is_audited_without_adding_a_projection(retirement):
+    meta = retirement_result(retirement)
+    assert meta["status"] == "available"
+    assert meta["unresolved_players"] == []
+    (evidence,) = meta["verified_exclusions"]
+    assert evidence["status"] == "RET"
+    assert evidence["transaction_date"] == "2023-08-10"
+    assert evidence["transaction_seasons"] == [2022, 2023, 2024, 2025, 2026]
+    assert evidence["roster_url"] == "https://www.nfl.com/teams/detroit-lions/roster"
+    for key in ("content_id", "player_sha256", "transactions_sha256", "roster_sha256"):
+        assert len(evidence[key]) == 64
+
+
+@pytest.mark.parametrize("date", ["2025-12-20", "2026-01-12"])
+def test_retirement_in_final_playing_season_uses_league_year(retirement, date):
+    retirement.players["last_season"] = retirement.move_season = 2025
+    retirement.move["date"] = date
+    (evidence,) = retirement_result(retirement)["verified_exclusions"]
+    assert evidence["transaction_seasons"] == [2025, 2026]
+    assert evidence["transaction_season"] == 2025
+    assert evidence["transaction_date"] == date
+
+
+def test_current_league_year_retirement_preserves_weekly_warning(retirement):
+    retirement.move_season = 2026
+    retirement.move["date"] = "2026-08-10"
+    meta = retirement_result(retirement)
+    assert meta["verified_exclusions"] == []
+    assert meta["unresolved_players"][0]["reason"] == "missing_weekly_identity"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"ngs_status": "ACT"},
+        {"last_season": 2026},
+        {"latest_team": "GB"},
+        {"birth_date": "1995-04-22"},
+        {"position": "WR"},
+        {"espn_id": "99"},
+        {"gsis_id": "other"},
+        {"display_name": "Other Player"},
+        {"esb_id": None},
+    ],
+)
+def test_unlisted_retirement_requires_exact_ngs_identity(retirement, change):
+    retirement.players = retirement.players.assign(**change)
+    assert retirement_result(retirement)["status"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "change", [{"espn_id": "3116136"}, {"player_id": "00-0034440"}, {"full_name": "Justin Jackson"}]
+)
+def test_retirement_cannot_override_a_possible_weekly_return_elsewhere(retirement, change):
+    other = retirement.weekly.assign(team="GB", **change)
+    retirement.weekly = pd.concat([retirement.weekly, other])
+    assert retirement_result(retirement)["status"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "case", ["active", "stale", "ambiguous", "not_retired", "same_day", "later", "outage"]
+)
+def test_conflicting_or_incomplete_retirement_evidence_preserves_warning(
+    retirement, case, monkeypatch
+):
+    if case == "active":
+        retirement.html = retirement.html.replace("Jahmyr Gibbs", "Justin Jackson")
+    elif case == "stale":
+        retirement.html = retirement.html.replace("2026", "2025")
+    elif case == "ambiguous":
+        retirement.players = pd.concat([retirement.players, retirement.players.assign(espn_id="9")])
+    elif case == "not_retired":
+        retirement.move["transaction_code"] = "RE03"
+    elif case in {"same_day", "later"}:
+        date = "2023-08-10" if case == "same_day" else "2023-10-10"
+        retirement.other_moves.append(
+            {**retirement.move, "gsis_id": None, "date": date, "transaction_code": "FA01"}
+        )
+    else:
+        monkeypatch.setattr(
+            official.nfl_source, "transactions_release", lambda year: pd.DataFrame()
+        )
+    meta = retirement_result(retirement)
+    assert meta["verified_exclusions"] == []
+    assert meta["unresolved_players"][0]["reason"] == "missing_weekly_identity"
 
 
 @pytest.mark.parametrize(

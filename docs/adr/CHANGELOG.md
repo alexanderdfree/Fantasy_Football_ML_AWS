@@ -1,5 +1,7 @@
 # ADR Changelog
 
+- 2026-12-26 · Verify live roster exclusions, club depth charts and contract coverage, and explain pending roof and kicker decisions · (PR pending) · → ADR-0018
+
 - 2026-12-26 · Add cross-platform `uv.lock`, static security/doc/typecheck lint gates, declarative CloudFormation foundation with GitHub OIDC migration, digest-pinned Dockerfiles with opt-in decoupled runtime bundles, warm-AMI cost/expiry plans, balanced test sharding, and AI quota protection · (PR #1693) · → ADR-0032
 
 - 2026-12-26 · Reconcile live player status, verify publication and kickoff deadlines, and disclose matched provider coverage across six positions · (PR #1692) · → ADR-0018

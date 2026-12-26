@@ -228,6 +228,99 @@ def test_indianapolis_discovery_follows_rotated_home_game_url(monkeypatch):
     assert result["effective_event"]["week"] == 7
 
 
+@pytest.mark.parametrize(
+    ("team", "page", "field"),
+    [
+        ("ATL", atlanta_page(), "events_feature_details_dt"),
+        ("IND", indianapolis_page(), "nfl-c-custom-promo__description"),
+    ],
+)
+def test_unparsed_roof_announcement_is_not_a_pending_decision(team, page, field):
+    assert reports._roof_fields(page, game(team), TEAM_NAMES)
+    assert reports._roof_fields(page.replace(field, "changed"), game(team), TEAM_NAMES) is None
+
+
+def _undecided_indianapolis_page():
+    return indianapolis_page().split('<div class="nfl-c-custom-promo__description">')[0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "candidate", [_undecided_indianapolis_page(), indianapolis_page()], ids=["pending", "open"]
+)
+@pytest.mark.parametrize(
+    "other",
+    [
+        indianapolis_page("Open if weather permits"),
+        indianapolis_page().replace("</p>", "</p><p>Roof: Closed</p>", 1),
+        indianapolis_page("Closed"),
+        indianapolis_page().replace("nfl-c-custom-promo__description", "changed"),
+        indianapolis_page().replace("&quot;Week&quot;: 6", "&quot;Week&quot;: null"),
+        "<html>Unrecognized official game page</html>",
+        _undecided_indianapolis_page(),
+        None,  # Failed detail request.
+    ],
+    ids=["conditional", "conflict", "closed", "layout", "bad-week", "unknown", "pending", "error"],
+)
+def test_roof_requires_unambiguous_discovery(monkeypatch, candidate, other, reverse):
+    index = "https://www.colts.com/game-day/"
+    first, second = (index + f"regular-season-game-{n}" for n in (3, 4))
+    pages = {index: f'<a href="{first}"></a><a href="{second}"></a>'}
+    pages[first], pages[second] = (other, candidate) if reverse else (candidate, other)
+
+    def read(url):
+        if pages[url] is None:
+            raise OSError("detail unavailable")
+        return pages[url]
+
+    monkeypatch.setattr(reports, "_read_html", read)
+    check = {}
+    assert reports.fetch_verified_roof(game("IND"), metadata=check) is None
+    assert check["status"] == "unavailable"
+    assert "url" not in check
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("pending", [True, False])
+def test_verified_other_week_does_not_veto_unique_game(monkeypatch, reverse, pending):
+    index = "https://www.colts.com/game-day/"
+    current, other = (index + f"regular-season-game-{n}" for n in (3, 4))
+    if reverse:
+        current, other = other, current
+    pages = {
+        index: f'<a href="{current}"></a><a href="{other}"></a>',
+        current: _undecided_indianapolis_page() if pending else indianapolis_page("Open"),
+        other: indianapolis_page("Closed")
+        .replace("2026-10-18", "2026-10-25")
+        .replace("&quot;Week&quot;: 6", "&quot;Week&quot;: 7"),
+    }
+    monkeypatch.setattr(reports, "_read_html", pages.__getitem__)
+    check = {}
+    result = reports.fetch_verified_roof(game("IND"), metadata=check)
+    if pending:
+        assert result is None
+        assert check["status"] == "pending"
+        assert check["url"] == current
+    else:
+        assert result["roof"] == "open"
+        assert result["url"] == current
+        assert check == {}
+
+
+def test_duplicate_links_to_same_undecided_game_are_unambiguous(monkeypatch):
+    index = "https://www.colts.com/game-day/"
+    detail = index + "regular-season-game-3"
+    pages = {
+        index: f'<a href="{detail}"></a><a href="{detail}"></a>',
+        detail: _undecided_indianapolis_page(),
+    }
+    monkeypatch.setattr(reports, "_read_html", pages.__getitem__)
+    check = {}
+    assert reports.fetch_verified_roof(game("IND"), metadata=check) is None
+    assert check["status"] == "pending"
+    assert check["url"] == detail
+
+
 def test_stale_home_game_link_and_source_outage_remain_unknown(monkeypatch):
     index = "https://www.colts.com/game-day/"
     detail = "https://www.colts.com/game-day/regular-season-game-3"
@@ -236,13 +329,20 @@ def test_stale_home_game_link_and_source_outage_remain_unknown(monkeypatch):
         "_read_html",
         {index: f'<a href="{detail}">Next Home Game</a>', detail: indianapolis_page()}.__getitem__,
     )
-    assert reports.fetch_verified_roof(game("IND", week=7)) is None
+    check = {}
+    assert reports.fetch_verified_roof(game("IND", week=7), metadata=check) is None
+    assert check["status"] == "unavailable"
+    assert "url" not in check
 
     def unavailable(url):
         raise OSError("upstream unavailable")
 
     monkeypatch.setattr(reports, "_read_html", unavailable)
-    assert reports.fetch_verified_roof(game("IND")) is None
+    check = {}
+    assert reports.fetch_verified_roof(game("IND"), metadata=check) is None
+    assert check["status"] == "unavailable"
+    assert pd.Timestamp(check["checked_at"]).tzinfo is not None
+    assert "url" not in check
 
 
 def test_no_request_for_unverified_venue(monkeypatch):
@@ -254,18 +354,19 @@ def test_no_request_for_unverified_venue(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "decision, expected",
+    "decision, expected, status",
     [
-        ("<p>Retractable Roof – Closed</p>", "closed"),
-        ("<p>Roof Status: <strong>Open</strong></p>", "open"),
-        ("<p>Gates open at 4 pm.</p>", None),
-        ("<p>Roof: Open if weather permits</p>", None),
-        ("<p>Roof: Closed</p><p>Roof: TBD</p>", None),
-        ("<p>Roof: Open</p><p>Roof: Closed</p>", None),
+        ("<p>Retractable Roof – Closed</p>", "closed", None),
+        ("<p>Roof Status: <strong>Open</strong></p>", "open", None),
+        ("<p>Gates open at 4 pm.</p>", None, "pending"),
+        ("<p>The roof is expected to be open.</p>", None, "unavailable"),
+        ("<p>Roof: Open if weather permits</p>", None, "unavailable"),
+        ("<p>Roof: Closed</p><p>Roof: TBD</p>", None, "unavailable"),
+        ("<p>Roof: Open</p><p>Roof: Closed</p>", None, "unavailable"),
     ],
 )
 def test_dallas_announcement_is_specific_to_opponent_date_and_local_start(
-    monkeypatch, decision, expected
+    monkeypatch, decision, expected, status
 ):
     matchup = game(
         "DAL",
@@ -302,14 +403,22 @@ def test_dallas_announcement_is_specific_to_opponent_date_and_local_start(
         return html
 
     monkeypatch.setattr(reports, "_read_html", read)
-    report = reports.fetch_verified_roof(matchup)
+    check = {}
+    report = reports.fetch_verified_roof(matchup, metadata=check)
     assert visited == [base, base + path]
     if expected:
+        assert check == {}
         assert report["roof"] == expected
         assert report["provider"] == "AT&T Stadium"
         assert report["url"] == base + path
     else:
         assert report is None
+        assert check["status"] == status
+        if status == "unavailable":
+            assert "url" not in check
+        else:
+            assert check["url"] == base + path
+            assert check["source_html_sha256"] == hashlib.sha256(html.encode()).hexdigest()
 
 
 @pytest.mark.parametrize("status", [200, 302, 403])

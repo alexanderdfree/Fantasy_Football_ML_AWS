@@ -281,7 +281,9 @@ def _collect(season, week):
     roster_meta["weekly_reference_available"] = bool(roster_meta["identity_reference_rows"])
     scheduled_meta = _scheduled_metadata(active, set(scheduled.values()))
     active.attrs.clear()
-    charts = espn_live.fetch_depth_charts(season, teams)
+    charts, team_chart_ranks = espn_live.capture_depth_charts(
+        season, teams, week=week, roster=active, rosters_df=weekly, id_map=mapped
+    )
     depth_fetched_at = datetime.now(UTC).isoformat()
     raw["depth_charts"] = {tid: payload for tid, (_, payload, _) in charts.items()}
     depth = pd.DataFrame(
@@ -345,7 +347,8 @@ def _collect(season, week):
         "injuries": injury_report.metadata,
         "inactives": inactives.metadata,
         "depth_charts": {
-            "provider": "ESPN",
+            "provider": "ESPN + team depth charts" if team_chart_ranks else "ESPN",
+            "team_chart_ranks": team_chart_ranks,
             "fetched_at": depth_fetched_at,
             "status": upcoming_status.coverage(depth["team"].nunique(), len(teams))["status"],
             "covered_teams": sorted(set(depth["team"])),
@@ -500,6 +503,7 @@ def for_forecast(season, week, slate, schedule, now) -> ForecastRoster | None:
         observed,
         roster=eligible,
         metadata=depth_metadata,
+        team_chart_ranks=sources["depth_charts"].get("team_chart_ranks"),
     )
     return ForecastRoster(
         active,

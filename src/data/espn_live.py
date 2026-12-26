@@ -601,11 +601,11 @@ def _resolve_roster_candidate(player, primary, alias, reference, weekly_ids, ver
                 return None, None, None  # no affirmative evidence for reinstatement
             exclusion = None
             if verifier and alias and not weekly_ids.get(eid):
-                evidence = verifier.verify_unlisted_cut(player, primary, alias, reference)
+                evidence = verifier.verify_unlisted_exclusion(player, primary, alias, reference)
                 if (
                     evidence
                     and evidence.get("player_id") == primary
-                    and evidence.get("status") == "CUT"
+                    and evidence.get("status") in {"CUT", "RET"}
                 ):
                     exclusion = evidence
             return None, "missing_weekly_identity", exclusion
@@ -793,6 +793,93 @@ def fetch_depth_charts(season: int, team_id_to_code: dict[str, str]) -> dict:
     return dict(_fetch_teams(team_id_to_code, fetch_chart))
 
 
+def capture_depth_charts(
+    season: int,
+    team_id_to_code: dict[str, str],
+    *,
+    week: int | None,
+    roster: pd.DataFrame | None,
+    rosters_df: pd.DataFrame | None,
+    id_map: dict[str, str],
+) -> tuple[dict, list[dict]]:
+    """Capture role gaps from season-labelled club charts alongside ESPN.
+
+    Some players have a different formation role on ESPN (e.g. FB for a TE).
+    Never borrow that rank. A club chart supplies names only, so require a
+    unique active weekly identity, both IDs, DOB and the same roster role.
+    Preserve the original ESPN document and the club's uncapped source rank.
+    """
+    from src.data import team_depth
+
+    charts = fetch_depth_charts(season, team_id_to_code)
+    weekly = roster_identity.current_rosters(rosters_df, season, week)
+    if (
+        roster is None
+        or week is None
+        or weekly.empty
+        or not {"espn_id", "full_name", "game_type"}.issubset(weekly)
+        or not {"espn_id", "espn_name", "roster_season"}.issubset(roster)
+    ):
+        return charts, []
+    weekly_ids = weekly["espn_id"].map(_norm_espn_id)
+    # Known QB ranks restrict the top-available role to ranked quarterbacks.
+    # Adding only a backup could displace an unranked starter, including
+    # after injury exclusions. Preserve the ESPN/prior-role path for all QBs.
+    active = roster.loc[
+        roster["position"].isin(("RB", "WR", "TE")) & roster["roster_season"].eq(season)
+    ].drop_duplicates(["recent_team", "position", "espn_name"], keep=False)
+    evidence = []
+    for tid, (year, _, entries) in charts.items():
+        if year != season or not entries:
+            continue
+        team = team_id_to_code[tid]
+        covered = {(e["position"], id_map.get(e["espn_id"])) for e in entries}
+        chart = None
+        for player in active.loc[active["recent_team"].eq(team)].to_dict("records"):
+            pos, pid = player["position"], player["player_id"]
+            eid, name = player["espn_id"], player["espn_name"]
+            if (pos, pid) in covered or id_map.get(eid) != pid or not isinstance(name, str):
+                continue
+            # Reject a competing name, ID or weekly assignment, including
+            # namesakes with different birthdays that the club can't distinguish.
+            named = (
+                weekly["team"].eq(team) & weekly["position"].eq(pos) & weekly["full_name"].eq(name)
+            )
+            related = named | weekly_ids.eq(eid) | weekly["player_id"].eq(pid)
+            if (
+                related.sum() != 1
+                or not (named & weekly_ids.eq(eid) & weekly["game_type"].eq("REG")).any()
+                or roster_identity.resolve_player(player, weekly)[0] != pid
+            ):
+                continue
+            if chart is None:
+                chart = team_depth.fetch_team_depth(team, season=season, week=week)
+                if chart is None or chart.chart_season != season:
+                    break
+            ranks = [rank for rank, label in chart.ranks.get(pos, []) if label == name]
+            # A supplementary club listing must never add a starter to
+            # the archived weekly_depth_starters comparison cohort.
+            if len(ranks) != 1 or ranks[0] <= 1:
+                continue
+            entries.append({"espn_id": eid, "position": pos, "order": ranks[0]})
+            evidence.append(
+                {
+                    "team": team,
+                    "position": pos,
+                    "name": name,
+                    "player_id": pid,
+                    "espn_id": eid,
+                    "rank": ranks[0],
+                    "season": season,
+                    "week": week,
+                    "source_url": chart.source_url,
+                    "retrieved_at": chart.retrieved_at,
+                    "evidence": chart.evidence,
+                }
+            )
+    return charts, evidence
+
+
 def fetch_depth_chart_ranks(
     season: int,
     team_id_to_code: dict[str, str],
@@ -800,9 +887,11 @@ def fetch_depth_chart_ranks(
     id_map: dict[str, str] | None = None,
     observed: dict[tuple[str, str, str], float] | None = None,
     roster: pd.DataFrame | None = None,
+    week: int | None = None,
+    rosters_df: pd.DataFrame | None = None,
     metadata: dict | None = None,
 ) -> dict[str, float]:
-    """``{player_id: depth_chart_rank}`` from ESPN's live depth charts.
+    """``{player_id: depth_chart_rank}`` from live ESPN and corroborated club charts.
 
     For each team, GET the core ``/depthcharts`` endpoint, rank each formation
     slot by depth (1 = starter), clamp to nflverse's [1, 3] scale, and map
@@ -812,7 +901,10 @@ def fetch_depth_chart_ranks(
     """
     crosswalk = id_map if id_map is not None else espn_to_gsis_map()
     chart: dict[tuple[str, str, str], float] = {}
-    for team_id, (year, _, entries) in fetch_depth_charts(season, team_id_to_code).items():
+    charts, evidence = capture_depth_charts(
+        season, team_id_to_code, week=week, roster=roster, rosters_df=rosters_df, id_map=crosswalk
+    )
+    for team_id, (year, _, entries) in charts.items():
         if year != season:
             continue
         for entry in entries:
@@ -824,7 +916,9 @@ def fetch_depth_chart_ranks(
             chart[key] = min(chart.get(key, depth), depth)
     if observed is not None:
         observed.update(chart)
-    return depth_chart_ranks(season, team_id_to_code, chart, roster=roster, metadata=metadata)
+    return depth_chart_ranks(
+        season, team_id_to_code, chart, roster=roster, metadata=metadata, team_chart_ranks=evidence
+    )
 
 
 def depth_chart_ranks(
@@ -834,6 +928,7 @@ def depth_chart_ranks(
     *,
     roster: pd.DataFrame | None = None,
     metadata: dict | None = None,
+    team_chart_ranks: list[dict] | None = None,
 ) -> dict[str, float]:
     """Match current-season observations to projected players for live and pinned builds."""
     teams = set(team_id_to_code.values())
@@ -867,6 +962,13 @@ def depth_chart_ranks(
             mapped_players=len(current),
             missing_players=missing_players,
         )
+        used = [
+            row
+            for row in team_chart_ranks or []
+            if (row["team"], row["position"], row["player_id"]) in current
+        ]
+        if used:
+            metadata.update(provider="ESPN + team depth charts", team_chart_ranks=used)
     return {key[2]: value for key, value in current.items()}
 
 

@@ -14,6 +14,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html.parser import HTMLParser
+from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
 import pandas as pd
@@ -134,7 +135,7 @@ def _sports_events(value):
         yield from _sports_events(value.get("@graph", []))
 
 
-def _atlanta_roof(page, game, team_names):
+def _atlanta_roof_fields(page, game, team_names):
     events = []
     for node in page.root.walk():
         if node.tag == "script" and node.attrs.get("type") == "application/ld+json":
@@ -160,10 +161,10 @@ def _atlanta_roof(page, game, team_names):
         labels = [n.text() for n in node.walk() if n.has_class("events_feature_details_label")]
         if labels == ["Roof Status"]:
             values.extend(n.text() for n in node.walk() if n.has_class("events_feature_details_dt"))
-    return _only_roof(values)
+    return values
 
 
-def _indianapolis_roof(page, game):
+def _indianapolis_roof_fields(page, game):
     modules = []
     for node in page.root.walk():
         raw = node.attrs.get("data-json-module")
@@ -176,11 +177,21 @@ def _indianapolis_roof(page, game):
     module = modules[0]
     info = module["GameInformation"]
     period = info["Week"]
+    # The Colts index can list several home games. Only a positively
+    # identified different period can safely be skipped during discovery.
+    season, week = period.get("Season"), period.get("Week")
     if (
-        period.get("Season") != int(game["season"])
-        or period.get("Week") != int(game["week"])
-        or period.get("SeasonType") != "REG"
-        or module.get("IsNeutralSite") is not False
+        period.get("SeasonType") != "REG"
+        or type(season) is not int
+        or type(week) is not int
+        or not 1 <= week <= 18
+        or not 1000 <= season <= 9999
+    ):
+        return None
+    if (season, week) != (int(game["season"]), int(game["week"])):
+        return "other_game"
+    if (
+        module.get("IsNeutralSite") is not False
         or _kickoff(module.get("GameDateTime")) != _kickoff(game["kickoff"])
         or (info.get("Venue") or {}).get("Name") != _SOURCES["IND"][2]
     ):
@@ -215,10 +226,10 @@ def _indianapolis_roof(page, game):
                 match = re.search(r"(?:^|\s)Roof:\s*(.*)$", paragraph.text())
                 if match:
                     values.append(match.group(1))
-    return _only_roof(values)
+    return values
 
 
-def _dallas_roof(page, game, team_names):
+def _dallas_roof_fields(page, game, team_names):
     """Match the stadium's single dated event article, including local kickoff."""
     articles = [n for n in page.root.walk() if n.tag == "article"]
     if len(articles) != 1:
@@ -249,7 +260,33 @@ def _dallas_roof(page, game, team_names):
             )
             if field:
                 values.append(field[1].removesuffix("."))
-    return _only_roof(values)
+    if not values and re.search(r"\broof\b", articles[0].text(), re.I):
+        # A new layout or prose announcement needs verification. Do not
+        # describe it as a game page with no roof information.
+        return None
+    return values
+
+
+def _roof_fields(
+    html: str, game: dict, team_names: dict
+) -> list[str] | Literal["other_game"] | None:
+    """Lists belong to a matched event. None means unverified, never a known other game."""
+    if _source(game) is None:
+        return None
+    try:
+        page = _Page(html)
+        if game["home_team"] == "DAL":
+            return _dallas_roof_fields(page, game, team_names)
+        fields = (
+            _atlanta_roof_fields(page, game, team_names)
+            if game["home_team"] == "ATL"
+            else _indianapolis_roof_fields(page, game)
+        )
+        if fields == [] and re.search(r"\broof\b", page.root.text(), re.I):
+            return None  # Unrecognized layout or prose announcement.
+        return fields
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 def parse_roof_report(html: str, game: dict, *, team_names: dict | None = None) -> str | None:
@@ -258,17 +295,8 @@ def parse_roof_report(html: str, game: dict, *, team_names: dict | None = None) 
     ``team_names`` maps canonical team abbreviations to NFL directory names
     for Atlanta and Dallas, which identify their opponents by name.
     """
-    if _source(game) is None:
-        return None
-    try:
-        page = _Page(html)
-        if game["home_team"] == "ATL":
-            return _atlanta_roof(page, game, team_names or {})
-        if game["home_team"] == "DAL":
-            return _dallas_roof(page, game, team_names or {})
-        return _indianapolis_roof(page, game)
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return None
+    fields = _roof_fields(html, game, team_names or {})
+    return _only_roof(fields) if isinstance(fields, list) else None
 
 
 def _read_html(url):
@@ -304,16 +332,20 @@ def _detail_urls(html, index_url, path_prefix):
     return sorted(urls)
 
 
-def fetch_verified_roof(game: dict) -> dict | None:
+def fetch_verified_roof(game: dict, *, metadata: dict | None = None) -> dict | None:
     """Discover the current official game page and return attributed evidence.
 
     No roof value or mutable game-page ordinal is frozen here. A failed
     lookup leaves the caller's unknown roof available for normal imputation.
+    Optional metadata distinguishes an official event awaiting a roof decision
+    from an inaccessible, mismatched or ambiguous report.
     """
     source = _source(game)
     if source is None:
         return None
     index_url, path_prefix, venue = source
+    provider = "Indianapolis Colts" if game["home_team"] == "IND" else venue
+    pending = None
     try:
         team_names = {}
         if game["home_team"] in {"ATL", "DAL"}:
@@ -335,26 +367,51 @@ def fetch_verified_roof(game: dict) -> dict | None:
                 if slug
                 else []
             )
+        # Finish discovery before accepting a decision or publishing a pending
+        # event link. A second matching page or a failed read invalidates it.
+        match = None
         for url in urls:
             html = _read_html(url)
-            roof = parse_roof_report(html, game, team_names=team_names)
+            fields = _roof_fields(html, game, team_names)
+            if fields == "other_game":
+                continue
+            if fields is None:
+                raise ValueError("Could not verify official game page or its roof statement")
+            if match is not None:
+                raise ValueError("Multiple official pages match the projected game")
+            match = (url, html, fields, datetime.now(UTC).isoformat())
+        if match is not None:
+            url, html, fields, retrieved_at = match
+            evidence = {
+                "provider": provider,
+                "url": url,
+                "source_html_sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
+                "retrieved_at": retrieved_at,
+                "effective_event": {
+                    "season": int(game["season"]),
+                    "week": int(game["week"]),
+                    "home_team": game["home_team"],
+                    "away_team": game["away_team"],
+                    "venue": venue,
+                    "kickoff": _kickoff(game["kickoff"]).isoformat(),
+                },
+            }
+            roof = _only_roof(fields)
             if roof is not None:
                 return {
+                    **evidence,
                     "roof": roof,
-                    "provider": "Indianapolis Colts" if game["home_team"] == "IND" else venue,
-                    "url": url,
-                    "source_html_sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
-                    "retrieved_at": datetime.now(UTC).isoformat(),
                     "value_kind": "official_game_roof_announcement",
-                    "effective_event": {
-                        "season": int(game["season"]),
-                        "week": int(game["week"]),
-                        "home_team": game["home_team"],
-                        "away_team": game["away_team"],
-                        "venue": venue,
-                        "kickoff": _kickoff(game["kickoff"]).isoformat(),
-                    },
                 }
+            if not fields:
+                pending = evidence
     except Exception as exc:  # real source boundary; unknown remains unknown
         print(f"[roof_reports] {game.get('home_team')} announcement unavailable: {exc!r}")
+    if metadata is not None:
+        if pending:
+            metadata.update(pending, status="pending")
+        else:
+            metadata.update(
+                status="unavailable", provider=provider, checked_at=datetime.now(UTC).isoformat()
+            )
     return None

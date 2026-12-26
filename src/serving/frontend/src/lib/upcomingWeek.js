@@ -3,6 +3,28 @@ const RETRY_MS = 30 * 1000;
 const REQUEST_TIMEOUT_MS = 20 * 1000;
 const MAX_AGE_SECONDS = 4 * 60 * 60;
 
+function timestamp(value) {
+    if (typeof value !== "string" || !/T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+    return Date.parse(value);
+}
+
+// Match the server's four-hour chart limit and five-minute clock tolerance.
+// An observation remains valid at exactly four hours.
+function kickerExpiry(note, now) {
+    const observed = timestamp(note.retrieved_at);
+    const expiry = observed + MAX_AGE_SECONDS * 1000 + 1;
+    return observed <= now + 300_000 && expiry > now ? expiry : null;
+}
+
+function nextKickerExpiry(data, time) {
+    let next = Infinity;
+    const notes = data?.data_quality?.notes;
+    for (const note of Array.isArray(notes) ? notes : []) {
+        if (note?.source === "kicker_role") next = Math.min(next, kickerExpiry(note, time) ?? Infinity);
+    }
+    return next;
+}
+
 // A failed or slow refresh cannot extend a lineup decision past kickoff.
 // Only trust unambiguous team assignments and times with a timezone.
 function scheduledSlate(data, time) {
@@ -10,9 +32,8 @@ function scheduledSlate(data, time) {
     const kickoffs = new Map();
     for (const game of data.games) {
         const { home_team: home, away_team: away, kickoff } = game || {};
-        if (!home || !away || home === away || typeof kickoff !== "string"
-            || !/T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(kickoff)) continue;
-        const start = Date.parse(kickoff);
+        if (!home || !away || home === away) continue;
+        const start = timestamp(kickoff);
         if (!Number.isFinite(start)) continue;
         for (const team of [home, away]) kickoffs.set(team, kickoffs.has(team) ? null : start);
     }
@@ -51,18 +72,19 @@ export function createUpcomingWeekStore({
     const listeners = new Set();
     let retryTimer;
     let requestTimer;
-    let kickoffTimer;
+    let slateTimer;
     let controller;
     let pending;
     let generation = 0;
 
     const publish = (next) => {
-        clearTimer(kickoffTimer);
+        clearTimer(slateTimer);
         const time = now();
         const { data, nextKickoff } = scheduledSlate(next.data, time);
         snapshot = { ...next, data };
-        if (Number.isFinite(nextKickoff) && documentTarget?.visibilityState !== "hidden") {
-            kickoffTimer = setTimer(() => publish(snapshot), Math.min(nextKickoff - time, 2_147_483_647));
+        const nextUpdate = Math.min(nextKickoff ?? Infinity, nextKickerExpiry(data, time));
+        if (Number.isFinite(nextUpdate) && documentTarget?.visibilityState !== "hidden") {
+            slateTimer = setTimer(() => publish(snapshot), Math.min(nextUpdate - time, 2_147_483_647));
         }
         listeners.forEach((listener) => listener());
     };
@@ -124,7 +146,7 @@ export function createUpcomingWeekStore({
         return pending;
     };
     const onVisible = () => {
-        if (documentTarget?.visibilityState === "hidden") clearTimer(kickoffTimer);
+        if (documentTarget?.visibilityState === "hidden") clearTimer(slateTimer);
         else if (pending) publish(snapshot);
         else refresh();
     };
@@ -145,7 +167,7 @@ export function createUpcomingWeekStore({
                     generation += 1;
                     clearTimer(retryTimer);
                     clearTimer(requestTimer);
-                    clearTimer(kickoffTimer);
+                    clearTimer(slateTimer);
                     controller?.abort();
                     controller = null;
                     pending = null;
@@ -180,12 +202,47 @@ export function projectionFreshnessNotice(data, receivedAt, now = Date.now()) {
     return null;
 }
 
+const hasMessage = note => typeof note?.message === "string" && note.message.trim().length > 0;
+const pendingRoof = issue => issue?.source === "weather" && issue.kind === "pending" && hasMessage(issue);
+
+export function projectionNotes(data, now = Date.now()) {
+    const quality = data?.data_quality;
+    const started = data?.gameday?.started_teams || [];
+    const issues = Array.isArray(quality?.issues) ? quality.issues : [];
+    // The API keeps pending roof decisions in issues for older clients. Show
+    // each one in full alongside lineup notes, including during offline refresh.
+    const current = [
+        ...issues.filter(pendingRoof),
+        ...(Array.isArray(quality?.notes) ? quality.notes : []),
+    ].filter(note => hasMessage(note) && !started.includes(note.team));
+    const notes = [];
+    const expired = [];
+    for (const note of current) {
+        if (note.source === "kicker_role" && kickerExpiry(note, now) === null) expired.push(note.team);
+        else notes.push(note);
+    }
+    // Older publications have per-game weather but no explanatory messages.
+    const weatherIncomplete = (data?.source_status?.weather || []).some(game => {
+        if (["forecast", "indoor"].includes(game.weather)) return false;
+        const matchup = game.game_id && Array.isArray(data.games) && data.games.find(g => g?.game_id === game.game_id);
+        if (matchup && (started.includes(matchup.home_team) || started.includes(matchup.away_team))) return false;
+        return !issues.some(issue => issue?.source === "weather" && hasMessage(issue)
+            && (!issue.game_id || issue.game_id === game.game_id));
+    });
+    const roleWarning = expired.length
+        ? `Multiple kickers are eligible for ${expired.join(", ")}. The starting role is uncertain.`
+        : null;
+    return { notes, weatherIncomplete, roleWarning };
+}
+
 export function projectionCoverageNotice(data) {
     if (!data?.available) return null;
     const quality = data.data_quality;
     if (quality?.status === "complete") return null;
     if (quality?.status === "degraded") {
-        const messages = [...new Set((quality.issues || []).map((issue) => issue.message).filter(Boolean))];
+        const issues = Array.isArray(quality.issues) ? quality.issues : [];
+        if (issues.length && issues.every(pendingRoof)) return null;
+        const messages = [...new Set(issues.filter(issue => hasMessage(issue) && !pendingRoof(issue)).map(issue => issue.message))];
         return `Some source data is missing or incomplete.${messages.length ? ` ${messages.join(" ")}` : ""}`;
     }
     return "Source coverage has not been verified for this update.";

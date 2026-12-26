@@ -152,6 +152,14 @@ September through January while GitHub owns refreshes. A failed check turns
 the workflow red. To reproduce without publishing, run
 `python -m src.maintenance.check_public` with the same environment variable.
 
+For upcoming source warnings, compare `sources` with `data_quality` on
+`/api/upcoming_week`. A pending roof issue retains model defaults until an
+explicit announcement. Verify the matched event link before treating it as a
+provider outage. A kicker note identifies the first listing on corroborating
+charts. Official inactive lists govern exclusions. Contract coverage separates
+deferred first-year signings from missing players. See
+[ADR-0018](../docs/adr/0018-live-upcoming-week-predictions-espn.md).
+
 [ADR-0028](../docs/adr/0028-scheduled-data-maintenance.md) and the
 [runbook](../infra/maintenance/README.md) cover two Step Functions Standard
 workflows for daily/intraday inference and Thursday corrections. Schedules

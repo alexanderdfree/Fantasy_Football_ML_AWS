@@ -423,3 +423,101 @@ def test_source_quality_reports_projected_gaps_without_flagging_optional_backups
     assert messages.keys() == {"depth", "weekly_roster", "contracts", "redzone", "injuries", "espn"}
     assert "DST" in messages["espn"] and "QB" not in messages["espn"]
     assert "1 of 2 completed games" in messages["redzone"]
+
+
+def _role_slate():
+    payload = _slate()
+    for rows in payload["scoring"].values():
+        next(row for row in rows if row["team"] == "KC")["name"] = "First Kicker"
+        rows.append({"team": "KC", "player_id": "backup", "position": "K", "name": "Second Kicker"})
+    payload["sources"]["kicker_roles"] = {
+        "KC": {
+            "season": 2026,
+            "week": 1,
+            "player_id": "KC",
+            "name": "First Kicker",
+            "status": "listed_first",
+            "source_url": "https://www.chiefs.com/team/depth-chart",
+            "evidence": "Undated chart with current matchup",
+            "espn_id": "1",
+            "retrieved_at": NOW.isoformat(),
+        }
+    }
+    return payload
+
+
+def test_corroborated_kicker_role_is_an_advisory_across_scoring_formats():
+    payload = _role_slate()
+    payload["sources"]["contracts"] = {"coverage": {"deferred_players": 2, "missing_players": 1}}
+    upcoming_status.apply_gameday_status(payload, now=NOW)
+    assert [item["source"] for item in payload["data_quality"]["issues"]] == ["contracts"]
+    explanation, role = payload["data_quality"]["notes"]
+    assert "2 rookie contracts" in explanation["message"]
+    assert role["team"] == "KC" and "First Kicker" in role["message"]
+    assert role["retrieved_at"] == NOW.isoformat()
+    for rows in payload["scoring"].values():
+        assert [row["player_id"] for row in rows if row["team"] == "KC"] == ["KC", "backup"]
+    upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(hours=5))
+    assert payload["data_quality"]["notes"] == [explanation]
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"season": 2025},
+        {"week": 2},
+        {"player_id": "other"},
+        {"name": "Other"},
+        {"status": "unresolved"},
+        {"source_url": None},
+        {"evidence": None},
+        {"retrieved_at": (NOW - timedelta(hours=5)).isoformat()},
+    ],
+)
+def test_weak_kicker_guidance_never_clears_warning(mismatch):
+    payload = _role_slate()
+    payload["sources"]["kicker_roles"]["KC"].update(mismatch)
+    upcoming_status.apply_gameday_status(payload, now=NOW)
+    (issue,) = payload["data_quality"]["issues"]
+    assert issue["source"] == "kicker_role" and "notes" not in payload["data_quality"]
+
+
+def test_inconsistent_scoring_format_cannot_confirm_role():
+    payload = _role_slate()
+    payload["scoring"]["standard"].pop()
+    upcoming_status.apply_gameday_status(payload, now=NOW)
+    assert payload["data_quality"]["issues"][0]["source"] == "kicker_role"
+
+
+def test_only_a_matched_pending_event_gets_the_specific_weather_disclosure():
+    payload = _slate()
+    event = {**payload["games"][0], "season": 2026, "week": 1}
+    check = {
+        "status": "pending",
+        "effective_event": event,
+        "retrieved_at": NOW.isoformat(),
+        "url": "https://stadium.example/event",
+        "source_html_sha256": "a" * 64,
+    }
+    game = {
+        "game_id": "2026_01_BUF_NE",
+        "weather": "unavailable",
+        "roof": "unknown",
+        "kickoff": event["kickoff"],
+        "roof_check": check,
+    }
+    payload["sources"]["weather"] = {
+        "coverage": {"unknown_roof": 1, "partial_or_unavailable": 1},
+        "by_game": [game, {"game_id": "2026_01_LV_KC", "weather": "unavailable"}],
+    }
+    upcoming_status.apply_gameday_status(payload, now=NOW)
+    pending, issue = payload["data_quality"]["issues"]
+    assert pending["kind"] == "pending" and pending["source_url"] == check["url"]
+    assert "BUF at NE" in pending["message"] and "defaults" in pending["message"]
+    assert "LV at KC" in issue["message"] and "BUF" not in issue["message"]
+    assert payload["data_quality"]["status"] == "degraded"
+    upcoming_status.apply_gameday_status(payload, now=NOW + timedelta(minutes=100))
+    assert payload["data_quality"]["issues"] == [issue]
+    check["effective_event"]["week"] = 2
+    (issue,) = upcoming_status.data_quality(payload["sources"])["issues"]
+    assert "kind" not in issue and "BUF at NE" in issue["message"]

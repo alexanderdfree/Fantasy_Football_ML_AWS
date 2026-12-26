@@ -184,7 +184,9 @@ def enrich_schedule_rows(live: pd.DataFrame, schedules: pd.DataFrame) -> tuple[p
                 print(f"[live_schedule] venue {venue_id} unavailable: {exc!r}")
                 if row.get("neutral_site"):
                     raise ValueError("Cannot verify a neutral game's venue") from exc
-        roof_announcement = roof_reports.fetch_verified_roof(row)
+        roof_check = {}
+        roof_announcement = roof_reports.fetch_verified_roof(row, metadata=roof_check)
+        row["_roof_check"] = roof_check
         if roof_announcement is not None:
             row["roof"] = roof_announcement["roof"]
             row["_roof_announcement"] = roof_announcement
@@ -275,6 +277,8 @@ def enrich_schedule_rows(live: pd.DataFrame, schedules: pd.DataFrame) -> tuple[p
         value_kind="forecast_or_venue_assumption_or_provider_fallback",
     ).metadata()
     for game, row in zip(status["by_game"], enriched.to_dict("records"), strict=True):
+        if row["_weather_status"] == "unknown_roof" and row["_roof_check"]:
+            game["roof_check"] = row["_roof_check"]
         game["value_origin"] = {"indoor": "venue_assumption", "forecast": "forecast"}.get(
             game["weather"],
             "provider_fallback_partial"

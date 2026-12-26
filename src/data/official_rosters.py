@@ -1,6 +1,7 @@
 """Corroborate live-roster identities with the NFL's current roster.
 
 The roster table supplies eligibility; profile JSON-LD supplies date of birth.
+Retirees missing from the roster need independent identity and transaction evidence.
 Neither a profile's display badge nor a weekly reference alone can establish
 current eligibility. Reinstatement requires affirmative weekly and NFL evidence.
 """
@@ -14,12 +15,15 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
+from tempfile import TemporaryDirectory
 from urllib.parse import urljoin, urlsplit
 
 import pandas as pd
 
-from src.data import nfl_source
+from src.config import CONTEXT_SEASON
+from src.data import nfl_source, transactions
 from src.data.identity import normalize_team_code, schedule_team_code_normalization
+from src.data.release import live_source_cache
 from src.data.roster_identity import current_rosters, name_key, player_id
 from src.data.source_result import content_identity
 
@@ -288,14 +292,14 @@ class OfficialRosterVerifier:
             self.errors.append(f"Roster activation: {exc!r}")
             return None
 
-    def verify_unlisted_cut(
+    def verify_unlisted_exclusion(
         self, player: dict, pid: str, alias: tuple[str, str | None] | None, reference: pd.DataFrame
     ) -> dict | None:
-        """A primary ID absent from this week's feed can only establish a cut.
+        """A primary ID missing this week can only establish a cut or retirement.
 
-        Require ESPN and its ID-bound crosswalk to agree on name and birthday,
-        then verify both against the season roster and official player profile.
-        No synthetic weekly row or inferred activation is created.
+        Cuts need a matching crosswalk DOB, season roster and official profile.
+        A retirement needs a separate, ID-bound NGS record and NFL transaction.
+        Neither path can create a weekly identity or grant active eligibility.
         """
         try:
             current = current_rosters(reference, self.season, self.week)
@@ -310,21 +314,124 @@ class OfficialRosterVerifier:
                 or not alias
                 or not birthday
                 or name_key(alias[0]) != name_key(name)
-                or alias[1] != birthday
                 or current["player_id"].eq(pid).any()
                 or ("espn_id" in current and current["espn_id"].map(_espn_id).eq(incoming).any())
             ):
                 return None
-            group = current[current["team"].eq(team) & current["position"].eq(position)]
-            for field in ("full_name", "player_name", "player_display_name"):
-                if field in group and group[field].map(name_key).eq(name_key(name)).any():
+            group = current["team"].eq(team) & current["position"].eq(position)
+            names = ("full_name", "player_name", "player_display_name")
+            same_name = pd.Series(False, index=current.index)
+            for field in names:
+                if field in current:
+                    same_name |= current[field].map(name_key).eq(name_key(name))
+            if (group & same_name).any():
+                return None
+            source = self._season_roster(team)
+            if source is None:
+                return None
+            _, url, page, records = source
+            if any(name_key(row["name"]) == name_key(name) for row in records):
+                if alias[1] != birthday:
                     return None
-            return self._official(
-                team, position, name, pid, birthday, {"CUT"}, "primary_crosswalk_unlisted"
-            )
+                return self._official(
+                    team,
+                    position,
+                    name,
+                    pid,
+                    birthday,
+                    {"CUT"},
+                    "primary_crosswalk_unlisted",
+                    source=source,
+                )
+            # Absence alone is insufficient. Require other players at this
+            # position in both feeds, and no possible return on another team.
+            if (
+                not {"full_name", "espn_id", "status"}.issubset(current)
+                or not (group & current["status"].eq("ACT")).any()
+                or same_name.any()
+                or not any(r["status"] == "ACT" and r["position"] == position for r in records)
+            ):
+                return None
+            return self._retirement(team, position, name, pid, incoming, birthday, url, page)
         except Exception as exc:
             self.errors.append(f"Unlisted roster identity: {exc!r}")
             return None
+
+    def _retirement(self, team, position, name, pid, incoming, birthday, url, page):
+        # The fantasy crosswalk can contain a wrong birth year. Keep its IDs
+        # and require ESPN's DOB to match the independently bound NFL identity.
+        players = nfl_source.player_metadata()
+        matches = players.loc[
+            players["gsis_id"].eq(pid) | players["espn_id"].map(_espn_id).eq(incoming)
+        ]
+        if len(matches) != 1:
+            return None
+        player = matches.iloc[0]
+        esb = player_id(player["esb_id"])
+        last = int(player["last_season"])
+        if (
+            player["gsis_id"] != pid
+            or _espn_id(player["espn_id"]) != incoming
+            or not esb
+            or players["esb_id"].eq(esb).sum() != 1
+            or name_key(player["display_name"]) != name_key(name)
+            or _birthday(player["birth_date"]) != birthday
+            or _team_code(player["latest_team"]) != team
+            or player["position"] != position
+            or player["ngs_status"] != "RET"
+            or player["ngs_status_short_description"] != "R/Retired"
+            or last != player["last_season"]
+            or not CONTEXT_SEASON <= last < self.season
+        ):
+            return None
+        # A January retirement can still belong to the final playing season.
+        # Include that league year and check for later moves under either ID.
+        years = list(range(last, self.season + 1))
+        with TemporaryDirectory(prefix="ff-live-moves-") as cache, live_source_cache(cache):
+            moves = transactions.load_transactions(years, cache_dir=cache)
+        history = moves.loc[moves["gsis_id"].eq(pid) | moves["esb_id"].eq(esb)]
+        latest = history.loc[history["date"].eq(history["date"].max())]
+        if len(latest) != 1:
+            return None
+        move = latest.iloc[0]
+        if (
+            move["gsis_id"] != pid
+            or move["esb_id"] != esb
+            or name_key(move["full_name"]) != name_key(name)
+            or _team_code(move["from_team"]) != team
+            or _team_code(move["to_team"]) != team
+            or move["transaction_type"] != "reserve-list"
+            or move["transaction_code"] != "RE02"
+            or move["description"] != "Reserve/Retired"
+            or move["season"] >= self.season
+        ):
+            return None
+        evidence = {
+            "player_id": pid,
+            "espn_id": incoming,
+            "team": team,
+            "position": position,
+            "name": name,
+            "status": "RET",
+            "identity_source": "ngs_retirement",
+            "provider": "NFL.com team roster and nflverse players and transactions",
+            "roster_url": url,
+            "roster_sha256": page.sha256,
+            "player_sha256": content_identity(matches),
+            "transactions_sha256": content_identity(history),
+            "transaction_seasons": years,
+            "transaction_season": int(move["season"]),
+            "transaction_date": move["date"].date().isoformat(),
+            "transaction_code": move["transaction_code"],
+            "source_season": self.season,
+            "effective_period": {"season": self.season, "week": self.week},
+            "value_kind": "official_roster_inactive_identity",
+        }
+        return {
+            **evidence,
+            "content_id": content_identity(evidence),
+            "retrieved_at": datetime.now(UTC).isoformat(),
+        }
 
     def _verify(self, team, position, name, reference, espn_player, *, allowed_statuses=_INACTIVE):
         if not isinstance(name, str) or not name.strip():
@@ -401,7 +508,7 @@ class OfficialRosterVerifier:
             team, position, name, pid, birthday, allowed_statuses, "weekly_roster"
         )
 
-    def _official(self, team, position, name, pid, birthday, allowed_statuses, identity_source):
+    def _season_roster(self, team):
         team_name = self._team_name(team)
         if not isinstance(team_name, str) or not team_name:
             return None
@@ -414,9 +521,18 @@ class OfficialRosterVerifier:
         roster.feed(roster_page.html)
         if _text(roster.title_parts) != f"{team_name} {self.season} Player Roster | NFL.com":
             return None
+        return team_name, roster_url, roster_page, roster.records
+
+    def _official(
+        self, team, position, name, pid, birthday, allowed_statuses, identity_source, *, source=None
+    ):
+        source = source or self._season_roster(team)
+        if source is None:
+            return None
+        team_name, roster_url, roster_page, records = source
         rows = [
             row
-            for row in roster.records
+            for row in records
             if name_key(row["name"]) == name_key(name) and row["position"] == position
         ]
         if len(rows) != 1 or rows[0]["status"] not in allowed_statuses:

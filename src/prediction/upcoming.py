@@ -75,7 +75,7 @@ from src.data.release import live_source_cache
 from src.data.source_result import content_identity
 from src.features.engineer import _OUT_SET_TEAM_NORMALIZATION, build_features
 from src.features.roster_availability import weekly_roster_status
-from src.prediction import forecast_evidence, roster_sources, upcoming_special_teams
+from src.prediction import forecast_evidence, kicker_roles, roster_sources, upcoming_special_teams
 from src.prediction import historical as core
 from src.prediction.forward import forward_identity, pin_forward_manifest
 from src.prediction.live_experts import expert_coverage, load_live_rotowire, project_live_kickers
@@ -955,6 +955,8 @@ def refresh_upcoming_week_cache() -> dict | None:
         depth_chart_ranks = pinned.ranks
         observed_depth = pinned.observed_depth
         depth_metadata = pinned.depth_metadata
+        # Never mix a pinned roster with later club/ESPN role observations.
+        kicker_guidance = {}
     else:
         observed_depth = {}
         depth_metadata = {}
@@ -963,10 +965,21 @@ def refresh_upcoming_week_cache() -> dict | None:
             team_id_to_code,
             id_map=player_ids,
             roster=roster,
+            week=week,
+            rosters_df=rosters_df,
             metadata=depth_metadata,
             observed=observed_depth,
         )
         source_times["depth"] = datetime.now(UTC).isoformat()
+        kicker_guidance = kicker_roles.resolve_kicker_roles(
+            roster,
+            season=season,
+            week=week,
+            team_id_to_code=team_id_to_code,
+            schedule_rows=sched_rows,
+        )
+        if kicker_guidance:
+            source_times["kicker_roles"] = datetime.now(UTC).isoformat()
     game_status_map = injury_report.statuses
     with live_source_cache(CACHE_DIR):
         practice_report = practice_reports.fetch_practice_report(
@@ -984,16 +997,8 @@ def refresh_upcoming_week_cache() -> dict | None:
         contracts = live_sources.fetch_contract_result(season)
     source_times["contracts"] = datetime.now(UTC).isoformat()
     contract_features, contract_metadata = contracts.data, contracts.metadata()
-    projected_ids = roster.loc[roster.position.isin(espn_live.SKILL_POSITIONS), "player_id"]
-    missing_contracts = (
-        contract_features.reindex(
-            index=projected_ids, columns=live_sources.CONTRACT_FEATURE_COLUMNS
-        )
-        .isna()
-        .any(axis=1)
-    )
     contract_metadata["coverage"].update(
-        projected_players=len(projected_ids), missing_players=int(missing_contracts.sum())
+        live_sources.projected_contract_coverage(contracts, roster)
     )
     # Retrieval timestamps describe freshness, not a change to input data.
     source_references = {
@@ -1006,6 +1011,11 @@ def refresh_upcoming_week_cache() -> dict | None:
         )
     }
 
+    if kicker_guidance:
+        source_references["kicker_roles"] = {
+            team: {key: value for key, value in role.items() if key != "retrieved_at"}
+            for team, role in kicker_guidance.items()
+        }
     # Expert projections share the pinned roster identities when available.
     rotowire_loader = partial(load_live_rotowire, roster=roster)
     nflcom_loader = None
@@ -1116,6 +1126,7 @@ def refresh_upcoming_week_cache() -> dict | None:
         },
         "injuries": injury_report.metadata,
         "depth": depth_metadata,
+        "kicker_roles": kicker_guidance,
         "inactives": inactives_report.metadata,
         "practice": practice_report.metadata,
         "weather": weather_metadata,
