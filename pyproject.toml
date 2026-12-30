@@ -91,7 +91,7 @@ dev = [
     { include-group = "lint" },
     { include-group = "foundation" },
     "torch==2.16.0",
-    "coverage==7.18.0",
+    "coverage==7.18.1",
 ]
 
 [tool.uv]
